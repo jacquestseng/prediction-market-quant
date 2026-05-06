@@ -59,6 +59,7 @@ from src.core.signal_aggregator import SignalAggregator
 from src.data.kalshi_ws import KalshiWS
 from src.strategies.base import Strategy
 from src.strategies.flb_residual import FLBResidualStrategy
+from src.strategies.informed_flow_fader import InformedFlowFader
 from src.strategies.lip_market_maker import LIPMarketMaker
 from src.strategies.cme_macro import CMEMacroStrategy
 
@@ -141,15 +142,18 @@ class Runner:
         self.ws = KalshiWS(settings=self.settings)
         self.risk = RiskManager(settings=self.settings)
 
-        # Strategies
+        # Strategies. Capital allocation rebalanced to admit Module 6
+        # (informed_flow_fader): pulled 0.15 from lip_mm (still the
+        # foundation at 0.25) and 0.05 from cme_macro (data-blocked).
         self.strategies: list[Strategy] = [
             LIPMarketMaker(
                 module_id="lip_mm",
-                capital_allocation=0.40,
+                capital_allocation=0.25,
                 bankroll_usd=self.settings.bankroll_usd,
             ),
             FLBResidualStrategy(module_id="flb_residual", capital_allocation=0.10),
-            CMEMacroStrategy(module_id="cme_macro", capital_allocation=0.20),
+            CMEMacroStrategy(module_id="cme_macro", capital_allocation=0.15),
+            InformedFlowFader(module_id="informed_flow_fader", capital_allocation=0.15),
         ]
         self._capital_map = {s.module_id: s.capital_allocation for s in self.strategies}
         self.aggregator = SignalAggregator(self._capital_map)
@@ -424,6 +428,29 @@ class Runner:
                         fill=f, market=m, module_id=originating_module_id,
                         mid_at_fill=f.fill_price,
                     )
+
+        # Dispatch the public-trade event to strategies that react to
+        # them (Module 6 informed_flow_fader builds its retail-pressure
+        # window from these events). Module 0 / 5 / 3 currently no-op
+        # in on_trade. We don't gate by ticker subscription here — a
+        # strategy may want to track a market it doesn't actively quote
+        # (universe-wide retail-flow analysis is a future use case).
+        market = self._markets.get(ticker)
+        if market is not None:
+            for s in self.strategies:
+                try:
+                    sigs = await s.on_trade(msg, market)
+                except Exception:
+                    logger.exception(
+                        "strategy_on_trade_failed",
+                        extra={"module_id": s.module_id, "ticker": ticker},
+                    )
+                    continue
+                for sig in sigs:
+                    self.aggregator.add(sig)
+            qrs = self.aggregator.aggregate(markets_by_ticker=self._markets)
+            for qr in qrs:
+                await self._handle_quote_request(qr)
 
     async def _on_fill(self, msg: dict) -> None:
         # Fills from the user_fills channel — only relevant in live/demo.

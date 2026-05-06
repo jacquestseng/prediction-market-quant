@@ -244,7 +244,13 @@ decisions in `notes/decisions.md`.
   from `WScript.ScriptFullName` instead of hardcoding paths;
   `notes/decisions.md` template; `.claude/settings.json` with
   read-only Bash allowlist; CLAUDE.md Section B refreshed (was claiming
-  "skeleton" while the changelog described a fully built system).
+  "skeleton" while the changelog described a fully built system);
+  `git init` + first commit (project was previously not a git repo —
+  `git log` is now the canonical "what changed" tool).
+- **Tier 6 — CME Macro shelved**: documented data procurement options
+  in `notes/cme_data_procurement.md`. Module code stays intact; emits
+  zero signals while FedWatch CSV is missing. Modules 0 and 5 carry
+  the alpha until/unless a Fed Funds futures path is built.
 
 2026-05-06 (session 4):
 - **Settlement ingestion pipeline** — the missing piece that was making

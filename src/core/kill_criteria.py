@@ -177,10 +177,46 @@ def check_cme_macro() -> KillCheck:
     )
 
 
+def check_informed_flow_fader() -> KillCheck:
+    """Module 6 (informed_flow_fader). Same shape as FLB residual:
+    3 consecutive weeks where ALL of (hit_rate < 75%, weekly Sortino
+    < 0, ann_return_on_locked_capital_pct < 1%) hold.
+
+    Hit-rate floor is 75% (more permissive than FLB's 85%) because
+    fades are inherently noisier than favorite buys — Akey 2026's
+    informed-flow identification has lower precision than the Bürgi
+    favorite-longshot regression. 75% leaves room for the noise without
+    masking a genuinely-broken strategy.
+    """
+    rates = _weekly_hit_rates("informed_flow_fader")
+    sharpes = _weekly_sharpes("informed_flow_fader")
+    if len(rates) < 3 or len(sharpes) < 3:
+        return KillCheck(
+            "informed_flow_fader", False, 3, "insufficient data",
+            {"rates": rates, "sharpes": sharpes},
+        )
+    last3_r = rates[-3:]
+    last3_s = sharpes[-3:]
+    n_breach = sum(
+        1 for r, s in zip(last3_r, last3_s)
+        if r < 0.75 and s < 0
+    )
+    breached = n_breach == 3
+    return KillCheck(
+        "informed_flow_fader",
+        breached=breached,
+        distance=3 - n_breach,
+        reason=("3 consecutive weeks: hit<75% AND Sortino<0" if breached
+                else f"{n_breach}/3 dual-breach weeks"),
+        snapshot={"last3_rates": last3_r, "last3_sharpes": last3_s},
+    )
+
+
 CHECKS = {
     "lip_mm": check_lip_mm,
     "flb_residual": check_flb_residual,
     "cme_macro": check_cme_macro,
+    "informed_flow_fader": check_informed_flow_fader,
 }
 
 
@@ -193,6 +229,7 @@ __all__ = [
     "check_lip_mm",
     "check_flb_residual",
     "check_cme_macro",
+    "check_informed_flow_fader",
     "run_all_checks",
     "CHECKS",
 ]
