@@ -1,0 +1,281 @@
+"""Hierarchical Bayesian fair-value model for the FLB strategy.
+
+Replaces the OLS Mincer-Zarnowitz regression in kalshi-flb's bias_model
+with a Bayesian model that:
+
+- Carries Bürgi/Deng/Whelan (2026) Table 4 col 1 priors (α=-1.736,
+  ψ=0.034) as the *prior* on the favorite-longshot bias coefficients.
+- Applies domain-specific α intercepts per Le 2026 §3 (politics +0.15,
+  sports/macro/crypto 0, weather/entertainment -0.09).
+- Returns a posterior MEAN and posterior SE on the true win probability,
+  given (price, domain, time_to_resolution, trade_size_bin) inputs.
+- Powers Kelly-fractional sizing with the posterior CI lower bound.
+
+DESIGN CHOICE (not from research): we use closed-form Normal-Normal
+conjugate updates rather than PyMC / numpyro. The posterior of
+(α, ψ) | data under independent Gaussian priors and Gaussian likelihood
+is itself Gaussian; the closed form lets us run thousands of evaluations
+per tick without sampling overhead. The richer hierarchical model
+(domain partial-pooling) is a separate Phase 2.
+
+References:
+- research/papers/burgi_deng_whelan_2025_makers_takers_kalshi.pdf  Table 4
+- research/papers/le_2026_decomposing_crowd_wisdom.pdf §3 (domain priors)
+- research/datasets/becker/data/  (data source for posterior updates)
+- CLAUDE.md P3 (domain priors), F3 (Bayesian replacement for MZ)
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from decimal import Decimal
+from typing import Literal, Optional
+
+# ---- Le 2026 §3 domain α intercepts ---------------------------------------
+
+Domain = Literal[
+    "politics", "sports", "macro", "crypto", "weather", "entertainment", "other"
+]
+
+LE_DOMAIN_ALPHA: dict[Domain, float] = {
+    "politics": +0.15,        # favorite compression — buy the favorite is +EV
+    "sports": 0.0,
+    "macro": 0.0,
+    "crypto": 0.0,
+    "weather": -0.09,         # opposite-direction bias
+    "entertainment": -0.09,
+    "other": 0.0,
+}
+
+
+# ---- Bürgi/Deng/Whelan 2026 Table 4 col 1 priors --------------------------
+
+BURGI_ALPHA_MEAN = -1.736
+BURGI_ALPHA_SE = 0.153
+BURGI_PSI_MEAN = 0.034
+BURGI_PSI_SE = 0.005
+BURGI_N = 156_986
+
+
+@dataclass(frozen=True)
+class _Posterior:
+    """Closed-form Gaussian posterior for (α, ψ) given prior + observations."""
+
+    alpha_mean: float
+    alpha_se: float
+    psi_mean: float
+    psi_se: float
+    n_obs: int
+
+
+def _conjugate_update(
+    *,
+    prior_mean: float,
+    prior_se: float,
+    obs_mean: float,
+    obs_se: float,
+) -> tuple[float, float]:
+    """Normal-Normal conjugate update: posterior of mean given Gaussian
+    prior and Gaussian observations.
+
+    Posterior precision is the sum of prior + obs precision; mean is
+    the precision-weighted average."""
+    prior_var = prior_se ** 2 if prior_se > 0 else 1e-9
+    obs_var = obs_se ** 2 if obs_se > 0 else 1e9
+    post_var = 1.0 / (1.0 / prior_var + 1.0 / obs_var)
+    post_mean = (prior_mean / prior_var + obs_mean / obs_var) * post_var
+    return post_mean, math.sqrt(post_var)
+
+
+def _domain_of(category: Optional[str]) -> Domain:
+    """Map a Kalshi market category to one of Le's domain buckets."""
+    if not category:
+        return "other"
+    cat = category.lower()
+    if "politic" in cat or "election" in cat:
+        return "politics"
+    if "sport" in cat or "nfl" in cat or "nba" in cat or "soccer" in cat:
+        return "sports"
+    if (
+        "macro" in cat or "fed" in cat or "cpi" in cat or "jobs" in cat
+        or "gdp" in cat or "rate" in cat
+    ):
+        return "macro"
+    if "crypto" in cat or "btc" in cat or "eth" in cat:
+        return "crypto"
+    if "weather" in cat or "climate" in cat or "temperature" in cat:
+        return "weather"
+    if "entertainment" in cat or "oscar" in cat or "music" in cat:
+        return "entertainment"
+    return "other"
+
+
+# ---- Public API -----------------------------------------------------------
+
+
+@dataclass
+class CalibrationResult:
+    """Posterior estimate of true win probability at a given price."""
+
+    price: Decimal
+    domain: Domain
+    win_rate_mean: float
+    win_rate_se: float
+    win_rate_ci_lower_95: float
+    win_rate_ci_upper_95: float
+    edge_mean: float          # win_rate_mean - price
+    edge_ci_lower_95: float   # win_rate_ci_lower_95 - price
+
+
+class BayesianCalibrator:
+    """Hierarchical Bayesian calibrator for FLB fair value.
+
+    The base model: linear win rate vs price with a domain-specific
+    intercept shift:
+
+        win_rate(P, domain) = (alpha + alpha_domain + (1 + psi) * P_cents) / 100
+
+    where (alpha, psi) carry Bürgi prior + observed posterior, and
+    alpha_domain is Le's domain α (a fixed adjustment, treated as
+    known-with-zero-uncertainty for v1).
+
+    The 95% CI uses 1.96σ. Edge is mean win rate minus the price; Kelly
+    sizing uses the lower bound of the edge (the lower CI of win rate).
+    """
+
+    def __init__(
+        self,
+        *,
+        prior_alpha_mean: float = BURGI_ALPHA_MEAN,
+        prior_alpha_se: float = BURGI_ALPHA_SE,
+        prior_psi_mean: float = BURGI_PSI_MEAN,
+        prior_psi_se: float = BURGI_PSI_SE,
+        n_prior: int = BURGI_N,
+    ) -> None:
+        self.posterior = _Posterior(
+            alpha_mean=prior_alpha_mean,
+            alpha_se=prior_alpha_se,
+            psi_mean=prior_psi_mean,
+            psi_se=prior_psi_se,
+            n_obs=n_prior,
+        )
+
+    def update_with_observations(
+        self,
+        *,
+        obs_alpha_mean: float,
+        obs_alpha_se: float,
+        obs_psi_mean: float,
+        obs_psi_se: float,
+        n_added: int,
+    ) -> None:
+        """Update posterior with new (α, ψ) point estimates from our own
+        resolved trades (e.g., re-fitting MZ on the last quarter)."""
+        a_mean, a_se = _conjugate_update(
+            prior_mean=self.posterior.alpha_mean,
+            prior_se=self.posterior.alpha_se,
+            obs_mean=obs_alpha_mean,
+            obs_se=obs_alpha_se,
+        )
+        p_mean, p_se = _conjugate_update(
+            prior_mean=self.posterior.psi_mean,
+            prior_se=self.posterior.psi_se,
+            obs_mean=obs_psi_mean,
+            obs_se=obs_psi_se,
+        )
+        self.posterior = _Posterior(
+            alpha_mean=a_mean, alpha_se=a_se,
+            psi_mean=p_mean, psi_se=p_se,
+            n_obs=self.posterior.n_obs + n_added,
+        )
+
+    def estimate(
+        self,
+        *,
+        price: Decimal,
+        category: Optional[str] = None,
+        domain: Optional[Domain] = None,
+    ) -> CalibrationResult:
+        """Posterior mean + 95% CI on the true win probability.
+
+        Caller may pass either the raw `category` string from Get Market
+        or an already-bucketed `domain`. Domain wins if both supplied.
+        """
+        d: Domain = domain if domain is not None else _domain_of(category)
+        # Per-cent units in the regression
+        P_cents = float(price) * 100.0
+        alpha_d = LE_DOMAIN_ALPHA[d]
+        # win_rate (as cents value y) = (α + α_domain) + (1+ψ) * P_cents
+        # var(y) = var(α) + P_cents² · var(ψ)  (independent priors)
+        y_mean = (
+            self.posterior.alpha_mean + alpha_d
+            + (1.0 + self.posterior.psi_mean) * P_cents
+        )
+        y_var = (
+            self.posterior.alpha_se ** 2
+            + (P_cents * self.posterior.psi_se) ** 2
+        )
+        y_se = math.sqrt(y_var)
+        # Convert cents -> dollars probability
+        wr_mean = y_mean / 100.0
+        wr_se = y_se / 100.0
+        # Clamp to [0,1] for the means; CI bounds clamped after offset.
+        wr_mean = max(0.0, min(1.0, wr_mean))
+        ci_lo = max(0.0, wr_mean - 1.96 * wr_se)
+        ci_hi = min(1.0, wr_mean + 1.96 * wr_se)
+        edge_mean = wr_mean - float(price)
+        edge_lo = ci_lo - float(price)
+        return CalibrationResult(
+            price=price,
+            domain=d,
+            win_rate_mean=wr_mean,
+            win_rate_se=wr_se,
+            win_rate_ci_lower_95=ci_lo,
+            win_rate_ci_upper_95=ci_hi,
+            edge_mean=edge_mean,
+            edge_ci_lower_95=edge_lo,
+        )
+
+    def kelly_size_dollars(
+        self,
+        *,
+        price: Decimal,
+        bankroll_usd: Decimal,
+        category: Optional[str] = None,
+        domain: Optional[Domain] = None,
+        kelly_fraction: float = 0.25,
+    ) -> Decimal:
+        """1/4-Kelly bet sized off the CI-lower edge.
+
+        f* = edge_lo / (1 - price) for a binary contract paying $1.
+        Returns 0 when CI-lower edge is non-positive — the strategy
+        will not trade through a CI lower bound that crosses zero,
+        per CLAUDE.md Section E."""
+        if price <= Decimal("0") or price >= Decimal("1"):
+            return Decimal("0")
+        result = self.estimate(price=price, category=category, domain=domain)
+        if result.edge_ci_lower_95 <= 0:
+            return Decimal("0")
+        f_star = result.edge_ci_lower_95 / (1.0 - float(price))
+        f = max(0.0, min(1.0, f_star * kelly_fraction))
+        return (bankroll_usd * Decimal(str(f))).quantize(Decimal("0.01"))
+
+
+# Convenience module-level singleton — the runner can reuse one instance.
+_default_calibrator: Optional[BayesianCalibrator] = None
+
+
+def get_default_calibrator() -> BayesianCalibrator:
+    global _default_calibrator
+    if _default_calibrator is None:
+        _default_calibrator = BayesianCalibrator()
+    return _default_calibrator
+
+
+__all__ = [
+    "Domain",
+    "LE_DOMAIN_ALPHA",
+    "CalibrationResult",
+    "BayesianCalibrator",
+    "get_default_calibrator",
+]

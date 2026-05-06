@@ -1,0 +1,326 @@
+"""STATE.md generator (CLAUDE.md Part 3 P3.1).
+
+The user's "what's going on" file. Plain markdown, scannable in 30
+seconds. Regenerated every 5 minutes by the supervisor; the runner
+writes a fresh one at startup; the daily report links to it.
+
+The single most important content is the "If you read nothing else
+today, read this" line, which is computed from the current state and
+either says "all good" or names the specific problem.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Optional
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.core import db
+from src.core.config import LOGS_PAPER_DIR
+from src.core.kill_criteria import run_all_checks
+from src.core.metrics import compute_metrics
+from src.core.metrics_io import fills_dataframe
+
+STATE_PATH = PROJECT_ROOT / "STATE.md"
+HEALTH_PATH = PROJECT_ROOT / "health.json"
+
+
+def _format_age(seconds: float) -> str:
+    if seconds < 60:
+        return f"{seconds:.0f}s"
+    if seconds < 3600:
+        return f"{seconds/60:.0f}m"
+    if seconds < 86400:
+        return f"{seconds/3600:.1f}h"
+    return f"{seconds/86400:.1f}d"
+
+
+def _paper_session_days() -> int:
+    if not LOGS_PAPER_DIR.exists():
+        return 0
+    days = set()
+    for p in LOGS_PAPER_DIR.iterdir():
+        try:
+            ts = p.stat().st_mtime
+            days.add(datetime.fromtimestamp(ts, tz=timezone.utc).date())
+        except OSError:
+            continue
+    return len(days)
+
+
+def _supervisor_health() -> dict:
+    if not HEALTH_PATH.exists():
+        return {}
+    try:
+        return json.loads(HEALTH_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _open_position_count() -> int:
+    try:
+        with db.cursor() as c:
+            # Heuristic: net non-zero position per market in our fills
+            c.execute(
+                "SELECT market_ticker, "
+                "       SUM(CASE WHEN action='buy' THEN qty ELSE -qty END) AS net "
+                "  FROM fills WHERE simulated=1 GROUP BY market_ticker "
+                "  HAVING ABS(net) > 0"
+            )
+            return len(c.fetchall())
+    except Exception:
+        return 0
+
+
+def _last_alerts(n: int = 5) -> list[dict]:
+    try:
+        rows = db.alerts_recent(limit=n)
+        return [dict(r) for r in rows]
+    except Exception:
+        return []
+
+
+def _last_heartbeat() -> Optional[dict]:
+    try:
+        rows = db.heartbeats_recent(limit=1)
+        if rows:
+            return dict(rows[0])
+    except Exception:
+        pass
+    return None
+
+
+def _ws_health() -> tuple[bool, Optional[float]]:
+    """Returns (ws_connected, age_of_last_message_seconds)."""
+    hb = _last_heartbeat()
+    if hb is None:
+        return False, None
+    try:
+        ts = datetime.fromisoformat(hb["ts"].replace("Z", "+00:00"))
+    except (TypeError, KeyError, ValueError):
+        return False, None
+    age = (datetime.now(timezone.utc) - ts).total_seconds()
+    return bool(hb.get("ws_connected")), age
+
+
+def _last_reconciliation() -> Optional[dict]:
+    try:
+        with db.cursor() as c:
+            c.execute(
+                "SELECT * FROM reconciliation ORDER BY id DESC LIMIT 1"
+            )
+            row = c.fetchone()
+            return dict(row) if row else None
+    except Exception:
+        return None
+
+
+def _kill_criteria_summary() -> list[dict]:
+    try:
+        return [
+            {
+                "module_id": c.module_id,
+                "breached": c.breached,
+                "distance": c.distance,
+                "reason": c.reason,
+            }
+            for c in run_all_checks()
+        ]
+    except Exception:
+        return []
+
+
+def _module_metrics(*, days: int = 30) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    for mid in ("lip_mm", "flb_residual", "cme_macro"):
+        try:
+            df = fills_dataframe(module_id=mid, since=cutoff)
+        except Exception:
+            continue
+        if df is None or df.empty:
+            out[mid] = {"n_fills": 0}
+            continue
+        m = compute_metrics(df, module_id=mid, bankroll_usd=1000.0)
+        out[mid] = {
+            "sortino": m.sortino_annualized,
+            "sharpe": m.sharpe_annualized,
+            "hit_rate": m.hit_rate,
+            "ann_capital_return_pct": m.ann_return_on_locked_capital_pct,
+            "max_dd_dollars": m.max_drawdown_dollars,
+            "n_fills": m.n_fills,
+        }
+    return out
+
+
+def _module_status(metrics: dict[str, dict], kc: list[dict]) -> dict[str, str]:
+    """Map module_id -> 'active' / 'paused' / 'killed' / 'idle'."""
+    breached = {c["module_id"] for c in kc if c["breached"]}
+    out: dict[str, str] = {}
+    for mid in ("lip_mm", "flb_residual", "cme_macro"):
+        if mid in breached:
+            out[mid] = "killed"
+        elif metrics.get(mid, {}).get("n_fills", 0) > 0:
+            out[mid] = "active"
+        else:
+            out[mid] = "idle"
+    return out
+
+
+def _diagnose() -> str:
+    """The 'read nothing else' line.
+
+    Order: STOP_FOR_USER.md > breach > drift > stale WS > paper-runway > all good.
+    """
+    if (PROJECT_ROOT / "STOP_FOR_USER.md").exists():
+        return ("⛔ STOP_FOR_USER.md exists — open it and resolve before "
+                "anything else.")
+    breached = [c for c in _kill_criteria_summary() if c["breached"]]
+    if breached:
+        names = ", ".join(c["module_id"] for c in breached)
+        return f"🚨 KILL CRITERION BREACHED on {names} — module(s) auto-disabled at next restart."
+
+    ws_connected, age = _ws_health()
+    if age is not None and age > 600:
+        return (f"⚠ Last heartbeat {_format_age(age)} ago — WS may be down. "
+                f"Check supervisor logs.")
+
+    days = _paper_session_days()
+    if days < 30:
+        return (f"⏳ Paper run {days}/30 days. Keep supervisor running. "
+                f"No action needed.")
+
+    return "✅ All systems normal. Paper-mode 30-day gate complete; live promotion now eligible per P6.c."
+
+
+def render() -> str:
+    now = datetime.now(timezone.utc)
+    health = _supervisor_health()
+    mode = (health.get("mode") or os.environ.get("KALSHI_MODE") or "paper").lower()
+    uptime_s = float(health.get("supervisor_uptime_seconds", 0))
+    pid = health.get("runner_pid", "?")
+    n_restarts = health.get("n_restarts_last_hour", 0)
+
+    hb = _last_heartbeat() or {}
+    balance_cents = hb.get("balance_cents")
+    balance_str = (
+        f"${(balance_cents or 0)/100:.2f}" if balance_cents is not None else "—"
+    )
+    n_open = _open_position_count()
+
+    metrics = _module_metrics()
+    kc = _kill_criteria_summary()
+    status = _module_status(metrics, kc)
+    alerts = _last_alerts(5)
+    recon = _last_reconciliation()
+    ws_ok, ws_age = _ws_health()
+    days = _paper_session_days()
+
+    lines: list[str] = []
+    lines.append(f"# STATE — {now.isoformat()}")
+    lines.append("")
+    lines.append(f"_Auto-generated. Refreshed every 5 minutes by `src/live/supervisor.py`._")
+    lines.append("")
+
+    # The headline
+    lines.append("## If you read nothing else today")
+    lines.append("")
+    lines.append(f"> **{_diagnose()}**")
+    lines.append("")
+
+    # System
+    lines.append("## System")
+    lines.append("")
+    lines.append(f"- **Mode**: `{mode}`")
+    lines.append(f"- **Runner PID**: `{pid}`")
+    lines.append(f"- **Supervisor uptime**: `{_format_age(uptime_s)}`")
+    lines.append(f"- **Restarts last hour**: `{n_restarts}` / 10 cap")
+    lines.append(f"- **Balance**: {balance_str}")
+    lines.append(f"- **Open positions**: {n_open}")
+    if ws_age is not None:
+        ws_label = "✅ live" if ws_ok and ws_age < 120 else "⚠ stale"
+        lines.append(f"- **WS**: {ws_label} (last msg {_format_age(ws_age)} ago)")
+    if recon:
+        recon_age = "—"
+        try:
+            recon_ts = datetime.fromisoformat(recon["ts"].replace("Z", "+00:00"))
+            recon_age = _format_age((now - recon_ts).total_seconds())
+        except Exception:
+            pass
+        lines.append(f"- **Last reconciliation**: {recon_age} ago, "
+                     f"source={recon.get('source')}, drift={recon.get('drift') or '—'}")
+    lines.append(f"- **Paper days**: {days} / 30 needed for P6.c live promotion")
+    lines.append("")
+
+    # Modules
+    lines.append("## Modules")
+    lines.append("")
+    lines.append("| Module | Status | 30d Sortino | Hit rate | Ann ret on capital | Fills | Distance to kill |")
+    lines.append("|---|---|---:|---:|---:|---:|---:|")
+    for mid in ("lip_mm", "flb_residual", "cme_macro"):
+        m = metrics.get(mid, {})
+        st = status.get(mid, "—")
+        sort = "—" if m.get("sortino") is None else f"{m['sortino']:.2f}"
+        hr = "—" if m.get("hit_rate") is None else f"{m['hit_rate']:.1%}"
+        ann = "—" if m.get("ann_capital_return_pct") is None else f"{m['ann_capital_return_pct']:.1f}%"
+        n_f = m.get("n_fills", 0)
+        kc_for = next((c for c in kc if c["module_id"] == mid), None)
+        d = "—" if kc_for is None else (
+            "BREACHED" if kc_for["breached"] else str(kc_for["distance"])
+        )
+        lines.append(f"| {mid} | {st} | {sort} | {hr} | {ann} | {n_f} | {d} |")
+    lines.append("")
+
+    # Kill criteria
+    lines.append("## Kill criteria")
+    lines.append("")
+    if kc:
+        for c in kc:
+            tag = "🚨 BREACHED" if c["breached"] else "✅ OK"
+            lines.append(f"- **{c['module_id']}** — {tag} (distance {c['distance']}): {c['reason']}")
+    else:
+        lines.append("_No checks available yet (insufficient data)._")
+    lines.append("")
+
+    # Recent alerts
+    if alerts:
+        lines.append("## Recent alerts")
+        lines.append("")
+        for a in alerts:
+            sev = a.get("severity", "info").upper()
+            lines.append(f"- `{a.get('ts')}` [{sev}] {a.get('code')}: {a.get('message')}")
+        lines.append("")
+
+    # Where to look
+    lines.append("## Where to look next")
+    lines.append("")
+    lines.append("- `reports/daily/<today>.md` — yesterday's headlines")
+    lines.append("- `reports/weekly/<this-week>.md` — week-over-week + recommendations")
+    lines.append("- Dashboard: `python -m src.live.project_dashboard` then `http://127.0.0.1:8765`")
+    lines.append("- CLI: `python -m src.cli status` / `... trace TICKER` / `... universe`")
+    lines.append("- `OPERATIONS.md` — when something is broken")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def write_state() -> Path:
+    text = render()
+    STATE_PATH.write_text(text, encoding="utf-8")
+    return STATE_PATH
+
+
+def main() -> int:
+    out = write_state()
+    print(f"[state] wrote {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

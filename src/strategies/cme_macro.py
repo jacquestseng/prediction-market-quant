@@ -1,0 +1,114 @@
+"""Module 1 — CME-Kalshi macro arb.
+
+Compares CME-FedWatch implied probabilities to Kalshi KXFED prices and
+emits an arb signal when the gap exceeds ~5pp.
+
+References:
+- research/papers/diercks_katz_wright_2026_kalshi_macro_markets.pdf §3
+- src/data/cme_fedwatch.py (CSV loader / scraper helper)
+
+Per CLAUDE.md P1: urgency='high' inside the 24h pre-meeting window;
+otherwise 'normal'. The execution layer may escalate to a taker fill if
+the adverse-selection budget allows it.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from typing import Iterable, Mapping, Optional
+
+from src.core.domain import Market, OrderBookSnapshot, Signal
+from src.data.cme_fedwatch import FedWatchProb, map_kalshi_kxfed_ticker
+from src.strategies.base import Strategy
+
+
+# How much CME-Kalshi gap before we trigger a signal
+_THRESHOLD = Decimal("0.05")
+
+
+class CMEMacroStrategy(Strategy):
+    """Module 1: macro arb between CME FedWatch and Kalshi KXFED.
+
+    The strategy is *snapshot-driven*: callers pass a current FedWatch
+    map (meeting_date+bucket -> probability) at construction or via
+    update_fedwatch(); the strategy emits signals on the next
+    on_orderbook tick for any matching Kalshi market."""
+
+    def __init__(
+        self,
+        *,
+        module_id: str = "cme_macro",
+        capital_allocation: float = 0.20,
+        threshold: Decimal = _THRESHOLD,
+    ) -> None:
+        super().__init__(module_id=module_id, capital_allocation=capital_allocation)
+        self.threshold = threshold
+        self._fedwatch: dict[str, Decimal] = {}  # ticker -> implied prob
+
+    def update_fedwatch(self, probs: Iterable[FedWatchProb]) -> None:
+        new_map: dict[str, Decimal] = {}
+        for p in probs:
+            t = map_kalshi_kxfed_ticker(
+                meeting_date=p.meeting_date,
+                bucket_low_bps=p.bucket_low_bps,
+                bucket_high_bps=p.bucket_high_bps,
+            )
+            new_map[t] = p.probability
+        self._fedwatch = new_map
+
+    def domain_filter(self, market: Market) -> bool:
+        return market.ticker.startswith("KXFED-")
+
+    async def on_orderbook(
+        self, snap: OrderBookSnapshot, market: Market
+    ) -> Iterable[Signal]:
+        if not self.domain_filter(market):
+            return ()
+        cme = self._fedwatch.get(market.ticker)
+        if cme is None:
+            return ()
+        kalshi = snap.mid
+        if kalshi is None:
+            return ()
+        gap = cme - kalshi
+        if abs(gap) < self.threshold:
+            return ()
+        urgency = self._urgency_for(market)
+        # If CME is higher, BUY YES; if CME is lower, SELL YES
+        side = "yes"
+        # encode action via fair_value vs current price; aggregator will
+        # decide quoting strategy based on side+price comparison
+        out = [
+            Signal(
+                module_id=self.module_id,
+                market_ticker=market.ticker,
+                side=side,
+                fair_value=cme.quantize(Decimal("0.0001")),
+                confidence=min(0.95, 0.6 + abs(float(gap)) * 2),
+                urgency=urgency,
+                horizon_seconds=self._horizon(market),
+                rationale=f"CME-Kalshi gap {gap:+.4f} (CME {cme}, Kalshi {kalshi})",
+                source_paper="research/papers/diercks_katz_wright_2026_kalshi_macro_markets.pdf",
+            )
+        ]
+        return out
+
+    async def on_trade(self, msg: dict, market: Market) -> Iterable[Signal]:
+        return ()
+
+    # ---- helpers ----
+
+    def _urgency_for(self, market: Market) -> str:
+        """Per the brief: high urgency in the 24h pre-meeting window."""
+        if market.expiration_time is None:
+            return "normal"
+        now = datetime.now(timezone.utc)
+        secs = (market.expiration_time - now).total_seconds()
+        return "high" if 0 < secs <= 24 * 3600 else "normal"
+
+    def _horizon(self, market: Market) -> int:
+        if market.expiration_time is None:
+            return 24 * 3600
+        now = datetime.now(timezone.utc)
+        return max(60, int((market.expiration_time - now).total_seconds()))

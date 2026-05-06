@@ -1,0 +1,344 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Section A — The six principles that govern every module
+
+Every strategy, helper, and runner in this project must obey these six principles. They are derived from the research papers under `research/papers/` and the project's own history. Cite the relevant principle (P#) at the top of any function whose logic is shaped by it.
+
+P1. Execution edge dominates forecasting edge.
+    Source: research/papers/dellavedova_2026_execution_not_information.pdf
+    Implication: every strategy module emits a fair_value AND an urgency score.
+    Default execution is maker-only; takers only fire when (estimated_edge -
+    spread - adverse_selection_estimate) > margin.
+
+P2. Maker-first, but role-flexible.
+    Source: research/papers/yang_2026_skilled_liquidity_provision.pdf
+    Implication: Module 0 is maker-default. Modules 1–4 may set urgency=high
+    to escalate to taker mode. Module 5 (FLB) is maker-only forever.
+
+P3. Domain matters more than price level.
+    Source: research/papers/le_2026_decomposing_crowd_wisdom.pdf
+    Implication: signal_aggregator.py applies domain priors. Politics: fade
+    compression in 60–85¢ favorites with horizons 2d–30d. Weather/Entertainment:
+    skip FLB filter entirely (opposite-direction bias). Sports: trust Pinnacle
+    de-vig as fair value.
+
+P4. LIP rebates are first-class income, not a bonus.
+    Source: research/kalshi_docs/incentive_programs/kalshi_lip_amendment_feb2026.pdf
+    and research/kalshi_docs/incentive_programs/kalshi_lip_scoring_formula.md
+    Implication: Module 0's quote-placement logic must score (expected LIP
+    rebate + maker discount + edge - adverse_selection) before each post.
+
+P5. Capital lockup until resolution kills cross-platform arb at our size.
+    Source: prior failed kalshi-arb bot (project history).
+    Implication: Polymarket is signal source only, never an execution venue. No
+    simultaneous Kalshi+Polymarket positions.
+
+P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
+    Source: project policy. The user wants real-data testing without real-money
+    risk for the entire build phase.
+    KALSHI_MODE values:
+    - 'backtest' = reads becker parquet, simulated fills, no network writes.
+    - 'paper'    = reads LIVE PROD data via WS+REST, simulated fills against
+                   the live book, NO writes to Kalshi (the default mode).
+    - 'demo'     = real orders against the demo environment (fake money).
+    - 'live'     = real orders against prod (REAL money).
+    Hard rules:
+    a) Default mode is 'paper'. The runner refuses to start in any other mode
+       unless KALSHI_MODE is set explicitly.
+    b) Every Kalshi write call (POST /portfolio/orders, V2 create, batch
+       create, amend, decrease, cancel) MUST be gated on
+       `if mode in ('live', 'demo')`. Wrap them in a single helper in
+       src/core/execution.py so the gate exists in exactly one place.
+    c) The bot refuses to start in 'live' mode unless BOTH (i) a 30-day
+       paper-mode session log exists in logs/paper/ AND (ii) a positive-Sharpe
+       backtest report exists in logs/backtest_*.json for every active module.
+       Hard-fail with a clear error if either condition is missing.
+    d) On startup, log the active mode in red/bold and require it to appear in
+       every log line as a structured field. Mode confusion has caused real
+       losses on real bots — make it impossible to be unsure which mode is on.
+
+## Section B — Project state
+
+The project is a working multi-module Kalshi quant trading system, paper-mode by default. As of session 5 (2026-05-06):
+
+- **~8,600 LOC across 44 production files**, 98 tests (all passing)
+- **Modules**: lip_mm (Module 0, market maker), flb_residual (Module 5, favorite-longshot bias), cme_macro (Module 3, **blocked** on missing FedWatch CSV). Modules 1, 2, 4 are infra/defensive (signal_aggregator, news_killswitch, risk_manager).
+- **Runner** at `src/live/runner.py` wires WS + REST + strategies + RiskManager + ExecutionLayer + heartbeats. Cap-aware sizing (clamps Kelly contracts to remaining per-event/module/category headroom). Universe selector diversifies by `event_ticker`. Startup guard fails fast on impossibly tight caps.
+- **Supervisor** at `src/live/supervisor.py` runs the runner with restart-on-failure and refreshes `STATE.md` every 5 minutes.
+- **Persistence**: SQLite at `db/kalshi_quant.sqlite` with 9 tables (fills, signals, orders, heartbeats, alerts, reconciliation, config_snapshots, daily_pnl, market_resolutions, backtest_fills).
+- **Settlements pipeline**: REST `/portfolio/settlements` daily ingest + WS `market_lifecycle_v2` real-time. REST is canonical.
+- **Backtests**: `src/backtest/run_flb.py` (with `--queue-priority` for realistic θ=0.60 fill rates per Bürgi 2026 p.36), `run_lip_mm.py`, `run_cme_macro.py`. FLB output reports `ann_return_on_locked_capital_pct` (the actual kill-criterion metric per Section I).
+- **Bayesian calibrator** at `src/core/bayesian_calibration.py` — Bürgi/Deng/Whelan 2026 prior + Le 2026 domain α intercepts. Powers FLB sizing via CI-lower edge.
+- **Tuned FLB params** in `src/strategies/flb_config.py` are now actually wired into the strategy class.
+- **Dashboard** at `src/live/project_dashboard.py` — dark institutional theme, Tailwind + Chart.js via CDN, KPI grid, live equity curve, 12 routes at `127.0.0.1:8765`.
+- **CLI** at `src/cli.py` — `status`, `trace`, `universe`, `promote`, `alert-test`, `report`, `backtest`, `drift`, `health`, `metrics`, `state`.
+- **Operator UX**: `STATE.md` (auto-refreshed), `OPERATIONS.md` (runbook), `notes/decisions.md` (promotion/suspension log), `scripts/profile.ps1` (PowerShell `kq` dispatcher), `scripts/install-autostart.ps1` (Windows Task Scheduler).
+
+## Section C — Setup and commands
+
+Python venv lives at `venv/` (Windows). Install deps:
+
+```powershell
+pip install -r requirements.txt
+```
+
+There is no build, lint, or test command configured yet. `tests/` is empty. If you add tooling (pytest, ruff, etc.) update this section.
+
+`research/datasets/becker/` is a separately-managed third-party project (uv + Make based) with its own `pyproject.toml`, `Makefile`, and `data/` cache. Treat it as a vendored dataset/tool, not part of this project's build. Its commands (`uv sync`, `make setup`, `make index`, `make analyze`) only apply inside that subdirectory.
+
+## Section D — Planned architecture
+
+`src/` is organized into five modules that should remain decoupled along these lines:
+
+- `core/` — shared primitives: orderbook/market/order types, fixed-point price math, fee math, risk plumbing. Anything used by both backtest and live belongs here.
+- `data/` — historical and live data ingestion. Wraps Kalshi REST (`/historical/*` for backfill, `/markets/*` for live snapshots) and the WebSocket channels.
+- `strategies/` — strategy implementations. Should depend only on `core/` interfaces so the same strategy runs under `backtest/` and `live/`.
+- `backtest/` — replay engine that drives strategies against historical data from `data/`.
+- `live/` — production runner that connects strategies to Kalshi's authenticated REST + WebSocket API.
+
+When implementing, prefer pushing logic into `core/` so backtest and live share one code path; the bug class to avoid is "strategy works in backtest but diverges live."
+
+## Section E — Risk plumbing (hard rules)
+
+These caps are checked by `src/core/risk_manager.py` before any Order leaves a strategy:
+
+- Per-event exposure cap: 5% of bankroll.
+- Per-category cap: 25% of bankroll.
+- Per-module cap: configurable per module (default 20%).
+- Inventory skew: Avellaneda-Stoikov with gamma=0.1, sigma estimated from a
+  30-min rolling window of mid prices.
+- Adverse-selection budget: rolling 50-fill window measuring (fill_price - mid_t+5min).
+  If realized adverse selection exceeds (LIP rebate + maker savings) on the window,
+  widen the spread.
+- Sizing: Kelly-fractional with default 1/4 Kelly given edge and price.
+- Server-side circuit breaker: every order belongs to a Kalshi Order Group with
+  a rolling-15s contract limit. Server-side trip is the last line of defense
+  even if Python crashes.
+
+## Section F — Kalshi domain knowledge — read research/kalshi_docs/ FIRST
+
+Training data on Kalshi is unreliable and the API has been migrating (V1 → V2, fixed-point dollars, fee changes through 2026). `research/kalshi_docs/` is a mirror of the official docs and is the authoritative source. **Before writing or asserting any Kalshi-specific fact (endpoint shape, field name, fee, rate limit, eligibility rule), grep this folder.** Start with `research/kalshi_docs/llms.txt` and `research/kalshi_docs/README.md`.
+
+Critical quirks that bite if forgotten (full list in `research/kalshi_docs/README.md`):
+
+1. **Orderbook returns bids only.** `/markets/{ticker}/orderbook` gives `yes_bids` and `no_bids` — there is no `asks` array. Derive: `yes_ask = 1.00 - best_no_bid`. See `getting_started/orderbook_responses.md`.
+2. **V2 uses fixed-point dollars (`yes_price_dollars`), not cents.** Use V2 paths from launch; legacy `/portfolio/orders` deprecates no earlier than 2026-05-06. See `getting_started/fixed_point_migration.md`.
+3. **Auth is RSA-PSS signing of `timestamp + method + path`** (no body in the signed string). See `getting_started/api_keys.md`, `getting_started/quick_start_authenticated.md`.
+4. **Token-bucket rate limits, write endpoints cost more.** `BatchCancelOrders` counts each cancel as 0.2 transactions. See `getting_started/rate_limits.md`.
+5. **Use server-side Order Groups for circuit breakers.** Rolling 15-second contract limit auto-cancels group orders if breached — server trips even if the bot crashes. Risk plumbing in `core/` should build on this primitive rather than reimplementing it in Python. See `api_reference/create_order_group.md`, `websockets/order_group_updates.md`.
+6. **Live vs historical split.** Live endpoints only show recent data; older data is behind `/historical/*`. See `getting_started/historical_data.md`.
+7. **Incentive eligibility is queryable** via `GET /incentives` — do not scrape the website's diamond tags.
+8. **Maker fees are per-market.** Most follow the 25%-of-taker rule but some (especially incentivized markets) are zero-maker. Always read `fee_type` / `fee_overrides` from Get Market before assuming.
+
+Useful entry points within `research/kalshi_docs/`:
+- `specs/openapi.yaml`, `specs/asyncapi.yaml` — machine specs (most authoritative).
+- `api_reference/` — per-endpoint docs (use V2 order endpoints).
+- `websockets/` — per-channel docs.
+- `sdks/python_*.md` — official Python SDK reference.
+- `changelog.md` — reread on every session.
+- `kalshi_fee_formula.md`, `kalshi_fee_schedule_feb2026.pdf` — fee math.
+- `incentive_programs/` — LIP/VIP rules and scoring.
+
+## Section G — Research papers
+
+`research/papers/` holds academic papers on prediction-market microstructure (Kalshi/Polymarket execution costs, maker/taker dynamics, informed trading, liquidity provision). Reference these when designing strategies or interpreting backtest results — they describe empirical regularities the strategy code should be aware of. The paper-to-module mapping is documented in `research/README.md`.
+
+## Section H — Citation discipline
+
+Every function whose logic comes from a research paper or a Kalshi doc must have a header comment block citing the file path and section. Example:
+
+```python
+# Implements RSA-PSS auth per research/kalshi_docs/getting_started/api_keys.md.
+# Implements LIP scoring per research/kalshi_docs/incentive_programs/kalshi_lip_scoring_formula.md.
+# Implements Avellaneda-Stoikov skew per research/papers/yang_2026_skilled_liquidity_provision.pdf §3.2.
+```
+
+Architectural choices not from a paper get flagged:
+
+```python
+# DESIGN CHOICE (not from research): chose tenacity over hand-rolled retry
+# because of better jitter support. Reconsider if it adds latency.
+```
+
+## Section I — Kill criteria
+
+Per-module kill criteria, evaluated daily by `src/core/kill_criteria.py`
+and consulted by the supervisor. A module that breaches is auto-disabled
+at the next runner restart and a critical alert is raised.
+
+The metrics underlying these criteria are defined in
+`src/core/metrics.py` and chosen in `notes/metrics_decision.md`. The
+primary risk-adjusted return metric is **time-weighted Sortino** (not
+Sharpe) — prediction-market returns are heavy-left-tail and Sortino
+penalizes only downside variance, which is the philosophically correct
+choice.
+
+- **lip_mm**: 3 consecutive weeks of NEGATIVE weekly Sortino in paper.
+- **flb_residual**: 3 consecutive weeks where ALL THREE hold:
+    (a) weekly hit_rate < 85% (per-band weighted)
+    (b) weekly Sortino < 0
+    (c) `ann_return_on_locked_capital_pct < 1%` (matches the entry gate
+        — capital lockup is the dominant cost on prediction markets)
+- **cme_macro**: 5 consecutive misses on FOMC outcome after CME-Kalshi
+  gap > 5¢. Discrete events; statistical metrics noise-dominated at
+  small N. Keep as-is.
+
+The hit-rate floor of 85% is refined from the brief's 90% — Bürgi
+paper's 70-80¢ band only expects 78%, so a uniform 90% would
+auto-disable healthy long-tail trading. 85% leaves margin while still
+catching genuine compression.
+
+Refinements to defaults must be motivated by the relevant research
+baseline. See `notes/metrics_decision.md` for the full reasoning.
+
+The user reviews the weekly report (Sunday 18:00 local; written by
+`src/reports/weekly_report.py`) and logs promotion / suspension
+decisions in `notes/decisions.md`.
+
+---
+
+## Changelog
+
+2026-05-06 (session 5):
+- **Tier 1 — paper unblocked**: cap-aware sizing in
+  `runner._handle_quote_request` clamps Kelly contracts to 80% of the
+  smallest remaining cap (per_event/per_module/per_category). Previously
+  the runner used Kelly with a hardcoded edge=0.02 that ballooned at
+  high prices ($100 notional on a $0.95 favorite vs $50 cap), causing
+  first-quote `risk_block` at startup. Verified in
+  `logs/paper/session_20260506T204509Z.jsonl`.
+- **Module-attribution fix**: `_RestingMakerOrder` now carries
+  `module_id`; `PaperSimulator.on_public_trade` returns `(Fill, module_id)`
+  tuples; `runner._on_trade` uses the originating module instead of the
+  placeholder `"paper_fill"`. STATE.md per-module fill counts work now.
+- **Universe diversification**: `Runner._diversify_by_event_ticker`
+  picks round-robin per `event_ticker` so the per-event cap doesn't
+  bottleneck on a single MIDTERMMOV cluster.
+- **Startup guard**: runner refuses to start if
+  `bankroll * per_event_cap_pct < $5` (hard fail with clear message).
+- **Tier 2 — FLB correctness**: tuned grid-search params in
+  `src/strategies/flb_config.py` now actually used by the strategy
+  (previously divorced — strategy ran with hardcoded LONGSHOT_MAX_PRICE=0.15
+  and MAX_TIME_TO_RESOLUTION_DAYS=365 instead of tuned 0.18 / 180).
+  Backtest now reports `ann_return_on_locked_capital_pct` (Section I
+  kill criterion) + `avg_locked_capital_dollars` + `methodology_caveat`
+  string. Queue-prio Becker run: 4.67% — well above 1% floor.
+- **Tier 2 — LIP MM correctness**: `_lip_reward_dollars_for_period` no
+  longer counts `60 × n_fills` seconds (which under-counted by 2-3
+  orders of magnitude). Now integrates over actual quote-time
+  (`period × uptime × n_markets_quoted`) per
+  `kalshi_lip_scoring_formula.md`. The previous $0.025 lifetime LIP
+  rebate was a methodology bug, not a real result.
+- **Tier 4 — Dashboard institutional rebuild**: full rewrite of
+  `src/live/project_dashboard.py` with dark theme, Tailwind + Chart.js +
+  Inter/JetBrains Mono via CDN (zero new Python deps). KPI card grid,
+  live equity curve over last 14d (per-module + total), per-module
+  metric cards, sortable backtest table with `ann_return_on_locked_cap`
+  pill, freshness dots on heartbeat data, accent-colored mode banner.
+  All 12 routes preserved + the ones the prior version had + auto
+  refresh every 30s.
+- **Tier 5 — polish**: `.env.example` template; VBS launchers
+  (`start_supervisor.vbs`, `start_dashboard.vbs`) compute project root
+  from `WScript.ScriptFullName` instead of hardcoding paths;
+  `notes/decisions.md` template; `.claude/settings.json` with
+  read-only Bash allowlist; CLAUDE.md Section B refreshed (was claiming
+  "skeleton" while the changelog described a fully built system).
+
+2026-05-06 (session 4):
+- **Settlement ingestion pipeline** — the missing piece that was making
+  every metric return None. New `market_resolutions` table populated by
+  (a) REST `/portfolio/settlements` daily ingest (`src/core/settlements.py`,
+  fired non-blocking by the supervisor's daily cron) and (b) WS
+  `market_lifecycle_v2` real-time events. Source precedence guarantees
+  REST is canonical and never overwritten. `metrics_io.fills_dataframe`
+  now LEFT JOINs against resolutions and derives YES-leg
+  settlement_price for yes/no/scalar/void with NO-side flip handled at
+  the IO boundary so the math layer stays pure.
+- **Backtest writeback** — `src/backtest/run_flb.py` gained `--write-db`
+  flag. New `backtest_fills` table mirrors live `fills`; per-fill rows
+  are persisted plus `market_resolutions` are upserted with
+  `source='backtest'`. Same `compute_metrics()` now runs against
+  backtest data via `fills_dataframe(backtest_id=...)`.
+- **PowerShell profile** at `scripts/profile.ps1`. One-line `$PROFILE`
+  setup; `kq` delegates to `python -m src.cli` so new CLI subcommands
+  appear automatically. Helper functions: kq-up / kq-down / kq-dash /
+  kq-state / kq-watch / kq-cd / kq-test / kq-drift / kq-py / kq-help.
+- **Windows auto-start** at `scripts/install-autostart.ps1` /
+  `uninstall-autostart.ps1`. Registers a Task Scheduler entry that
+  runs the supervisor at user logon with 3-retry restart-on-failure.
+- **CLI subcommands** added: `kq ingest-settlements`, `kq resolutions`.
+- **Project root cleanup**: WAKE_UP_REPORT*.md (3 files) + AUDIT_REPORT.md
+  moved to `notes/sessions/`. `notes.md` (empty stub) deleted.
+  `research/README.md` regenerated as a paper-to-module index. Three
+  duplicate FLB queueprio backtest JSONs deleted (kept the latest).
+- Tests: 83 → 97 (9 new in test_settlements.py + 5 new in test_metrics.py).
+
+2026-05-06 (session 3):
+- Deep audit of kalshi-flb (notes/kalshi_flb_deep_audit.md) with a
+  30-row decision register. 15 ADOPT/MODIFY/EXTEND items integrated
+  into kalshi-quant; 6 REJECTED with documented rationale.
+- RiskManager.evaluate() now accumulates ALL failure reasons instead
+  of short-circuiting (audit row 1). Existing allow() kept as a
+  back-compat single-reason wrapper.
+- Real daily-loss kill switch in RiskManager — replaces kalshi-flb's
+  Decimal(0) placeholder (audit row 11). Records mark-to-market P&L
+  per fill; kill switch fires at 5% of bankroll.
+- Persistent-retry suppression (audit row 20): 3 consecutive
+  zero-fill attempts on same (module, ticker) → 120-min block.
+- Pre-placement bid-drift check in ExecutionLayer (audit row 3) —
+  live/demo only, raises PrePlacementPriceMoved if drift > $0.01.
+- fee_type + fee_model_version snapshotted on every fill (audit
+  row 2). Lightweight ALTER-TABLE migration in db._ensure_schema_columns.
+- Env-pollution defense: shell-set KALSHI_ENV is popped before
+  load_dotenv() so .env is the only source of truth (audit row 7).
+- expected_expiration_time is now the canonical TTR source over
+  close_time (audit row 21).
+- Annualized EV gate inside FLB strategy (audit row 22 / kalshi-flb
+  2026-05-06): skip candidates with < 1% ann return on locked capital.
+- New metric suite (src/core/metrics.py + metrics_io.py) per
+  notes/metrics_decision.md. Time-weighted Sortino is the primary
+  risk-adjusted metric (replaces inflated per-market Sharpe). Full
+  suite: Sortino, Sharpe, hit rate, profit factor, ann return on
+  locked capital, max DD, Calmar.
+- Section I kill criteria refined: lip_mm uses Sortino (not Sharpe);
+  flb_residual requires ALL of (hit rate < 85%, Sortino < 0,
+  ann_return_on_locked_capital < 1%) for 3 consecutive weeks.
+- STATE.md generator (src/live/state_writer.py) — refreshed every
+  5 minutes by the supervisor. The "if you read nothing else today"
+  line summarizes whether the operator needs to act.
+- CLI (src/cli.py): subcommands status / trace / universe / promote /
+  alert-test / report / backtest / drift / health / metrics / state.
+- Dashboard expanded to 12 pages: overview (renders STATE.md),
+  strategies, killcriteria, universe, backtests, risk, params,
+  research, kalshi-flb (renders deep audit), trace, logs, alerts.
+- README.md and OPERATIONS.md rewritten as the user's primary
+  navigation surface.
+- Notebooks: 6 → 10. Added 06_strategy_comparison,
+  06_db_query_perf, 07_kalshi_flb_vs_quant_flb,
+  08_promotion_eligibility, 09_lip_market_economics.
+- drift_check now reports line numbers for matched/forbidden patterns.
+- Alerts: severity-routed ntfy topics + in-process snooze map for
+  noisy known-issue codes.
+
+2026-05-06 (session 2):
+- Added Section I (Kill criteria) and refined the FLB hit-rate floor.
+- Replaced MZ regression with a hierarchical Bayesian calibrator
+  (`src/core/bayesian_calibration.py`) carrying Bürgi prior + Le 2026
+  domain α intercepts.
+- Tuned FLB params via grid search; chosen config in
+  `src/strategies/flb_config.py`. See `logs/flb_param_search_*.json`.
+- Wired SQLite persistence (`src/core/db.py`); fills/signals/orders/
+  heartbeats/alerts/reconciliation/config_snapshots/daily_pnl tables.
+- WS robustness: auto-reconnect + sequence-gap detection + heartbeat
+  watchdog (per `research/kalshi_docs/websockets/orderbook_updates.md`).
+- Order Group circuit breaker now created at runner startup in
+  live/demo and bound to every order via `order_group_id`.
+- Fee math updated to current centicent-rounding spec
+  (`research/kalshi_docs/getting_started/fee_rounding.md`).
+- Supervisor (`src/live/supervisor.py`), reconcile loop, universe
+  selector, alerts (`src/live/alerts.py`), backups, graceful shutdown,
+  and time utilities.
+
+2026-05-06: Added P6 mode discipline. All write paths gated on KALSHI_MODE.

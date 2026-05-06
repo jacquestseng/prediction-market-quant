@@ -1,0 +1,169 @@
+"""WebSocket robustness tests.
+
+Covers CLAUDE.md A4:
+- Sequence-number gap detection (per
+  research/kalshi_docs/websockets/orderbook_updates.md).
+- Mirror reset on reconnect.
+- Heartbeat watchdog.
+- Subscription replay metadata is preserved across reconnect.
+
+We don't test against the real Kalshi WS server here — the unit tests
+exercise the consumer's behaviour against synthetic messages.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+from pathlib import Path
+
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+import pytest
+
+from src.core.config import reset_settings_cache
+from src.data.kalshi_ws import OrderbookMirror
+
+
+# ---- Sequence gap detection -----------------------------------------------
+
+
+def test_seq_check_in_order_advances():
+    m = OrderbookMirror()
+    assert m.check_seq(sid=1, seq=10) is True
+    assert m.check_seq(sid=1, seq=11) is True
+    assert m.check_seq(sid=1, seq=12) is True
+    assert m._last_seq[1] == 12
+    assert 1 not in m._gap_detected
+
+
+def test_seq_check_gap_marks_resync_needed():
+    m = OrderbookMirror()
+    m.check_seq(sid=1, seq=5)
+    # Gap: 6 missing, jumps to 8
+    assert m.check_seq(sid=1, seq=8) is False
+    assert 1 in m._gap_detected
+    # Subsequent in-order updates from new baseline OK
+    assert m.check_seq(sid=1, seq=9) is True
+
+
+def test_seq_check_duplicate_or_reorder():
+    m = OrderbookMirror()
+    m.check_seq(sid=2, seq=100)
+    # Duplicate
+    assert m.check_seq(sid=2, seq=100) is False
+    # Out of order (older)
+    assert m.check_seq(sid=2, seq=99) is False
+    # Last seq unchanged
+    assert m._last_seq[2] == 100
+    # Not a "gap" in the resync sense
+    assert 2 not in m._gap_detected
+
+
+def test_seq_check_independent_sids():
+    m = OrderbookMirror()
+    assert m.check_seq(sid=1, seq=10) is True
+    assert m.check_seq(sid=2, seq=1) is True
+    assert m.check_seq(sid=1, seq=11) is True
+    assert m.check_seq(sid=2, seq=2) is True
+
+
+def test_mirror_reset_clears_state():
+    m = OrderbookMirror()
+    # Apply a snapshot so there's state to clear
+    m.apply_snapshot({
+        "market_ticker": "X-1",
+        "yes_dollars_fp": [["0.50", "100"]],
+        "no_dollars_fp": [["0.49", "50"]],
+    })
+    m.check_seq(sid=1, seq=10)
+    assert m._yes  # populated
+    assert m._last_seq
+
+    m.reset()
+    assert not m._yes
+    assert not m._no
+    assert not m._last_seq
+    assert not m._gap_detected
+
+
+# ---- Reconnect bookkeeping ------------------------------------------------
+
+
+def test_subscription_metadata_tracked_for_replay(monkeypatch, tmp_path):
+    """KalshiWS records which channels were subscribed so a reconnect
+    can replay them. We don't open a real socket here — we just check
+    the bookkeeping flags after a (mocked) subscribe call."""
+    # Skip if no API keys configured (CI environment without .env)
+    if not os.environ.get("KALSHI_API_KEY_ID"):
+        pytest.skip("KALSHI_API_KEY_ID unset")
+    reset_settings_cache()
+    from src.data.kalshi_ws import KalshiWS
+
+    sent: list[dict] = []
+
+    class _FakeWS:
+        async def send(self, raw):
+            sent.append(json.loads(raw))
+
+        async def close(self):
+            pass
+
+    ws = KalshiWS(tickers=["A", "B"])
+    ws._ws = _FakeWS()  # type: ignore[assignment]
+
+    asyncio.run(ws.subscribe_orderbooks(send_initial_snapshot=True))
+    asyncio.run(ws.subscribe_trades())
+    asyncio.run(ws.subscribe_user())
+
+    assert ws._subscribed_orderbook_initial_snapshot is True
+    assert ws._subscribed_trades is True
+    assert ws._subscribed_user is True
+
+    # Three subscribe payloads sent
+    assert len(sent) == 3
+    chs = [s["params"]["channels"][0] for s in sent]
+    assert "orderbook_delta" in chs
+    assert "trade" in chs
+    assert "fill" in chs
+
+
+# ---- Heartbeat watchdog ---------------------------------------------------
+
+
+def test_heartbeat_watchdog_closes_idle_socket(monkeypatch):
+    """If no message arrives in HEARTBEAT_TIMEOUT_SECONDS, the watchdog
+    closes the WS so the run loop reconnects."""
+    if not os.environ.get("KALSHI_API_KEY_ID"):
+        pytest.skip("KALSHI_API_KEY_ID unset")
+    reset_settings_cache()
+    from src.data.kalshi_ws import KalshiWS
+    import time as _time
+
+    closed = asyncio.Event()
+
+    class _StaleWS:
+        async def close(self):
+            closed.set()
+
+    ws = KalshiWS(tickers=["X"])
+    ws._ws = _StaleWS()  # type: ignore[assignment]
+    # Force a stale last-message timestamp
+    ws._last_msg_at = _time.monotonic() - 100
+    # Use a short timeout so the test finishes fast
+    monkeypatch.setattr(ws, "HEARTBEAT_TIMEOUT_SECONDS", 1)
+
+    async def _go():
+        task = asyncio.create_task(ws._heartbeat_watchdog())
+        await asyncio.sleep(7)  # watchdog polls every 5s
+        ws._stop_event.set()
+        try:
+            await asyncio.wait_for(task, timeout=2)
+        except asyncio.TimeoutError:
+            task.cancel()
+
+    asyncio.run(_go())
+    assert closed.is_set()

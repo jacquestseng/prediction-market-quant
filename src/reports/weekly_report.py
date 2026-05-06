@@ -1,0 +1,261 @@
+"""Weekly review report (CLAUDE.md D4).
+
+Sunday 18:00 local. Writes reports/weekly/YYYY-Wnn.md.
+
+Per the brief:
+- Week-over-week module performance.
+- Promotion eligibility: P6.c gate status.
+- Parameter drift: config diffs vs prior week.
+- Research drift: re-run drift-detection (D8) and surface code diverging
+  from cited research.
+- Recommendations: short bulleted "this week, consider..." from rules.
+
+The user reviews Sunday nights and logs decisions in
+notes/decisions.md.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import statistics
+import subprocess
+import sys
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Optional
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.core import db
+from src.core.config import LOGS_PAPER_DIR
+from src.core.kill_criteria import run_all_checks
+from src.core.metrics import compute_metrics
+from src.core.metrics_io import fills_dataframe
+
+
+REPORTS_DIR = PROJECT_ROOT / "reports" / "weekly"
+
+
+def _iso_week_label(d: date) -> str:
+    y, w, _ = d.isocalendar()
+    return f"{y:04d}-W{w:02d}"
+
+
+def _module_pnl_for_week(start: date, end: date) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    with db.cursor() as c:
+        c.execute(
+            """SELECT module_id,
+                       SUM(realized_pnl_dollars) AS pnl,
+                       SUM(n_fills) AS fills,
+                       SUM(n_signals) AS signals,
+                       AVG(hit_rate) AS hit_rate,
+                       AVG(realized_sharpe_30d) AS sharpe
+                  FROM daily_pnl
+                 WHERE date >= ? AND date <= ?
+                 GROUP BY module_id""",
+            (start.isoformat(), end.isoformat()),
+        )
+        for r in c.fetchall():
+            out[r["module_id"]] = {
+                "pnl": float(r["pnl"] or 0),
+                "fills": int(r["fills"] or 0),
+                "signals": int(r["signals"] or 0),
+                "hit_rate": r["hit_rate"],
+                "sharpe": r["sharpe"],
+            }
+    return out
+
+
+def _config_diff(prior_week_end: date) -> str:
+    """Pull the most recent config_snapshot before and the most recent now;
+    diff their JSON.
+    """
+    with db.cursor() as c:
+        c.execute(
+            "SELECT raw_json FROM config_snapshots "
+            " WHERE mode != 'universe' AND date(ts) <= ? "
+            " ORDER BY id DESC LIMIT 1",
+            (prior_week_end.isoformat(),),
+        )
+        prior = c.fetchone()
+        c.execute(
+            "SELECT raw_json FROM config_snapshots "
+            " WHERE mode != 'universe' AND date(ts) > ? "
+            " ORDER BY id DESC LIMIT 1",
+            (prior_week_end.isoformat(),),
+        )
+        latest = c.fetchone()
+    if prior is None or latest is None:
+        return "_no config snapshots to diff_"
+    try:
+        a = json.loads(prior["raw_json"])
+        b = json.loads(latest["raw_json"])
+    except json.JSONDecodeError:
+        return "_failed to parse snapshots_"
+    diffs: list[str] = []
+    keys = set(a.keys()) | set(b.keys())
+    for k in sorted(keys):
+        if a.get(k) != b.get(k):
+            diffs.append(f"- `{k}`: prior=`{a.get(k)!r}` → now=`{b.get(k)!r}`")
+    return "\n".join(diffs) if diffs else "_no config changes this week_"
+
+
+def _drift_check_summary() -> str:
+    """Run tools/drift_check.py and return a short summary."""
+    try:
+        out = subprocess.check_output(
+            [sys.executable, str(PROJECT_ROOT / "tools" / "drift_check.py")],
+            timeout=10, stderr=subprocess.STDOUT,
+        )
+        payload = json.loads(out.decode("utf-8"))
+    except Exception as exc:
+        return f"_drift_check failed: {exc}_"
+    n_failed = payload["n_checks"] - payload["n_passed"]
+    if n_failed == 0:
+        return f"All {payload['n_checks']} drift checks passed."
+    failed = [
+        f"- **{r['check']}**: {r['details']} (cite: {r['citation']})"
+        for r in payload["results"] if not r["passed"]
+    ]
+    return f"{n_failed} drift check(s) failed:\n\n" + "\n".join(failed)
+
+
+def _paper_session_days() -> int:
+    if not LOGS_PAPER_DIR.exists():
+        return 0
+    days = set()
+    for p in LOGS_PAPER_DIR.iterdir():
+        try:
+            ts = p.stat().st_mtime
+            days.add(datetime.fromtimestamp(ts, tz=timezone.utc).date())
+        except OSError:
+            continue
+    return len(days)
+
+
+def _format(week_end: date) -> str:
+    week_start = week_end - timedelta(days=6)
+    label = _iso_week_label(week_end)
+    lines: list[str] = []
+    lines.append(f"# Weekly review — {label}")
+    lines.append("")
+    lines.append(f"_{week_start.isoformat()} → {week_end.isoformat()}_")
+    lines.append("")
+
+    # Metric suite — primary risk-adjusted view
+    lines.append("## Metrics (this week)")
+    lines.append("")
+    lines.append("| Module | Sortino | Sharpe | Hit rate | Ann return on capital | Max DD | Fills |")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|")
+    week_start_dt = datetime.combine(week_start, datetime.min.time(), tzinfo=timezone.utc)
+    for mid in ("lip_mm", "flb_residual", "cme_macro"):
+        try:
+            df = fills_dataframe(module_id=mid, since=week_start_dt)
+        except Exception:
+            df = None
+        if df is None or df.empty:
+            lines.append(f"| {mid} | — | — | — | — | — | 0 |")
+            continue
+        m = compute_metrics(df, module_id=mid, bankroll_usd=1000.0)
+        sort = "—" if m.sortino_annualized is None else f"{m.sortino_annualized:.2f}"
+        sh = "—" if m.sharpe_annualized is None else f"{m.sharpe_annualized:.2f}"
+        hr = "—" if m.hit_rate is None else f"{m.hit_rate:.1%}"
+        ann = "—" if m.ann_return_on_locked_capital_pct is None else f"{m.ann_return_on_locked_capital_pct:.1f}%"
+        dd = f"${m.max_drawdown_dollars:.2f}"
+        lines.append(f"| {mid} | {sort} | {sh} | {hr} | {ann} | {dd} | {m.n_fills} |")
+    lines.append("")
+
+    # Per-module daily-pnl WoW
+    this_week = _module_pnl_for_week(week_start, week_end)
+    prior_week = _module_pnl_for_week(week_start - timedelta(days=7), week_end - timedelta(days=7))
+    lines.append("## Module performance (daily P&L rollup)")
+    lines.append("")
+    lines.append("| Module | this wk P&L | prior wk P&L | Δ | fills | hit rate | 30d Sharpe |")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|")
+    all_mods = set(this_week.keys()) | set(prior_week.keys())
+    for m in sorted(all_mods):
+        t = this_week.get(m, {"pnl": 0, "fills": 0, "hit_rate": None, "sharpe": None})
+        p = prior_week.get(m, {"pnl": 0})
+        delta = t["pnl"] - p["pnl"]
+        hr = "—" if t["hit_rate"] is None else f"{t['hit_rate']:.1%}"
+        sh = "—" if t["sharpe"] is None else f"{t['sharpe']:.2f}"
+        lines.append(
+            f"| {m} | ${t['pnl']:+.2f} | ${p['pnl']:+.2f} | ${delta:+.2f} | "
+            f"{t['fills']} | {hr} | {sh} |"
+        )
+    lines.append("")
+
+    # Promotion eligibility
+    paper_days = _paper_session_days()
+    lines.append("## Promotion eligibility (P6.c)")
+    lines.append("")
+    lines.append(f"- Paper session days accumulated: **{paper_days}** / 30 needed")
+    if paper_days >= 30:
+        lines.append("- ✅ 30-day paper requirement met — live mode unlocks once each module's backtest is positive-Sharpe.")
+    else:
+        lines.append(f"- ⏳ {30 - paper_days} more days of paper sessions needed before live can unlock.")
+    lines.append("")
+
+    # Kill criteria
+    lines.append("## Kill criteria")
+    lines.append("")
+    for c in run_all_checks():
+        flag = "🚨 BREACHED" if c.breached else "✅ OK"
+        lines.append(f"- **{c.module_id}** — {flag} ({c.distance} from breach): {c.reason}")
+    lines.append("")
+
+    # Config diff
+    lines.append("## Parameter drift")
+    lines.append("")
+    lines.append(_config_diff(week_start - timedelta(days=1)))
+    lines.append("")
+
+    # Research drift
+    lines.append("## Research drift (drift_check.py)")
+    lines.append("")
+    lines.append(_drift_check_summary())
+    lines.append("")
+
+    # Recommendations
+    lines.append("## Recommendations")
+    lines.append("")
+    recos: list[str] = []
+    if paper_days < 30:
+        recos.append(f"Continue paper-mode runs to accumulate {30 - paper_days} more days before live promotion.")
+    for c in run_all_checks():
+        if c.distance <= 1:
+            recos.append(f"Module **{c.module_id}** is {c.distance} unit from breach — review next paper session.")
+    if not recos:
+        recos.append("Steady state — keep paper-mode running.")
+    for r in recos:
+        lines.append(f"- {r}")
+    lines.append("")
+
+    return "\n".join(lines)
+
+
+def write_weekly(*, week_end: Optional[date] = None) -> Path:
+    end = week_end or datetime.now(timezone.utc).date()
+    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    text = _format(end)
+    out = REPORTS_DIR / f"{_iso_week_label(end)}.md"
+    out.write_text(text, encoding="utf-8")
+    return out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--date", help="ISO YYYY-MM-DD (default: today)")
+    args = ap.parse_args()
+    d = date.fromisoformat(args.date) if args.date else None
+    out = write_weekly(week_end=d)
+    print(f"[weekly-report] wrote {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

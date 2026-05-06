@@ -1,0 +1,658 @@
+"""Kalshi WebSocket consumer with local order-book mirror.
+
+Subscribes to channels per
+research/kalshi_docs/websockets/websocket_connection.md, applies
+orderbook_snapshot + orderbook_delta updates per
+research/kalshi_docs/websockets/orderbook_updates.md, and exposes a
+callback API so strategies can react to each tick.
+
+Auth: same RSA-PSS scheme as the REST client. The signed string is
+`f"{ts_ms}GET{ws_path}"` where ws_path is `/trade-api/ws/v2`. Per
+research/kalshi_docs/getting_started/api_keys.md the request body is not
+part of the signed string, and for the WS handshake there is no body.
+
+DESIGN CHOICE (not from research): the OrderbookMirror uses a
+SortedDict-of-SortedDict-style structure (just plain dicts with sorted
+iteration on demand) rather than maintaining sorted lists, because
+delta-rate is high enough on liquid markets that O(log n) updates matter
+more than O(1) best-bid lookup. The total number of price levels per side
+is small (≤ ~50) so dict + sorted() is fine.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import time
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from decimal import Decimal
+from typing import Any, Awaitable, Callable, Optional
+
+import websockets
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+from src.core.config import (
+    PROD_WS_PATH,
+    DEMO_WS_PATH,
+    Settings,
+    get_settings,
+)
+from src.core.domain import OrderBookSnapshot, to_decimal
+from src.core.kalshi_api import _load_private_key, _sign_pss
+from src.core.logging import get_logger
+
+logger = get_logger(__name__)
+
+
+# ---- Local mirror ----------------------------------------------------------
+
+
+@dataclass
+class _SideBook:
+    """Mutable price -> size map for one side of one market."""
+
+    levels: dict[Decimal, Decimal] = field(default_factory=dict)
+
+    def apply_snapshot(self, levels: list[list[str]]) -> None:
+        self.levels.clear()
+        for price_str, size_str in levels:
+            self.levels[to_decimal(price_str)] = to_decimal(size_str)
+
+    def apply_delta(self, price_str: str, delta_fp_str: str) -> None:
+        price = to_decimal(price_str)
+        delta = to_decimal(delta_fp_str)
+        cur = self.levels.get(price, Decimal("0"))
+        new = cur + delta
+        if new <= Decimal("0"):
+            self.levels.pop(price, None)
+        else:
+            self.levels[price] = new
+
+    def sorted_ascending(self) -> tuple[tuple[Decimal, Decimal], ...]:
+        return tuple(sorted(self.levels.items(), key=lambda kv: kv[0]))
+
+
+class OrderbookMirror:
+    """In-memory state of every subscribed market's order book.
+
+    Apply protocol messages with apply_snapshot / apply_delta. Read with
+    get(ticker) -> OrderBookSnapshot.
+
+    Subscribers attached via subscribe(ticker, callback) are notified on
+    every change, snapshot or delta. Callbacks run in the same event loop
+    task as the consumer, so they should not block.
+    """
+
+    def __init__(self) -> None:
+        self._yes: dict[str, _SideBook] = defaultdict(_SideBook)
+        self._no: dict[str, _SideBook] = defaultdict(_SideBook)
+        # sid -> last seq seen. Per
+        # research/kalshi_docs/websockets/orderbook_updates.md every
+        # snapshot/delta carries a monotonic 'seq' per subscription; we
+        # track these to detect gaps and trigger snapshot resync.
+        self._last_seq: dict[int, int] = {}
+        # ticker -> sid map (so a gap on a particular ticker can be
+        # tracked back to its subscription).
+        self._ticker_sid: dict[str, int] = {}
+        self._gap_detected: set[int] = set()
+        self._callbacks: dict[str, list[Callable[[OrderBookSnapshot], Awaitable[None] | None]]] = (
+            defaultdict(list)
+        )
+
+    def check_seq(self, sid: int, seq: int) -> bool:
+        """Return True if this seq is in-order; False on gap or duplicate.
+
+        A gap is when seq != last_seq + 1. After a gap, the caller is
+        expected to force a snapshot resync via the subscription's
+        get_snapshot action."""
+        last = self._last_seq.get(sid)
+        if last is None:
+            self._last_seq[sid] = seq
+            return True
+        if seq == last + 1:
+            self._last_seq[sid] = seq
+            return True
+        if seq <= last:
+            # duplicate or out-of-order; ignore but still log
+            logger.warning(
+                "ws_seq_duplicate_or_reorder",
+                extra={"sid": sid, "expected": last + 1, "got": seq},
+            )
+            return False
+        # gap
+        logger.error(
+            "ws_seq_gap",
+            extra={"sid": sid, "expected": last + 1, "got": seq, "missed": seq - last - 1},
+        )
+        self._gap_detected.add(sid)
+        # Advance to current so subsequent in-order updates work after resync
+        self._last_seq[sid] = seq
+        return False
+
+    def reset(self) -> None:
+        """Reset book state on reconnect — caller will replay snapshots."""
+        self._yes.clear()
+        self._no.clear()
+        self._last_seq.clear()
+        self._ticker_sid.clear()
+        self._gap_detected.clear()
+
+    # ---- mutation -----------------------------------------------------
+
+    def apply_snapshot(self, msg: dict) -> Optional[str]:
+        """Apply an `orderbook_snapshot` payload. Returns the ticker, or
+        None if the message couldn't be parsed."""
+        ticker = msg.get("market_ticker")
+        if not ticker:
+            return None
+        yes = msg.get("yes_dollars_fp") or msg.get("yes") or []
+        no = msg.get("no_dollars_fp") or msg.get("no") or []
+        self._yes[ticker].apply_snapshot(yes)
+        self._no[ticker].apply_snapshot(no)
+        return ticker
+
+    def apply_delta(self, msg: dict) -> Optional[str]:
+        """Apply an `orderbook_delta` payload. Returns the ticker."""
+        ticker = msg.get("market_ticker")
+        side = msg.get("side")
+        price = msg.get("price_dollars")
+        delta = msg.get("delta_fp")
+        if not (ticker and side in ("yes", "no") and price is not None and delta is not None):
+            return None
+        book = self._yes[ticker] if side == "yes" else self._no[ticker]
+        book.apply_delta(str(price), str(delta))
+        return ticker
+
+    def get(self, ticker: str) -> OrderBookSnapshot:
+        """Build an OrderBookSnapshot from the current mirror state."""
+        return OrderBookSnapshot(
+            ticker=ticker,
+            ts=datetime.now(timezone.utc),
+            yes_dollars=self._yes[ticker].sorted_ascending(),
+            no_dollars=self._no[ticker].sorted_ascending(),
+        )
+
+    def subscribe(
+        self,
+        ticker: str,
+        callback: Callable[[OrderBookSnapshot], Awaitable[None] | None],
+    ) -> None:
+        self._callbacks[ticker].append(callback)
+
+    async def _notify(self, ticker: str) -> None:
+        snap = self.get(ticker)
+        for cb in self._callbacks.get(ticker, ()):
+            try:
+                res = cb(snap)
+                if asyncio.iscoroutine(res):
+                    await res
+            except Exception as exc:
+                logger.exception("orderbook_callback_failed", extra={"ticker": ticker})
+
+
+# ---- Public-trade and fill callbacks --------------------------------------
+
+TradeCallback = Callable[[dict], Awaitable[None] | None]
+FillCallback = Callable[[dict], Awaitable[None] | None]
+
+
+# ---- Auth helpers for WS handshake -----------------------------------------
+
+
+def _ws_handshake_headers(
+    private_key: rsa.RSAPrivateKey, key_id: str, ws_path: str
+) -> list[tuple[str, str]]:
+    """Build the WebSocket handshake auth headers.
+
+    Per research/kalshi_docs/getting_started/api_keys.md: signed string is
+    timestamp_ms + METHOD + path. WS handshake uses GET; path is the
+    server pathname (e.g. /trade-api/ws/v2)."""
+    ts_ms = str(int(time.time() * 1000))
+    sig = _sign_pss(private_key, f"{ts_ms}GET{ws_path}")
+    return [
+        ("KALSHI-ACCESS-KEY", key_id),
+        ("KALSHI-ACCESS-SIGNATURE", sig),
+        ("KALSHI-ACCESS-TIMESTAMP", ts_ms),
+    ]
+
+
+# ---- Consumer -------------------------------------------------------------
+
+
+class KalshiWS:
+    """Single-connection WebSocket consumer.
+
+    Lifecycle:
+        ws = KalshiWS(tickers=[...])
+        async with ws:
+            await ws.run_for(seconds=60)
+
+    or use ws.run() inside the live runner's task tree.
+
+    Per the asyncapi spec, all channels share one connection. We open
+    one and subscribe to the channels the runner asks for via
+    subscribe_orderbooks(), subscribe_trades(), subscribe_user().
+    """
+
+    # Auto-reconnect parameters. CLAUDE.md A4: exponential backoff with
+    # jitter; reset to base on a successful 30-second connection.
+    RECONNECT_BASE_DELAY = 1.0
+    RECONNECT_MAX_DELAY = 60.0
+    HEARTBEAT_TIMEOUT_SECONDS = 30
+    SUCCESSFUL_RECONNECT_THRESHOLD = 30  # seconds before backoff resets
+
+    def __init__(
+        self,
+        *,
+        settings: Optional[Settings] = None,
+        tickers: Optional[list[str]] = None,
+    ) -> None:
+        self.settings = settings or get_settings()
+        self.mirror = OrderbookMirror()
+        self.tickers: list[str] = list(tickers or [])
+        self._private_key = _load_private_key(self.settings.private_key_path)
+        self._ws: Any = None
+        self._cmd_id = 0
+        self._sids: dict[str, int] = {}  # channel -> sid
+        self._trade_callbacks: list[TradeCallback] = []
+        self._fill_callbacks: list[FillCallback] = []
+        self._running = False
+        self._stop_event = asyncio.Event()
+        # Last message timestamp for heartbeat watchdog (monotonic seconds)
+        self._last_msg_at: float = 0.0
+        # Reconnect bookkeeping
+        self._reconnect_attempts: int = 0
+        self._connected_at: float = 0.0
+        # Subscriptions to replay on reconnect
+        self._subscribed_orderbook_initial_snapshot: bool = True
+        self._subscribed_trades: bool = False
+        self._subscribed_user: bool = False
+        self._subscribed_lifecycle: bool = False
+
+    @property
+    def ws_url(self) -> str:
+        return self.settings.ws_url
+
+    @property
+    def ws_path(self) -> str:
+        return PROD_WS_PATH if self.settings.kalshi_env == "prod" else DEMO_WS_PATH
+
+    # ---- subscriptions registration ----
+
+    def add_tickers(self, tickers: list[str]) -> None:
+        for t in tickers:
+            if t not in self.tickers:
+                self.tickers.append(t)
+
+    def on_trade(self, cb: TradeCallback) -> None:
+        self._trade_callbacks.append(cb)
+
+    def on_fill(self, cb: FillCallback) -> None:
+        self._fill_callbacks.append(cb)
+
+    # ---- lifecycle ----
+
+    async def __aenter__(self) -> "KalshiWS":
+        await self.connect()
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        await self.close()
+
+    async def connect(self) -> None:
+        headers = _ws_handshake_headers(
+            self._private_key, self.settings.api_key_id, self.ws_path
+        )
+        logger.info("ws_connecting", extra={"url": self.ws_url})
+        # websockets >= 13 accepts additional_headers (newer name) and also
+        # extra_headers (older). Use additional_headers for v16.
+        self._ws = await websockets.connect(
+            self.ws_url,
+            additional_headers=headers,
+            ping_interval=20,
+            ping_timeout=20,
+            close_timeout=5,
+            max_size=2**22,
+        )
+        logger.info("ws_connected", extra={"url": self.ws_url})
+
+    async def close(self) -> None:
+        if self._ws is not None:
+            try:
+                await self._ws.close()
+            finally:
+                self._ws = None
+        self._running = False
+
+    # ---- protocol commands ----
+
+    def _next_id(self) -> int:
+        self._cmd_id += 1
+        return self._cmd_id
+
+    async def _send(self, payload: dict) -> None:
+        assert self._ws is not None
+        await self._ws.send(json.dumps(payload))
+
+    async def subscribe_orderbooks(
+        self, tickers: Optional[list[str]] = None, *, send_initial_snapshot: bool = True
+    ) -> None:
+        ts = list(tickers or self.tickers)
+        if not ts:
+            return
+        self._subscribed_orderbook_initial_snapshot = send_initial_snapshot
+        payload = {
+            "id": self._next_id(),
+            "cmd": "subscribe",
+            "params": {
+                "channels": ["orderbook_delta"],
+                "market_tickers": ts,
+                "send_initial_snapshot": send_initial_snapshot,
+            },
+        }
+        await self._send(payload)
+
+    async def subscribe_trades(self, tickers: Optional[list[str]] = None) -> None:
+        ts = list(tickers or self.tickers)
+        if not ts:
+            return
+        self._subscribed_trades = True
+        payload = {
+            "id": self._next_id(),
+            "cmd": "subscribe",
+            "params": {"channels": ["trade"], "market_tickers": ts},
+        }
+        await self._send(payload)
+
+    async def subscribe_user(self) -> None:
+        """Subscribe to user-private channels: fill, user_orders, market_positions.
+
+        Per research/kalshi_docs/websockets/user_fills.md and
+        websockets/user_orders.md. These do not require a market ticker."""
+        self._subscribed_user = True
+        payload = {
+            "id": self._next_id(),
+            "cmd": "subscribe",
+            "params": {"channels": ["fill", "user_orders", "market_positions"]},
+        }
+        await self._send(payload)
+
+    async def subscribe_market_lifecycle(self) -> None:
+        """Subscribe to the broadcast market_lifecycle_v2 channel.
+
+        Per research/kalshi_docs/websockets/market_event_lifecycle.md
+        this is a no-auth public channel that emits 'determined' and
+        'settled' events as markets resolve. The runner's dispatch
+        handler routes these to settlements.apply_lifecycle_settlement.
+
+        Safe in all modes (no per-ticker filter; broadcast). For paper
+        mode this is the only real-time settlement source — REST
+        /portfolio/settlements is empty for paper users."""
+        self._subscribed_lifecycle = True
+        payload = {
+            "id": self._next_id(),
+            "cmd": "subscribe",
+            "params": {"channels": ["market_lifecycle_v2"]},
+        }
+        await self._send(payload)
+
+    async def request_snapshot_resync(self, tickers: list[str]) -> None:
+        """After a sequence-gap, force a snapshot via update_subscription
+        with get_snapshot. Per
+        research/kalshi_docs/websockets/orderbook_updates.md."""
+        if not tickers:
+            return
+        sid = self._sids.get("orderbook_delta")
+        if sid is None:
+            return
+        payload = {
+            "id": self._next_id(),
+            "cmd": "update_subscription",
+            "params": {
+                "sid": sid,
+                "action": "get_snapshot",
+                "market_tickers": tickers,
+            },
+        }
+        try:
+            await self._send(payload)
+            logger.info("ws_snapshot_resync_requested", extra={"tickers": tickers})
+        except Exception as exc:
+            logger.warning("ws_snapshot_resync_failed", extra={"error": str(exc)})
+
+    async def _replay_subscriptions(self) -> None:
+        """Re-subscribe to channels after reconnecting."""
+        if self.tickers:
+            await self.subscribe_orderbooks(
+                send_initial_snapshot=self._subscribed_orderbook_initial_snapshot
+            )
+            if self._subscribed_trades:
+                await self.subscribe_trades()
+        if self._subscribed_user:
+            try:
+                await self.subscribe_user()
+            except Exception as exc:
+                logger.warning("ws_user_resub_failed", extra={"error": str(exc)})
+        if self._subscribed_lifecycle:
+            try:
+                await self.subscribe_market_lifecycle()
+            except Exception as exc:
+                logger.warning("ws_lifecycle_resub_failed", extra={"error": str(exc)})
+
+    # ---- read loop ----
+
+    async def run(self) -> None:
+        """Read messages until stop() is called.
+
+        On disconnect or heartbeat-timeout, the loop reconnects with
+        exponential backoff (capped at RECONNECT_MAX_DELAY) and re-issues
+        all subscriptions. CLAUDE.md A4."""
+        self._running = True
+        while not self._stop_event.is_set():
+            try:
+                if self._ws is None:
+                    await self.connect()
+                    await self._replay_subscriptions()
+                self._connected_at = time.monotonic()
+                self._last_msg_at = self._connected_at
+                # Watchdog task — closes the WS if no message in 30s
+                watchdog = asyncio.create_task(self._heartbeat_watchdog())
+                try:
+                    assert self._ws is not None
+                    async for raw in self._ws:
+                        if self._stop_event.is_set():
+                            break
+                        self._last_msg_at = time.monotonic()
+                        try:
+                            msg = json.loads(raw)
+                        except json.JSONDecodeError:
+                            logger.warning("ws_bad_json", extra={"raw": raw[:200]})
+                            continue
+                        await self._dispatch(msg)
+                finally:
+                    watchdog.cancel()
+                    try:
+                        await watchdog
+                    except (asyncio.CancelledError, Exception):
+                        pass
+            except Exception as exc:
+                logger.warning(
+                    "ws_run_loop_disconnect",
+                    extra={"error": str(exc), "type": type(exc).__name__},
+                )
+
+            if self._stop_event.is_set():
+                break
+
+            # Reset connection state and back off
+            try:
+                if self._ws is not None:
+                    await self._ws.close()
+            except Exception:
+                pass
+            self._ws = None
+            self.mirror.reset()
+
+            # If we had a stable connection (>SUCCESSFUL_RECONNECT_THRESHOLD),
+            # reset the backoff counter
+            uptime = time.monotonic() - self._connected_at
+            if uptime > self.SUCCESSFUL_RECONNECT_THRESHOLD:
+                self._reconnect_attempts = 0
+            else:
+                self._reconnect_attempts += 1
+
+            delay = min(
+                self.RECONNECT_MAX_DELAY,
+                self.RECONNECT_BASE_DELAY * (2 ** self._reconnect_attempts),
+            )
+            # Full jitter
+            import random as _random
+            delay = _random.uniform(0, delay)
+            logger.info(
+                "ws_reconnect_scheduled",
+                extra={"delay_s": round(delay, 2), "attempt": self._reconnect_attempts},
+            )
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+                break  # stop event fired during backoff
+            except asyncio.TimeoutError:
+                pass
+
+        self._running = False
+
+    async def _heartbeat_watchdog(self) -> None:
+        """Close the WS if no message arrives in HEARTBEAT_TIMEOUT_SECONDS.
+
+        Per CLAUDE.md A4: actively-traded markets that fall silent
+        indicate a stalled connection."""
+        while not self._stop_event.is_set():
+            await asyncio.sleep(5)
+            if self._ws is None:
+                return
+            since = time.monotonic() - self._last_msg_at
+            if since > self.HEARTBEAT_TIMEOUT_SECONDS:
+                logger.error(
+                    "ws_heartbeat_timeout",
+                    extra={"silent_seconds": round(since, 1)},
+                )
+                try:
+                    await self._ws.close()
+                except Exception:
+                    pass
+                return
+
+    async def run_for(self, *, seconds: float) -> None:
+        """Convenience: run until `seconds` elapse, then close."""
+        async def _stopper() -> None:
+            await asyncio.sleep(seconds)
+            self._stop_event.set()
+            await self.close()
+
+        await asyncio.gather(self.run(), _stopper(), return_exceptions=True)
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    # ---- dispatch ----
+
+    async def _dispatch(self, msg: dict) -> None:
+        t = msg.get("type")
+        if t == "subscribed":
+            ch = msg.get("msg", {}).get("channel")
+            sid = msg.get("msg", {}).get("sid")
+            logger.info("ws_subscribed", extra={"channel": ch, "sid": sid})
+            if ch:
+                self._sids[ch] = sid
+            return
+
+        if t in ("ok", "unsubscribed"):
+            logger.debug("ws_ack", extra={"msg": msg})
+            return
+
+        if t == "error":
+            logger.error("ws_error", extra={"msg": msg})
+            return
+
+        body = msg.get("msg", {}) or {}
+        sid = msg.get("sid")
+        seq = msg.get("seq")
+
+        if t == "orderbook_snapshot":
+            # snapshot resets the seq series for this sid
+            if sid is not None and seq is not None:
+                self.mirror._last_seq[int(sid)] = int(seq)
+                self.mirror._gap_detected.discard(int(sid))
+            ticker = self.mirror.apply_snapshot(body)
+            if ticker:
+                await self.mirror._notify(ticker)
+            return
+
+        if t == "orderbook_delta":
+            if sid is not None and seq is not None:
+                in_order = self.mirror.check_seq(int(sid), int(seq))
+                if not in_order:
+                    # Gap detected — request a fresh snapshot for the
+                    # affected ticker. The next snapshot will resync seq.
+                    ticker = body.get("market_ticker")
+                    if ticker:
+                        asyncio.create_task(
+                            self.request_snapshot_resync([ticker])
+                        )
+            ticker = self.mirror.apply_delta(body)
+            if ticker:
+                await self.mirror._notify(ticker)
+            return
+
+        if t in ("market_lifecycle", "market_lifecycle_v2"):
+            # Market state transitions: open → paused → closed →
+            # determined → settled. Per
+            # research/kalshi_docs/websockets/market_event_lifecycle.md.
+            # 'determined' / 'settled' events feed the settlements
+            # pipeline; other event_types are logged-only.
+            event_type = (body.get("event_type") or "").lower()
+            ticker = body.get("market_ticker")
+            logger.info(
+                "ws_market_lifecycle",
+                extra={"ticker": ticker, "event_type": event_type},
+            )
+            if event_type in ("determined", "settled"):
+                try:
+                    # Lazy import — settlements -> db -> config keeps the
+                    # WS module's import surface tight.
+                    from src.core.settlements import apply_lifecycle_settlement
+                    apply_lifecycle_settlement(body)
+                except Exception:
+                    logger.exception(
+                        "ws_lifecycle_apply_failed",
+                        extra={"ticker": ticker, "event_type": event_type},
+                    )
+            return
+
+        if t == "trade":
+            for cb in self._trade_callbacks:
+                try:
+                    res = cb(body)
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception:
+                    logger.exception("trade_callback_failed", extra={"msg": msg})
+            return
+
+        if t == "fill":
+            for cb in self._fill_callbacks:
+                try:
+                    res = cb(body)
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception:
+                    logger.exception("fill_callback_failed", extra={"msg": msg})
+            return
+
+        if t in ("ticker", "market_lifecycle_v2", "market_positions", "user_orders"):
+            logger.debug("ws_other", extra={"type": t})
+            return
+
+        logger.debug("ws_unknown_type", extra={"type": t})

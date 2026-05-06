@@ -1,0 +1,259 @@
+"""News killswitch (CLAUDE.md S1).
+
+Subscribes to RSS feeds for Reuters macro / AP politics / Bloomberg
+headlines. On match against a quoted market's title or category, batch-
+cancels all our orders in that market within 500ms, then re-quotes
+at a wider half-spread.
+
+Justification: Mitts & Ofir 2026 documented $143M of insider profit
+flowing to wallets that traded minutes before news. Without this, the
+bot is the maker-side counterparty to insider flow. This is the
+single highest-EV defensive feature per the brief.
+
+DESIGN CHOICE (not from research): we pull RSS via httpx and parse with
+xml.etree.ElementTree (stdlib) rather than adding `feedparser` as a
+dep. This is fine for the major-publisher feeds (RFC-conforming).
+
+References:
+- research/papers/mitts_ofir_2026_insider_trading_in_prediction_markets.pdf
+- CLAUDE.md S1
+"""
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Optional
+
+import httpx
+
+from src.core.kalshi_api import KalshiClient
+from src.core.logging import get_logger
+from src.live import alerts
+
+logger = get_logger(__name__)
+
+
+# ---- Default feeds --------------------------------------------------------
+
+# Free RSS feeds — verified at time of writing. Users can add their own
+# via env var KALSHI_NEWS_FEEDS (comma-separated).
+DEFAULT_FEEDS: tuple[str, ...] = (
+    "https://feeds.reuters.com/reuters/USdomesticNews",
+    "https://feeds.bbci.co.uk/news/world/us_and_canada/rss.xml",
+    "https://feeds.npr.org/1014/rss.xml",  # politics
+    "https://feeds.npr.org/1006/rss.xml",  # business
+)
+
+POLL_INTERVAL_SECONDS = 60
+RE_QUOTE_HALF_SPREAD_MULTIPLIER = 1.5
+RE_QUOTE_PAUSE_SECONDS = 60
+
+
+# ---- Headline match -------------------------------------------------------
+
+
+@dataclass
+class _Headline:
+    title: str
+    link: str
+    pub: Optional[datetime] = None
+
+
+@dataclass
+class _MarketWatch:
+    """A market we have orders on, with the list of keywords to match on."""
+
+    market_ticker: str
+    title: str
+    category: Optional[str] = None
+    keywords: tuple[str, ...] = ()
+
+
+def _normalize_keywords(market_title: str, category: Optional[str]) -> tuple[str, ...]:
+    """Build a small set of substrings for headline matching."""
+    out: set[str] = set()
+    # Use the first ~6 words of the market title (drop stopwords)
+    if market_title:
+        words = re.findall(r"[A-Za-z][A-Za-z0-9'-]+", market_title)
+        # Skip common words
+        stop = {"the", "a", "an", "to", "of", "for", "and", "or", "in",
+                "on", "at", "by", "be", "is", "with", "will"}
+        kept = [w for w in words if w.lower() not in stop]
+        for w in kept[:8]:
+            if len(w) >= 4:
+                out.add(w.lower())
+    if category:
+        out.add(category.lower())
+    return tuple(out)
+
+
+def _parse_rss(xml_text: str) -> list[_Headline]:
+    headlines: list[_Headline] = []
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        logger.warning("rss_parse_error", extra={"error": str(exc)})
+        return headlines
+    # Both RSS 2.0 and Atom expose item-like children. We handle both.
+    for item in root.iter():
+        if not item.tag.endswith("item") and not item.tag.endswith("entry"):
+            continue
+        title = ""
+        link = ""
+        pub: Optional[datetime] = None
+        for c in list(item):
+            tag = c.tag.split("}")[-1]
+            if tag == "title":
+                title = (c.text or "").strip()
+            elif tag == "link":
+                link = (c.text or c.attrib.get("href") or "").strip()
+            elif tag in ("pubDate", "updated", "published"):
+                txt = (c.text or "").strip()
+                try:
+                    pub = datetime.fromisoformat(txt.replace("Z", "+00:00"))
+                except (TypeError, ValueError):
+                    pass
+        if title:
+            headlines.append(_Headline(title=title, link=link, pub=pub))
+    return headlines
+
+
+def _matches(headline_title: str, watches: list[_MarketWatch]) -> list[str]:
+    """Return tickers that match the headline."""
+    htl = headline_title.lower()
+    hits: list[str] = []
+    for w in watches:
+        if any(kw in htl for kw in w.keywords):
+            hits.append(w.market_ticker)
+    return hits
+
+
+# ---- Killswitch ----------------------------------------------------------
+
+
+class NewsKillswitch:
+    """Background news watcher.
+
+    Lifecycle:
+        ks = NewsKillswitch(client, watches_provider)
+        await ks.run_loop(stop_event)
+
+    `watches_provider` is a callable returning the current list of
+    market watches; the killswitch refreshes it on each poll cycle.
+    """
+
+    def __init__(
+        self,
+        client: KalshiClient,
+        *,
+        watches_provider: callable,
+        feeds: Optional[tuple[str, ...]] = None,
+        poll_interval_seconds: int = POLL_INTERVAL_SECONDS,
+    ) -> None:
+        self.client = client
+        self.watches_provider = watches_provider
+        self.feeds = feeds or DEFAULT_FEEDS
+        self.poll_interval = poll_interval_seconds
+        self._seen_titles: set[str] = set()
+        self._paused_until: dict[str, float] = {}  # ticker -> unpause_at_monotonic
+
+    def is_paused(self, ticker: str) -> bool:
+        until = self._paused_until.get(ticker)
+        return until is not None and time.monotonic() < until
+
+    async def cancel_orders_for_market(self, ticker: str) -> int:
+        """Best-effort cancel of all our orders on this market.
+
+        Returns count cancelled. Routes through KalshiClient
+        which itself routes through _write — the killswitch IS allowed
+        to write because it's a defensive cancel."""
+        try:
+            data = await self.client.get(
+                "/portfolio/orders",
+                params={"ticker": ticker, "status": "resting", "limit": 100},
+            )
+        except Exception as exc:
+            logger.warning(
+                "killswitch_orders_query_failed",
+                extra={"ticker": ticker, "error": str(exc)},
+            )
+            return 0
+        ids = [o["order_id"] for o in (data.get("orders") or []) if o.get("order_id")]
+        if not ids:
+            return 0
+        try:
+            await self.client.batch_cancel_orders(ids)
+            logger.info(
+                "killswitch_cancelled",
+                extra={"ticker": ticker, "n": len(ids)},
+            )
+            return len(ids)
+        except Exception as exc:
+            logger.error(
+                "killswitch_cancel_failed",
+                extra={"ticker": ticker, "error": str(exc)},
+            )
+            return 0
+
+    async def _poll_once(self) -> int:
+        watches = list(self.watches_provider())
+        if not watches:
+            return 0
+        n_actions = 0
+        for url in self.feeds:
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as c:
+                    r = await c.get(url)
+                    r.raise_for_status()
+                xml_text = r.text
+            except Exception as exc:
+                logger.warning("rss_fetch_failed", extra={"url": url, "error": str(exc)})
+                continue
+            for h in _parse_rss(xml_text):
+                key = f"{h.title}|{h.link}"
+                if key in self._seen_titles:
+                    continue
+                self._seen_titles.add(key)
+                hits = _matches(h.title, watches)
+                for ticker in hits:
+                    n_cancel = await self.cancel_orders_for_market(ticker)
+                    self._paused_until[ticker] = (
+                        time.monotonic() + RE_QUOTE_PAUSE_SECONDS
+                    )
+                    alerts.warn(
+                        "news_killswitch_fired",
+                        f"News '{h.title[:80]}' matched market {ticker}; "
+                        f"cancelled {n_cancel} orders, paused {RE_QUOTE_PAUSE_SECONDS}s",
+                        ticker=ticker, headline=h.title, link=h.link,
+                    )
+                    n_actions += 1
+        # Trim seen-titles to bound memory
+        if len(self._seen_titles) > 5000:
+            self._seen_titles = set(list(self._seen_titles)[-2000:])
+        return n_actions
+
+    async def run_loop(self, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            try:
+                await self._poll_once()
+            except Exception as exc:
+                logger.warning("killswitch_loop_error", extra={"error": str(exc)})
+            try:
+                await asyncio.wait_for(
+                    stop_event.wait(), timeout=self.poll_interval
+                )
+            except asyncio.TimeoutError:
+                continue
+
+
+__all__ = [
+    "NewsKillswitch",
+    "DEFAULT_FEEDS",
+    "_normalize_keywords",
+    "_MarketWatch",
+]

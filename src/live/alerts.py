@@ -1,0 +1,185 @@
+"""Alerts: ntfy.sh push notifications + DB log + ALERTS.md trail.
+
+Per CLAUDE.md D6 / D7. Alert triggers:
+- Runner crashed and supervisor exhausted restarts.
+- Reconciliation drift exceeds threshold.
+- Any kill criterion within 1 unit of breach.
+- Daily P&L outside ±2σ of trailing 14d mean.
+- WS disconnected > 5 minutes during active market hours.
+- Any STOP_FOR_USER.md write.
+
+ntfy.sh is free and requires no account; we publish to a topic
+(suffix taken from .env / NTFY_TOPIC). The user subscribes to that
+topic on their phone for push notifications.
+
+DESIGN CHOICE (not from research): we don't depend on the heavier
+'ntfy' Python client; the public ntfy server accepts a simple HTTP POST.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+import httpx
+
+from src.core.config import PROJECT_ROOT
+from src.core.db import insert_alert
+from src.core.logging import get_logger
+
+logger = get_logger(__name__)
+
+ALERTS_FILE = PROJECT_ROOT / "ALERTS.md"
+NTFY_BASE = "https://ntfy.sh"
+
+SEVERITY_TAGS = {
+    "info": "information_source",
+    "warning": "warning",
+    "critical": "rotating_light",
+}
+
+
+def _topic() -> Optional[str]:
+    return os.environ.get("NTFY_TOPIC")
+
+
+def _topic_for_severity(severity: str) -> Optional[str]:
+    """Optional per-severity topic routing. Falls back to NTFY_TOPIC.
+
+    Examples:
+        NTFY_TOPIC=kalshi-quant-default
+        NTFY_TOPIC_CRITICAL=kalshi-quant-911   # noisy phone alarm
+
+    The user can subscribe phone-only to the critical topic and
+    desktop-only to the default."""
+    key = f"NTFY_TOPIC_{severity.upper()}"
+    return os.environ.get(key) or _topic()
+
+
+# Snooze: in-process map of code -> unsuppress_at_monotonic. A repeat
+# alert with a snoozed code is still recorded to the DB and ALERTS.md
+# but skips the push. Useful for known-issue alerts (e.g., a market we
+# can't fill spamming the 'persistent_retry_suppressed' message).
+_SNOOZE_UNTIL: dict[str, float] = {}
+
+
+def snooze(code: str, *, minutes: int = 60) -> None:
+    """Suppress pushes for `code` for `minutes`. DB + ALERTS.md
+    recording continues."""
+    import time as _time
+    _SNOOZE_UNTIL[code] = _time.monotonic() + minutes * 60
+
+
+def is_snoozed(code: str) -> bool:
+    import time as _time
+    until = _SNOOZE_UNTIL.get(code)
+    return until is not None and _time.monotonic() < until
+
+
+def _append_alerts_md(*, severity: str, code: str, message: str) -> None:
+    """Append-only log so the dashboard can render history. Per CLAUDE.md D7."""
+    ts = datetime.now(timezone.utc).isoformat()
+    line = f"- {ts} [{severity.upper()}] {code}: {message}\n"
+    ALERTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    if not ALERTS_FILE.exists():
+        ALERTS_FILE.write_text(
+            "# Alerts log\n\nAppend-only record of every alert raised by "
+            "kalshi-quant. Most-recent at bottom.\n\n",
+            encoding="utf-8",
+        )
+    with open(ALERTS_FILE, "a", encoding="utf-8") as fh:
+        fh.write(line)
+
+
+def _ntfy_publish(*, severity: str, code: str, message: str,
+                  topic: Optional[str] = None,
+                  topic_override: Optional[str] = None) -> bool:
+    """Send a push via ntfy.sh. Returns True on success, False otherwise."""
+    tag = SEVERITY_TAGS.get(severity, "bell")
+    headers = {
+        "Title": f"[{severity.upper()}] kalshi-quant: {code}",
+        "Priority": (
+            "max" if severity == "critical"
+            else "default" if severity == "warning"
+            else "low"
+        ),
+        "Tags": tag,
+    }
+    use_topic = topic_override or topic
+    if not use_topic:
+        return False
+    url = f"{NTFY_BASE}/{use_topic}"
+    try:
+        r = httpx.post(url, content=message, headers=headers, timeout=5.0)
+        r.raise_for_status()
+        return True
+    except Exception as exc:
+        logger.warning("ntfy_publish_failed", extra={"error": str(exc), "topic": topic})
+        return False
+
+
+def emit(
+    *,
+    severity: str,
+    code: str,
+    message: str,
+    payload: Optional[dict[str, Any]] = None,
+    push: bool = True,
+) -> None:
+    """Emit an alert. Records to DB + ALERTS.md + (optional) ntfy push.
+
+    severity in {'info','warning','critical'}.
+    """
+    try:
+        insert_alert(severity=severity, code=code, message=message, payload=payload)
+    except Exception as exc:
+        logger.warning("alert_db_insert_failed", extra={"error": str(exc), "code": code})
+    try:
+        _append_alerts_md(severity=severity, code=code, message=message)
+    except Exception:
+        pass
+    logger.warning(
+        "alert",
+        # 'message' collides with LogRecord's reserved attribute (same
+        # KeyError class as the session 1 'module' bug); use 'text'.
+        extra={"severity": severity, "code": code, "text": message, "payload": payload or {}},
+    )
+    if push and not is_snoozed(code):
+        topic = _topic_for_severity(severity)
+        if topic:
+            _ntfy_publish(severity=severity, code=code, message=message,
+                          topic_override=topic)
+
+
+# Convenience wrappers
+def info(code: str, message: str, **payload: Any) -> None:
+    emit(severity="info", code=code, message=message, payload=dict(payload))
+
+
+def warn(code: str, message: str, **payload: Any) -> None:
+    emit(severity="warning", code=code, message=message, payload=dict(payload))
+
+
+def critical(code: str, message: str, **payload: Any) -> None:
+    emit(severity="critical", code=code, message=message, payload=dict(payload))
+
+
+# CLI helpers --------------------------------------------------------------
+
+
+def main() -> int:
+    """`python -m src.live.alerts test` to emit a smoke alert."""
+    args = sys.argv[1:]
+    if args and args[0] == "test":
+        info("alert_smoke_test", "ntfy + DB + ALERTS.md plumbing OK")
+        print("alert sent (set NTFY_TOPIC for the push to actually fire)")
+        return 0
+    print(f"current ntfy topic: {_topic() or '(unset)'}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

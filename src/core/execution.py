@@ -1,0 +1,485 @@
+"""Execution layer: the single chokepoint between strategies and the venue.
+
+Per CLAUDE.md P6.b: every Kalshi write is gated on KALSHI_MODE through this
+module. paper / backtest never reach the network; demo / live route through
+KalshiClient (which has its own mode gate as a second line of defense).
+
+Per CLAUDE.md P1: this is also where 'urgency' is interpreted. A maker_only
+order is rejected if it can't be posted as a maker at the strategy's
+desired price; a high-urgency order may be re-quoted as a taker if the
+adverse-selection budget allows it.
+
+References:
+- research/papers/dellavedova_2026_execution_not_information.pdf  (P1)
+- research/papers/yang_2026_skilled_liquidity_provision.pdf       (P2)
+- CLAUDE.md P6.b (single mode-gate location)
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+import uuid
+from collections import defaultdict, deque
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+from typing import Optional
+
+from src.core.config import LOGS_DIR, ModeViolation, Settings, get_settings
+from src.core import db
+from src.core.domain import (
+    Action,
+    Fill,
+    Market,
+    Order,
+    OrderBookSnapshot,
+    Side,
+    to_decimal,
+)
+from src.core.fees import fee_for_fill
+from src.core.kalshi_api import KalshiClient
+from src.core.logging import get_logger
+from src.core.risk_manager import RiskManager
+
+
+# Pre-placement bid drift threshold per
+# notes/kalshi_flb_deep_audit.md row 3 (ported from
+# flb:src/trader.py:_check_bid_drift). Live mode only — paper-mode
+# fills come from the latest book snapshot anyway, so the drift
+# protection is meaningful only when we're actually about to send a
+# write to Kalshi.
+PRE_PLACEMENT_MAX_BID_DRIFT_DOLLARS = Decimal("0.01")
+
+
+class PrePlacementPriceMoved(RuntimeError):
+    """Raised when the live book has drifted past
+    PRE_PLACEMENT_MAX_BID_DRIFT_DOLLARS between the strategy's read and
+    placement. The order is aborted with no row written; the next tick
+    will re-evaluate."""
+
+    def __init__(self, ticker: str, old: Decimal, new: Decimal):
+        super().__init__(
+            f"pre-placement bid drift on {ticker}: {old} -> {new}"
+        )
+        self.ticker = ticker
+        self.old = old
+        self.new = new
+
+logger = get_logger(__name__)
+
+
+def new_client_order_id(module_id: str) -> str:
+    """Stable, unique-per-process client order id. Includes module id for
+    log grep-ability."""
+    return f"kq-{module_id}-{uuid.uuid4().hex[:12]}"
+
+
+# ---- Paper fill simulator --------------------------------------------------
+
+
+@dataclass
+class _RestingMakerOrder:
+    """A virtual resting maker order in the paper-mode simulator.
+
+    queue_position is initialized to "back of the price level" using the
+    visible size at our limit price at the time of placement. We decrement
+    it as we observe public_trades trade through our level.
+
+    `module_id` is the originating strategy module — required so that
+    paper fills resolved later via on_public_trade are attributed to the
+    correct strategy in the risk ledger and STATE.md (was bookkept under
+    the placeholder "paper_fill" before, masking per-module fill counts)."""
+
+    order: Order
+    placed_at: datetime
+    queue_size_remaining: Decimal
+    module_id: str = "unknown"
+
+
+class PaperSimulator:
+    """Paper-mode fill simulator.
+
+    For maker orders: posts to a virtual queue. We mark filled when the
+    live book trades through our limit price (we approximate queue position
+    as 'sit at the back of your level'). For taker orders: fills
+    immediately at the current opposite-side best, minus the appropriate
+    fee.
+
+    Per CLAUDE.md P6.b: paper mode never sends a write to Kalshi. This
+    simulator consumes the live order-book mirror (read-only) and the
+    public-trades stream (read-only).
+    """
+
+    def __init__(self, *, settings: Optional[Settings] = None) -> None:
+        self.settings = settings or get_settings()
+        # ticker -> list of resting makers
+        self._resting: dict[str, list[_RestingMakerOrder]] = defaultdict(list)
+        # ticker -> last seen book snapshot
+        self._books: dict[str, OrderBookSnapshot] = {}
+        self._fill_log_path = LOGS_DIR / "paper" / f"fills_{datetime.now(timezone.utc).strftime('%Y%m%d')}.jsonl"
+        self._fill_log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._fh = open(self._fill_log_path, "a", encoding="utf-8")
+
+    def update_book(self, snap: OrderBookSnapshot) -> None:
+        self._books[snap.ticker] = snap
+
+    def _log_fill(self, fill: Fill) -> None:
+        rec = {
+            "ts": fill.fill_time.isoformat(),
+            "mode": "paper",
+            "ticker": fill.market_ticker,
+            "side": fill.side,
+            "action": fill.action,
+            "quantity": fill.quantity,
+            "fill_price": str(fill.fill_price),
+            "fee": str(fill.fee),
+            "simulated": True,
+            "client_order_id": fill.client_order_id,
+            "rationale": fill.rationale,
+        }
+        self._fh.write(json.dumps(rec) + "\n")
+        self._fh.flush()
+
+    def close(self) -> None:
+        try:
+            self._fh.close()
+        except Exception:
+            pass
+
+    # ---- placement ----
+
+    def place_taker(self, order: Order, *, fee_type: str = "standard") -> Optional[Fill]:
+        snap = self._books.get(order.market_ticker)
+        if snap is None:
+            return None
+        # Where would a taker fill?
+        if order.side == "yes":
+            # buy YES at the implied YES ask = 1 - best_no_bid
+            # sell YES at the best_yes_bid
+            if order.action == "buy":
+                px = snap.derived_yes_ask
+            else:
+                px = snap.best_yes_bid
+        else:
+            # YES ask <-> NO bid duality: buy NO @ derived_no_ask, sell NO @ best_no_bid
+            if order.action == "buy":
+                px = snap.derived_no_ask
+            else:
+                px = snap.best_no_bid
+        if px is None:
+            return None
+        # Honour limit_price: don't fill at a worse price than the limit
+        # for the side+action.
+        if order.action == "buy" and px > order.limit_price:
+            return None
+        if order.action == "sell" and px < order.limit_price:
+            return None
+
+        fee = fee_for_fill(price=px, quantity=order.quantity, role="taker", fee_type=fee_type)
+        fill = Fill(
+            market_ticker=order.market_ticker,
+            side=order.side,
+            action=order.action,
+            quantity=order.quantity,
+            fill_price=px,
+            fee=fee,
+            fill_time=datetime.now(timezone.utc),
+            simulated=True,
+            client_order_id=order.client_order_id,
+            rationale=order.rationale,
+        )
+        self._log_fill(fill)
+        return fill
+
+    def place_maker(
+        self, order: Order, *, fee_type: str = "standard", module_id: str = "unknown"
+    ) -> Optional[Fill]:
+        """Post the maker order to the virtual queue.
+
+        Per CLAUDE.md P1: maker orders aren't filled here — they sit until
+        a public trade prints through our level. The simulator's
+        on_public_trade callback handles the fill.
+
+        ``module_id`` is captured so the eventual fill can be attributed
+        to the correct strategy. Without it, all paper fills landed under
+        the placeholder "paper_fill" and STATE.md showed 0 per-module
+        fills indefinitely."""
+        snap = self._books.get(order.market_ticker)
+        if snap is None:
+            return None
+        # Find the visible size sitting at our level on our side.
+        if order.side == "yes":
+            levels = snap.yes_dollars
+        else:
+            levels = snap.no_dollars
+        same_level_size = Decimal("0")
+        for price, size in levels:
+            if price == order.limit_price:
+                same_level_size = size
+                break
+        self._resting[order.market_ticker].append(
+            _RestingMakerOrder(
+                order=order,
+                placed_at=datetime.now(timezone.utc),
+                queue_size_remaining=same_level_size,
+                module_id=module_id,
+            )
+        )
+        return None  # filled later
+
+    def on_public_trade(
+        self, *, ticker: str, price: Decimal, size: Decimal, taker_side: str
+    ) -> list[tuple[Fill, str]]:
+        """Apply a public trade to resting orders.
+
+        Returns a list of (Fill, originating_module_id) tuples so the
+        caller can attribute each fill back to the strategy that placed
+        the order. Previously returned bare Fills, which forced the
+        runner to bookkeep all paper fills under the placeholder
+        "paper_fill" — masking per-module fill counts in STATE.md.
+
+        DESIGN CHOICE (not from research): we approximate queue position
+        as 'sit at back of level'. Real Kalshi queue position is queryable
+        via /portfolio/orders/{id}/queue_position but we obviously can't
+        place the order in paper mode."""
+        out: list[tuple[Fill, str]] = []
+        rest = self._resting.get(ticker, [])
+        survivors: list[_RestingMakerOrder] = []
+        for r in rest:
+            order = r.order
+            consumed = False
+            # A YES taker buy at price X consumes YES asks/NO bids at <= X.
+            # Our resting maker on the same side at the same price gets
+            # filled only after the queue ahead of us is exhausted.
+            our_price = order.limit_price
+            our_side = order.side
+            if our_side == "yes" and order.action == "buy":
+                # we sit on yes_bids; fills when a NO buyer takes our YES bid
+                hits_us = (taker_side == "no" and price >= (Decimal("1") - our_price))
+            elif our_side == "yes" and order.action == "sell":
+                # we sit on yes_asks (which is no_bids at 1-price)
+                hits_us = (taker_side == "yes" and price >= our_price)
+            elif our_side == "no" and order.action == "buy":
+                hits_us = (taker_side == "yes" and price >= (Decimal("1") - our_price))
+            else:  # no/sell
+                hits_us = (taker_side == "no" and price >= our_price)
+
+            if hits_us:
+                # Consume queue first
+                if r.queue_size_remaining >= size:
+                    r.queue_size_remaining -= size
+                    survivors.append(r)
+                    continue
+                fill_qty = min(order.quantity, int(size - r.queue_size_remaining))
+                r.queue_size_remaining = Decimal("0")
+                if fill_qty > 0:
+                    fee = fee_for_fill(
+                        price=our_price, quantity=fill_qty, role="maker"
+                    )
+                    fill = Fill(
+                        market_ticker=ticker,
+                        side=our_side,
+                        action=order.action,
+                        quantity=fill_qty,
+                        fill_price=our_price,
+                        fee=fee,
+                        fill_time=datetime.now(timezone.utc),
+                        simulated=True,
+                        client_order_id=order.client_order_id,
+                        rationale=order.rationale,
+                    )
+                    self._log_fill(fill)
+                    out.append((fill, r.module_id))
+                    consumed = True
+            if not consumed:
+                survivors.append(r)
+        self._resting[ticker] = survivors
+        return out
+
+
+# ---- ExecutionLayer --------------------------------------------------------
+
+
+class ExecutionLayer:
+    """The chokepoint. Strategies hand Orders here; we route by mode."""
+
+    def __init__(
+        self,
+        *,
+        client: KalshiClient,
+        risk: RiskManager,
+        simulator: Optional[PaperSimulator] = None,
+        settings: Optional[Settings] = None,
+    ) -> None:
+        self.settings = settings or get_settings()
+        self.client = client
+        self.risk = risk
+        self.simulator = simulator or PaperSimulator(settings=self.settings)
+
+    async def place(
+        self,
+        *,
+        order: Order,
+        market: Market,
+        module_id: str,
+        mid_at_fill: Optional[Decimal] = None,
+        scanner_yes_bid: Optional[Decimal] = None,
+    ) -> Optional[Fill]:
+        """Submit an order. Returns a Fill if the order filled
+        immediately (taker, paper-fill, demo/live IOC), otherwise None
+        (resting maker).
+
+        ``scanner_yes_bid`` — the YES bid the strategy saw when
+        deciding to quote. We compare against the live order book at
+        placement time and raise PrePlacementPriceMoved if the drift
+        exceeds PRE_PLACEMENT_MAX_BID_DRIFT_DOLLARS in live/demo modes.
+        Per notes/kalshi_flb_deep_audit.md row 3.
+        """
+        # Risk check first — every mode runs the same check so behavior
+        # is consistent across backtest / paper / demo / live.
+        ok, reasons = self.risk.evaluate(order=order, market=market, module_id=module_id)
+        if not ok:
+            logger.warning(
+                "risk_block",
+                extra={
+                    "module_id": module_id, "ticker": order.market_ticker,
+                    "reasons": list(reasons),
+                },
+            )
+            return None
+
+        # Pre-placement bid drift check (live/demo only — paper fills
+        # against the simulator's latest book by definition).
+        if (
+            self.settings.mode in ("live", "demo")
+            and scanner_yes_bid is not None
+            and market.yes_bid is not None
+        ):
+            drift = abs(market.yes_bid - scanner_yes_bid)
+            if drift > PRE_PLACEMENT_MAX_BID_DRIFT_DOLLARS:
+                logger.warning(
+                    "pre_placement_drift_abort",
+                    extra={
+                        "ticker": order.market_ticker,
+                        "scanner_bid": str(scanner_yes_bid),
+                        "live_bid": str(market.yes_bid),
+                        "drift": str(drift),
+                    },
+                )
+                raise PrePlacementPriceMoved(
+                    order.market_ticker, scanner_yes_bid, market.yes_bid
+                )
+
+        mode = self.settings.mode
+        # Record the order intent in the DB regardless of mode. We use
+        # status='submitted' before placement; the simulator/client
+        # layer doesn't need to revisit the row — strategies can join
+        # fills by client_order_id.
+        try:
+            db.insert_order(order=order, mode=mode, status="submitted", module_id=module_id)
+        except Exception:
+            pass
+        if mode == "paper":
+            fill = await self._place_paper(order=order, market=market, module_id=module_id, mid_at_fill=mid_at_fill)
+        elif mode == "backtest":
+            fill = await self._place_backtest(order=order, market=market, module_id=module_id)
+        elif mode in ("demo", "live"):
+            fill = await self._place_real(order=order, market=market, module_id=module_id)
+        else:
+            raise ModeViolation(f"unknown mode: {mode!r}")
+        if fill is not None:
+            try:
+                db.insert_fill(
+                    fill=fill, mode=mode, module_id=module_id,
+                    fee_type=market.fee_type,
+                    # FEE_MODEL_VERSION_CURRENT defaults inside db.insert_fill
+                )
+            except Exception:
+                pass
+        return fill
+
+    # ---- paper ---------------------------------------------------------
+
+    async def _place_paper(
+        self,
+        *,
+        order: Order,
+        market: Market,
+        module_id: str,
+        mid_at_fill: Optional[Decimal],
+    ) -> Optional[Fill]:
+        if order.time_in_force == "immediate_or_cancel" or order.post_only is False:
+            # If the strategy explicitly requested IOC or did NOT request
+            # post_only, treat as taker.
+            fill = self.simulator.place_taker(order, fee_type=market.fee_type)
+            if fill is not None:
+                mid = mid_at_fill or self._best_mid_for(market)
+                self.risk.record_fill(
+                    fill=fill, market=market, module_id=module_id, mid_at_fill=mid
+                )
+            return fill
+        # post_only: stage as a maker — propagate module_id so on_public_trade
+        # attributes the eventual fill to this strategy, not "paper_fill".
+        return self.simulator.place_maker(
+            order, fee_type=market.fee_type, module_id=module_id
+        )
+
+    # ---- backtest -----------------------------------------------------
+
+    async def _place_backtest(
+        self, *, order: Order, market: Market, module_id: str
+    ) -> Optional[Fill]:
+        """Backtest replay: identical to paper for now, with the
+        difference that the surrounding harness drives the order book and
+        public-trade streams from a parquet file rather than the WS."""
+        return self.simulator.place_taker(order, fee_type=market.fee_type)
+
+    # ---- real ---------------------------------------------------------
+
+    async def _place_real(
+        self, *, order: Order, market: Market, module_id: str
+    ) -> Optional[Fill]:
+        """demo / live: route through KalshiClient. The client's _write
+        gate enforces the mode check a second time."""
+        order_id = await self.client.create_order(order)
+        logger.info(
+            "real_order_sent",
+            extra={
+                "mode_field": self.settings.mode,
+                "module_id": module_id,
+                "ticker": order.market_ticker,
+                "order_id": order_id,
+                "client_order_id": order.client_order_id,
+            },
+        )
+        return None  # fills come back via WS user_fills
+
+    # ---- public-trade hook (paper mode) -------------------------------
+
+    def on_public_trade(
+        self, *, ticker: str, price_str: str, size_str: str, taker_side: str
+    ) -> list[tuple[Fill, str]]:
+        """Returns (fill, originating_module_id) tuples so the runner can
+        attribute each paper fill to the strategy that placed it."""
+        return self.simulator.on_public_trade(
+            ticker=ticker,
+            price=to_decimal(price_str),
+            size=to_decimal(size_str),
+            taker_side=taker_side,
+        )
+
+    # ---- helpers ------------------------------------------------------
+
+    def _best_mid_for(self, market: Market) -> Decimal:
+        if market.yes_bid is not None and market.no_bid is not None:
+            yes_ask = Decimal("1") - market.no_bid
+            return ((market.yes_bid + yes_ask) / Decimal("2")).quantize(Decimal("0.0001"))
+        return market.last_price or Decimal("0.5")
+
+    def update_book(self, snap: OrderBookSnapshot) -> None:
+        self.simulator.update_book(snap)
+
+    def close(self) -> None:
+        self.simulator.close()

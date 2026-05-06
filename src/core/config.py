@@ -1,0 +1,263 @@
+"""Configuration loader and runtime settings.
+
+Loads from .env via python-dotenv (already in requirements.txt). Validates
+critical fields at import time. Pretty-prints the active configuration in
+red/bold when running in 'live' or 'demo' (CLAUDE.md P6.d).
+
+Why dataclass instead of pydantic-settings:
+- requirements.txt does not include pydantic. Adding a heavy dep just for
+  config parsing is overkill; the validation we need is mode-gating, not
+  schema generation.
+
+DESIGN CHOICE (not from research): single global `settings` instance loaded
+at import. Avoid threading a Settings object through every constructor; the
+only mutation we ever do is at startup, and tests can monkey-patch
+get_settings() if they need a different mode.
+"""
+from __future__ import annotations
+
+import os
+import sys
+from dataclasses import dataclass, field
+from decimal import Decimal
+from pathlib import Path
+from typing import Optional
+
+from dotenv import load_dotenv
+
+from src.core.domain import RunMode
+
+# ---- ANSI helpers (no rich dep needed for the bold-red startup banner) -------
+
+_RED_BOLD = "\033[1;31m"
+_RESET = "\033[0m"
+
+
+def _red_bold(s: str) -> str:
+    return f"{_RED_BOLD}{s}{_RESET}"
+
+
+# ---- Project paths -----------------------------------------------------------
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+LOGS_DIR = PROJECT_ROOT / "logs"
+LOGS_PAPER_DIR = LOGS_DIR / "paper"
+LOGS_LIVE_DIR = LOGS_DIR / "live"
+LOGS_DEMO_DIR = LOGS_DIR / "demo"
+LOGS_BACKTEST_DIR = LOGS_DIR / "backtest"
+RESEARCH_DIR = PROJECT_ROOT / "research"
+BECKER_DATA_DIR = RESEARCH_DIR / "datasets" / "becker" / "data"
+
+
+# ---- URL maps for prod/demo --------------------------------------------------
+
+PROD_REST_BASE = "https://api.elections.kalshi.com/trade-api/v2"
+DEMO_REST_BASE = "https://demo-api.kalshi.co/trade-api/v2"
+# Per research/kalshi_docs/specs/asyncapi.yaml: WS host is
+# external-api-ws.kalshi.com (different host from REST). Path is
+# /trade-api/ws/v2; sign that path (without query) for the handshake using
+# the same RSA-PSS scheme as REST.
+PROD_WS_URL = "wss://api.elections.kalshi.com/trade-api/ws/v2"
+PROD_WS_PATH = "/trade-api/ws/v2"
+DEMO_WS_URL = "wss://demo-api.kalshi.co/trade-api/ws/v2"
+DEMO_WS_PATH = "/trade-api/ws/v2"
+
+
+# ---- Errors ------------------------------------------------------------------
+
+
+class ConfigError(RuntimeError):
+    """Configuration is incomplete or self-inconsistent."""
+
+
+class ModeViolation(RuntimeError):
+    """A code path attempted to do something its KALSHI_MODE forbids.
+    Per CLAUDE.md P6: write paths are gated; only 'live' and 'demo' may
+    place real orders. Raised by the execution layer when this contract
+    is broken."""
+
+
+# ---- Settings ----------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Settings:
+    """Resolved runtime configuration. All Kalshi-touching code reads from
+    a single instance via get_settings()."""
+
+    # KALSHI_ENV controls which Kalshi *environment* the network layer
+    # talks to (prod vs the demo testbed). KALSHI_MODE controls *what we
+    # do* with that connection (paper-sim vs real writes). They are
+    # independent: paper mode against prod is the default workflow.
+    kalshi_env: str  # 'prod' | 'demo'
+    mode: RunMode
+
+    # Auth (resolved against env)
+    api_key_id: str
+    private_key_path: Path
+
+    # Money
+    bankroll_usd: Decimal
+
+    # Tier (used by the rate limiter; defaults to Basic per Kalshi default)
+    rate_limit_tier: str = "basic"
+
+    # Module sizing caps (overridable in .env later)
+    per_event_cap_pct: float = 0.05
+    per_category_cap_pct: float = 0.25
+    per_module_cap_pct: float = 0.20
+
+    # Avellaneda-Stoikov gamma (risk aversion). 0.1 is the starter value
+    # specified in CLAUDE.md Section E.
+    as_gamma: float = 0.1
+
+    # Kelly fraction
+    kelly_fraction: float = 0.25
+
+    # Misc
+    log_level: str = "INFO"
+
+    # ---- derived URLs ----
+
+    @property
+    def rest_base(self) -> str:
+        return PROD_REST_BASE if self.kalshi_env == "prod" else DEMO_REST_BASE
+
+    @property
+    def ws_url(self) -> str:
+        return PROD_WS_URL if self.kalshi_env == "prod" else DEMO_WS_URL
+
+    @property
+    def is_real_money(self) -> bool:
+        """True only when we are placing real-currency orders against prod.
+        'demo' uses fake money; 'paper' and 'backtest' never touch the
+        write API at all."""
+        return self.mode == "live"
+
+    def summary(self) -> str:
+        """Human-readable startup banner.
+
+        For 'live' or 'demo' modes this is bold-red so it's impossible to
+        miss in a terminal. CLAUDE.md P6.d.
+        """
+        lines = [
+            "=" * 64,
+            f"KALSHI_MODE: {self.mode}",
+            f"KALSHI_ENV:  {self.kalshi_env}",
+            f"REST base:   {self.rest_base}",
+            f"WS URL:      {self.ws_url}",
+            f"Key ID:      {self.api_key_id}",
+            f"Key path:    {self.private_key_path}",
+            f"Bankroll:    ${self.bankroll_usd:,.2f}",
+            f"Rate tier:   {self.rate_limit_tier}",
+            "=" * 64,
+        ]
+        body = "\n".join(lines)
+        if self.mode in ("live", "demo"):
+            warn = (
+                "REAL ORDERS WILL BE PLACED" if self.mode == "live"
+                else "DEMO ORDERS (FAKE MONEY) WILL BE PLACED"
+            )
+            return _red_bold(f"{body}\n!!! {warn} !!!")
+        return body
+
+
+# ---- Loader -----------------------------------------------------------------
+
+
+_loaded_settings: Optional[Settings] = None
+
+
+def _resolve_keys(env_name: str) -> tuple[str, Path]:
+    """Pick the correct API key + private-key path for the active env."""
+    if env_name == "prod":
+        key_id = os.environ.get("KALSHI_API_KEY_ID", "")
+        key_path = os.environ.get("KALSHI_PRIVATE_KEY_PATH", "")
+    elif env_name == "demo":
+        key_id = os.environ.get("KALSHI_DEMO_API_KEY_ID", "")
+        key_path = os.environ.get("KALSHI_DEMO_PRIVATE_KEY_PATH", "")
+    else:
+        raise ConfigError(f"Unknown KALSHI_ENV={env_name!r}; expected 'prod' or 'demo'")
+
+    if not key_id:
+        raise ConfigError(f"Missing KALSHI_API_KEY_ID for env={env_name}")
+    if not key_path:
+        raise ConfigError(f"Missing KALSHI_PRIVATE_KEY_PATH for env={env_name}")
+    p = Path(key_path)
+    if not p.exists():
+        raise ConfigError(f"Private key file not found: {p}")
+    return key_id, p
+
+
+def load_settings(*, override_mode: Optional[RunMode] = None) -> Settings:
+    """Read .env, validate, and return Settings.
+
+    Re-reads on every call by design — tests construct purpose-built modes.
+    The runner uses get_settings() (cached).
+
+    Env-pollution defense per kalshi-flb's Hard Rule #1
+    (notes/kalshi_flb_deep_audit.md row 7): a shell-set KALSHI_ENV would
+    silently override the .env value and route prod traffic to demo or
+    vice versa. We pop the shell-set values before load_dotenv() so .env
+    is the only source of truth for environment selection.
+    """
+    for k in ("KALSHI_ENV",):
+        os.environ.pop(k, None)
+    load_dotenv()
+
+    env_name = os.environ.get("KALSHI_ENV", "prod").lower()
+    raw_mode = (override_mode or os.environ.get("KALSHI_MODE", "paper")).lower()
+
+    if raw_mode not in ("backtest", "paper", "demo", "live"):
+        raise ConfigError(
+            f"KALSHI_MODE must be one of backtest|paper|demo|live, got {raw_mode!r}"
+        )
+    mode: RunMode = raw_mode  # type: ignore[assignment]
+
+    key_id, key_path = _resolve_keys(env_name)
+
+    bankroll = Decimal(os.environ.get("KALSHI_BANKROLL_USD", "1000"))
+
+    # Ensure log dirs exist so callers don't have to defensively mkdir
+    for d in (LOGS_DIR, LOGS_PAPER_DIR, LOGS_LIVE_DIR, LOGS_DEMO_DIR, LOGS_BACKTEST_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+
+    s = Settings(
+        kalshi_env=env_name,
+        mode=mode,
+        api_key_id=key_id,
+        private_key_path=key_path,
+        bankroll_usd=bankroll,
+        rate_limit_tier=os.environ.get("KALSHI_RATE_TIER", "basic"),
+        per_event_cap_pct=float(os.environ.get("KALSHI_CAP_EVENT_PCT", "0.05")),
+        per_category_cap_pct=float(os.environ.get("KALSHI_CAP_CATEGORY_PCT", "0.25")),
+        per_module_cap_pct=float(os.environ.get("KALSHI_CAP_MODULE_PCT", "0.20")),
+        as_gamma=float(os.environ.get("AS_GAMMA", "0.1")),
+        kelly_fraction=float(os.environ.get("KELLY_FRACTION", "0.25")),
+        log_level=os.environ.get("LOG_LEVEL", "INFO"),
+    )
+    return s
+
+
+def get_settings() -> Settings:
+    """Cached settings accessor. The first call loads .env and prints the
+    startup banner; subsequent calls return the same instance."""
+    global _loaded_settings
+    if _loaded_settings is None:
+        _loaded_settings = load_settings()
+    return _loaded_settings
+
+
+def reset_settings_cache() -> None:
+    """For tests: clears the cached Settings so the next get_settings()
+    rereads the environment."""
+    global _loaded_settings
+    _loaded_settings = None
+
+
+# ---- CLI smoke test ---------------------------------------------------------
+
+if __name__ == "__main__":
+    s = get_settings()
+    print(s.summary())
+    sys.exit(0)

@@ -1,0 +1,321 @@
+"""Performance metrics suite.
+
+The decision register and rationale live in
+notes/metrics_decision.md. This module is the implementation; reports,
+notebooks, and the dashboard all consume from here.
+
+The primary metric for kill-criteria and capital-allocation decisions
+is **time-weighted Sortino**. Sharpe is reported alongside for
+industry-convention comparability. `ann_return_on_locked_capital_pct`
+is the kalshi-quant-specific capital-efficiency measure.
+
+DESIGN CHOICE (not from research): pure-function calculators on a
+pandas DataFrame. No DB coupling — tests pass a fixture frame and
+compare. The DAO wrapper that pulls fills out of SQLite lives in
+src/core/metrics_io.py (separate file kept thin) so the math layer
+stays pure.
+
+References:
+- notes/metrics_decision.md (full reasoning + choices)
+- notes/kalshi_flb_deep_audit.md (CLV, adverse-selection origins)
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from typing import Optional
+
+import pandas as pd
+
+
+# Trading days per year for annualization. Kalshi runs 24/7, but using
+# 252 (US-equity convention) keeps Sharpe / Sortino comparable to other
+# books. We document this explicitly so it's not buried in math.
+ANNUALIZATION_FACTOR = 252
+
+
+@dataclass(frozen=True)
+class MetricResult:
+    """Full metric suite for one (module_id × period) slice.
+
+    All dollar amounts in float USD. All ratios annualized."""
+
+    module_id: str
+    period_start: str
+    period_end: str
+    n_fills: int
+    n_settled: int
+    total_pnl_dollars: float
+    total_fees_dollars: float
+
+    # Win-rate
+    hit_rate: Optional[float]
+    profit_factor: Optional[float]
+
+    # Time-weighted ratios on daily P&L
+    sharpe_annualized: Optional[float]
+    sortino_annualized: Optional[float]
+    calmar_annualized: Optional[float]
+
+    # Drawdown
+    max_drawdown_dollars: float
+    max_drawdown_pct_of_bankroll: Optional[float]
+
+    # Capital efficiency
+    ann_return_on_locked_capital_pct: Optional[float]
+    mean_holding_days: Optional[float]
+    mean_capital_deployed_dollars: Optional[float]
+
+    # Maker quality
+    mean_clv_pct: Optional[float]
+    mean_adverse_selection_dollars: Optional[float]
+
+    # LIP
+    lip_realized_dollars: Optional[float] = None
+    lip_predicted_dollars: Optional[float] = None
+
+    n_daily_obs: int = 0
+    note: str = ""
+
+
+# ---- Daily P&L series ------------------------------------------------------
+
+
+def _daily_pnl_series(fills: pd.DataFrame, *, bankroll_usd: float = 1000.0) -> pd.Series:
+    """Build a daily P&L series from a fills DataFrame.
+
+    Settlement P&L lands on the day the market resolves, distributed
+    linearly across the holding window. Per notes/metrics_decision.md
+    section E: this is a backtest-mode approximation; live mode will
+    use real EOD MTM from `eod_market_marks` (TBD table).
+
+    Required columns: ts, action, side, qty, fill_price, fee.
+    Optional columns: settlement_price (None if open),
+    settlement_ts (None if open).
+
+    Returns: pd.Series indexed by date (UTC), values in USD.
+    """
+    if fills.empty:
+        return pd.Series(dtype=float)
+
+    fills = fills.copy()
+    fills["ts"] = pd.to_datetime(fills["ts"], utc=True)
+    if "settlement_ts" in fills.columns:
+        fills["settlement_ts"] = pd.to_datetime(fills["settlement_ts"], utc=True, errors="coerce")
+    else:
+        fills["settlement_ts"] = pd.NaT
+
+    daily: dict[date, float] = {}
+
+    for _, row in fills.iterrows():
+        qty = float(row["qty"])
+        price = float(row["fill_price"])
+        fee = float(row["fee"]) if "fee" in fills.columns else 0.0
+        action = row["action"]
+        sign = -1.0 if action == "buy" else 1.0
+        # entry cash flow on the fill day
+        entry_day = row["ts"].date()
+        daily[entry_day] = daily.get(entry_day, 0.0) + sign * qty * price - fee
+
+        # if settled, terminal cash flow on settlement day
+        settle_price = row.get("settlement_price")
+        settle_ts = row.get("settlement_ts")
+        if pd.notna(settle_price) and pd.notna(settle_ts):
+            terminal = -sign * qty * float(settle_price)
+            settle_day = settle_ts.date()
+            daily[settle_day] = daily.get(settle_day, 0.0) + terminal
+
+    return pd.Series(daily).sort_index()
+
+
+# ---- Metric calculators ---------------------------------------------------
+
+
+def _sharpe(daily_pnl: pd.Series) -> Optional[float]:
+    if len(daily_pnl) < 2:
+        return None
+    mean = daily_pnl.mean()
+    std = daily_pnl.std(ddof=1)
+    if std == 0 or pd.isna(std):
+        return None
+    return float((mean / std) * math.sqrt(ANNUALIZATION_FACTOR))
+
+
+def _sortino(daily_pnl: pd.Series) -> Optional[float]:
+    if len(daily_pnl) < 2:
+        return None
+    mean = daily_pnl.mean()
+    downside = daily_pnl[daily_pnl < 0]
+    if len(downside) < 1:
+        # No down days yet — Sortino undefined. Common at small N.
+        return None
+    std_down = downside.std(ddof=1) if len(downside) >= 2 else abs(downside.iloc[0])
+    if std_down == 0 or pd.isna(std_down):
+        return None
+    return float((mean / std_down) * math.sqrt(ANNUALIZATION_FACTOR))
+
+
+def _max_drawdown(daily_pnl: pd.Series) -> float:
+    if daily_pnl.empty:
+        return 0.0
+    cum = daily_pnl.cumsum()
+    peak = cum.cummax()
+    dd = peak - cum
+    return float(dd.max())
+
+
+def _calmar(daily_pnl: pd.Series, max_dd: float) -> Optional[float]:
+    if max_dd <= 0 or daily_pnl.empty:
+        return None
+    days = (daily_pnl.index[-1] - daily_pnl.index[0]).days
+    if days <= 0:
+        return None
+    total = float(daily_pnl.sum())
+    cagr_dollars = total * (365.0 / days)
+    return cagr_dollars / max_dd
+
+
+def _hit_rate(fills: pd.DataFrame) -> Optional[float]:
+    if "settlement_price" not in fills.columns:
+        return None
+    settled = fills[fills["settlement_price"].notna()]
+    if settled.empty:
+        return None
+    pnl = _per_fill_pnl(settled)
+    if len(pnl) == 0:
+        return None
+    return float((pnl > 0).sum() / len(pnl))
+
+
+def _profit_factor(fills: pd.DataFrame) -> Optional[float]:
+    if "settlement_price" not in fills.columns:
+        return None
+    settled = fills[fills["settlement_price"].notna()]
+    if settled.empty:
+        return None
+    pnl = _per_fill_pnl(settled)
+    wins = pnl[pnl > 0].sum()
+    losses = -pnl[pnl < 0].sum()
+    if losses == 0:
+        return None
+    return float(wins / losses)
+
+
+def _per_fill_pnl(fills: pd.DataFrame) -> pd.Series:
+    """Realized P&L per fill (only settled rows)."""
+    if fills.empty:
+        return pd.Series(dtype=float)
+    qty = fills["qty"].astype(float)
+    price = fills["fill_price"].astype(float)
+    fee = fills["fee"].astype(float) if "fee" in fills.columns else 0.0
+    settle = fills["settlement_price"].astype(float)
+    sign = fills["action"].map({"buy": -1.0, "sell": 1.0}).astype(float)
+    cost = sign * qty * price
+    payout = -sign * qty * settle
+    return cost + payout - fee
+
+
+def _ann_return_on_locked_capital(
+    fills: pd.DataFrame, *, bankroll_usd: float
+) -> tuple[Optional[float], Optional[float], Optional[float]]:
+    """Return (ann_return_pct, mean_holding_days, mean_capital).
+
+    ann_return_pct = (total_pnl / mean_capital) · (365 / mean_holding_days) · 100
+    """
+    if "settlement_ts" not in fills.columns or fills.empty:
+        return None, None, None
+    fills = fills.copy()
+    fills["ts"] = pd.to_datetime(fills["ts"], utc=True)
+    fills["settlement_ts"] = pd.to_datetime(
+        fills["settlement_ts"], utc=True, errors="coerce"
+    )
+    settled = fills[fills["settlement_ts"].notna() & fills["settlement_price"].notna()]
+    if settled.empty:
+        return None, None, None
+    settled = settled.copy()
+    settled["holding_days"] = (
+        (settled["settlement_ts"] - settled["ts"]).dt.total_seconds() / 86400.0
+    )
+    settled["holding_days"] = settled["holding_days"].clip(lower=1.0)
+    settled["cost_dollars"] = (
+        settled["qty"].astype(float) * settled["fill_price"].astype(float)
+    )
+    pnl = _per_fill_pnl(settled).sum()
+    mean_cap = float(settled["cost_dollars"].mean())
+    mean_days = float(settled["holding_days"].mean())
+    if mean_cap <= 0 or mean_days <= 0:
+        return None, mean_days, mean_cap
+    ann = float(pnl / mean_cap) * (365.0 / mean_days) * 100.0
+    return ann, mean_days, mean_cap
+
+
+def compute_metrics(
+    fills: pd.DataFrame,
+    *,
+    module_id: str = "all",
+    bankroll_usd: float = 1000.0,
+    period_start: Optional[str] = None,
+    period_end: Optional[str] = None,
+) -> MetricResult:
+    """Compute the full metric suite on a fills DataFrame.
+
+    Required columns: ts, action, side, qty, fill_price, fee.
+    Optional: settlement_price, settlement_ts (for hit-rate / capital).
+    """
+    n = len(fills)
+    n_settled = (
+        int(fills["settlement_price"].notna().sum())
+        if "settlement_price" in fills.columns else 0
+    )
+    fees = (
+        float(fills["fee"].astype(float).sum())
+        if "fee" in fills.columns and not fills.empty else 0.0
+    )
+
+    daily = _daily_pnl_series(fills, bankroll_usd=bankroll_usd)
+    sharpe = _sharpe(daily)
+    sortino = _sortino(daily)
+    max_dd = _max_drawdown(daily)
+    dd_pct = (max_dd / bankroll_usd) * 100.0 if bankroll_usd > 0 else None
+    calmar = _calmar(daily, max_dd)
+
+    hr = _hit_rate(fills) if not fills.empty else None
+    pf = _profit_factor(fills) if not fills.empty else None
+    ann_ret, mean_days, mean_cap = (
+        _ann_return_on_locked_capital(fills, bankroll_usd=bankroll_usd)
+        if not fills.empty else (None, None, None)
+    )
+
+    total_pnl = float(daily.sum()) if not daily.empty else 0.0
+
+    return MetricResult(
+        module_id=module_id,
+        period_start=period_start or "",
+        period_end=period_end or "",
+        n_fills=n,
+        n_settled=n_settled,
+        total_pnl_dollars=total_pnl,
+        total_fees_dollars=fees,
+        hit_rate=hr,
+        profit_factor=pf,
+        sharpe_annualized=sharpe,
+        sortino_annualized=sortino,
+        calmar_annualized=calmar,
+        max_drawdown_dollars=max_dd,
+        max_drawdown_pct_of_bankroll=dd_pct,
+        ann_return_on_locked_capital_pct=ann_ret,
+        mean_holding_days=mean_days,
+        mean_capital_deployed_dollars=mean_cap,
+        mean_clv_pct=None,         # populated by metrics_io if CLV table present
+        mean_adverse_selection_dollars=None,
+        n_daily_obs=len(daily),
+    )
+
+
+__all__ = [
+    "MetricResult",
+    "ANNUALIZATION_FACTOR",
+    "compute_metrics",
+]
