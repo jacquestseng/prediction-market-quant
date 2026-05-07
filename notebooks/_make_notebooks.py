@@ -109,10 +109,10 @@ _save("06_strategy_comparison.ipynb", _nb([
     ),
 ]))
 
-# 07 — kalshi-flb vs kalshi-quant FLB
-_save("07_kalshi_flb_vs_quant_flb.ipynb", _nb([
+# 07 — kalshi-flb (sibling project) vs pmq FLB module
+_save("07_kalshi_flb_vs_pmq_flb.ipynb", _nb([
     _cell(
-        "# kalshi-flb vs kalshi-quant FLB\n\n"
+        "# kalshi-flb (sibling project) vs pmq FLB module\n\n"
         "Head-to-head on the same backtest period.\n\n"
         "**This notebook is a manual analysis template.** The kalshi-flb\n"
         "data lives in `C:/dev/projects/kalshi-flb/data/kalshi.db` and is\n"
@@ -136,7 +136,7 @@ _save("07_kalshi_flb_vs_quant_flb.ipynb", _nb([
         "# Compare hit rates if both samples are large enough\n"
         "if len(fpaper) > 30 and len(qfills) > 30:\n"
         "    print(f'kalshi-flb sample size: {len(fpaper)}')\n"
-        "    print(f'kalshi-quant sample size: {len(qfills)}')\n"
+        "    print(f'pmq flb_residual sample size: {len(qfills)}')\n"
         "else:\n"
         "    print('insufficient data on at least one side')"
     ),

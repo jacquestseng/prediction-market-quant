@@ -9,7 +9,7 @@ Replacements vs the kalshi-flb source:
    Le 2026 §3 (politics +0.15, weather/entertainment -0.09, others 0).
    Kelly sizing uses the posterior CI-lower edge rather than the OLS
    point-estimate — catches Phase-3 bias compression earlier.
-2. **Strategy interface** — emits Signal objects through the kalshi-quant
+2. **Strategy interface** — emits Signal objects through the pmq
    aggregator/risk/execution pipeline. The runner-side scanner the
    kalshi-flb bot used is replaced with WS-driven on_orderbook events.
 3. **Domain filter** — explicit Le 2026 weather/entertainment exclusion

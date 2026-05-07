@@ -58,7 +58,7 @@ def render() -> Table:
     fills_path = _latest_jsonl(LOGS_PAPER_DIR, "fills_")
     last_fills = _tail_fills(fills_path, n=5)
 
-    t = Table(title=f"kalshi-quant  mode={settings.mode}  env={settings.kalshi_env}")
+    t = Table(title=f"pmq  mode={settings.mode}  env={settings.kalshi_env}")
     t.add_column("Field")
     t.add_column("Value")
     t.add_row("REST base", settings.rest_base)

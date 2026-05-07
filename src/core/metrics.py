@@ -7,7 +7,7 @@ notebooks, and the dashboard all consume from here.
 The primary metric for kill-criteria and capital-allocation decisions
 is **time-weighted Sortino**. Sharpe is reported alongside for
 industry-convention comparability. `ann_return_on_locked_capital_pct`
-is the kalshi-quant-specific capital-efficiency measure.
+is the pmq-specific capital-efficiency measure on prediction markets.
 
 DESIGN CHOICE (not from research): pure-function calculators on a
 pandas DataFrame. No DB coupling — tests pass a fixture frame and

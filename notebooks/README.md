@@ -1,7 +1,7 @@
 # Notebooks
 
 Jupyter notebooks for ad-hoc exploration. They all read from the
-SQLite DB at `db/kalshi_quant.sqlite` (no live API calls).
+SQLite DB at `db/pmq.sqlite` (no live API calls).
 
 | Notebook | Purpose |
 |---|---|

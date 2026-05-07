@@ -137,8 +137,9 @@ The metric suite, in order of importance for our decision-making:
    penalizes only downside.
 2. **Time-weighted Sharpe** — same series as Sortino, full vol. Industry
    convention; helpful for comparison.
-3. **Annualized return on locked capital** — kalshi-quant-specific
-   capital efficiency. Captures the resolution-lockup cost.
+3. **Annualized return on locked capital** — pmq-specific capital
+   efficiency for binary prediction-market contracts. Captures the
+   resolution-lockup cost (P5).
 4. **Hit rate** — fundamental for binary contracts. Bürgi paper
    bands are quoted in hit rate; kill criterion threshold lives here.
 5. **Profit factor** — sum(wins)/abs(sum(losses)). Catches the case

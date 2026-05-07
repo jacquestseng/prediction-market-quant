@@ -19,11 +19,11 @@ Two options — pick one.
 ```powershell
 notepad $PROFILE
 # add this single line, save, close PowerShell:
-. C:\dev\projects\kalshi-quant\scripts\profile.ps1
+. C:\dev\projects\prediction-market-quant\scripts\profile.ps1
 ```
 
 **Option B — paste inline** alongside `karb` and `kflb`. Open
-`C:\dev\projects\kalshi-quant\scripts\profile.ps1`, copy its
+`C:\dev\projects\prediction-market-quant\scripts\profile.ps1`, copy its
 contents, and paste into `$PROFILE` directly. Choose this if you
 prefer all your project commands literally in one place.
 
@@ -90,7 +90,7 @@ The 30-day P6.c paper-mode clock requires the supervisor to keep
 running. To auto-start it at every user logon:
 
 ```powershell
-cd C:\dev\projects\kalshi-quant
+cd C:\dev\projects\prediction-market-quant
 .\scripts\install-autostart.ps1
 ```
 
@@ -101,8 +101,8 @@ interval) and survives reboots.
 Verify after install:
 
 ```powershell
-Get-ScheduledTask -TaskName "kalshi-quant supervisor"
-Start-ScheduledTask -TaskName "kalshi-quant supervisor"   # don't wait for logon
+Get-ScheduledTask -TaskName "pmq supervisor"
+Start-ScheduledTask -TaskName "pmq supervisor"   # don't wait for logon
 # 5 minutes later:
 kq-state                                                  # fresh STATE.md timestamp
 ```
@@ -185,7 +185,7 @@ After resolving, delete `STOP_FOR_USER.md` and restart the supervisor.
 
 1. `health.json` exists at project root → supervisor is running. If
    not, start it.
-2. `db/kalshi_quant.sqlite` exists. If not,
+2. `db/pmq.sqlite` exists (or legacy `db/kalshi_quant.sqlite`). If not,
    `python -m src.core.db_backfill` from logs/.
 3. Restart the dashboard process.
 
@@ -303,9 +303,9 @@ Set `NTFY_TOPIC=<random-suffix>` in `.env`. Subscribe to
 For severity-routed pushes:
 
 ```
-NTFY_TOPIC=kalshi-quant-info-default
-NTFY_TOPIC_CRITICAL=kalshi-quant-911   # use a different phone alert sound for this one
-NTFY_TOPIC_WARNING=kalshi-quant-info-default
+NTFY_TOPIC=pmq-info-default
+NTFY_TOPIC_CRITICAL=pmq-911   # use a different phone alert sound for this one
+NTFY_TOPIC_WARNING=pmq-info-default
 ```
 
 Snooze a known-issue alert from the CLI:

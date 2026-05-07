@@ -101,9 +101,11 @@ decisions:
   "is X eligible?"), not how the code is organized.
 - **Quick checks ≤ 2s, no exceptions.** `metrics` is the slowest;
   fixed by computing on a 30-day window not the full history.
-- **No `kalshi-quant` shell command yet.** Adding `setup.py` would
-  pull in setuptools build complexity. `python -m src.cli` is one
-  more keystroke; worth it.
+- **No `pmq` shell command as a packaged entry point.** The
+  PowerShell `pmq` function in `scripts/profile.ps1` (loaded into
+  `$PROFILE` via dot-source) covers the use case without dragging in
+  `setup.py` / setuptools build complexity. `python -m src.cli` is the
+  underlying invocation.
 
 ### Alerts
 
