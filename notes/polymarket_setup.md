@@ -1,144 +1,120 @@
-# Polymarket setup checklist (Stage 3 prerequisite)
+# Polymarket.US setup checklist
 
-The pmq runner can read live Polymarket data with no setup (gamma-api
-and CLOB orderbook endpoints are public). Writing orders requires a
-Polygon wallet, USDC balance, and an EIP-712-derived API key. This
-doc walks you through it. The user executes each step manually — pmq
-does NOT auto-create a wallet or move funds.
+## Important — which Polymarket?
 
-**Estimated time**: 30–60 minutes including bridging delays.
-**Estimated cost**: $5–$15 of MATIC for gas + however much USDC you
-want to fund.
+This project integrates **Polymarket.US**, the **CFTC-regulated DCM**
+operated by **QCX, LLC** (DCM #49571, dual-registered as DCM + DCO,
+acquired by Polymarket Holdings in July 2025 for $112M as part of the
+QCEX acquisition). It is **not** the international `polymarket.com`
+platform.
 
-Until you complete this, leave `POLYMARKET_MODE=paper` in `.env`.
-The Stage-3 PR will wire EIP-712 signing into
-`src/core/venues/polymarket.py`; promotion to `live` then follows the
-same P6.c gate as Kalshi (30-day paper log + positive backtests).
+| | Polymarket.US (this project) | Polymarket.com (NOT used) |
+|---|---|---|
+| Currency | USD fiat | USDC on Polygon |
+| Funding | Apple Pay, ACH, debit, wire | USDC bridged to Polygon wallet |
+| Auth | API key + Ed25519 secret | EIP-712 wallet signatures |
+| Hosts | `api.polymarket.us`, `gateway.polymarket.us` | `clob.polymarket.com`, `gamma-api.polymarket.com` |
+| Regulator | CFTC (DCM #49571) | None US-recognized; non-US service |
+| Account UX | iOS app + browser | Web app |
+| Settlement | Off-chain, instant | On-chain (Polygon, UMA oracle) |
+
+If you funded your account with **Apple Pay or a bank transfer**, you
+have a **Polymarket.US** account — that's what this project supports.
+
+You do NOT need:
+- A MetaMask wallet
+- USDC anywhere
+- MATIC for gas
+- A Polygon address
+- Any cryptocurrency
+
+You DO need:
+- Funded Polymarket.US account (you've already done this)
+- A computer with a browser to mint API credentials at
+  https://polymarket.us/developer
+- ~5 minutes
 
 ---
 
-## 1. Polymarket account verification
+## Step 1 — Confirm your account is ready
 
-You said you got off the waitlist. Confirm:
+- [ ] Open the Polymarket app on iPhone. Confirm:
+      * KYC is complete (no banner asking you to finish identity verification)
+      * Your USD balance is non-zero (you mentioned Apple Pay / bank deposit)
+      * You can browse markets and the Trade button is active
+- [ ] Note the email address associated with the account; you'll sign
+      in with it on the developer portal next.
 
-- [ ] Sign in at https://polymarket.com — your account has access to
-      the deposit + trade flows (no "waitlist" banner).
-- [ ] Click the wallet icon (top-right). You should see a Polygon
-      address Polymarket auto-generated for you (the "proxy address",
-      sometimes called "Polymarket address" in the UI).
-- [ ] Note the proxy address — you'll need it for the `.env` file.
+## Step 2 — Mint API credentials at the developer portal
 
-## 2. Wallet for signing
+- [ ] Open https://polymarket.us/developer in your browser (any
+      desktop browser; this part is NOT mobile-only).
+- [ ] Sign in with the same email/password you use on the iOS app.
+      You may need to confirm a 2FA challenge.
+- [ ] Click "Create API key" (or equivalent). Polymarket.US will:
+      1. Generate a Key ID (alphanumeric, ~20 chars).
+      2. Show you an Ed25519 secret as a base64 string. **This is
+         shown ONCE.** If you lose it you have to mint a new one and
+         the old one becomes invalid.
+- [ ] **Save both immediately.** Recommended:
+      ```
+      mkdir C:\dev\keys
+      ```
+      then create `C:\dev\keys\polymarket_us_pmq_secret.txt` containing
+      ONLY the base64 secret (no leading/trailing whitespace, no
+      "secret:" prefix, no trailing newline if the file UI adds one).
 
-Polymarket's CLOB orders are signed via EIP-712 with a Polygon wallet
-key. You can either:
+      The secret is the entire base64 string Polymarket showed you —
+      we'll base64-decode it inside the bot and take the first 32
+      bytes as the Ed25519 seed (per
+      `research/polymarket_us_docs/api_reference/authentication.md`).
 
-**(a) Use a fresh dedicated wallet (recommended for the bot).**
-Don't use a wallet that holds significant other assets. Bot keys can
-leak through process inspection, log accidents, or compromised CI.
+## Step 3 — Add credentials to `.env`
 
-- [ ] Install MetaMask (https://metamask.io) if you don't already
-      have it.
-- [ ] Create a NEW account (Settings → Accounts → Create account).
-      Label it "pmq-bot" so it's never confused with your personal
-      wallet.
-- [ ] Reveal the private key for that account (Settings → Security →
-      Reveal Private Key). You'll see a 64-character hex string.
-- [ ] Save it to a file OUTSIDE the project tree — e.g.,
-      `C:\dev\keys\polymarket_pmq_private_key.txt` — chmod 600 on
-      Unix or set Properties → Security → Deny Read for non-admins on
-      Windows.
-- [ ] **Never commit this file.** `.gitignore` excludes
-      `C:\dev\keys\` already (it's outside the repo).
-
-**(b) Use an existing wallet (faster but riskier).**
-If you have an existing Polygon wallet, you can use its private key
-the same way. Skip to step 3.
-
-## 3. Approve Polymarket on the new wallet
-
-Polymarket needs the wallet to sign a one-time approval allowing the
-CTF Exchange contract to spend USDC + CTF tokens.
-
-- [ ] In Polymarket UI, click "Trade" with a tiny test amount on any
-      market — the UI will prompt for the approval signatures.
-- [ ] Approve the USDC allowance and the CTF allowance.
-- [ ] Confirm the prompts in MetaMask. This will cost ~$0.05 in MATIC.
-
-## 4. Fund the wallet
-
-You need three things on the wallet's Polygon address:
-
-- [ ] **MATIC for gas** — bridge ~$5 worth from Coinbase /
-      Binance / a centralized exchange that supports Polygon-native
-      MATIC withdrawals. Or buy directly via MetaMask's swap.
-- [ ] **USDC for trading** — bridge whatever capital you want to
-      deploy. Polymarket uses **native USDC on Polygon** (sometimes
-      labeled USDC, NOT USDC.e, which is a different token). Use
-      https://wallet.polygon.technology or the Polymarket deposit UI.
-- [ ] Wait for confirmations. Both bridges typically take 5-20 min.
-
-## 5. Derive the L2 API key
-
-Polymarket's CLOB requires a per-wallet API key derived by signing a
-fixed challenge string with the wallet. The official py-clob-client
-library handles this: https://github.com/Polymarket/py-clob-client
-
-When Stage 3 lands, the procedure will be:
-
-```bash
-cd C:\dev\projects\prediction-market-quant
-venv/Scripts/pip install py-clob-client
-venv/Scripts/python -m src.tools.derive_polymarket_api_key \
-  --private-key-path C:\dev\keys\polymarket_pmq_private_key.txt
-```
-
-This will print three values you paste into `.env`:
-- `POLYMARKET_API_KEY` — the derived key id
-- `POLYMARKET_API_SECRET` — the derived secret
-- `POLYMARKET_API_PASSPHRASE` — the derived passphrase
-
-For now, you can skip this step. The paper-mode flow doesn't sign anything.
-
-## 6. Add to `.env`
-
-Once steps 1–4 are done, edit `.env`:
+Edit your project `.env` (NOT `.env.example` — the example is a
+template; your secrets go in the gitignored `.env`):
 
 ```
 POLYMARKET_MODE=paper
-POLYMARKET_PROXY_ADDRESS=0x<your-Polymarket-proxy-address>
-POLYMARKET_WALLET_PATH=C:\dev\keys\polymarket_pmq_private_key.txt
-# Stage 3 only — leave blank until you derive the L2 API key:
-POLYMARKET_API_KEY=
-POLYMARKET_API_SECRET=
-POLYMARKET_API_PASSPHRASE=
+POLYMARKET_API_KEY_ID=<paste the Key ID from step 2>
+POLYMARKET_API_SECRET_PATH=C:\dev\keys\polymarket_us_pmq_secret.txt
+
+# Optional — defaults to KALSHI_BANKROLL_USD if unset
+# POLYMARKET_BANKROLL_USD=500
 ```
 
-`.env.example` has these as placeholders. Run:
+The runner reads `POLYMARKET_MODE` independently from `KALSHI_MODE`.
+Each venue gets its own 30-day P6.c paper-mode gate. Until you
+explicitly flip `POLYMARKET_MODE=live`, this project never sends a
+write to Polymarket.US.
 
-```
-pmq cd
-pmq state
-```
+## Step 4 — Verify (paper mode, no orders sent)
 
-— if both succeed without import errors, the path is read correctly.
+After Stage 2 lands (the runner-side wiring + cross-venue strategies):
 
-## 7. Verify (paper mode)
+- [ ] `pmq state` shows two-venue overview. KALSHI_MODE=paper,
+      POLYMARKET_MODE=paper, both with separate paper-day counters.
+- [ ] `pmq universe --venue polymarket` returns a non-empty list of
+      Polymarket.US slugs (NFL/NBA/MLB/politics, etc.).
+- [ ] `pmq trace <some-pm-slug>` works.
+- [ ] No write attempts in `logs/paper/*.jsonl` — every order line
+      will say `mode_field=paper` and `simulated=true`.
 
-Once Stage 3 lands and the runner has a Polymarket watcher:
+## Step 5 — Promote to live (much later, NEVER skip)
 
-- [ ] `pmq universe --venue polymarket` shows non-empty PM markets
-- [ ] `pmq state` shows mode=paper for both venues, paper-day counters
-      for each
-- [ ] `pmq trace <pm_condition_id>` traces signals/orders/fills on PM
+Per CLAUDE.md P6.c, the same 30-day-paper + positive-backtest gate
+applies to Polymarket.US, separately from Kalshi:
 
-## 8. Promote to live (NEVER skip this)
-
-Per CLAUDE.md P6.c, identical gating to Kalshi:
-
-- [ ] 30 days of clean Polymarket paper logs in `logs/paper/pm_*`
+- [ ] 30 days of clean Polymarket.US paper logs in `logs/paper/`
+      with venue=polymarket
 - [ ] Positive-Sortino backtest for every PM-active module
+      (FLB-residual, informed-flow-fader)
 - [ ] Manual decision recorded in `notes/decisions.md`
+- [ ] You've reviewed the PM-side risk plumbing: there's NO server-side
+      circuit-breaker primitive on Polymarket.US (Kalshi has Order
+      Groups; PM does not). Confirm the runner's client-side watchdog
+      is calling `cancel-all-open-orders` on heartbeat loss
+      (Stage 2 work item).
 
 Only then flip `POLYMARKET_MODE=live` in `.env`.
 
@@ -146,12 +122,31 @@ Only then flip `POLYMARKET_MODE=live` in `.env`.
 
 ## Risk checklist before flipping to live
 
-- [ ] Wallet private key stored at a path with restricted permissions
-- [ ] Wallet has NO assets other than what you're willing to lose to
-      a bot bug or key compromise
-- [ ] You've verified `RiskManager.cross_venue_outcome_lock` is
-      enforcing the same-outcome rule (test passes)
-- [ ] You've decided on a per-venue bankroll cap (separate from
-      Kalshi's; PM positions can lock capital for weeks)
-- [ ] You've reviewed `STATE.md` shows green health for ≥7 consecutive
-      days post-paper
+- [ ] You've reviewed `RiskManager.cross_venue_outcome_lock` is
+      enforcing the same-outcome rule per revised P5
+- [ ] Polymarket.US per-venue bankroll cap is set
+      (`POLYMARKET_BANKROLL_USD` in `.env`)
+- [ ] `STATE.md` shows green health for ≥7 consecutive days post-paper
+- [ ] You've confirmed there is no overlapping market with a Kalshi
+      open position above the cross_venue_per_outcome_cap (default 7%)
+- [ ] You're aware of the **Thursday 06:00–08:00 ET maintenance window**
+      — during it, expect Polymarket.US WS reconnects and 5xx on REST.
+      The runner should retry, not exit.
+
+## Gotchas
+
+1. The Ed25519 secret base64-decodes to 64 bytes (seed + public key
+   concatenation, in some encodings). Our loader takes the first 32
+   bytes per `authentication.md`. If signing fails with 401, the
+   most likely cause is whitespace/newlines in the secret file.
+2. `X-PM-Timestamp` is in **milliseconds**, not seconds. Off-by-1000
+   bugs are common when ported from Kalshi (which is also ms but
+   easy to confuse).
+3. The signed message is `{ts}{METHOD}{path}` — note no separator,
+   no body, METHOD must be uppercase, path includes the leading slash.
+4. No order group / circuit breaker. If the bot crashes mid-fill, your
+   resting orders stay on the book until you manually cancel. The
+   runner's graceful-shutdown handler must call `cancel-all-open-orders`
+   in live mode.
+5. Polymarket.US has a **Thursday 06:00–08:00 ET maintenance window** —
+   plan around it. Kalshi does not have a corresponding window.

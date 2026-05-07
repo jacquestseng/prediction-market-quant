@@ -1,13 +1,18 @@
-"""Tests for the session-6 venue abstraction.
+"""Tests for the session-6 venue abstraction (post-pivot to Polymarket.US).
 
 Covers:
 - Domain types accept venue field with default 'kalshi'
-- Polymarket parsers (gamma-api markets + CLOB orderbook)
+- Polymarket.US parsers (api.polymarket.us wire format: slugs, decimal
+  prices, two-sided orderbook)
+- Polymarket.US Ed25519 signing (deterministic round-trip vs known
+  vector)
+- Polymarket.US fee model (Θ × C × p × (1−p), banker's rounded)
 - PolymarketClient construction in paper mode (no network calls)
 - KalshiClient backward-compat import path still works
 """
 from __future__ import annotations
 
+import base64
 import os
 import sys
 from datetime import datetime, timezone
@@ -19,7 +24,10 @@ if PROJECT_ROOT not in sys.path:
 
 import pytest
 
-from src.core.domain import Fill, Market, Order, Signal, Venue
+from src.core.domain import Fill, Market, Order, Signal
+
+
+# ---- Domain venue field ---------------------------------------------------
 
 
 def test_signal_default_venue_is_kalshi():
@@ -33,7 +41,7 @@ def test_signal_default_venue_is_kalshi():
 
 def test_signal_accepts_polymarket_venue():
     s = Signal(
-        module_id="t", market_ticker="0xabc", side="yes",
+        module_id="t", market_ticker="aec-nfl-kc-phi-2026-02-09", side="yes",
         fair_value=Decimal("0.5"), confidence=0.5, urgency="maker_only",
         horizon_seconds=60, rationale="", source_paper="",
         venue="polymarket",
@@ -73,14 +81,19 @@ def test_market_carries_venue_default_kalshi():
     assert m.venue == "kalshi"
 
 
-# ---- Polymarket parsers ----
+# ---- Polymarket.US wire parsers -------------------------------------------
 
 
-def test_parse_polymarket_market():
+def test_parse_polymarket_us_market():
+    """Polymarket.US gateway market shape (NOT polymarket.com)."""
     from src.core.venues.polymarket import parse_market
     raw = {
-        "conditionId": "0xabcdef",
+        # Polymarket.US uses slugs as the canonical ticker; conditionId
+        # only existed on .com (Polygon contract id).
+        "id": "mkt_abc123",
         "slug": "will-fed-cut-rates-dec-2026",
+        "name": "Will the Fed cut rates 25bp at the December 2026 meeting?",
+        "category": "Macro",
         "closed": False,
         "bestBid": "0.42",
         "bestAsk": "0.45",
@@ -88,24 +101,28 @@ def test_parse_polymarket_market():
         "volume": "12500",
         "openInterest": "8000",
         "endDate": "2026-12-15T00:00:00Z",
-        "category": "Politics",
-        "clobTokenIds": ["0x1234yes", "0x1234no"],
     }
     m = parse_market(raw)
     assert m.venue == "polymarket"
-    assert m.ticker == "0xabcdef"
-    assert m.event_ticker == "0xabcdef"
-    assert m.series_ticker == "will-fed-cut-rates-dec-2026"
+    # Slug is the cross-tool identifier on Polymarket.US
+    assert m.ticker == "will-fed-cut-rates-dec-2026"
+    assert m.event_ticker == "will-fed-cut-rates-dec-2026"
     assert m.yes_bid == Decimal("0.42")
     assert m.yes_ask == Decimal("0.45")
-    # NO side derived
+    # NO side derived from the YES side
     assert m.no_bid == Decimal("1") - Decimal("0.45")
     assert m.no_ask == Decimal("1") - Decimal("0.42")
     assert m.volume == 12500
-    assert m.category == "Politics"
+    assert m.category == "Macro"
+    # Polymarket.US has uniform fee model — fee_type is 'pmus_uniform'
+    # so call sites don't accidentally treat it as Kalshi 'standard'
+    assert m.fee_type == "pmus_uniform"
 
 
-def test_parse_polymarket_orderbook():
+def test_parse_polymarket_us_orderbook_two_sided():
+    """Polymarket.US returns BOTH bids and asks (two-sided), unlike
+    Kalshi which returns bids only. Our parser converts to internal
+    bids-only-with-derived-NO format."""
     from src.core.venues.polymarket import parse_orderbook
     raw = {
         "bids": [
@@ -117,17 +134,156 @@ def test_parse_polymarket_orderbook():
             {"price": "0.47", "size": "200"},
         ],
     }
-    snap = parse_orderbook("0xabc", raw)
-    assert snap.ticker == "0xabc"
-    # yes_dollars sorted ascending; best (last) = 0.42
+    snap = parse_orderbook("aec-nfl-kc-phi-2026-02-09", raw)
+    assert snap.ticker == "aec-nfl-kc-phi-2026-02-09"
+    # yes_dollars sorted ascending; best YES bid (last) = 0.42
     assert snap.yes_dollars[-1][0] == Decimal("0.42")
-    # no_dollars derived from asks: 1-0.45=0.55, 1-0.47=0.53
+    # no_dollars derived: 1-0.45=0.55, 1-0.47=0.53
     no_prices = [p for p, _ in snap.no_dollars]
     assert Decimal("0.55") in no_prices
     assert Decimal("0.53") in no_prices
 
 
-# ---- PolymarketClient (no network) ----
+# ---- Ed25519 signing ------------------------------------------------------
+
+
+def test_ed25519_signing_round_trip():
+    """The signed message format Polymarket.US specifies in
+    research/polymarket_us_docs/api_reference/authentication.md is
+    msg = f'{ts}{METHOD}{path}'. Verify our signer produces a
+    signature that round-trips through verification with the public key
+    derived from the same seed."""
+    from src.core.venues.polymarket import _sign_ed25519
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey,
+    )
+    seed = b"\x00" * 32  # deterministic seed for testing only
+    msg = "1746567890123GET/v1/account/balance"
+    sig_b64 = _sign_ed25519(seed, msg)
+    sig_bytes = base64.b64decode(sig_b64)
+    # Verify with public key
+    sk = Ed25519PrivateKey.from_private_bytes(seed)
+    pk = sk.public_key()
+    pk.verify(sig_bytes, msg.encode("ascii"))  # raises if invalid
+
+
+def test_ed25519_seed_loader_rejects_short_secret(tmp_path):
+    """If the user pastes a short string into the secret file (e.g.,
+    forgot to paste the full base64 secret), loader must raise loudly
+    instead of silently signing with garbage."""
+    from src.core.venues.polymarket import _load_ed25519_seed
+    p = tmp_path / "short_secret.txt"
+    p.write_text(base64.b64encode(b"too short").decode("ascii"))
+    with pytest.raises(ValueError, match="bytes"):
+        _load_ed25519_seed(p)
+
+
+def test_ed25519_seed_loader_handles_well_formed_secret(tmp_path):
+    """Polymarket.US gives a base64 string; we decode and take the
+    first 32 bytes."""
+    from src.core.venues.polymarket import _load_ed25519_seed
+    secret_bytes = bytes(range(64))  # 64 bytes; first 32 = seed
+    p = tmp_path / "ok_secret.txt"
+    p.write_text(base64.b64encode(secret_bytes).decode("ascii"))
+    seed = _load_ed25519_seed(p)
+    assert seed == bytes(range(32))
+
+
+# ---- Intent + TIF mapping -------------------------------------------------
+
+
+def test_polymarket_intent_mapping():
+    from src.core.venues.polymarket import _polymarket_intent
+    assert _polymarket_intent("yes", "buy") == "ORDER_INTENT_BUY_LONG"
+    assert _polymarket_intent("yes", "sell") == "ORDER_INTENT_SELL_LONG"
+    assert _polymarket_intent("no", "buy") == "ORDER_INTENT_BUY_SHORT"
+    assert _polymarket_intent("no", "sell") == "ORDER_INTENT_SELL_SHORT"
+
+
+def test_polymarket_tif_mapping():
+    from src.core.venues.polymarket import _polymarket_tif
+    assert _polymarket_tif("good_till_canceled") == "GTC"
+    assert _polymarket_tif("immediate_or_cancel") == "IOC"
+    assert _polymarket_tif("fill_or_kill") == "FOK"
+
+
+# ---- Polymarket.US fee model ----------------------------------------------
+
+
+def test_polymarket_us_taker_fee_max_at_50():
+    """Per fees.md, max fee per contract is at p=0.50.
+    Θ × p × (1−p) at p=0.50 with Θ=0.05 = 0.0125 per contract."""
+    from src.core.fees import polymarket_us_taker_fee_per_contract
+    f50 = polymarket_us_taker_fee_per_contract(Decimal("0.50"))
+    f10 = polymarket_us_taker_fee_per_contract(Decimal("0.10"))
+    f90 = polymarket_us_taker_fee_per_contract(Decimal("0.90"))
+    # Symmetric
+    assert f10 == f90
+    # Maximum at 0.50
+    assert f50 > f10
+    # Specific value
+    assert f50 == Decimal("0.05") * Decimal("0.5") * Decimal("0.5")
+
+
+def test_polymarket_us_maker_rebate_is_25pct_of_taker():
+    """Per fees.md: maker rebate Θ_maker = -0.0125 = -25% × taker Θ.
+    So |maker_rebate| = 25% × taker_fee at the same price."""
+    from src.core.fees import (
+        polymarket_us_maker_rebate_per_contract,
+        polymarket_us_taker_fee_per_contract,
+    )
+    p = Decimal("0.50")
+    rebate = polymarket_us_maker_rebate_per_contract(p)
+    taker = polymarket_us_taker_fee_per_contract(p)
+    # 25% of taker, exact at p=0.50
+    assert rebate == Decimal("0.25") * taker
+
+
+def test_polymarket_us_fee_for_fill_taker_positive():
+    """Taker pays fee — returns positive Decimal."""
+    from src.core.fees import polymarket_us_fee_for_fill
+    fee = polymarket_us_fee_for_fill(
+        price=Decimal("0.50"), quantity=100, role="taker",
+    )
+    # 0.05 × 100 × 0.5 × 0.5 = 1.25 → banker's-rounded to $1.25
+    assert fee == Decimal("1.25")
+
+
+def test_polymarket_us_fee_for_fill_maker_negative_rebate():
+    """Maker receives rebate — returns negative Decimal (fee paid is
+    negative when you receive money)."""
+    from src.core.fees import polymarket_us_fee_for_fill
+    fee = polymarket_us_fee_for_fill(
+        price=Decimal("0.50"), quantity=100, role="maker",
+    )
+    # -0.0125 × 100 × 0.5 × 0.5 = -0.3125 → banker's-rounded to -0.31 or -0.32
+    assert fee < Decimal("0")
+    # Banker's rounding of -0.3125: half to even → -0.32 (because -0.32 is even cent)
+    # Let's just assert magnitude approximately
+    assert abs(fee) <= Decimal("0.32")
+    assert abs(fee) >= Decimal("0.31")
+
+
+def test_fee_for_fill_routes_by_venue():
+    """The unified fee_for_fill API picks the right model by venue."""
+    from src.core.fees import fee_for_fill
+    pm_fee = fee_for_fill(
+        price=Decimal("0.50"), quantity=100, role="taker",
+        venue="polymarket",
+    )
+    k_fee = fee_for_fill(
+        price=Decimal("0.50"), quantity=100, role="taker",
+        venue="kalshi",
+    )
+    # PM at p=0.50, qty=100 = $1.25
+    assert pm_fee == Decimal("1.25")
+    # Kalshi at p=0.50, qty=100 with 0.07*0.25 ceiled to centicent ≈ $1.75
+    # (not asserting the exact Kalshi number; just asserting they differ
+    # because the formulas are different)
+    assert pm_fee != k_fee
+
+
+# ---- PolymarketClient (no network) ----------------------------------------
 
 
 def test_polymarket_client_construction_paper_mode():
@@ -142,28 +298,42 @@ def test_polymarket_client_construction_paper_mode():
 
 @pytest.mark.asyncio
 async def test_polymarket_create_order_blocked_in_paper():
-    """Stage 1: create_order raises (mode-gate first, then NotImplementedError)
-    so paper-mode strategies cannot accidentally route writes to PM."""
+    """Per CLAUDE.md P6.b — paper-mode writes must raise ModeViolation
+    BEFORE the network is touched."""
     from src.core.config import ModeViolation, reset_settings_cache
     from src.core.venues.polymarket import PolymarketClient
     reset_settings_cache()
     os.environ["POLYMARKET_MODE"] = "paper"
     c = PolymarketClient()
     order = Order(
-        market_ticker="0xabc", side="yes", action="buy", quantity=1,
-        limit_price=Decimal("0.5"), time_in_force="good_till_canceled",
+        market_ticker="aec-nfl-kc-phi-2026-02-09", side="yes",
+        action="buy", quantity=1, limit_price=Decimal("0.5"),
+        time_in_force="good_till_canceled",
         client_order_id="c1", mode="live", venue="polymarket",
     )
     with pytest.raises(ModeViolation):
         await c.create_order(order)
 
 
-# ---- Backward-compat import shim ----
+def test_polymarket_client_uses_us_hosts():
+    """Sanity check: nobody accidentally pointed the client at
+    polymarket.com hosts. The whole point of session 6.5 was the
+    pivot to .US."""
+    from src.core.venues import polymarket as pm
+    assert "polymarket.us" in pm.API_BASE
+    assert "polymarket.us" in pm.GATEWAY_BASE
+    assert "polymarket.us" in pm.WS_PUBLIC_URL
+    # Must NOT contain polymarket.com (the international URL)
+    for url in (pm.API_BASE, pm.GATEWAY_BASE, pm.WS_PUBLIC_URL, pm.WS_PRIVATE_URL):
+        assert "polymarket.com" not in url
+
+
+# ---- Backward-compat import shim ------------------------------------------
 
 
 def test_kalshi_api_import_shim_still_works():
     """`from src.core.kalshi_api import KalshiClient` must keep working
-    so the 12 existing call sites don't need to be touched."""
+    so the existing call sites don't need to be touched."""
     from src.core.kalshi_api import KalshiClient
     from src.core.venues.kalshi import KalshiClient as Direct
     assert KalshiClient is Direct

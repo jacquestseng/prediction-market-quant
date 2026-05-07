@@ -30,34 +30,93 @@ P4. LIP rebates are first-class income, not a bonus.
     Implication: Module 0's quote-placement logic must score (expected LIP
     rebate + maker discount + edge - adverse_selection) before each post.
 
-P5. Capital lockup until resolution kills cross-platform arb at our size.
-    Source: prior failed kalshi-arb bot (project history).
-    Implication: Polymarket is signal source only, never an execution venue. No
-    simultaneous Kalshi+Polymarket positions.
+P5. (Revised session 6, 2026-05-06.) Capital lockup until resolution
+    still kills *deterministic same-outcome cross-venue arb at our size*.
+    **Polymarket.US** (the CFTC-regulated DCM operated by QCX LLC, not
+    the international polymarket.com) is now a first-class execution
+    venue alongside Kalshi. The user has Polymarket.US access via
+    iOS app + Apple Pay funding; the API at `api.polymarket.us`
+    (Ed25519 signed) supports server-side automation. **No crypto, no
+    wallet, no USDC anywhere.** See `notes/polymarket_setup.md` for the
+    API-key minting procedure.
+
+    The runner enforces these guards on cross-venue activity:
+
+    a) **Same-outcome lock when same module**: if `module_X` opens a
+       position on outcome `O` at one venue, the same `module_X` is
+       blocked from opening on `O` at the other venue.
+       (`RiskManager.cross_venue_outcome_lock`.)
+
+    b) **Multi-strategy uplift**: positions from *different* module_ids
+       on the same outcome across venues are allowed up to a combined
+       notional cap (`cross_venue_per_outcome_cap`, default 7%, vs
+       single-venue 5% per-event). Lifts the cap modestly to reward
+       genuine independence; doesn't fully revoke it because capital
+       lockup still scales with notional.
+
+    c) **Lead-lag (Ng et al. 2026)**: read-only signal flows that don't
+       open a position on the read venue never trip the lock. Note that
+       the Ng paper studied .com, not .US; the lead-lag thesis carries
+       over qualitatively but is not directly research-backed for .US.
+
+    d) **Maker-pair quotes**: a maker-only quote on each venue pre-fill
+       is permitted. First fill triggers other-side cancel (post-fill
+       cleanup task). On Polymarket.US specifically, this requires a
+       client-side watchdog because PM has NO server-side circuit
+       breaker (Kalshi has Order Groups; PM does not).
+
+    Source: prior failed kalshi-arb bot taught us that deterministic
+    spread-capture arb burns capital with sub-1% ann return on locked
+    capital. The revision keeps that lesson while unlocking three
+    legitimate alpha cases (lead-lag, multi-strategy, fill-uncertainty
+    pairs).
+
+    Mode discipline (P6) extends per-venue: KALSHI_MODE and
+    POLYMARKET_MODE are independent env vars, each gated by its own
+    30-day paper log + positive-backtest requirement (P6.c).
 
 P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
     Source: project policy. The user wants real-data testing without real-money
     risk for the entire build phase.
-    KALSHI_MODE values:
-    - 'backtest' = reads becker parquet, simulated fills, no network writes.
-    - 'paper'    = reads LIVE PROD data via WS+REST, simulated fills against
-                   the live book, NO writes to Kalshi (the default mode).
+
+    Each venue has its own mode env-var (`KALSHI_MODE`, `POLYMARKET_MODE`)
+    set independently. Both default 'paper'. P6.c gating is enforced
+    PER VENUE — promoting Polymarket.US to live requires its own 30-day
+    paper log + positive backtests, separate from Kalshi.
+
+    Mode values (apply to both venues):
+    - 'backtest' = reads becker parquet (Kalshi + Polymarket .com data
+                   indexed by Becker — note Becker's PM data is .com, not
+                   .US, so PM backtests are a proxy on retail-flow patterns
+                   not a direct .US calibration), simulated fills, no
+                   network writes.
+    - 'paper'    = reads LIVE PROD data via WS+REST, simulated fills
+                   against the live book, NO writes to the venue
+                   (the default mode).
     - 'demo'     = real orders against the demo environment (fake money).
+                   Kalshi only — Polymarket.US has no demo environment.
     - 'live'     = real orders against prod (REAL money).
     Hard rules:
-    a) Default mode is 'paper'. The runner refuses to start in any other mode
-       unless KALSHI_MODE is set explicitly.
+    a) Default mode is 'paper' for every venue. The runner refuses to
+       start in any other mode unless the venue-specific MODE env-var
+       is set explicitly.
     b) Every Kalshi write call (POST /portfolio/orders, V2 create, batch
        create, amend, decrease, cancel) MUST be gated on
-       `if mode in ('live', 'demo')`. Wrap them in a single helper in
-       src/core/execution.py so the gate exists in exactly one place.
-    c) The bot refuses to start in 'live' mode unless BOTH (i) a 30-day
-       paper-mode session log exists in logs/paper/ AND (ii) a positive-Sharpe
-       backtest report exists in logs/backtest_*.json for every active module.
-       Hard-fail with a clear error if either condition is missing.
-    d) On startup, log the active mode in red/bold and require it to appear in
-       every log line as a structured field. Mode confusion has caused real
-       losses on real bots — make it impossible to be unsure which mode is on.
+       `if mode in ('live', 'demo')`. Every Polymarket.US write call
+       (POST /v1/orders, modify, cancel, cancel-all) MUST be gated on
+       `if mode == 'live'` (PM has no demo). Both gates live in
+       src/core/execution.py + the venue clients themselves (defense
+       in depth).
+    c) The bot refuses to start in 'live' mode FOR A GIVEN VENUE unless
+       BOTH (i) a 30-day paper-mode session log exists in logs/paper/
+       for that venue AND (ii) a positive-Sortino backtest report
+       exists in logs/backtest_*.json for every active module on that
+       venue. Hard-fail with a clear error if either condition is
+       missing. Each venue's gate is checked independently.
+    d) On startup, log the active mode in red/bold and require it to
+       appear in every log line as a structured field. Mode confusion
+       has caused real losses on real bots — make it impossible to be
+       unsure which mode is on.
 
 ## Section B — Project state
 
@@ -71,7 +130,7 @@ The project is a working multi-module Kalshi quant trading system, paper-mode by
   - Module 3 cme_macro — Kalshi-only, **blocked** on missing FedWatch CSV
   - Module 6 informed_flow_fader — venue-agnostic retail-flow fader (Akey 2026 + Liu 2026)
   - Modules 1, 2, 4 are infra/defensive (signal_aggregator, news_killswitch, risk_manager)
-- **Venues** at `src/core/venues/` — common `VenueClient` ABC, concrete `kalshi.py` (RSA-PSS REST + WS) and `polymarket.py` (gamma-api + CLOB; read-only until wallet setup completes per `notes/polymarket_setup.md`).
+- **Venues** at `src/core/venues/` — common `VenueClient` ABC; concrete `kalshi.py` (RSA-PSS REST + WS at `api.elections.kalshi.com`); `polymarket.py` targets **Polymarket.US** specifically (CFTC DCM #49571, QCX LLC) — Ed25519 signed REST + WS at `api.polymarket.us`, USD fiat, no crypto/wallet. **Not polymarket.com.** Read API works without credentials; writes need API key minted at `polymarket.us/developer` (see `notes/polymarket_setup.md`).
 - **Runner** at `src/live/runner.py` wires WS + REST + strategies + RiskManager + ExecutionLayer + heartbeats. Cap-aware sizing (clamps Kelly contracts to remaining per-event/module/category headroom). Universe selector diversifies by `event_ticker`. Startup guard fails fast on impossibly tight caps.
 - **Supervisor** at `src/live/supervisor.py` runs the runner with restart-on-failure and refreshes `STATE.md` every 5 minutes.
 - **Persistence**: SQLite at `db/pmq.sqlite` (legacy file `db/kalshi_quant.sqlite` is auto-migrated on first import) with 9 tables (fills, signals, orders, heartbeats, alerts, reconciliation, config_snapshots, daily_pnl, market_resolutions, backtest_fills).
@@ -81,7 +140,8 @@ The project is a working multi-module Kalshi quant trading system, paper-mode by
 - **Tuned FLB params** in `src/strategies/flb_config.py` are now actually wired into the strategy class.
 - **Dashboard** at `src/live/project_dashboard.py` — dark institutional theme, Tailwind + Chart.js via CDN, KPI grid, live equity curve, 12 routes at `127.0.0.1:8765`.
 - **CLI** at `src/cli.py` — `status`, `trace`, `universe`, `promote`, `alert-test`, `report`, `backtest`, `drift`, `health`, `metrics`, `state`.
-- **Operator UX**: `STATE.md` (auto-refreshed), `OPERATIONS.md` (runbook), `notes/decisions.md` (promotion/suspension log), `notes/polymarket_setup.md` (wallet setup checklist), `scripts/profile.ps1` (PowerShell `pmq` dispatcher with `kq` alias), `scripts/install-autostart.ps1` (Windows Task Scheduler).
+- **Fees** at `src/core/fees.py` — Kalshi uses centicent-ceiled 0.07×P×(1−P) per-market; Polymarket.US uses uniform Θ×C×p×(1−p) banker's-rounded to $0.01 (Θ=+0.05 taker, −0.0125 maker rebate). The `fee_for_fill(..., venue=...)` API routes to the right model.
+- **Operator UX**: `STATE.md` (auto-refreshed), `OPERATIONS.md` (runbook), `notes/decisions.md` (promotion/suspension log), `notes/polymarket_setup.md` (Polymarket.US API-key minting checklist — NO wallet/USDC), `scripts/profile.ps1` (PowerShell `pmq` dispatcher with `kq` alias), `scripts/install-autostart.ps1` (Windows Task Scheduler).
 
 ## Section C — Setup and commands
 
@@ -207,6 +267,50 @@ decisions in `notes/decisions.md`.
 ---
 
 ## Changelog
+
+2026-05-06 (session 6.5 — PIVOT to Polymarket.US):
+- **Discovered the Stage 1 client targeted the wrong platform.** The
+  user has access to Polymarket.US (CFTC-regulated DCM, USD fiat,
+  iOS app + Apple Pay funding), NOT polymarket.com (international,
+  USDC, Polygon, EIP-712). Different legal entity (QCX LLC), different
+  hosts, different auth, different funding rail.
+- **Replaced `src/core/venues/polymarket.py`** end-to-end:
+  - Hosts: `api.polymarket.us` + `gateway.polymarket.us`
+    (NOT clob.polymarket.com / gamma-api.polymarket.com)
+  - Auth: **Ed25519** signed `timestamp + method + path` (same shape
+    as Kalshi's RSA-PSS, different algorithm). Uses `cryptography`
+    library which is already in requirements.txt.
+  - Order placement is fully implementable in this single file (no
+    wallet, no on-chain, no separate signing service). `create_order`,
+    `cancel_order`, `cancel_all_open_orders` are all wired up.
+  - Wire format: decimal-string prices (`{"value":"0.55","currency":"USD"}`),
+    market slugs as identifiers, two-sided orderbook (bids+asks both
+    returned, simpler than Kalshi's bids-only).
+  - Fee model: separate from Kalshi. `polymarket_us_fee_for_fill()`
+    in `src/core/fees.py` implements `Θ × C × p × (1−p)` with banker's
+    rounding to $0.01.
+- **Replaced `notes/polymarket_setup.md`** to throw out the wallet/
+  USDC/MetaMask procedure. New checklist: open `polymarket.us/developer`
+  in browser, mint Key ID + Ed25519 secret, save secret to file at
+  `C:\dev\keys\polymarket_us_pmq_secret.txt`, paste path into `.env`.
+  ~5 minutes vs the prior 30-60 min crypto setup.
+- **Updated `.env.example`**: removed `POLYMARKET_WALLET_PATH`,
+  `POLYMARKET_PROXY_ADDRESS`, `POLYMARKET_API_PASSPHRASE`. Added
+  `POLYMARKET_API_KEY_ID` + `POLYMARKET_API_SECRET_PATH`.
+- **Updated CLAUDE.md P5 + P6** to explicitly differentiate .US from
+  .com and reflect that PM execution is now reachable in days, not
+  weeks (no on-chain prerequisites). P6 extended with per-venue mode
+  gating + clarification that Polymarket.US has no demo environment.
+- **Vendored `research/polymarket_us_docs/`** (background subagent —
+  ~21 doc pages + 2 OpenAPI schemas mirrored from `docs.polymarket.us`,
+  analog of `research/kalshi_docs/`).
+- All tests still passing.
+
+Caveat: lead-lag (Ng et al. 2026) and FLB residual (Bürgi 2025)
+research papers studied .com data. The thesis qualitatively carries
+to .US (same retail-flow patterns; same favorite-longshot bias on
+binary contracts) but is not directly research-backed for .US until
+we have ≥30 days of .US trade data to recalibrate.
 
 2026-05-06 (session 6 — Polymarket integration begins):
 - **Project rename**: `kalshi-quant` → `prediction-market-quant`. CLI

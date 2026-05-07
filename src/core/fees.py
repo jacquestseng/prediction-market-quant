@@ -1,29 +1,43 @@
-"""Kalshi fee calculations.
+"""Fee calculations for Kalshi AND Polymarket.US.
 
-Verified against research/kalshi_docs/kalshi_fee_formula.md (worked-examples
-table) and the centicent-rounded fee model documented in
-research/kalshi_docs/getting_started/fee_rounding.md (Feb 2026 onwards).
+The two venues use different formulas, different rounding conventions,
+different per-market overrides. We keep both in this single module so
+the fee math has one obvious home, but the call sites must pass the
+right venue. Use `fee_for_fill(..., venue=market.venue)` from the
+execution layer.
 
-Rules:
-- Taker per-contract fee:  ceil(0.07 * P * (1 - P), to $0.0001)
-- Maker per-contract fee:  25% of taker, ceil to $0.0001 — but per-market
+Kalshi rules (per research/kalshi_docs/kalshi_fee_formula.md +
+fee_rounding.md, Feb 2026 onwards):
+- Taker per-contract: ceil(0.07 * P * (1 - P), to $0.0001)
+- Maker per-contract: 25% of taker, ceil to $0.0001 — but per-market
   override applies (LIP-flagged markets often carry zero maker fees).
-- A separate "rounding fee" exists at the cent-alignment boundary; for the
-  cost model used by strategies and the risk manager we ignore it because
-  the fee accumulator means total fees converge to the centicent calc over
-  many fills (see fee_rounding.md). Risk plumbing widens spreads to absorb
-  this small noise.
-- Maker fees are PER-MARKET — some LIP markets are zero-maker — so callers
-  must consult Market.fee_type and Market.fee_overrides.
+- Maker fees are PER-MARKET — caller must consult Market.fee_type and
+  Market.fee_overrides.
+
+Polymarket.US rules (per research/polymarket_us_docs/fees.md, effective
+April 3 2026; the 50%-rebate bonus expired April 30 2026):
+- Symmetric formula:  fee = Θ × C × p × (1 − p)
+- Taker:  Θ = +0.05      (max $0.0125/contract at p=0.50)
+- Maker:  Θ = −0.0125    (REBATE; max $0.003125/contract at p=0.50)
+- Banker's rounding to the nearest $0.01 on the per-fill total
+  (NOT the per-contract amount; rounds at fill aggregation time).
+- Uniform across all markets (no per-market overrides).
+
+Maker rebates on Polymarket.US are returned as POSITIVE Decimals from
+`polymarket_us_maker_rebate_per_contract()` so callers can subtract
+them from cost. The single-fee API `fee_for_fill(..., role="maker",
+venue="polymarket")` returns a NEGATIVE total to keep "fee paid"
+semantics consistent — i.e., a negative fee means you received money.
 
 References:
-- research/kalshi_docs/kalshi_fee_formula.md  (worked examples / table)
-- research/kalshi_docs/getting_started/fee_rounding.md  (current rounding)
+- research/kalshi_docs/kalshi_fee_formula.md  (Kalshi worked examples)
+- research/kalshi_docs/getting_started/fee_rounding.md  (Kalshi rounding)
+- research/polymarket_us_docs/fees.md  (Polymarket.US fee schedule)
 """
 from __future__ import annotations
 
-from decimal import ROUND_CEILING, Decimal
-from typing import Optional
+from decimal import ROUND_CEILING, ROUND_HALF_EVEN, Decimal
+from typing import Literal, Optional
 
 # Implements taker fee formula per
 # research/kalshi_docs/kalshi_fee_formula.md and current centicent-ceil
@@ -78,29 +92,32 @@ def fee_for_fill(
     role: str,
     fee_type: str = "standard",
     fee_overrides: Optional[dict[str, str]] = None,
+    venue: str = "kalshi",
 ) -> Decimal:
     """Total fee for one fill in dollars.
 
-    role in {'maker','taker'}.
+    role in {'maker','taker'}. venue in {'kalshi','polymarket'}.
 
-    DESIGN CHOICE (not from research): we apply the centicent ceil per
-    contract then multiply, then ceil-to-centicent the total. This matches
-    the per-fill convergence model in fee_rounding.md to within $0.0001
-    of cumulative truth (the actual exchange uses an accumulator across
-    fills of the same order). Strategies that need to-the-cent accuracy
-    should reconcile against /portfolio/fills.
+    For Kalshi: per-contract centicent-ceil rounding; per-market
+    overrides may apply via fee_type / fee_overrides.
 
-    fee_overrides — if the per-market override map carries a 'maker' or
-    'taker' key (string Decimal value), use it instead of the standard
-    formula. Per research/kalshi_docs/api_reference/get_market.md the
-    fee_overrides field holds optional per-market overrides.
+    For Polymarket.US: uniform Θ × C × p × (1−p) across all markets,
+    banker's rounded to $0.01 on the total. Maker fee is a REBATE
+    returned as a NEGATIVE Decimal (you receive money on a maker fill).
+
+    Strategies that need to-the-cent accuracy should reconcile against
+    the venue's authoritative fills endpoint after the fact.
     """
+    if venue == "polymarket":
+        return polymarket_us_fee_for_fill(
+            price=price, quantity=quantity, role=role,
+        )
+    # Kalshi (default)
     qty = Decimal(quantity)
     if qty <= _ZERO:
         return _ZERO
     overrides = fee_overrides or {}
     if role in overrides:
-        # Caller passed an explicit per-contract override
         per = Decimal(str(overrides[role]))
     elif role == "taker":
         per = taker_fee_per_contract(price)
@@ -110,3 +127,67 @@ def fee_for_fill(
         return _ZERO
     total_raw = per * qty
     return _ceil_to_centicent(total_raw)
+
+
+# ============================================================================
+# Polymarket.US fee model
+# ============================================================================
+#
+# Per research/polymarket_us_docs/fees.md (effective April 3, 2026):
+#     fee = Θ × C × p × (1 − p)
+# where Θ = +0.05 for takers, −0.0125 for makers (rebate). Banker's
+# rounding to nearest $0.01 on the total fee. Uniform across markets.
+#
+# Note: the May 2025 50%-taker-rebate promotional bonus expired April 30
+# 2026 (i.e., before today, 2026-05-06). Don't model the promo.
+
+_PMUS_TAKER_THETA = Decimal("0.05")
+_PMUS_MAKER_THETA = Decimal("-0.0125")
+_CENT = Decimal("0.01")
+
+
+def _bankers_round_to_cent(x: Decimal) -> Decimal:
+    """Banker's rounding (ROUND_HALF_EVEN) to the nearest cent.
+    Polymarket.US fees use this convention per fees.md."""
+    return x.quantize(_CENT, rounding=ROUND_HALF_EVEN)
+
+
+def polymarket_us_taker_fee_per_contract(price: Decimal) -> Decimal:
+    """Polymarket.US taker fee in dollars per contract.
+
+    Returns a POSITIVE Decimal (fee paid). Returns 0 outside (0,1)."""
+    if price <= _ZERO or price >= _ONE:
+        return _ZERO
+    return _PMUS_TAKER_THETA * price * (_ONE - price)
+
+
+def polymarket_us_maker_rebate_per_contract(price: Decimal) -> Decimal:
+    """Polymarket.US maker REBATE in dollars per contract.
+
+    Returns a POSITIVE Decimal (rebate received) — note the sign
+    convention difference vs. fee_for_fill which returns the rebate
+    NEGATIVELY for "fee paid" semantics.
+    """
+    if price <= _ZERO or price >= _ONE:
+        return _ZERO
+    # Rebate = |Θ_maker| × p × (1−p)
+    return abs(_PMUS_MAKER_THETA) * price * (_ONE - price)
+
+
+def polymarket_us_fee_for_fill(
+    *, price: Decimal, quantity: int | Decimal, role: Literal["maker", "taker"],
+) -> Decimal:
+    """Polymarket.US total fee for one fill, banker's-rounded to $0.01.
+
+    Maker fills return a NEGATIVE Decimal (you received the rebate).
+    """
+    qty = Decimal(quantity)
+    if qty <= _ZERO:
+        return _ZERO
+    if price <= _ZERO or price >= _ONE:
+        return _ZERO
+    if role == "taker":
+        raw = _PMUS_TAKER_THETA * qty * price * (_ONE - price)
+    else:  # maker — Θ is negative, so raw is negative
+        raw = _PMUS_MAKER_THETA * qty * price * (_ONE - price)
+    return _bankers_round_to_cent(raw)
