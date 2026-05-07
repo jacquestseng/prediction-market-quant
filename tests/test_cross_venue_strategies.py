@@ -163,6 +163,114 @@ async def test_retail_fade_disabled_emits_nothing():
     assert sigs == []
 
 
+@pytest.mark.asyncio
+async def test_retail_fade_fires_when_both_venues_show_pressure():
+    """With 12 small retail trades on each venue (yes-side) + a
+    matching mid move, the strategy must emit on the higher-volume
+    venue."""
+    s = CrossVenueRetailFadeStrategy(enabled=True, capital_allocation=0.05)
+    # Use a US-market-hours timestamp so off-hours boost doesn't dominate
+    base_ts = datetime(2026, 5, 5, 14, 0, tzinfo=timezone.utc)
+    oid = "fomc-2026-12-25bp-cut"
+
+    # Seed initial mids (pre-pressure baseline)
+    await s.on_orderbook(
+        _book("KX-FED", Decimal("0.40"), base_ts),
+        _market(ticker="KX-FED", venue="kalshi", outcome_id=oid),
+    )
+    await s.on_orderbook(
+        _book("pm-fomc", Decimal("0.40"), base_ts),
+        _market(ticker="pm-fomc", venue="polymarket", outcome_id=oid),
+    )
+
+    # 12 small retail YES trades on EACH venue, mid drifting upward
+    # (consistent with retail buying YES). On Kalshi we set higher
+    # volume to force target_venue == 'kalshi'.
+    sigs_collected: list = []
+    for i in range(12):
+        ts = base_ts + timedelta(seconds=i * 30)
+        new_mid = Decimal("0.40") + Decimal(str(i * 0.005))
+        # Update the cross-venue cache + per-state last_mid
+        await s.on_orderbook(
+            _book("KX-FED", new_mid, ts),
+            _market(ticker="KX-FED", venue="kalshi", outcome_id=oid),
+        )
+        await s.on_orderbook(
+            _book("pm-fomc", new_mid, ts),
+            _market(ticker="pm-fomc", venue="polymarket", outcome_id=oid),
+        )
+        # Kalshi: larger trades (higher recent volume → target_venue)
+        sigs_collected.extend(list(await s.on_trade(
+            {"market_ticker": "KX-FED", "yes_price_dollars": str(new_mid),
+             "count_fp": "5", "taker_side": "yes",
+             "ts": ts.isoformat()},
+            _market(ticker="KX-FED", venue="kalshi", outcome_id=oid),
+        )))
+        # Polymarket: smaller-volume trades but still retail-clip-sized
+        sigs_collected.extend(list(await s.on_trade(
+            {"market_ticker": "pm-fomc", "yes_price_dollars": str(new_mid),
+             "count_fp": "3", "taker_side": "yes",
+             "ts": ts.isoformat()},
+            _market(ticker="pm-fomc", venue="polymarket", outcome_id=oid),
+        )))
+
+    # At least one fade signal must have fired in the later trades
+    assert len(sigs_collected) >= 1
+    last = sigs_collected[-1]
+    assert last.module_id == "cross_venue_retail_fade"
+    # Higher-volume venue is Kalshi — strategy emits there
+    assert last.venue == "kalshi"
+    assert "akey" in last.source_paper.lower()
+
+
+@pytest.mark.asyncio
+async def test_retail_fade_skips_when_only_one_venue_shows_pressure():
+    """If only Kalshi shows retail pressure but Polymarket doesn't
+    (because no PM trades fed in), the strategy must NOT fire — the
+    cross-venue thesis requires correlated retail flow on BOTH
+    venues."""
+    s = CrossVenueRetailFadeStrategy(enabled=True, capital_allocation=0.05)
+    base_ts = datetime(2026, 5, 5, 14, 0, tzinfo=timezone.utc)
+    oid = "fomc-2026-12-25bp-cut"
+
+    # 12 retail trades on Kalshi only, with a mid move
+    for i in range(12):
+        ts = base_ts + timedelta(seconds=i * 30)
+        new_mid = Decimal("0.40") + Decimal(str(i * 0.005))
+        await s.on_orderbook(
+            _book("KX-FED", new_mid, ts),
+            _market(ticker="KX-FED", venue="kalshi", outcome_id=oid),
+        )
+        await s.on_trade(
+            {"market_ticker": "KX-FED", "yes_price_dollars": str(new_mid),
+             "count_fp": "5", "taker_side": "yes",
+             "ts": ts.isoformat()},
+            _market(ticker="KX-FED", venue="kalshi", outcome_id=oid),
+        )
+
+    # No PM trades = no signal (the polymarket state is empty)
+    sigs = list(await s.on_trade(
+        {"market_ticker": "KX-FED", "yes_price_dollars": "0.46",
+         "count_fp": "5", "taker_side": "yes",
+         "ts": (base_ts + timedelta(seconds=400)).isoformat()},
+        _market(ticker="KX-FED", venue="kalshi", outcome_id=oid),
+    ))
+    assert sigs == []
+
+
+@pytest.mark.asyncio
+async def test_retail_fade_skips_when_outcome_id_missing():
+    """A trade on a market without outcome_id (venue-unique) must
+    not trigger the cross-venue strategy."""
+    s = CrossVenueRetailFadeStrategy(enabled=True, capital_allocation=0.05)
+    sigs = list(await s.on_trade(
+        {"market_ticker": "KX-A", "yes_price_dollars": "0.5",
+         "count_fp": "5", "taker_side": "yes"},
+        _market(ticker="KX-A", venue="kalshi", outcome_id=None),
+    ))
+    assert sigs == []
+
+
 # ---- Module 9: calibration residual ----
 
 

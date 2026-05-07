@@ -47,122 +47,27 @@ from src.strategies.iff_config import (
     EDGE_FLOOR_DOLLARS,
     EXCLUDED_DOMAINS,
     FADE_REVERSION_FRACTION,
-    INFORMED_CLIP_NOTIONAL_MIN,
     MIN_MID_DEVIATION_DOLLARS,
-    MIN_TRADES_FOR_SIGNAL,
-    OFFHOURS_RETAIL_BOOST,
-    RETAIL_CLIP_NOTIONAL_MAX,
     RETAIL_PRESSURE_THRESHOLD,
     RETAIL_WINDOW_SECONDS,
-    SYBIL_CLUSTER_MIN_COUNT,
-    SYBIL_CLUSTER_WINDOW_SECONDS,
+)
+# Retail-flow scoring promoted to a shared module in Stage 3 so
+# Module 8 (cross_venue_retail_fade) can re-use the same scoring
+# without duplicating logic.
+from src.strategies.retail_flow import (
+    MarketState,
+    PublicTrade,
+    has_sybil_cluster,
+    retail_pressure,
 )
 
-
-# ---- Retail signature scoring --------------------------------------------
-
-
-@dataclass
-class _PublicTrade:
-    """Trimmed view of a public-trade print, kept in the rolling window."""
-
-    ts: datetime
-    price: Decimal           # YES price the trade happened at
-    size: Decimal            # contract count
-    taker_side: str          # 'yes' or 'no' — side of the aggressor
-    pre_mid: Optional[Decimal]  # mid before this trade printed (for liftoff detection)
-
-    @property
-    def notional(self) -> Decimal:
-        return self.price * self.size
-
-    def is_retail_clip(self) -> bool:
-        """Small-clip notional. Akey 2026 §IV identifies the < $5 clip
-        as the dominant retail bucket on Kalshi."""
-        return self.notional <= RETAIL_CLIP_NOTIONAL_MAX
-
-    def is_informed_clip(self) -> bool:
-        return self.notional >= INFORMED_CLIP_NOTIONAL_MIN
-
-    def is_offhours(self) -> bool:
-        """Weekend or non-US-market-hours UTC. US market hours are
-        13:30–20:00 UTC; outside that or any weekend = off-hours."""
-        weekday = self.ts.weekday()  # Mon=0, Sun=6
-        if weekday >= 5:  # Sat / Sun
-            return True
-        hour_min = self.ts.hour * 100 + self.ts.minute
-        return hour_min < 1330 or hour_min >= 2000
-
-    def is_lifting(self) -> bool:
-        """Trade priced at or above pre-trade mid → aggressor was buying
-        YES at the ask (or selling NO at the bid). Indicates urgency."""
-        if self.pre_mid is None:
-            return False
-        # Convert to YES-side perspective. If taker_side == 'yes', the
-        # price IS the YES price the buyer paid. If taker_side == 'no',
-        # the price is the NO price the buyer paid; equivalent YES side
-        # = 1 - price.
-        yes_perspective = (
-            self.price if self.taker_side == "yes"
-            else (Decimal("1") - self.price)
-        )
-        return yes_perspective > self.pre_mid
-
-
-@dataclass
-class _MarketState:
-    """Per-market rolling window of public trades + last-known mid."""
-
-    trades: deque[_PublicTrade] = field(default_factory=deque)
-    last_mid: Optional[Decimal] = None
-
-    def prune_old(self, now: datetime) -> None:
-        cutoff_ts = now.timestamp() - RETAIL_WINDOW_SECONDS
-        while self.trades and self.trades[0].ts.timestamp() < cutoff_ts:
-            self.trades.popleft()
-
-
-def _retail_pressure(state: _MarketState, *, side: str) -> float:
-    """Fraction of recent notional on `side` that was retail-clip-sized.
-
-    Boosted by OFFHOURS_RETAIL_BOOST on off-hours trades. Returned in
-    [0, 1] (clamped at 1 even after boost).
-    """
-    if len(state.trades) < MIN_TRADES_FOR_SIGNAL:
-        return 0.0
-    side_total = Decimal("0")
-    side_retail = Decimal("0")
-    for t in state.trades:
-        if t.taker_side != side:
-            continue
-        weight = Decimal(str(OFFHOURS_RETAIL_BOOST)) if t.is_offhours() else Decimal("1")
-        side_total += t.notional * weight
-        if t.is_retail_clip():
-            side_retail += t.notional * weight
-    if side_total == 0:
-        return 0.0
-    return min(1.0, float(side_retail / side_total))
-
-
-def _has_sybil_cluster(state: _MarketState, now: datetime) -> bool:
-    """Per Liu 2026: if recent trades are suspiciously uniform in size
-    and timing, that's a coordinated-flow signature, not retail.
-    Don't fade — we don't know which side of the coordination is right."""
-    cutoff = now.timestamp() - SYBIL_CLUSTER_WINDOW_SECONDS
-    recent = [t for t in state.trades if t.ts.timestamp() >= cutoff]
-    if len(recent) < SYBIL_CLUSTER_MIN_COUNT:
-        return False
-    # Check size uniformity: stddev of notional across recent trades
-    notionals = [float(t.notional) for t in recent]
-    n = len(notionals)
-    mean = sum(notionals) / n
-    if mean == 0:
-        return False
-    var = sum((x - mean) ** 2 for x in notionals) / n
-    cv = (var ** 0.5) / mean  # coefficient of variation
-    # Highly uniform clip sizes (cv < 0.15) within a tight time window
-    # is the clearest sybil signature.
-    return cv < 0.15
+# Backward-compat aliases — the legacy underscore names are kept so
+# existing tests (test_informed_flow_fader.py) and any external code
+# that imported the private names continue to work without changes.
+_PublicTrade = PublicTrade
+_MarketState = MarketState
+_retail_pressure = retail_pressure
+_has_sybil_cluster = has_sybil_cluster
 
 
 # ---- Strategy ------------------------------------------------------------

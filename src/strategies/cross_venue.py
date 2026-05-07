@@ -41,6 +41,18 @@ from typing import Iterable, Optional
 from src.core.bayesian_calibration import BayesianCalibrator, get_default_calibrator
 from src.core.domain import Market, OrderBookSnapshot, Signal
 from src.strategies.base import Strategy
+from src.strategies.iff_config import (
+    EDGE_FLOOR_DOLLARS as IFF_EDGE_FLOOR,
+    FADE_REVERSION_FRACTION,
+    MIN_MID_DEVIATION_DOLLARS,
+    RETAIL_PRESSURE_THRESHOLD,
+)
+from src.strategies.retail_flow import (
+    MarketState,
+    PublicTrade,
+    has_sybil_cluster,
+    retail_pressure,
+)
 
 
 # ---- Shared helpers -------------------------------------------------------
@@ -197,20 +209,33 @@ class CrossVenueRetailFadeStrategy(Strategy):
 
     Per Akey 2026 + Liu 2026, retail flow on a single venue produces a
     fadeable mean-reversion signal. When the SAME outcome shows retail
-    pressure on BOTH venues simultaneously, the signal is stronger
-    (correlated retail = stronger fade) and lower-noise.
+    pressure on BOTH venues simultaneously, that's correlated retail
+    flow — stronger evidence than either single-venue signal alone,
+    and the fade should fire with higher confidence.
 
-    Mechanism:
-      1. Run informed_flow_fader's pressure score on each venue
-         independently (re-uses the existing single-venue logic).
-      2. If retail pressure on the same outcome > threshold on BOTH
-         venues in the same direction: emit a maker-default fade
-         signal on the venue with deeper book / better liquidity.
+    Mechanism (Stage 3 implementation):
+      1. Per-(outcome_id, venue) MarketState rolling 15-min window.
+         Updated by on_trade messages from BOTH venues — runner's
+         _on_trade and _on_pm_trade callbacks both forward to this
+         strategy.
+      2. retail_pressure() scored independently on each venue.
+      3. Combined gate: BOTH venues must show pressure > threshold
+         on the SAME side (yes or no taker activity), and neither
+         can have a sybil-cluster signature (Liu 2026 guard).
+      4. Mid must have moved with the pressure on at least one venue
+         (no point fading flow that hasn't moved the price yet).
+      5. Emit fade signal on the venue whose recent volume is HIGHER
+         (better fill probability for our maker quote on the
+         opposite side). Reversion target: consensus mid -
+         FADE_REVERSION_FRACTION * move.
 
-    **Disabled by default.** Requires informed_flow_fader's scoring
-    to be exposed as a callable + cross-venue book cache populated
-    over a meaningful window first.
+    **Disabled by default**: enabled=False until backtest confirms
+    cross-venue correlation actually beats single-venue IFF on the
+    same data. Stage 3 backtest harness (B-tier, src/backtest/
+    run_cross_venue.py) is the gating step.
     """
+
+    MIN_VOLUME_TIE_BREAKER = Decimal("1")
 
     def __init__(
         self, *,
@@ -222,27 +247,167 @@ class CrossVenueRetailFadeStrategy(Strategy):
         super().__init__(module_id=module_id, capital_allocation=capital_allocation)
         self.enabled = enabled
         self.cache = book_cache or _CrossVenueBookCache()
+        # Per-(outcome_id, venue) MarketState. Indexed by (outcome, venue)
+        # so the same outcome on K and PM accumulates separate windows.
+        self._states: dict[tuple[str, str], MarketState] = defaultdict(MarketState)
+
+    def _state(self, outcome_id: str, venue: str) -> MarketState:
+        return self._states[(outcome_id, venue)]
 
     async def on_orderbook(
         self, snap: OrderBookSnapshot, market: Market
     ) -> Iterable[Signal]:
-        # Cache update for warm-state semantics, even when disabled.
+        # Update both the cross-venue mid cache and the per-(outcome,
+        # venue) MarketState so retail_pressure has fresh `last_mid`
+        # for liftoff detection in subsequent on_trade events.
+        outcome_id = getattr(market, "outcome_id", None)
+        venue = getattr(market, "venue", "kalshi")
         self.cache.update(
-            outcome_id=getattr(market, "outcome_id", None),
-            venue=getattr(market, "venue", "kalshi"),
+            outcome_id=outcome_id, venue=venue,
             mid=snap.mid, ts=snap.ts,
         )
+        if outcome_id is not None and snap.mid is not None:
+            self._state(outcome_id, venue).last_mid = snap.mid
         return ()
 
     async def on_trade(self, msg: dict, market: Market) -> Iterable[Signal]:
+        outcome_id = getattr(market, "outcome_id", None)
+        if outcome_id is None:
+            return ()  # cross-venue lock disabled = strategy disabled here too
+        venue = getattr(market, "venue", "kalshi")
+        # Parse trade — both Kalshi and PM messages are normalized in
+        # the runner so we accept the union of fields.
+        try:
+            price = Decimal(str(
+                msg.get("yes_price_dollars") or msg.get("price_dollars")
+                or msg.get("yes_price") or msg.get("price") or "0"
+            ))
+            size = Decimal(str(
+                msg.get("count_fp") or msg.get("count") or msg.get("size") or "0"
+            ))
+            taker_side = str(msg.get("taker_side", "yes"))
+            ts_raw = msg.get("ts") or msg.get("created_time")
+            if isinstance(ts_raw, str):
+                ts = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+            elif isinstance(ts_raw, (int, float)):
+                ts = datetime.fromtimestamp(ts_raw / 1000.0, tz=timezone.utc)
+            else:
+                ts = datetime.now(timezone.utc)
+        except (ValueError, TypeError, ArithmeticError):
+            return ()
+        if price <= 0 or size <= 0:
+            return ()
+
+        state = self._state(outcome_id, venue)
+        state.trades.append(PublicTrade(
+            ts=ts, price=price, size=size, taker_side=taker_side,
+            pre_mid=state.last_mid,
+        ))
+        state.prune_old(ts)
+
         if not self.enabled:
             return ()
-        # TODO Stage 3: combine with informed_flow_fader's per-venue
-        # retail_pressure score. Requires refactor of IFF to expose
-        # the scoring helper as a public function (currently private
-        # state within InformedFlowFader). Tracked in
-        # notes/decisions.md.
-        return ()
+
+        # We need both venues' state populated for this outcome
+        k_state = self._states.get((outcome_id, "kalshi"))
+        p_state = self._states.get((outcome_id, "polymarket"))
+        if k_state is None or p_state is None:
+            return ()
+
+        # Sybil guard on EITHER venue suppresses
+        if has_sybil_cluster(k_state, ts) or has_sybil_cluster(p_state, ts):
+            return ()
+
+        # Score pressure per side per venue
+        k_yes = retail_pressure(k_state, side="yes")
+        k_no = retail_pressure(k_state, side="no")
+        p_yes = retail_pressure(p_state, side="yes")
+        p_no = retail_pressure(p_state, side="no")
+
+        # Combined gate: BOTH venues must show pressure > threshold on
+        # the SAME side. Use min(K, P) so weaker venue is the binding
+        # constraint — conservative (only fires when both confirm).
+        yes_combined = min(k_yes, p_yes)
+        no_combined = min(k_no, p_no)
+        if yes_combined >= RETAIL_PRESSURE_THRESHOLD and yes_combined >= no_combined:
+            push_dir = "yes"
+            combined_strength = yes_combined
+        elif no_combined >= RETAIL_PRESSURE_THRESHOLD:
+            push_dir = "no"
+            combined_strength = no_combined
+        else:
+            return ()
+
+        # Confirm the price has moved with the pressure on at least one
+        # venue. We use the cross-venue mid cache, comparing the latest
+        # mid to the pre-pressure mid (the trade-window oldest entry
+        # `pre_mid`).
+        pair = self.cache.latest_pair(outcome_id)
+        if pair is None:
+            return ()
+        k_mid_now, p_mid_now, _, _ = pair
+        # Use either venue's window's oldest pre_mid as a baseline
+        baseline = (
+            k_state.trades[0].pre_mid if k_state.trades else None
+        ) or (p_state.trades[0].pre_mid if p_state.trades else None)
+        if baseline is None:
+            return ()
+        # On the venue we'll trade, has the mid moved enough?
+        # (Pick higher-volume venue for the trade — better fill probability
+        # for our resting maker on the opposite side of the retail push.)
+        k_recent_volume = sum(t.notional for t in k_state.trades)
+        p_recent_volume = sum(t.notional for t in p_state.trades)
+        if k_recent_volume >= p_recent_volume:
+            target_venue = "kalshi"
+            this_mid = k_mid_now
+        else:
+            target_venue = "polymarket"
+            this_mid = p_mid_now
+        if market.venue != target_venue:
+            return ()
+
+        moved = this_mid - baseline
+        if push_dir == "yes" and moved < MIN_MID_DEVIATION_DOLLARS:
+            return ()
+        if push_dir == "no" and -moved < MIN_MID_DEVIATION_DOLLARS:
+            return ()
+
+        # Reversion target: split the move toward consensus by
+        # FADE_REVERSION_FRACTION (typical 0.5).
+        reversion_target = this_mid - (
+            Decimal(str(FADE_REVERSION_FRACTION)) * moved
+        )
+        reversion_target = max(Decimal("0.01"), min(Decimal("0.99"), reversion_target))
+        edge = abs(this_mid - reversion_target)
+        if edge < IFF_EDGE_FLOOR:
+            return ()
+
+        # Confidence: scale with combined strength. Floor 0.5 because
+        # cross-venue correlation already implies a stronger signal
+        # than single-venue IFF.
+        rng = max(0.001, 1.0 - RETAIL_PRESSURE_THRESHOLD)
+        confidence = 0.5 + 0.4 * (combined_strength - RETAIL_PRESSURE_THRESHOLD) / rng
+        confidence = max(0.0, min(0.95, confidence))
+
+        rationale = (
+            f"cross_venue_fade {push_dir}: K_pressure={k_yes if push_dir=='yes' else k_no:.2f} "
+            f"PM_pressure={p_yes if push_dir=='yes' else p_no:.2f} "
+            f"combined={combined_strength:.2f} chosen={target_venue} "
+            f"moved={moved:+.4f} target={reversion_target}"
+        )
+
+        return [Signal(
+            module_id=self.module_id,
+            market_ticker=market.ticker,
+            side="yes",
+            fair_value=reversion_target,
+            confidence=confidence,
+            urgency="maker_only",
+            horizon_seconds=15 * 60,
+            rationale=rationale,
+            source_paper="research/papers/akey_gregoire_harvie_martineau_2026_who_wins.pdf",
+            venue=target_venue,
+        )]
 
 
 # ---- Module 9: cross_venue_calibration_residual --------------------------
