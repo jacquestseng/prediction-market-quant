@@ -1,4 +1,4 @@
-' Detached dashboard launcher for `kq dashboard`.
+' Detached dashboard launcher for `pmq dashboard`.
 ' Path-independent: derives project root from this script's location.
 
 Set objFSO = CreateObject("Scripting.FileSystemObject")

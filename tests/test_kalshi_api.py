@@ -85,7 +85,7 @@ async def _run_smoke() -> None:
             quantity=1,
             limit_price=Decimal("0.01"),
             time_in_force="immediate_or_cancel",
-            client_order_id="kq-paper-mode-test",
+            client_order_id="pmq-paper-mode-test",
             mode="paper",
         )
         try:

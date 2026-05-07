@@ -75,10 +75,10 @@ body { font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", sans
 .surface-2 { background: var(--bg-2); border: 1px solid var(--border); border-radius: 6px; }
 nav a { color: var(--fg-1); }
 nav a:hover, nav a.active { color: var(--accent); }
-table.kq { border-collapse: collapse; width: 100%; }
-table.kq th { color: var(--fg-1); font-weight: 500; text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); background: var(--bg-2); font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
-table.kq td { padding: 8px 10px; border-bottom: 1px solid var(--border); color: var(--fg-0); }
-table.kq tbody tr:hover { background: var(--bg-2); }
+table.pmq{ border-collapse: collapse; width: 100%; }
+table.pmqth { color: var(--fg-1); font-weight: 500; text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); background: var(--bg-2); font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
+table.pmqtd { padding: 8px 10px; border-bottom: 1px solid var(--border); color: var(--fg-0); }
+table.pmqtbody tr:hover { background: var(--bg-2); }
 .num { text-align: right; font-variant-numeric: tabular-nums; }
 .kpi { padding: 14px 16px; }
 .kpi-label { color: var(--fg-2); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; }
@@ -203,7 +203,7 @@ def _kpi_card(label: str, value: str, *, sub: str = "", tone: str = "") -> str:
 
 def _table(rows: list[list[str]], headers: list[str], *, num_cols: Optional[set[int]] = None) -> str:
     num_cols = num_cols or set()
-    out = ['<div class="surface overflow-x-auto"><table class="kq">', "<thead><tr>"]
+    out = ['<div class="surface overflow-x-auto"><table class="pmq">', "<thead><tr>"]
     for i, h in enumerate(headers):
         cls = "num" if i in num_cols else ""
         out.append(f'<th class="{cls}">{html.escape(h)}</th>')
@@ -254,7 +254,7 @@ def _md_to_html(md: str) -> str:
                 continue
             if not in_table:
                 _close_list()
-                out.append('<div class="surface overflow-x-auto"><table class="kq"><thead><tr>')
+                out.append('<div class="surface overflow-x-auto"><table class="pmq"><thead><tr>')
                 for c in cells:
                     out.append(f"<th>{_inline(c)}</th>")
                 out.append("</tr></thead><tbody>")
@@ -747,7 +747,7 @@ def _page_logs(_query: dict | None = None) -> str:
     body += _table(rows, ["file", "mtime", "size"], num_cols={2})
     body += (
         '<div class="text-xs text-gray-500 mt-3">'
-        'Tail JSONL files directly with <code>kq watch</code> or <code>tail -f</code>.'
+        'Tail JSONL files directly with <code>pmq logs</code> or <code>tail -f</code>.'
         '</div>'
     )
     return _layout("logs", body, active_path="/logs")

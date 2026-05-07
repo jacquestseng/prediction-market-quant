@@ -5,8 +5,7 @@ Maker-first, research-grounded, mode-disciplined. Built so the
 operator can understand and run it without an AI in the loop.
 
 > Renamed from `kalshi-quant` in session 6 (2026-05-06) when
-> Polymarket.US access was added as a second execution venue. The
-> legacy `kq` shell alias still works.
+> Polymarket.US access was added as a second execution venue.
 
 > **Read [STATE.md](STATE.md) first** to see what's happening right
 > now. Then come back here.
@@ -117,7 +116,7 @@ revised in session 6 when Polymarket.US went live as a second venue.
 ## How to run
 
 One-time setup of the PowerShell profile (adds the `pmq` function in
-the same `karb` / `kflb` style; `kq` is an alias for muscle memory):
+the same `karb` / `kflb` style):
 
 ```powershell
 notepad $PROFILE

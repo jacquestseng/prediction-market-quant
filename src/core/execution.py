@@ -73,7 +73,7 @@ logger = get_logger(__name__)
 def new_client_order_id(module_id: str) -> str:
     """Stable, unique-per-process client order id. Includes module id for
     log grep-ability."""
-    return f"kq-{module_id}-{uuid.uuid4().hex[:12]}"
+    return f"pmq-{module_id}-{uuid.uuid4().hex[:12]}"
 
 
 # ---- Paper fill simulator --------------------------------------------------

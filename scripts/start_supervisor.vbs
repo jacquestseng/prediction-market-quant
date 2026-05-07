@@ -1,4 +1,4 @@
-' Detached supervisor launcher for `kq start`.
+' Detached supervisor launcher for `pmq start`.
 ' Matches the kalshi-flb VBS pattern so the python process survives
 ' the parent PowerShell window being closed.
 '

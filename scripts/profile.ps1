@@ -3,8 +3,7 @@
 # Add to your $PROFILE:
 #     . "C:\dev\projects\prediction-market-quant\scripts\profile.ps1"
 #
-# Then `pmq <subcommand>` from any prompt. The `kq` alias is preserved for
-# muscle memory (was the project's name pre-2026-05-06).
+# Then `pmq <subcommand>` from any prompt.
 
 function pmq {
     param(
@@ -98,5 +97,3 @@ function pmq {
     }
 }
 
-# Backward-compat alias for the old `kq` name. Same function under the hood.
-Set-Alias -Name kq -Value pmq -Scope Global -Force

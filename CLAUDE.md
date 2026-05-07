@@ -122,7 +122,7 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 
 The project is a working multi-module Kalshi quant trading system, paper-mode by default. As of session 5 (2026-05-06):
 
-- **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq` (legacy `kq` alias still works). Polymarket added as second venue per revised P5.
+- **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq`. Polymarket added as second venue per revised P5.
 - **~9,000 LOC**, 108 tests (all passing) + 10 in test_informed_flow_fader
 - **Modules**:
   - Module 0 lip_mm — Kalshi-only market maker (LIP is a Kalshi-specific incentive program)
@@ -141,7 +141,7 @@ The project is a working multi-module Kalshi quant trading system, paper-mode by
 - **Dashboard** at `src/live/project_dashboard.py` — dark institutional theme, Tailwind + Chart.js via CDN, KPI grid, live equity curve, 12 routes at `127.0.0.1:8765`.
 - **CLI** at `src/cli.py` — `status`, `trace`, `universe`, `promote`, `alert-test`, `report`, `backtest`, `drift`, `health`, `metrics`, `state`.
 - **Fees** at `src/core/fees.py` — Kalshi uses centicent-ceiled 0.07×P×(1−P) per-market; Polymarket.US uses uniform Θ×C×p×(1−p) banker's-rounded to $0.01 (Θ=+0.05 taker, −0.0125 maker rebate). The `fee_for_fill(..., venue=...)` API routes to the right model.
-- **Operator UX**: `STATE.md` (auto-refreshed), `OPERATIONS.md` (runbook), `notes/decisions.md` (promotion/suspension log), `notes/polymarket_setup.md` (Polymarket.US API-key minting checklist — NO wallet/USDC), `scripts/profile.ps1` (PowerShell `pmq` dispatcher with `kq` alias), `scripts/install-autostart.ps1` (Windows Task Scheduler).
+- **Operator UX**: `STATE.md` (auto-refreshed), `OPERATIONS.md` (runbook), `notes/decisions.md` (promotion/suspension log), `notes/polymarket_setup.md` (Polymarket.US API-key minting checklist — NO wallet/USDC), `scripts/profile.ps1` (PowerShell `pmq` dispatcher), `scripts/install-autostart.ps1` (Windows Task Scheduler).
 
 ## Section C — Setup and commands
 
@@ -314,7 +314,8 @@ we have ≥30 days of .US trade data to recalibrate.
 
 2026-05-06 (session 6 — Polymarket integration begins):
 - **Project rename**: `kalshi-quant` → `prediction-market-quant`. CLI
-  command `kq` → `pmq` (kq alias preserved). DB filename
+  command `kq` → `pmq` (kq alias was later removed by user;
+  see post-session 6.5 cleanup). DB filename
   `kalshi_quant.sqlite` → `pmq.sqlite` with auto-migration of the
   legacy file on first import (no history loss). ntfy topic defaults
   `kalshi-quant-*` → `pmq-*`. Dashboard title, monitor table title,

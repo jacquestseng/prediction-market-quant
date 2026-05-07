@@ -30,10 +30,10 @@ prefer all your project commands literally in one place.
 After reopening PowerShell:
 
 ```powershell
-kq help    # lists every kq subcommand + auto-discovers all CLI subcommands
+pmq help   # lists every pmq subcommand + auto-discovers all CLI subcommands
 ```
 
-The `kq` function follows the same `karb`/`kflb` pattern: a single
+The `pmq` function follows the same `karb`/`kflb` pattern: a single
 `switch` statement dispatches subcommands. Anything not in the
 explicit list (`start|stop|status|dashboard|state|logs|alerts|health|
 test|drift|report|py|cd|open|help`) is forwarded to
@@ -44,29 +44,29 @@ immediately without editing the profile.
 
 | Task | Command |
 |---|---|
-| Start supervisor (detached, survives terminal close) | `kq start` |
-| Stop supervisor + runner | `kq stop` |
-| Process status (sup / runner / dashboard) | `kq status` |
-| Restart dashboard + open browser | `kq dashboard` |
-| Print + refresh STATE.md | `kq state` |
-| Tail today's paper-mode session log | `kq logs` |
-| Tail ALERTS.md | `kq alerts` |
-| Print health.json | `kq health` |
-| Run all tests | `kq test` |
-| Drift check | `kq drift` |
-| Daily report (default) / weekly | `kq report` / `kq report weekly` |
-| Python REPL (project venv) | `kq py` |
-| cd to project root | `kq cd` |
-| Open dashboard URL | `kq open` |
-| List subcommands | `kq help` |
+| Start supervisor (detached, survives terminal close) | `pmq start` |
+| Stop supervisor + runner | `pmq stop` |
+| Process status (sup / runner / dashboard) | `pmq status` |
+| Restart dashboard + open browser | `pmq dashboard` |
+| Print + refresh STATE.md | `pmq state` |
+| Tail today's paper-mode session log | `pmq logs` |
+| Tail ALERTS.md | `pmq alerts` |
+| Print health.json | `pmq health` |
+| Run all tests | `pmq test` |
+| Drift check | `pmq drift` |
+| Daily report (default) / weekly | `pmq report` / `pmq report weekly` |
+| Python REPL (project venv) | `pmq py` |
+| cd to project root | `pmq cd` |
+| Open dashboard URL | `pmq open` |
+| List subcommands | `pmq help` |
 | **CLI passthrough — any of:** | |
-| Trace a market | `kq trace KXTICKER-...` |
-| Promote eligibility | `kq promote flb_residual` |
-| Backtest | `kq backtest flb_residual` |
-| Settlement ingest now | `kq ingest-settlements` |
-| List recent resolutions | `kq resolutions --limit 50` |
-| Full metric suite for one module | `kq metrics flb_residual --days 30` |
-| Universe snapshot | `kq universe` |
+| Trace a market | `pmq trace KXTICKER-...` |
+| Promote eligibility | `pmq promote flb_residual` |
+| Backtest | `pmq backtest flb_residual` |
+| Settlement ingest now | `pmq ingest-settlements` |
+| List recent resolutions | `pmq resolutions --limit 50` |
+| Full metric suite for one module | `pmq metrics flb_residual --days 30` |
+| Universe snapshot | `pmq universe` |
 
 ## Quick reference (without profile, raw commands)
 
@@ -104,7 +104,7 @@ Verify after install:
 Get-ScheduledTask -TaskName "pmq supervisor"
 Start-ScheduledTask -TaskName "pmq supervisor"   # don't wait for logon
 # 5 minutes later:
-kq-state                                                  # fresh STATE.md timestamp
+pmq state                                                 # fresh STATE.md timestamp
 ```
 
 To uninstall:
