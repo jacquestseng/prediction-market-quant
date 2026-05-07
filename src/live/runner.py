@@ -656,17 +656,23 @@ class Runner:
         if self.pm_client is None or self.pm_ws is None:
             return
         try:
+            # Pull a wider window than we need so we can prefer markets
+            # with non-zero volume after the filter pass.
             mkts = await self.pm_client.list_markets(
-                limit=self.DEFAULT_PM_WATCHLIST_SIZE * 3, status="open",
+                limit=self.DEFAULT_PM_WATCHLIST_SIZE * 10, status="open",
             )
         except Exception as exc:
             logger.warning("pm_list_markets_failed", extra={"error": str(exc)})
             return
-        # Filter: must have a two-sided book (yes_bid + yes_ask both set)
-        liquid = [m for m in mkts if m.yes_bid is not None and m.yes_ask is not None]
-        # Sort by volume desc, take top N
-        liquid.sort(key=lambda x: x.volume, reverse=True)
-        chosen = liquid[: self.DEFAULT_PM_WATCHLIST_SIZE]
+        # Note: gateway.polymarket.us /v1/markets does NOT populate
+        # bestBid/bestAsk in the list response — only volume/openInterest
+        # and metadata. Bid/ask comes via the WS book channel after we
+        # subscribe. So we sort by volume desc and take the top N
+        # without filtering on bid/ask. Markets with volume=0 are
+        # de-prioritized but still admitted if there aren't enough
+        # higher-volume options.
+        mkts.sort(key=lambda x: (x.volume, x.open_interest), reverse=True)
+        chosen = mkts[: self.DEFAULT_PM_WATCHLIST_SIZE]
         # Decorate outcome_id from the cross-venue mapping table
         mapping = reload_mappings()
         for m in chosen:
