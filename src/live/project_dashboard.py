@@ -545,8 +545,32 @@ def _page_strategies(_query: dict | None = None) -> str:
     cutoff = datetime.now(timezone.utc) - timedelta(days=14)
     from src.core.metrics import compute_metrics
     from src.core.metrics_io import fills_dataframe
-    for mid in ("lip_mm", "flb_residual", "cme_macro"):
-        body += f'<div class="mb-4"><div class="text-sm font-semibold text-gray-300 mb-2 mono">{html.escape(mid)}</div>'
+    # Module list expanded for session 6: Module 6 IFF + cross-venue
+    # Modules 7-9 (currently observe-only). Each module rendered with
+    # its venue-affinity badge.
+    _module_venue_badges = {
+        "lip_mm": "K only",
+        "flb_residual": "K + PM",
+        "cme_macro": "K only",
+        "informed_flow_fader": "K + PM",
+        "cross_venue_lead_lag": "PM→K (read PM, trade K)",
+        "cross_venue_retail_fade": "K + PM",
+        "cross_venue_calibration_residual": "K ↔ PM (cheaper side)",
+    }
+    for mid in (
+        "lip_mm", "flb_residual", "cme_macro", "informed_flow_fader",
+        "cross_venue_lead_lag", "cross_venue_retail_fade",
+        "cross_venue_calibration_residual",
+    ):
+        venue_label = _module_venue_badges.get(mid, "")
+        venue_pill = (
+            f'<span class="pill muted ml-2">{html.escape(venue_label)}</span>'
+            if venue_label else ""
+        )
+        body += (
+            f'<div class="mb-4"><div class="text-sm font-semibold text-gray-300 mb-2">'
+            f'<span class="mono">{html.escape(mid)}</span>{venue_pill}</div>'
+        )
         try:
             df = fills_dataframe(module_id=mid, since=cutoff)
         except Exception:

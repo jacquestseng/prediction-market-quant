@@ -22,6 +22,13 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+# Ensure .env is loaded BEFORE we read venue mode env vars below. The
+# supervisor inherits its env from the launching shell which may have
+# .env loaded, but ad-hoc CLI invocations (`pmq status`) start fresh
+# and would otherwise misreport Polymarket as "not-configured".
+from dotenv import load_dotenv as _load_dotenv
+_load_dotenv(PROJECT_ROOT / ".env")
+
 from src.core import db
 from src.core.config import LOGS_PAPER_DIR
 from src.core.kill_criteria import run_all_checks
@@ -140,7 +147,11 @@ def _kill_criteria_summary() -> list[dict]:
 def _module_metrics(*, days: int = 30) -> dict[str, dict]:
     out: dict[str, dict] = {}
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
-    for mid in ("lip_mm", "flb_residual", "cme_macro"):
+    for mid in (
+        "lip_mm", "flb_residual", "cme_macro", "informed_flow_fader",
+        "cross_venue_lead_lag", "cross_venue_retail_fade",
+        "cross_venue_calibration_residual",
+    ):
         try:
             df = fills_dataframe(module_id=mid, since=cutoff)
         except Exception:
@@ -238,7 +249,17 @@ def render() -> str:
     # System
     lines.append("## System")
     lines.append("")
-    lines.append(f"- **Mode**: `{mode}`")
+    # Per-venue mode display (CLAUDE.md P6 extension): both KALSHI_MODE
+    # and POLYMARKET_MODE shown. PM mode "not-configured" when the
+    # operator hasn't minted a Polymarket.US API key yet.
+    pm_mode = (os.environ.get("POLYMARKET_MODE") or "paper").lower()
+    pm_configured = bool(os.environ.get("POLYMARKET_API_KEY_ID"))
+    pm_label = (
+        f"`{pm_mode}`" if pm_configured
+        else "`not-configured` (no POLYMARKET_API_KEY_ID in .env)"
+    )
+    lines.append(f"- **Kalshi mode**: `{mode}`")
+    lines.append(f"- **Polymarket.US mode**: {pm_label}")
     lines.append(f"- **Runner PID**: `{pid}`")
     lines.append(f"- **Supervisor uptime**: `{_format_age(uptime_s)}`")
     lines.append(f"- **Restarts last hour**: `{n_restarts}` / 10 cap")
@@ -257,6 +278,20 @@ def render() -> str:
         lines.append(f"- **Last reconciliation**: {recon_age} ago, "
                      f"source={recon.get('source')}, drift={recon.get('drift') or '—'}")
     lines.append(f"- **Paper days**: {days} / 30 needed for P6.c live promotion")
+    # Cross-venue outcome-lock status: count of mappings loaded from
+    # config/outcome_mappings.yaml. 0 = no overlap markets configured;
+    # cross-venue strategies (Modules 7-9) have nothing to operate on
+    # until the operator populates the YAML or the auto-discovery
+    # heuristic ships.
+    try:
+        from src.core.outcome_mappings import get_outcome_mappings
+        n_mappings = len(get_outcome_mappings())
+    except Exception:
+        n_mappings = 0
+    lines.append(
+        f"- **Cross-venue mappings**: `{n_mappings}` "
+        f"({'edit config/outcome_mappings.yaml to enable cross-venue lock' if n_mappings == 0 else 'cross_venue_outcome_lock active'})"
+    )
     lines.append("")
 
     # Modules
@@ -264,7 +299,13 @@ def render() -> str:
     lines.append("")
     lines.append("| Module | Status | 30d Sortino | Hit rate | Ann ret on capital | Fills | Distance to kill |")
     lines.append("|---|---|---:|---:|---:|---:|---:|")
-    for mid in ("lip_mm", "flb_residual", "cme_macro"):
+    # Module list expanded for session 6 to include Module 6 IFF and
+    # the three cross-venue Modules 7-9 (which currently observe-only).
+    for mid in (
+        "lip_mm", "flb_residual", "cme_macro", "informed_flow_fader",
+        "cross_venue_lead_lag", "cross_venue_retail_fade",
+        "cross_venue_calibration_residual",
+    ):
         m = metrics.get(mid, {})
         st = status.get(mid, "—")
         sort = "—" if m.get("sortino") is None else f"{m['sortino']:.2f}"
