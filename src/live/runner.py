@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import signal as os_signal
 import sys
 import time
@@ -58,10 +59,19 @@ from src.core.risk_manager import RiskManager
 from src.core.signal_aggregator import SignalAggregator
 from src.data.kalshi_ws import KalshiWS
 from src.strategies.base import Strategy
+from src.strategies.cross_venue import (
+    CrossVenueCalibrationResidualStrategy,
+    CrossVenueLeadLagStrategy,
+    CrossVenueRetailFadeStrategy,
+    _CrossVenueBookCache,
+)
 from src.strategies.flb_residual import FLBResidualStrategy
 from src.strategies.informed_flow_fader import InformedFlowFader
 from src.strategies.lip_market_maker import LIPMarketMaker
 from src.strategies.cme_macro import CMEMacroStrategy
+from src.core.outcome_mappings import get_outcome_mappings, reload as reload_mappings
+from src.core.venues.polymarket import PolymarketClient
+from src.data.ws.polymarket import PolymarketWS
 
 logger = get_logger(__name__)
 
@@ -142,9 +152,37 @@ class Runner:
         self.ws = KalshiWS(settings=self.settings)
         self.risk = RiskManager(settings=self.settings)
 
+        # Polymarket.US is opt-in: only instantiated if the operator has
+        # minted an API key (POLYMARKET_API_KEY_ID set). Without it, the
+        # runner behaves exactly as Kalshi-only — preserves the running
+        # paper-mode session for users who haven't set up PM yet.
+        self._pm_enabled = bool(os.environ.get("POLYMARKET_API_KEY_ID"))
+        self.pm_client: Optional[PolymarketClient] = None
+        self.pm_ws: Optional[PolymarketWS] = None
+        if self._pm_enabled:
+            try:
+                self.pm_client = PolymarketClient(settings=self.settings)
+                self.pm_ws = PolymarketWS(client=self.pm_client)
+                logger.info(
+                    "polymarket_us_enabled",
+                    extra={"mode": os.environ.get("POLYMARKET_MODE", "paper")},
+                )
+            except Exception as exc:
+                logger.warning(
+                    "polymarket_us_init_failed",
+                    extra={"error": str(exc)},
+                )
+                self._pm_enabled = False
+
+        # Cross-venue book cache shared by all cross-venue strategies so
+        # they observe the same K and PM mids. Updated by both the
+        # Kalshi WS (_on_book) and the Polymarket WS (_on_pm_book).
+        self._cross_venue_cache = _CrossVenueBookCache()
+
         # Strategies. Capital allocation rebalanced to admit Module 6
-        # (informed_flow_fader): pulled 0.15 from lip_mm (still the
-        # foundation at 0.25) and 0.05 from cme_macro (data-blocked).
+        # (informed_flow_fader) and the cross-venue skeletons. Modules
+        # 7-9 default to 0% allocation (observe-only); they earn capital
+        # only after backtest + paper validation.
         self.strategies: list[Strategy] = [
             LIPMarketMaker(
                 module_id="lip_mm",
@@ -154,12 +192,32 @@ class Runner:
             FLBResidualStrategy(module_id="flb_residual", capital_allocation=0.10),
             CMEMacroStrategy(module_id="cme_macro", capital_allocation=0.15),
             InformedFlowFader(module_id="informed_flow_fader", capital_allocation=0.15),
+            CrossVenueLeadLagStrategy(
+                module_id="cross_venue_lead_lag",
+                capital_allocation=0.0,
+                enabled=False,
+                book_cache=self._cross_venue_cache,
+            ),
+            CrossVenueRetailFadeStrategy(
+                module_id="cross_venue_retail_fade",
+                capital_allocation=0.0,
+                enabled=False,
+                book_cache=self._cross_venue_cache,
+            ),
+            CrossVenueCalibrationResidualStrategy(
+                module_id="cross_venue_calibration_residual",
+                capital_allocation=0.0,
+                enabled=False,
+                book_cache=self._cross_venue_cache,
+            ),
         ]
         self._capital_map = {s.module_id: s.capital_allocation for s in self.strategies}
         self.aggregator = SignalAggregator(self._capital_map)
         self.execution = ExecutionLayer(client=self.client, risk=self.risk, settings=self.settings)
 
-        # In-memory market metadata cache
+        # In-memory market metadata cache (keyed by ticker — Kalshi
+        # ticker or Polymarket slug; both are unique within their venue
+        # and we encode venue on the Market object itself).
         self._markets: dict[str, Market] = {}
         # Active LIP-eligible ticker set, refreshed every LIP_REFRESH_SECONDS
         self._lip_tickers: set[str] = set()
@@ -252,12 +310,27 @@ class Runner:
 
             await self._build_watchlist()
             await self._connect_ws()
-            await asyncio.gather(
+            # Polymarket.US: build a small watchlist and connect WS in
+            # parallel with Kalshi. Only fires when self._pm_enabled
+            # (POLYMARKET_API_KEY_ID set in .env).
+            tasks: list[Any] = [
                 self._run_ws(),
                 self._heartbeat_loop(),
                 self._lip_refresh_loop(),
-                return_exceptions=True,
-            )
+            ]
+            if self._pm_enabled and self.pm_ws is not None:
+                try:
+                    await self.pm_client.aopen()  # type: ignore[union-attr]
+                    await self._build_pm_watchlist()
+                    self._wire_pm_callbacks()
+                    tasks.append(self._run_pm_ws())
+                except Exception as exc:
+                    logger.warning(
+                        "polymarket_us_startup_failed",
+                        extra={"error": str(exc)},
+                    )
+                    self._pm_enabled = False
+            await asyncio.gather(*tasks, return_exceptions=True)
         finally:
             await self._shutdown()
 
@@ -307,6 +380,16 @@ class Runner:
         )
         if not watch:
             logger.warning("watchlist_empty")
+        # Decorate Kalshi markets with cross-venue outcome_id from
+        # config/outcome_mappings.yaml so RiskManager.cross_venue_outcome_lock
+        # sees them. The default mappings file is empty, so this is
+        # a no-op until the operator populates overlap markets.
+        mapping = reload_mappings()
+        for m in watch:
+            oid = mapping.lookup(venue="kalshi", ticker=m.ticker)
+            if oid:
+                m_decorated = Market(**{**m.__dict__, "outcome_id": oid})  # type: ignore[arg-type]
+                self._markets[m.ticker] = m_decorated
         self.ws.add_tickers([m.ticker for m in watch])
         logger.info(
             "watchlist_built",
@@ -314,6 +397,10 @@ class Runner:
                 "tickers": [m.ticker for m in watch],
                 "count": len(watch),
                 "n_event_tickers": len({m.event_ticker for m in watch}),
+                "n_outcome_mapped": sum(
+                    1 for m in watch
+                    if mapping.lookup(venue="kalshi", ticker=m.ticker)
+                ),
             },
         )
 
@@ -554,6 +641,125 @@ class Runner:
         n = int(budget / price)
         return max(0, n)
 
+    # ---- Polymarket.US watcher ----------------------------------------
+
+    DEFAULT_PM_WATCHLIST_SIZE = 10
+
+    async def _build_pm_watchlist(self) -> None:
+        """Build a small Polymarket.US watchlist and stage it on the PM
+        WS. v1 uses gateway.polymarket.us list_markets — categories
+        with the most cross-venue overlap (politics, NFL, NBA) bubble
+        up by volume. Decorates each Market with outcome_id from
+        config/outcome_mappings.yaml so the cross_venue_outcome_lock
+        can act on them.
+        """
+        if self.pm_client is None or self.pm_ws is None:
+            return
+        try:
+            mkts = await self.pm_client.list_markets(
+                limit=self.DEFAULT_PM_WATCHLIST_SIZE * 3, status="open",
+            )
+        except Exception as exc:
+            logger.warning("pm_list_markets_failed", extra={"error": str(exc)})
+            return
+        # Filter: must have a two-sided book (yes_bid + yes_ask both set)
+        liquid = [m for m in mkts if m.yes_bid is not None and m.yes_ask is not None]
+        # Sort by volume desc, take top N
+        liquid.sort(key=lambda x: x.volume, reverse=True)
+        chosen = liquid[: self.DEFAULT_PM_WATCHLIST_SIZE]
+        # Decorate outcome_id from the cross-venue mapping table
+        mapping = reload_mappings()
+        for m in chosen:
+            oid = mapping.lookup(venue="polymarket", ticker=m.ticker)
+            if oid:
+                # Market is frozen + slots; rebuild with the outcome_id
+                m = Market(**{**m.__dict__, "outcome_id": oid})  # type: ignore[arg-type]
+            self._markets[m.ticker] = m
+        self.pm_ws.add_tickers([m.ticker for m in chosen])
+        logger.info(
+            "pm_watchlist_built",
+            extra={
+                "count": len(chosen),
+                "tickers": [m.ticker for m in chosen][:10],
+                "n_outcome_mapped": sum(
+                    1 for m in chosen if mapping.lookup(venue="polymarket", ticker=m.ticker)
+                ),
+            },
+        )
+
+    def _wire_pm_callbacks(self) -> None:
+        """Wire the PM WS callbacks onto the runner's handlers. Same
+        Strategy.on_orderbook / on_trade dispatch as Kalshi side, just
+        with venue='polymarket' on the Market / msg payload."""
+        if self.pm_ws is None:
+            return
+        self.pm_ws.on_book(self._on_pm_book)
+        self.pm_ws.on_trade(self._on_pm_trade)
+
+    async def _on_pm_book(self, snap: OrderBookSnapshot) -> None:
+        """Polymarket book update — fan out to strategies the same way
+        Kalshi book updates do, but with the PM-tagged Market object.
+        Reuses ExecutionLayer.update_book so the paper simulator's
+        latest-book mirror tracks both venues."""
+        self.execution.update_book(snap)
+        market = self._markets.get(snap.ticker)
+        if market is None:
+            return
+        for s in self.strategies:
+            try:
+                sigs = await s.on_orderbook(snap, market)
+            except Exception:
+                logger.exception(
+                    "pm_strategy_on_orderbook_failed",
+                    extra={"module_id": s.module_id, "ticker": snap.ticker},
+                )
+                continue
+            for sig in sigs:
+                self.aggregator.add(sig)
+        qrs = self.aggregator.aggregate(markets_by_ticker=self._markets)
+        for qr in qrs:
+            await self._handle_quote_request(qr)
+
+    async def _on_pm_trade(self, msg: dict) -> None:
+        """Polymarket public trade. Strategies (Module 6 IFF + cross-
+        venue retail fade) consume these for retail-pressure scoring."""
+        ticker = msg.get("market_slug") or msg.get("slug") or msg.get("market_ticker") or ""
+        market = self._markets.get(ticker)
+        if market is None:
+            return
+        # Normalize keys so InformedFlowFader's existing on_trade handler
+        # works without venue-specific branching. PM uses 'price' and
+        # 'size' rather than Kalshi's 'yes_price_dollars' + 'count_fp'.
+        norm = dict(msg)
+        norm.setdefault("market_ticker", ticker)
+        norm.setdefault("yes_price_dollars", msg.get("price"))
+        norm.setdefault("count_fp", msg.get("size"))
+        for s in self.strategies:
+            try:
+                sigs = await s.on_trade(norm, market)
+            except Exception:
+                logger.exception(
+                    "pm_strategy_on_trade_failed",
+                    extra={"module_id": s.module_id, "ticker": ticker},
+                )
+                continue
+            for sig in sigs:
+                self.aggregator.add(sig)
+        qrs = self.aggregator.aggregate(markets_by_ticker=self._markets)
+        for qr in qrs:
+            await self._handle_quote_request(qr)
+
+    async def _run_pm_ws(self) -> None:
+        """Spawn the PM WS consume loop. Crashes are logged but don't
+        bring down the Kalshi side — gather() with return_exceptions
+        absorbs them."""
+        if self.pm_ws is None:
+            return
+        try:
+            await self.pm_ws.run()
+        except Exception:
+            logger.exception("pm_ws_run_crashed")
+
     # ---- loops ---------------------------------------------------------
 
     async def _run_ws(self) -> None:
@@ -641,6 +847,17 @@ class Runner:
             await self.client.aclose()
         except Exception:
             pass
+        # Polymarket.US side — close in the same defensive style
+        if self.pm_ws is not None:
+            try:
+                await self.pm_ws.close()
+            except Exception:
+                pass
+        if self.pm_client is not None:
+            try:
+                await self.pm_client.aclose()
+            except Exception:
+                pass
         try:
             self.execution.close()
         except Exception:
