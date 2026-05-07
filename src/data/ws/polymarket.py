@@ -1,0 +1,443 @@
+"""Polymarket.US WebSocket consumer.
+
+Targets `wss://api.polymarket.us/v1/ws/markets` (public market data) and
+`wss://api.polymarket.us/v1/ws/private` (orders / positions / balance).
+Both require Ed25519-signed handshake headers — Polymarket.US authenticates
+the WS connection identically to REST (per
+`research/polymarket_us_docs/api_reference/websocket/overview.md`).
+
+Subscription types (per docs):
+
+  Markets WS (`/v1/ws/markets`):
+    1 — MARKET_DATA       full book + market stats
+    2 — MARKET_DATA_LITE  best-bid/offer only
+    3 — TRADE             public trade prints
+
+  Private WS (`/v1/ws/private`):
+    1 — ORDER             order updates
+    3 — POSITION          position changes
+    4 — ACCOUNT_BALANCE   balance updates
+
+Auth: signed string = `f"{ts_ms}GET{ws_path}"` (same algorithm as REST,
+no body). Headers `X-PM-Access-Key`, `X-PM-Timestamp`, `X-PM-Signature`.
+
+DESIGN CHOICE (not from research): we maintain a per-ticker book mirror
+matching the Kalshi WS pattern so strategies can use the same
+on_book(OrderBookSnapshot) callback regardless of venue. Polymarket.US
+returns BOTH bids and asks (unlike Kalshi which returns bids only); we
+convert to our internal bids-only-with-derived-NO model in
+`parse_orderbook` (already shipped in venues/polymarket.py).
+
+References:
+- research/polymarket_us_docs/api_reference/websocket/overview.md
+- research/polymarket_us_docs/api_reference/authentication.md
+- research/polymarket_us_docs/api_reference/rate_limits.md
+- src/core/venues/polymarket.py — REST client + parsers (re-used here)
+- src/data/kalshi_ws.py — pattern reference (Kalshi twin)
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import random
+import time
+from collections import defaultdict
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable, Optional
+
+import websockets
+
+from src.core.domain import OrderBookSnapshot
+from src.core.venues.polymarket import (
+    PolymarketClient,
+    WS_PRIVATE_URL,
+    WS_PUBLIC_URL,
+    parse_orderbook,
+)
+
+logger = logging.getLogger(__name__)
+
+
+# ---- Subscription enums (matching docs) -----------------------------------
+
+# Markets WS subscription_type
+SUB_MARKET_DATA = 1
+SUB_MARKET_DATA_LITE = 2
+SUB_TRADE = 3
+
+# Private WS subscription_type
+SUB_ORDER = 1
+SUB_POSITION = 3
+SUB_ACCOUNT_BALANCE = 4
+
+
+# ---- Callback types -------------------------------------------------------
+
+BookCallback = Callable[[OrderBookSnapshot], Awaitable[None]]
+TradeCallback = Callable[[dict], Awaitable[None]]
+FillCallback = Callable[[dict], Awaitable[None]]
+
+
+@dataclass
+class _Subscription:
+    """Tracking state for a single subscription request_id."""
+
+    request_id: str
+    subscription_type: int
+    market_slugs: list[str] = field(default_factory=list)
+    confirmed: bool = False
+
+
+class PolymarketWS:
+    """Async Polymarket.US WS consumer.
+
+    Lifecycle:
+        ws = PolymarketWS()
+        ws.add_tickers(['nfl-kc-phi-2026-02-09'])
+        ws.on_book(my_book_handler)
+        ws.on_trade(my_trade_handler)
+        await ws.connect_public()
+        await ws.subscribe_market_data()
+        await ws.subscribe_trades()
+        await ws.run()  # consumes until close
+
+    Auto-reconnect on connection drop, exponential backoff capped at
+    60s. Heartbeat watchdog: if no message (incl. heartbeat) for 90s,
+    forces reconnect — matches the docs guidance ("reconnect if
+    heartbeats stop").
+    """
+
+    HEARTBEAT_TIMEOUT_SECONDS = 90.0
+    RECONNECT_INITIAL_BACKOFF_SECONDS = 1.0
+    RECONNECT_MAX_BACKOFF_SECONDS = 60.0
+
+    def __init__(self, *, client: Optional[PolymarketClient] = None) -> None:
+        self.client = client or PolymarketClient()
+        self.tickers: set[str] = set()
+        self._ws: Optional[Any] = None
+        self._subs: dict[str, _Subscription] = {}
+        self._book_cbs: list[BookCallback] = []
+        self._trade_cbs: list[TradeCallback] = []
+        self._fill_cbs: list[FillCallback] = []
+        self._stop = asyncio.Event()
+        self._last_msg_ts: float = time.monotonic()
+        self._req_counter: int = 0
+        # Local book mirror per ticker (last full snapshot), updated by
+        # MARKET_DATA messages. The runner reads via property.
+        self._books: dict[str, OrderBookSnapshot] = {}
+
+    # ---- registration ----
+
+    def add_tickers(self, tickers: list[str]) -> None:
+        """Stage tickers for the next subscribe call."""
+        self.tickers.update(tickers)
+
+    def on_book(self, cb: BookCallback) -> None:
+        self._book_cbs.append(cb)
+
+    def on_trade(self, cb: TradeCallback) -> None:
+        self._trade_cbs.append(cb)
+
+    def on_fill(self, cb: FillCallback) -> None:
+        self._fill_cbs.append(cb)
+
+    @property
+    def latest_book(self) -> dict[str, OrderBookSnapshot]:
+        return dict(self._books)
+
+    # ---- connect ----
+
+    def _next_request_id(self) -> str:
+        self._req_counter += 1
+        return f"pmus-ws-{self._req_counter}"
+
+    def _signed_headers(self, ws_path: str) -> dict[str, str]:
+        """WS handshake auth — identical signing scheme to REST.
+        Path is `/v1/ws/markets` or `/v1/ws/private`."""
+        # Re-use the client's signing infra. Method is "GET" for the
+        # WS upgrade per docs.
+        return self.client._signed_headers("GET", ws_path)
+
+    async def connect_public(self) -> None:
+        """Open the markets (public-data) WS.
+
+        NOTE: Polymarket.US authenticates BOTH WS endpoints, even the
+        markets one (different from .com). If POLYMARKET_API_KEY_ID
+        isn't set we fall back to no auth and let the server reject —
+        the operator gets a clear 401 in the log.
+        """
+        try:
+            headers = self._signed_headers("/v1/ws/markets")
+        except RuntimeError as exc:
+            logger.warning(
+                "pmus_ws_no_auth",
+                extra={"reason": str(exc)},
+            )
+            headers = {}
+        logger.info("pmus_ws_connecting", extra={"url": WS_PUBLIC_URL})
+        self._ws = await websockets.connect(
+            WS_PUBLIC_URL,
+            additional_headers=list(headers.items()) if headers else None,
+            ping_interval=20, ping_timeout=20,
+            max_size=4 * 1024 * 1024,  # 4 MB; full book snapshots can be large
+        )
+        self._last_msg_ts = time.monotonic()
+        logger.info("pmus_ws_connected", extra={"url": WS_PUBLIC_URL})
+
+    # ---- subscribe ----
+
+    async def _send(self, msg: dict) -> None:
+        if self._ws is None:
+            raise RuntimeError("PolymarketWS: not connected")
+        await self._ws.send(json.dumps(msg))
+
+    async def subscribe_market_data(self, *, lite: bool = False) -> None:
+        """Subscribe to MARKET_DATA (full book) or MARKET_DATA_LITE
+        (BBO only) for the staged tickers."""
+        if not self.tickers:
+            logger.warning("pmus_subscribe_market_data_empty_tickers")
+            return
+        rid = self._next_request_id()
+        sub_type = SUB_MARKET_DATA_LITE if lite else SUB_MARKET_DATA
+        self._subs[rid] = _Subscription(
+            request_id=rid, subscription_type=sub_type,
+            market_slugs=sorted(self.tickers),
+        )
+        await self._send({
+            "subscribe": {
+                "request_id": rid,
+                "subscription_type": sub_type,
+                "market_slugs": sorted(self.tickers),
+            }
+        })
+        logger.info(
+            "pmus_subscribed",
+            extra={"channel": "MARKET_DATA" if not lite else "MARKET_DATA_LITE",
+                   "rid": rid, "n_tickers": len(self.tickers)},
+        )
+
+    async def subscribe_trades(self) -> None:
+        if not self.tickers:
+            logger.warning("pmus_subscribe_trades_empty_tickers")
+            return
+        rid = self._next_request_id()
+        self._subs[rid] = _Subscription(
+            request_id=rid, subscription_type=SUB_TRADE,
+            market_slugs=sorted(self.tickers),
+        )
+        await self._send({
+            "subscribe": {
+                "request_id": rid,
+                "subscription_type": SUB_TRADE,
+                "market_slugs": sorted(self.tickers),
+            }
+        })
+        logger.info(
+            "pmus_subscribed",
+            extra={"channel": "TRADE", "rid": rid,
+                   "n_tickers": len(self.tickers)},
+        )
+
+    # ---- consume ----
+
+    async def _dispatch(self, msg: dict) -> None:
+        """Fan out a parsed WS message to the appropriate callbacks.
+
+        Polymarket.US response shape per overview.md:
+            {
+              "request_id": "...",
+              "subscription_type": 1,
+              "<type>_subscription_snapshot": { ... }
+            }
+        or for incremental updates:
+            {
+              "request_id": "...",
+              "subscription_type": 1,
+              "<type>_subscription_update": { ... }
+            }
+        Heartbeats: {"heartbeat": {}}
+        Errors:     {"request_id": "...", "error": "..."}
+        """
+        # Heartbeat
+        if "heartbeat" in msg:
+            self._last_msg_ts = time.monotonic()
+            return
+
+        # Error on a subscription
+        if "error" in msg:
+            logger.warning("pmus_ws_error", extra={"msg": msg})
+            return
+
+        sub_type = msg.get("subscription_type")
+        rid = msg.get("request_id")
+        # Mark subscription confirmed on first response
+        if rid in self._subs and not self._subs[rid].confirmed:
+            self._subs[rid].confirmed = True
+            logger.info(
+                "pmus_subscription_confirmed",
+                extra={"rid": rid, "subscription_type": sub_type},
+            )
+
+        # MARKET_DATA — full book or BBO. Look for any field ending in
+        # _snapshot or _update.
+        if sub_type in (SUB_MARKET_DATA, SUB_MARKET_DATA_LITE):
+            await self._handle_market_data(msg)
+            return
+        if sub_type == SUB_TRADE:
+            await self._handle_trade(msg)
+            return
+        # Private channels (only relevant on the private WS)
+        if sub_type == SUB_ORDER:
+            for cb in self._fill_cbs:
+                try:
+                    await cb(msg)
+                except Exception:
+                    logger.exception("pmus_fill_cb_failed")
+            return
+
+        # Unknown — log and continue
+        logger.debug("pmus_ws_unknown_msg", extra={"sub_type": sub_type})
+
+    async def _handle_market_data(self, msg: dict) -> None:
+        """Convert a MARKET_DATA payload into our internal
+        OrderBookSnapshot and fan out to book callbacks."""
+        snap = (
+            msg.get("market_data_subscription_snapshot")
+            or msg.get("market_data_subscription_update")
+            or msg.get("market_data_lite_subscription_snapshot")
+            or msg.get("market_data_lite_subscription_update")
+            or {}
+        )
+        markets = snap.get("markets") or [snap]
+        for entry in markets:
+            ticker = entry.get("market_slug") or entry.get("slug")
+            if not ticker:
+                continue
+            book_payload = entry.get("order_book") or entry
+            try:
+                ob = parse_orderbook(ticker, book_payload)
+            except Exception:
+                logger.exception(
+                    "pmus_parse_book_failed", extra={"ticker": ticker}
+                )
+                continue
+            self._books[ticker] = ob
+            for cb in self._book_cbs:
+                try:
+                    await cb(ob)
+                except Exception:
+                    logger.exception(
+                        "pmus_book_cb_failed", extra={"ticker": ticker}
+                    )
+
+    async def _handle_trade(self, msg: dict) -> None:
+        """Forward TRADE messages to the trade callbacks. The runner's
+        existing on_trade handler accepts a dict, so we pass through."""
+        snap = (
+            msg.get("trade_subscription_snapshot")
+            or msg.get("trade_subscription_update")
+            or {}
+        )
+        trades = snap.get("trades") or []
+        if not trades and "trade" in snap:
+            trades = [snap["trade"]]
+        for tr in trades:
+            # Tag with venue so the runner-side dispatcher knows which
+            # strategy on_trade handlers to invoke.
+            tr.setdefault("venue", "polymarket")
+            for cb in self._trade_cbs:
+                try:
+                    await cb(tr)
+                except Exception:
+                    logger.exception("pmus_trade_cb_failed")
+
+    # ---- run loop ----
+
+    async def run(self) -> None:
+        """Main consume loop with auto-reconnect.
+
+        Reconnects on:
+        - websockets.ConnectionClosed
+        - heartbeat timeout (no message for HEARTBEAT_TIMEOUT_SECONDS)
+        - any other exception in the consume coroutine
+
+        Backoff: exponential from 1s to 60s, full-jitter (per AWS
+        recommendation; mirrors kalshi_ws.py pattern)."""
+        backoff = self.RECONNECT_INITIAL_BACKOFF_SECONDS
+        while not self._stop.is_set():
+            try:
+                if self._ws is None:
+                    await self.connect_public()
+                    await self.subscribe_market_data()
+                    await self.subscribe_trades()
+                    backoff = self.RECONNECT_INITIAL_BACKOFF_SECONDS
+                await self._consume_until_close()
+            except websockets.ConnectionClosed as exc:
+                logger.warning(
+                    "pmus_ws_closed",
+                    extra={"code": exc.code, "reason": str(exc)},
+                )
+            except Exception as exc:
+                logger.exception(
+                    "pmus_ws_consume_crashed", extra={"error": str(exc)}
+                )
+            # Reconnect path
+            try:
+                if self._ws is not None:
+                    await self._ws.close()
+            except Exception:
+                pass
+            self._ws = None
+            if self._stop.is_set():
+                break
+            sleep_for = backoff * (0.5 + random.random())
+            logger.info("pmus_ws_reconnect_in", extra={"seconds": round(sleep_for, 2)})
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=sleep_for)
+            except asyncio.TimeoutError:
+                pass
+            backoff = min(self.RECONNECT_MAX_BACKOFF_SECONDS, backoff * 2)
+
+    async def _consume_until_close(self) -> None:
+        """Inner consume loop. Heartbeat watchdog enforced by
+        wait_for + raises asyncio.TimeoutError on stall."""
+        while not self._stop.is_set():
+            try:
+                raw = await asyncio.wait_for(
+                    self._ws.recv(), timeout=self.HEARTBEAT_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "pmus_heartbeat_timeout",
+                    extra={"timeout_s": self.HEARTBEAT_TIMEOUT_SECONDS},
+                )
+                raise
+            self._last_msg_ts = time.monotonic()
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError:
+                logger.warning("pmus_ws_bad_json", extra={"raw": str(raw)[:200]})
+                continue
+            await self._dispatch(msg)
+
+    async def close(self) -> None:
+        self._stop.set()
+        if self._ws is not None:
+            try:
+                await self._ws.close()
+            except Exception:
+                pass
+            self._ws = None
+
+
+__all__ = [
+    "PolymarketWS",
+    "SUB_MARKET_DATA",
+    "SUB_MARKET_DATA_LITE",
+    "SUB_TRADE",
+    "SUB_ORDER",
+    "SUB_POSITION",
+    "SUB_ACCOUNT_BALANCE",
+]

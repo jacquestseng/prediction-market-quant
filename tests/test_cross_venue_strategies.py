@@ -1,0 +1,231 @@
+"""Tests for the three cross-venue strategy skeletons.
+
+Each must:
+  - Instantiate cleanly with `enabled=False` default
+  - Emit zero signals while disabled (even with rich book data)
+  - Update its book cache on every on_orderbook call (warm-state)
+  - When enabled with crafted inputs, produce a signal that names
+    the right venue, side, and fair_value pattern
+
+CLAUDE.md P5 (revised) compliance: cross-venue strategies always
+emit on a SINGLE venue (the trade venue). The other venue is read-only.
+"""
+from __future__ import annotations
+
+import os
+import sys
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+import pytest
+
+from src.core.domain import Market, OrderBookSnapshot
+from src.strategies.cross_venue import (
+    CrossVenueCalibrationResidualStrategy,
+    CrossVenueLeadLagStrategy,
+    CrossVenueRetailFadeStrategy,
+    _CrossVenueBookCache,
+)
+
+
+def _book(ticker: str, mid_yes: Decimal, ts: datetime) -> OrderBookSnapshot:
+    half = Decimal("0.005")
+    return OrderBookSnapshot(
+        ticker=ticker, ts=ts,
+        yes_dollars=((mid_yes - half, Decimal("100")),),
+        no_dollars=((Decimal("1") - mid_yes - half, Decimal("100")),),
+    )
+
+
+def _market(
+    *, ticker: str, venue: str = "kalshi",
+    outcome_id: str | None = "fomc-2026-12-25bp-cut",
+    category: str = "macro",
+) -> Market:
+    return Market(
+        ticker=ticker, event_ticker=ticker, series_ticker=ticker,
+        status="open",
+        yes_bid=Decimal("0.40"), yes_ask=Decimal("0.45"),
+        no_bid=Decimal("0.55"), no_ask=Decimal("0.60"),
+        last_price=Decimal("0.42"),
+        volume=1000, open_interest=500,
+        fee_type="standard" if venue == "kalshi" else "pmus_uniform",
+        category=category, venue=venue, outcome_id=outcome_id,
+    )
+
+
+# ---- _CrossVenueBookCache helper ----
+
+
+def test_cache_skips_none_outcome():
+    cache = _CrossVenueBookCache()
+    cache.update(outcome_id=None, venue="kalshi",
+                 mid=Decimal("0.5"), ts=datetime.now(timezone.utc))
+    assert cache.latest_pair("anything") is None
+
+
+def test_cache_returns_pair_when_both_venues_seen():
+    cache = _CrossVenueBookCache()
+    now = datetime.now(timezone.utc)
+    cache.update(outcome_id="o1", venue="kalshi",
+                 mid=Decimal("0.42"), ts=now)
+    cache.update(outcome_id="o1", venue="polymarket",
+                 mid=Decimal("0.46"), ts=now)
+    pair = cache.latest_pair("o1")
+    assert pair is not None
+    k, p, _, _ = pair
+    assert k == Decimal("0.42")
+    assert p == Decimal("0.46")
+
+
+# ---- Module 7: lead-lag ----
+
+
+@pytest.mark.asyncio
+async def test_lead_lag_disabled_emits_nothing_but_updates_cache():
+    s = CrossVenueLeadLagStrategy()  # enabled=False default
+    now = datetime.now(timezone.utc)
+    sigs = list(await s.on_orderbook(
+        _book("KX-FED", Decimal("0.40"), now),
+        _market(ticker="KX-FED", venue="kalshi"),
+    ))
+    assert sigs == []
+    # Cache must have been warmed
+    assert ("kalshi" in (s.cache.mids.get("fomc-2026-12-25bp-cut") or {}))
+
+
+@pytest.mark.asyncio
+async def test_lead_lag_emits_kalshi_signal_when_pm_diverges():
+    s = CrossVenueLeadLagStrategy(enabled=True, capital_allocation=0.10)
+    now = datetime.now(timezone.utc)
+    # Seed PM at 0.46
+    await s.on_orderbook(
+        _book("pm-fomc", Decimal("0.46"), now),
+        _market(ticker="pm-fomc", venue="polymarket"),
+    )
+    # K at 0.40 — 6¢ gap, well over the 2¢ minimum
+    sigs = list(await s.on_orderbook(
+        _book("KX-FED", Decimal("0.40"), now),
+        _market(ticker="KX-FED", venue="kalshi"),
+    ))
+    assert len(sigs) == 1
+    sig = sigs[0]
+    # Lead-lag emits on Kalshi only (PM is read-only flow)
+    assert sig.venue == "kalshi"
+    assert sig.module_id == "cross_venue_lead_lag"
+    # Fair value is mid of K and P → 0.43
+    assert sig.fair_value == Decimal("0.4300")
+    assert "ng_et_al" in sig.source_paper.lower()
+
+
+@pytest.mark.asyncio
+async def test_lead_lag_skips_excluded_domain():
+    s = CrossVenueLeadLagStrategy(enabled=True, capital_allocation=0.10)
+    now = datetime.now(timezone.utc)
+    await s.on_orderbook(
+        _book("pm-w", Decimal("0.46"), now),
+        _market(ticker="pm-w", venue="polymarket", category="weather"),
+    )
+    sigs = list(await s.on_orderbook(
+        _book("KX-W", Decimal("0.40"), now),
+        _market(ticker="KX-W", venue="kalshi", category="weather"),
+    ))
+    assert sigs == []
+
+
+@pytest.mark.asyncio
+async def test_lead_lag_skips_when_pm_data_stale():
+    s = CrossVenueLeadLagStrategy(enabled=True, capital_allocation=0.10)
+    old = datetime.now(timezone.utc) - timedelta(seconds=300)
+    now = datetime.now(timezone.utc)
+    await s.on_orderbook(
+        _book("pm-fomc", Decimal("0.46"), old),
+        _market(ticker="pm-fomc", venue="polymarket"),
+    )
+    sigs = list(await s.on_orderbook(
+        _book("KX-FED", Decimal("0.40"), now),
+        _market(ticker="KX-FED", venue="kalshi"),
+    ))
+    assert sigs == []
+
+
+# ---- Module 8: retail fade ----
+
+
+@pytest.mark.asyncio
+async def test_retail_fade_disabled_emits_nothing():
+    s = CrossVenueRetailFadeStrategy()
+    sigs = list(await s.on_trade({}, _market(ticker="KX-FED")))
+    assert sigs == []
+
+
+# ---- Module 9: calibration residual ----
+
+
+@pytest.mark.asyncio
+async def test_calibration_residual_disabled_emits_nothing():
+    s = CrossVenueCalibrationResidualStrategy()
+    now = datetime.now(timezone.utc)
+    sigs = list(await s.on_orderbook(
+        _book("KX-FED", Decimal("0.40"), now),
+        _market(ticker="KX-FED", venue="kalshi"),
+    ))
+    assert sigs == []
+
+
+@pytest.mark.asyncio
+async def test_calibration_residual_emits_on_chosen_venue_only():
+    s = CrossVenueCalibrationResidualStrategy(enabled=True, capital_allocation=0.05)
+    now = datetime.now(timezone.utc)
+    # Seed Kalshi at 0.40, Polymarket at 0.46 — 6¢ gap
+    await s.on_orderbook(
+        _book("KX-FED", Decimal("0.40"), now),
+        _market(ticker="KX-FED", venue="kalshi"),
+    )
+    await s.on_orderbook(
+        _book("pm-fomc", Decimal("0.46"), now),
+        _market(ticker="pm-fomc", venue="polymarket"),
+    )
+    # Now query each side — only one should emit a signal (the chosen venue)
+    sigs_k = list(await s.on_orderbook(
+        _book("KX-FED", Decimal("0.40"), now),
+        _market(ticker="KX-FED", venue="kalshi"),
+    ))
+    sigs_p = list(await s.on_orderbook(
+        _book("pm-fomc", Decimal("0.46"), now),
+        _market(ticker="pm-fomc", venue="polymarket"),
+    ))
+    # Exactly one should produce a signal
+    n_signals = len(sigs_k) + len(sigs_p)
+    assert n_signals == 1, f"expected exactly one signal across venues, got K={len(sigs_k)} P={len(sigs_p)}"
+    # The signal that fires must name the venue it's on
+    sig = (sigs_k or sigs_p)[0]
+    assert sig.venue in ("kalshi", "polymarket")
+    assert sig.module_id == "cross_venue_calibration_residual"
+
+
+@pytest.mark.asyncio
+async def test_calibration_residual_skips_when_gap_too_small():
+    s = CrossVenueCalibrationResidualStrategy(enabled=True, capital_allocation=0.05)
+    now = datetime.now(timezone.utc)
+    await s.on_orderbook(
+        _book("KX-FED", Decimal("0.40"), now),
+        _market(ticker="KX-FED", venue="kalshi"),
+    )
+    await s.on_orderbook(
+        _book("pm-fomc", Decimal("0.41"), now),  # only 1¢ gap, below 3¢ floor
+        _market(ticker="pm-fomc", venue="polymarket"),
+    )
+    sigs_k = list(await s.on_orderbook(
+        _book("KX-FED", Decimal("0.40"), now),
+        _market(ticker="KX-FED", venue="kalshi"),
+    ))
+    sigs_p = list(await s.on_orderbook(
+        _book("pm-fomc", Decimal("0.41"), now),
+        _market(ticker="pm-fomc", venue="polymarket"),
+    ))
+    assert sigs_k == [] and sigs_p == []
