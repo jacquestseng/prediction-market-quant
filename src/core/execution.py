@@ -177,7 +177,13 @@ class PaperSimulator:
         if order.action == "sell" and px < order.limit_price:
             return None
 
-        fee = fee_for_fill(price=px, quantity=order.quantity, role="taker", fee_type=fee_type)
+        # Route fee model by venue per CLAUDE.md P5 (revised). Kalshi
+        # uses centicent-ceiled 0.07*P*(1-P) per-market with overrides;
+        # Polymarket.US uses uniform Theta*C*p*(1-p) banker's-rounded.
+        fee = fee_for_fill(
+            price=px, quantity=order.quantity, role="taker",
+            fee_type=fee_type, venue=order.venue,
+        )
         fill = Fill(
             market_ticker=order.market_ticker,
             side=order.side,
@@ -189,6 +195,8 @@ class PaperSimulator:
             simulated=True,
             client_order_id=order.client_order_id,
             rationale=order.rationale,
+            venue=order.venue,
+            outcome_id=order.outcome_id,
         )
         self._log_fill(fill)
         return fill
@@ -276,7 +284,8 @@ class PaperSimulator:
                 r.queue_size_remaining = Decimal("0")
                 if fill_qty > 0:
                     fee = fee_for_fill(
-                        price=our_price, quantity=fill_qty, role="maker"
+                        price=our_price, quantity=fill_qty, role="maker",
+                        venue=order.venue,
                     )
                     fill = Fill(
                         market_ticker=ticker,
@@ -289,6 +298,8 @@ class PaperSimulator:
                         simulated=True,
                         client_order_id=order.client_order_id,
                         rationale=order.rationale,
+                        venue=order.venue,
+                        outcome_id=order.outcome_id,
                     )
                     self._log_fill(fill)
                     out.append((fill, r.module_id))

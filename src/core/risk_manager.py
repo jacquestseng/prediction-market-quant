@@ -206,6 +206,13 @@ class RiskManager:
     PERSISTENT_RETRY_THRESHOLD = 3
     PERSISTENT_RETRY_SUPPRESSION_MINUTES = 120
 
+    # Per CLAUDE.md P5 (revised session 6): combined notional cap when
+    # *different* module_ids hold positions on the same outcome across
+    # venues. Single-venue per-event cap is 5%; cross-venue genuine
+    # multi-strategy exposure gets a modest uplift to 7% to reward
+    # independence without fully revoking the capital-lockup lesson.
+    CROSS_VENUE_PER_OUTCOME_CAP_PCT = 0.07
+
     def __init__(self, settings: Optional[Settings] = None) -> None:
         self.settings = settings or get_settings()
         self.positions = PositionBook()
@@ -220,6 +227,15 @@ class RiskManager:
         self._daily_pnl_usd: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
         # Persistent-retry tracking: (module_id, ticker) -> (streak, last_attempt_ts)
         self._zero_fill_streak: dict[tuple[str, str], tuple[int, float]] = {}
+        # Cross-venue outcome positions per CLAUDE.md P5 (revised). Keyed
+        # by (outcome_id, venue, module_id) -> filled notional in USD.
+        # Tracks REALIZED positions (post-fill) — pre-fill maker quotes
+        # don't count, which is what enables maker-pair pre-fill flow
+        # (P5 case d). The runner's post-fill cleanup task is responsible
+        # for cancelling the other-side maker on the first fill.
+        self._outcome_position_usd: dict[tuple[str, str, str], Decimal] = defaultdict(
+            lambda: Decimal("0")
+        )
 
     # ---- caps ---------------------------------------------------------
 
@@ -243,6 +259,108 @@ class RiskManager:
         return (self.settings.bankroll_usd * Decimal(str(self.MAX_DAILY_LOSS_PCT))).quantize(
             Decimal("0.01")
         )
+
+    def cross_venue_per_outcome_cap(self) -> Decimal:
+        """Per CLAUDE.md P5 (revised): combined cross-venue notional
+        cap on the same outcome from different modules. 7% of bankroll
+        — an uplift over the 5% single-venue per-event cap that rewards
+        genuine multi-strategy independence."""
+        return (
+            self.settings.bankroll_usd
+            * Decimal(str(self.CROSS_VENUE_PER_OUTCOME_CAP_PCT))
+        ).quantize(Decimal("0.01"))
+
+    def cross_venue_outcome_lock_check(
+        self, *, order: Order, market: Market, module_id: str
+    ) -> list[str]:
+        """Per CLAUDE.md P5 (revised, session 6) — cross-venue safety guard.
+
+        Returns a list of rejection reasons (empty if the order is
+        allowed). Rules:
+
+        a) Same-outcome lock when same module: if `module_id` already
+           has a position on `outcome_id` at the OTHER venue, the new
+           order on the same outcome at this venue is blocked. Captures
+           the kalshi-arb failure mode (capital locked on both sides
+           of the same thesis with the same module).
+
+        b) Multi-strategy uplift: if positions from DIFFERENT module_ids
+           exist on the same outcome across venues, sum notionals + this
+           order; block if total > cross_venue_per_outcome_cap (7%).
+
+        c) Lead-lag and read-only flows: this method only fires on a
+           proposed Order, so a strategy that READS one venue and never
+           constructs a cross-venue Order is automatically safe.
+
+        d) Maker-pair pre-fill: positions are tracked POST-fill only,
+           so two maker-only quotes on the same outcome (one per venue)
+           pass the lock until one fills. The runner's fill handler is
+           responsible for cancelling the other-side maker on the first
+           fill (Stage 3 work for live mode).
+
+        If `market.outcome_id` is None (most markets are venue-unique),
+        this method returns immediately with no rejection.
+        """
+        reasons: list[str] = []
+        outcome_id = getattr(market, "outcome_id", None)
+        if outcome_id is None:
+            return reasons
+
+        order_venue = getattr(order, "venue", "kalshi")
+        notional = order.limit_price * Decimal(order.quantity)
+
+        # Inventory by venue/module on this outcome
+        same_module_other_venue: list[tuple[str, Decimal]] = []
+        other_modules_same_outcome: list[tuple[str, str, Decimal]] = []
+        for (oid, venue, mid), held in self._outcome_position_usd.items():
+            if oid != outcome_id:
+                continue
+            if held <= Decimal("0"):
+                continue
+            if mid == module_id and venue != order_venue:
+                same_module_other_venue.append((venue, held))
+            elif mid != module_id:
+                other_modules_same_outcome.append((venue, mid, held))
+
+        # Rule (a): same module, same outcome, other venue → blocked.
+        if same_module_other_venue:
+            others = ", ".join(
+                f"{v}=${h:.2f}" for v, h in same_module_other_venue
+            )
+            reasons.append(
+                f"cross_venue_outcome_lock_same_module: module={module_id} "
+                f"already holds outcome={outcome_id} on other venue(s) [{others}]; "
+                f"opening {order_venue} would burn capital on both sides "
+                f"of the same thesis (CLAUDE.md P5 case a)."
+            )
+            return reasons  # short-circuit; rule (a) is dispositive
+
+        # Rule (b): multi-strategy uplift cap. Sum existing same-outcome
+        # notional from other modules + this order's notional + this
+        # module's existing position on this venue (if any).
+        same_module_same_venue_held = self._outcome_position_usd[
+            (outcome_id, order_venue, module_id)
+        ]
+        existing_others_total = sum(
+            (h for _, _, h in other_modules_same_outcome), Decimal("0")
+        )
+        prospective_total = (
+            existing_others_total + same_module_same_venue_held + notional
+        )
+        cap = self.cross_venue_per_outcome_cap()
+        if prospective_total > cap:
+            details = ", ".join(
+                f"{m}@{v}=${h:.2f}" for v, m, h in other_modules_same_outcome
+            ) or "(none other)"
+            reasons.append(
+                f"cross_venue_outcome_cap_exceeded: outcome={outcome_id} "
+                f"prospective_total=${prospective_total:.2f} > cap=${cap:.2f} "
+                f"(other-module exposure: {details}; "
+                f"this-module-this-venue: ${same_module_same_venue_held:.2f}; "
+                f"new order: ${notional:.2f}) — CLAUDE.md P5 case b."
+            )
+
+        return reasons
 
     def daily_pnl_today(self) -> Decimal:
         from datetime import datetime as _dt, timezone as _tz
@@ -327,6 +445,15 @@ class RiskManager:
                 f"(blocked for {self.PERSISTENT_RETRY_SUPPRESSION_MINUTES}min)"
             )
 
+        # P5 (revised session 6): cross-venue outcome lock. Only fires
+        # when market.outcome_id is set (cross-venue overlap markets);
+        # the vast majority of markets are venue-unique and skip this.
+        reasons.extend(
+            self.cross_venue_outcome_lock_check(
+                order=order, market=market, module_id=module_id,
+            )
+        )
+
         return (not reasons), tuple(reasons)
 
     def allow(self, *, order: Order, market: Market, module_id: str) -> tuple[bool, str]:
@@ -406,6 +533,21 @@ class RiskManager:
         self._category_exposure_usd[cat] += sign * notional
         self._module_exposure_usd[module_id] += sign * notional
         self.adverse.record_fill(fill, mid_at_fill)
+
+        # Cross-venue outcome bookkeeping per CLAUDE.md P5 (revised).
+        # We track the absolute notional held on (outcome_id, venue,
+        # module_id) — direction-agnostic, because under P5 case (a)
+        # ANY same-outcome cross-venue position from the same module
+        # locks capital, regardless of whether it's hedge or pyramid.
+        outcome_id = getattr(market, "outcome_id", None)
+        fill_venue = getattr(fill, "venue", getattr(market, "venue", "kalshi"))
+        if outcome_id is not None:
+            key = (outcome_id, fill_venue, module_id)
+            # Buys add notional; sells reduce. Floor at 0 so a sell-to-close
+            # doesn't go negative (we treat zero as "position cleared").
+            delta = notional if fill.action == "buy" else -notional
+            new_held = self._outcome_position_usd[key] + delta
+            self._outcome_position_usd[key] = max(Decimal("0"), new_held)
 
         # Daily P&L: a fill's *immediate* mark-to-market vs the mid is
         # the realized impact for the kill switch. Settlement P&L lands
