@@ -45,6 +45,13 @@ SelfTradePrevention = Literal["taker_at_cross", "maker"]
 RunMode = Literal["backtest", "paper", "demo", "live"]
 """See CLAUDE.md P6 for the meaning of each mode and the gating rules."""
 
+Venue = Literal["kalshi", "polymarket"]
+"""Per CLAUDE.md P5 (revised session 6): both Kalshi and Polymarket are
+first-class execution venues. Each Market, Order, Fill, and Signal
+carries the venue tag so the execution layer can route correctly and
+the risk manager can enforce the cross_venue_outcome_lock. Default is
+'kalshi' for backward compat with code paths written before session 6."""
+
 
 # ---- Constants ----------------------------------------------------------------
 
@@ -112,6 +119,7 @@ class Signal:
     horizon_seconds: int  # how long the strategy expects this view to hold
     rationale: str
     source_paper: str  # path under research/ that motivates this signal
+    venue: Venue = "kalshi"  # P5 (revised): venue routing; default Kalshi
 
     def __post_init__(self) -> None:
         if not (0.0 <= self.confidence <= 1.0):
@@ -146,6 +154,12 @@ class Order:
     post_only: bool = False
     order_group_id: Optional[str] = None  # P4 / circuit breaker plumbing
     rationale: str = ""
+    venue: Venue = "kalshi"  # P5 (revised): execution layer routes by venue
+    outcome_id: Optional[str] = None
+    """The cross-venue outcome key (e.g., FOMC-Dec-25bp). Populated when
+    the universe selector knows the same outcome trades on the other
+    venue too — used by RiskManager.cross_venue_outcome_lock to enforce
+    P5. None for venue-unique outcomes."""
 
     def __post_init__(self) -> None:
         if self.quantity <= 0:
@@ -176,6 +190,8 @@ class Fill:
     client_order_id: Optional[str] = None
     order_id: Optional[str] = None
     rationale: str = ""
+    venue: Venue = "kalshi"  # P5 (revised)
+    outcome_id: Optional[str] = None  # cross-venue outcome key
 
     def __post_init__(self) -> None:
         if self.fill_time.tzinfo is None:
@@ -219,6 +235,11 @@ class Market:
     close_time: Optional[datetime] = None
     expiration_time: Optional[datetime] = None
     raw: dict = field(default_factory=dict)  # the raw wire payload, for debugging
+    venue: Venue = "kalshi"  # P5 (revised): which venue this market lives on
+    outcome_id: Optional[str] = None
+    """Cross-venue outcome identifier — same outcome on K and P share the
+    same outcome_id. Populated by config/outcome_mappings.yaml in the
+    universe selector. None for venue-unique markets (most are)."""
 
 
 # ---- Order book snapshot ------------------------------------------------------
@@ -347,6 +368,7 @@ __all__ = [
     "TimeInForce",
     "SelfTradePrevention",
     "RunMode",
+    "Venue",
     "ONE_DOLLAR",
     "ZERO",
     "MIN_TICK",

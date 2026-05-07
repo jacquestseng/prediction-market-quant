@@ -37,7 +37,15 @@ from src.core.config import PROJECT_ROOT
 from src.core.domain import Fill, Order, Signal
 
 
-DB_PATH = PROJECT_ROOT / "db" / "kalshi_quant.sqlite"
+DB_PATH = PROJECT_ROOT / "db" / "pmq.sqlite"
+# Legacy path before the 2026-05-06 (session 6) project rename. If the
+# new file doesn't exist but the old one does, we copy it on first
+# import so paper-mode history is preserved.
+_LEGACY_DB_PATH = PROJECT_ROOT / "db" / "kalshi_quant.sqlite"
+if (not DB_PATH.exists()) and _LEGACY_DB_PATH.exists():
+    import shutil as _shutil
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    _shutil.copy2(_LEGACY_DB_PATH, DB_PATH)
 
 
 # ---- Schema ---------------------------------------------------------------

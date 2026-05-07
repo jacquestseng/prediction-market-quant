@@ -1,4 +1,7 @@
-"""kalshi-quant CLI (CLAUDE.md P3.6).
+"""prediction-market-quant CLI (CLAUDE.md P3.6).
+
+Invoked as `pmq <subcommand>` via scripts/profile.ps1, or directly via
+`python -m src.cli <subcommand>`.
 
 Run via:
     python -m src.cli <subcommand> [args]
@@ -240,7 +243,7 @@ def cmd_resolutions(args) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="kalshi-quant", description="kalshi-quant CLI")
+    p = argparse.ArgumentParser(prog="pmq", description="prediction-market-quant CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status", help="print STATE.md").set_defaults(func=cmd_status)

@@ -50,8 +50,8 @@ def _topic_for_severity(severity: str) -> Optional[str]:
     """Optional per-severity topic routing. Falls back to NTFY_TOPIC.
 
     Examples:
-        NTFY_TOPIC=kalshi-quant-default
-        NTFY_TOPIC_CRITICAL=kalshi-quant-911   # noisy phone alarm
+        NTFY_TOPIC=pmq-default
+        NTFY_TOPIC_CRITICAL=pmq-911   # noisy phone alarm
 
     The user can subscribe phone-only to the critical topic and
     desktop-only to the default."""
@@ -87,7 +87,7 @@ def _append_alerts_md(*, severity: str, code: str, message: str) -> None:
     if not ALERTS_FILE.exists():
         ALERTS_FILE.write_text(
             "# Alerts log\n\nAppend-only record of every alert raised by "
-            "kalshi-quant. Most-recent at bottom.\n\n",
+            "prediction-market-quant. Most-recent at bottom.\n\n",
             encoding="utf-8",
         )
     with open(ALERTS_FILE, "a", encoding="utf-8") as fh:
@@ -100,7 +100,7 @@ def _ntfy_publish(*, severity: str, code: str, message: str,
     """Send a push via ntfy.sh. Returns True on success, False otherwise."""
     tag = SEVERITY_TAGS.get(severity, "bell")
     headers = {
-        "Title": f"[{severity.upper()}] kalshi-quant: {code}",
+        "Title": f"[{severity.upper()}] pmq: {code}",
         "Priority": (
             "max" if severity == "critical"
             else "default" if severity == "warning"

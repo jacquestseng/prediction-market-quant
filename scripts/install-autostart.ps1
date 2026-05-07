@@ -1,4 +1,4 @@
-# Register a Windows Task Scheduler entry that runs the kalshi-quant
+# Register a Windows Task Scheduler entry that runs the pmq
 # supervisor at user logon. Per session-4 plan workstream D.
 #
 # Usage:
@@ -10,7 +10,7 @@
 
 [CmdletBinding()]
 param(
-    [string]$TaskName = "kalshi-quant supervisor"
+    [string]$TaskName = "pmq supervisor"
 )
 
 $ErrorActionPreference = "Stop"
@@ -49,7 +49,7 @@ Register-ScheduledTask `
     -Trigger $Trigger `
     -Settings $Settings `
     -Principal $Principal `
-    -Description "Auto-starts kalshi-quant supervisor at user logon. Installed by scripts/install-autostart.ps1." `
+    -Description "Auto-starts pmq supervisor at user logon. Installed by scripts/install-autostart.ps1." `
     -Force | Out-Null
 
 Write-Host "registered scheduled task '$TaskName'." -ForegroundColor Green

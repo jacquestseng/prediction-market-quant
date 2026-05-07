@@ -1,12 +1,18 @@
-# ── Project: Kalshi Quant ──────────────────────────────────────────────────
+# ── Project: Prediction Market Quant ───────────────────────────────────────
+#
+# Add to your $PROFILE:
+#     . "C:\dev\projects\prediction-market-quant\scripts\profile.ps1"
+#
+# Then `pmq <subcommand>` from any prompt. The `kq` alias is preserved for
+# muscle memory (was the project's name pre-2026-05-06).
 
-function kq {
+function pmq {
     param(
         [string]$cmd = "help",
         [Parameter(ValueFromRemainingArguments)]
         $rest
     )
-    $proj         = "C:\dev\projects\kalshi-quant"
+    $proj         = "C:\dev\projects\prediction-market-quant"
     $py           = "$proj\venv\Scripts\python.exe"
     $vbsSupervisor = "$proj\scripts\start_supervisor.vbs"
     $vbsDashboard  = "$proj\scripts\start_dashboard.vbs"
@@ -23,17 +29,16 @@ function kq {
         }
         "status" {
             $sv = Get-WmiObject Win32_Process | Where-Object { $_.CommandLine -like "*src.live.supervisor*" }
-            if ($sv) { Write-Host "kalshi-quant-supervisor   Running (PID $($sv.ProcessId))" }
-            else { Write-Host "kalshi-quant-supervisor   Not running" -ForegroundColor Yellow }
+            if ($sv) { Write-Host "pmq-supervisor   Running (PID $($sv.ProcessId))" }
+            else { Write-Host "pmq-supervisor   Not running" -ForegroundColor Yellow }
             $rn = Get-WmiObject Win32_Process | Where-Object { $_.CommandLine -like "*src.live.runner*" -and $_.CommandLine -notlike "*src.live.supervisor*" }
-            if ($rn) { Write-Host "kalshi-quant-runner       Running (PID $($rn.ProcessId))" }
-            else { Write-Host "kalshi-quant-runner       Not running" -ForegroundColor Yellow }
+            if ($rn) { Write-Host "pmq-runner       Running (PID $($rn.ProcessId))" }
+            else { Write-Host "pmq-runner       Not running" -ForegroundColor Yellow }
             $dh = Get-WmiObject Win32_Process | Where-Object { $_.CommandLine -like "*src.live.project_dashboard*" }
-            if ($dh) { Write-Host "kalshi-quant-dashboard    Running (PID $($dh.ProcessId))" }
-            else { Write-Host "kalshi-quant-dashboard    Not running" -ForegroundColor Yellow }
+            if ($dh) { Write-Host "pmq-dashboard    Running (PID $($dh.ProcessId))" }
+            else { Write-Host "pmq-dashboard    Not running" -ForegroundColor Yellow }
         }
         "dashboard" {
-            # Always restart so the latest code is loaded.
             $existing = Get-WmiObject Win32_Process | Where-Object { $_.CommandLine -like "*src.live.project_dashboard*" }
             if ($existing) {
                 $procIds = ($existing | ForEach-Object { $_.ProcessId }) -join ', '
@@ -61,7 +66,7 @@ function kq {
         "logs"    {
             $latest = Get-ChildItem "$proj\logs\paper\session_*.jsonl" -ErrorAction SilentlyContinue |
                       Sort-Object LastWriteTime -Descending | Select-Object -First 1
-            if (-not $latest) { Write-Host "No paper session log yet. Try: kq start" -ForegroundColor Yellow }
+            if (-not $latest) { Write-Host "No paper session log yet. Try: pmq start" -ForegroundColor Yellow }
             else { Get-Content $latest.FullName -Tail 50 -Wait }
         }
         "alerts"  { Get-Content "$proj\ALERTS.md" -Tail 30 -Wait }
@@ -76,21 +81,22 @@ function kq {
         "cd"      { Set-Location $proj }
         "open"    { Start-Process "http://localhost:8765" }
         "help"    {
-            Write-Host "kq [start|stop|status|dashboard|state|logs|alerts|health|test|drift|report|py|cd|open|help]"
-            Write-Host "  Any other word is forwarded to the CLI: kq <cli-subcommand> ..."
-            Write-Host "  Example:  kq trace KXSEN-26-DEM"
-            Write-Host "            kq metrics flb_residual --days 30"
-            Write-Host "            kq promote flb_residual"
-            Write-Host "            kq ingest-settlements"
-            Write-Host "            kq resolutions --limit 50"
+            Write-Host "pmq [start|stop|status|dashboard|state|logs|alerts|health|test|drift|report|py|cd|open|help]"
+            Write-Host "  Any other word is forwarded to the CLI: pmq <cli-subcommand> ..."
+            Write-Host "  Example:  pmq trace KXSEN-26-DEM"
+            Write-Host "            pmq metrics flb_residual --days 30"
+            Write-Host "            pmq promote flb_residual"
+            Write-Host "            pmq ingest-settlements"
+            Write-Host "            pmq resolutions --limit 50"
             Write-Host ""
             Write-Host "Live CLI subcommands (auto-discovered):" -ForegroundColor Cyan
             & $py -m src.cli --help 2>&1 | Select-Object -Skip 4
         }
         default {
-            # Pass through to `python -m src.cli` so any new CLI subcommand
-            # (added later in src/cli.py) works without editing this profile.
             & $py -m src.cli $cmd @rest
         }
     }
 }
+
+# Backward-compat alias for the old `kq` name. Same function under the hood.
+Set-Alias -Name kq -Value pmq -Scope Global -Force

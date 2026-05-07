@@ -63,18 +63,25 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 
 The project is a working multi-module Kalshi quant trading system, paper-mode by default. As of session 5 (2026-05-06):
 
-- **~8,600 LOC across 44 production files**, 98 tests (all passing)
-- **Modules**: lip_mm (Module 0, market maker), flb_residual (Module 5, favorite-longshot bias), cme_macro (Module 3, **blocked** on missing FedWatch CSV). Modules 1, 2, 4 are infra/defensive (signal_aggregator, news_killswitch, risk_manager).
+- **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq` (legacy `kq` alias still works). Polymarket added as second venue per revised P5.
+- **~9,000 LOC**, 108 tests (all passing) + 10 in test_informed_flow_fader
+- **Modules**:
+  - Module 0 lip_mm — Kalshi-only market maker (LIP is a Kalshi-specific incentive program)
+  - Module 5 flb_residual — favorite-longshot residual; venue-agnostic (Bürgi calibration applies to both K and P)
+  - Module 3 cme_macro — Kalshi-only, **blocked** on missing FedWatch CSV
+  - Module 6 informed_flow_fader — venue-agnostic retail-flow fader (Akey 2026 + Liu 2026)
+  - Modules 1, 2, 4 are infra/defensive (signal_aggregator, news_killswitch, risk_manager)
+- **Venues** at `src/core/venues/` — common `VenueClient` ABC, concrete `kalshi.py` (RSA-PSS REST + WS) and `polymarket.py` (gamma-api + CLOB; read-only until wallet setup completes per `notes/polymarket_setup.md`).
 - **Runner** at `src/live/runner.py` wires WS + REST + strategies + RiskManager + ExecutionLayer + heartbeats. Cap-aware sizing (clamps Kelly contracts to remaining per-event/module/category headroom). Universe selector diversifies by `event_ticker`. Startup guard fails fast on impossibly tight caps.
 - **Supervisor** at `src/live/supervisor.py` runs the runner with restart-on-failure and refreshes `STATE.md` every 5 minutes.
-- **Persistence**: SQLite at `db/kalshi_quant.sqlite` with 9 tables (fills, signals, orders, heartbeats, alerts, reconciliation, config_snapshots, daily_pnl, market_resolutions, backtest_fills).
+- **Persistence**: SQLite at `db/pmq.sqlite` (legacy file `db/kalshi_quant.sqlite` is auto-migrated on first import) with 9 tables (fills, signals, orders, heartbeats, alerts, reconciliation, config_snapshots, daily_pnl, market_resolutions, backtest_fills).
 - **Settlements pipeline**: REST `/portfolio/settlements` daily ingest + WS `market_lifecycle_v2` real-time. REST is canonical.
 - **Backtests**: `src/backtest/run_flb.py` (with `--queue-priority` for realistic θ=0.60 fill rates per Bürgi 2026 p.36), `run_lip_mm.py`, `run_cme_macro.py`. FLB output reports `ann_return_on_locked_capital_pct` (the actual kill-criterion metric per Section I).
 - **Bayesian calibrator** at `src/core/bayesian_calibration.py` — Bürgi/Deng/Whelan 2026 prior + Le 2026 domain α intercepts. Powers FLB sizing via CI-lower edge.
 - **Tuned FLB params** in `src/strategies/flb_config.py` are now actually wired into the strategy class.
 - **Dashboard** at `src/live/project_dashboard.py` — dark institutional theme, Tailwind + Chart.js via CDN, KPI grid, live equity curve, 12 routes at `127.0.0.1:8765`.
 - **CLI** at `src/cli.py` — `status`, `trace`, `universe`, `promote`, `alert-test`, `report`, `backtest`, `drift`, `health`, `metrics`, `state`.
-- **Operator UX**: `STATE.md` (auto-refreshed), `OPERATIONS.md` (runbook), `notes/decisions.md` (promotion/suspension log), `scripts/profile.ps1` (PowerShell `kq` dispatcher), `scripts/install-autostart.ps1` (Windows Task Scheduler).
+- **Operator UX**: `STATE.md` (auto-refreshed), `OPERATIONS.md` (runbook), `notes/decisions.md` (promotion/suspension log), `notes/polymarket_setup.md` (wallet setup checklist), `scripts/profile.ps1` (PowerShell `pmq` dispatcher with `kq` alias), `scripts/install-autostart.ps1` (Windows Task Scheduler).
 
 ## Section C — Setup and commands
 
@@ -200,6 +207,42 @@ decisions in `notes/decisions.md`.
 ---
 
 ## Changelog
+
+2026-05-06 (session 6 — Polymarket integration begins):
+- **Project rename**: `kalshi-quant` → `prediction-market-quant`. CLI
+  command `kq` → `pmq` (kq alias preserved). DB filename
+  `kalshi_quant.sqlite` → `pmq.sqlite` with auto-migration of the
+  legacy file on first import (no history loss). ntfy topic defaults
+  `kalshi-quant-*` → `pmq-*`. Dashboard title, monitor table title,
+  alerts.py defaults all updated. Python package stays `src.*`
+  (already venue-neutral). Module IDs in DB rows are unchanged
+  (`lip_mm`, `flb_residual`, etc.) — they're string keys with history.
+- **P5 revised**: Polymarket is now a first-class execution venue
+  alongside Kalshi (user got off the PM waitlist). The
+  RiskManager.cross_venue_outcome_lock enforces same-outcome locks
+  conditionally — see updated P5 above for the four cases. The
+  capital-lockup lesson from kalshi-arb is preserved (no naive
+  deterministic arb burning capital), but lead-lag (Ng et al. 2026),
+  multi-strategy uplift, and fill-uncertainty maker pairs are now
+  unlocked.
+- **Venue abstraction**: `src/core/venues/{base.py, kalshi.py,
+  polymarket.py}`. `KalshiClient` moved from `src/core/kalshi_api.py`
+  to `src/core/venues/kalshi.py`; old import path is preserved via a
+  shim. `PolymarketClient` is read-only (gamma-api + CLOB orderbook)
+  pending Stage 3 wallet setup.
+- **Domain extension**: `Venue = Literal["kalshi", "polymarket"]`.
+  Added `venue` field (default `"kalshi"`) and `outcome_id` field
+  (default None) to Market, Order, Fill, Signal. Backward compat
+  preserved — every existing call site still works.
+- **Mode discipline (P6 extension)**: each venue has its own
+  `KALSHI_MODE` / `POLYMARKET_MODE`. P6.c 30-day paper gate is
+  enforced PER VENUE.
+- **Setup doc**: `notes/polymarket_setup.md` walks the user through
+  the manual prerequisites (Polymarket account verification, wallet
+  creation, USDC + MATIC funding, allowance approval, L2 API key
+  derivation). Stage 3 of the integration depends on this being done.
+- **`.env.example`** updated with `POLYMARKET_*` placeholders.
+- All 108 tests still passing post-rename.
 
 2026-05-06 (session 5):
 - **Tier 1 — paper unblocked**: cap-aware sizing in

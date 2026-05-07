@@ -142,7 +142,7 @@ def _layout(title: str, body_html: str, *, active_path: str = "/") -> str:
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>{html.escape(title)} — kalshi-quant</title>
+  <title>{html.escape(title)} — pmq</title>
   <meta http-equiv="refresh" content="{refresh_seconds}">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -155,7 +155,8 @@ def _layout(title: str, body_html: str, *, active_path: str = "/") -> str:
   <div class="max-w-[1400px] mx-auto px-6 py-5">
     <header class="flex items-center justify-between mb-4">
       <div class="flex items-center gap-3">
-        <div class="text-lg font-semibold tracking-tight">kalshi-quant</div>
+        <div class="text-lg font-semibold tracking-tight">pmq</div>
+        <div class="text-xs text-gray-600 mono">prediction-market-quant</div>
         <div class="text-xs text-gray-500 mono">institutional ops dashboard · auto-refresh {refresh_seconds}s</div>
       </div>
       <div class="text-xs text-gray-500 mono">rendered {datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}</div>
@@ -172,7 +173,7 @@ def _layout(title: str, body_html: str, *, active_path: str = "/") -> str:
       {body_html}
     </main>
     <footer class="mt-10 pt-4 border-t border-gray-800 text-xs text-gray-600 mono">
-      kalshi-quant · CLAUDE.md P1–P6 · all writes gated through src/core/execution.py
+      pmq · CLAUDE.md P1–P6 · all writes gated through src/core/execution.py
     </footer>
   </div>
 </body>
