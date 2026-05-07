@@ -171,7 +171,48 @@ async def _runner_lifecycle() -> None:
             "runner_crash",
             f"runner exited with code {rc}; restarting in {RESTART_DELAY_SECONDS}s",
         )
+        # Polymarket.US has NO server-side circuit breaker (Kalshi has
+        # Order Groups; PM does not). When the runner crashes in live
+        # PM mode, any resting maker orders stay on the book — exposed
+        # to the market until manual intervention. This watchdog calls
+        # cancel-all-open-orders against PM as part of restart cleanup.
+        # No-op in paper/backtest modes (the assert_writable check
+        # inside the client raises ModeViolation) and when PM isn't
+        # configured. Failures here MUST NOT block the runner restart;
+        # we log+alert and proceed.
+        if (os.environ.get("POLYMARKET_MODE", "paper") == "live"
+                and os.environ.get("POLYMARKET_API_KEY_ID")):
+            try:
+                await _pm_emergency_cancel_all()
+            except Exception as exc:
+                alerts.critical(
+                    "pm_emergency_cancel_failed",
+                    f"PM cancel-all-open-orders failed during restart cleanup: "
+                    f"{type(exc).__name__}: {exc}. Resting orders may be live; "
+                    f"check api.polymarket.us manually.",
+                )
         await asyncio.sleep(RESTART_DELAY_SECONDS)
+
+
+async def _pm_emergency_cancel_all() -> None:
+    """Spin up a fresh PolymarketClient, signed via the same .env key,
+    and call cancel-all-open-orders. Used by the supervisor on runner
+    crash in live PM mode (Stage 3-B).
+
+    The client constructed here is independent of the (dead) runner's
+    client, so it works even when the runner process couldn't shut
+    down gracefully (e.g., SIGKILL, segfault).
+    """
+    from src.core.venues.polymarket import PolymarketClient
+    print("[supervisor] live PM mode — running cancel-all-open-orders cleanup", flush=True)
+    async with PolymarketClient() as c:
+        n = await c.cancel_all_open_orders()
+        print(f"[supervisor] PM cancel-all returned: {n} cancelled", flush=True)
+        alerts.warn(
+            "pm_emergency_cancel_complete",
+            f"PM cancel-all-open-orders cancelled {n} resting orders "
+            f"as part of supervisor restart cleanup.",
+        )
 
 
 def main() -> int:
