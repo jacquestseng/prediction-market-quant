@@ -241,7 +241,23 @@ class Runner:
     # bankroll). Net: ~2.5x more concurrent fill opportunities.
     DEFAULT_WATCHLIST_SIZE = 30           # LIP-MM near-term (was 10)
     DEFAULT_FLB_WATCHLIST_SIZE = 20       # FLB long-tail extreme (was 10)
-    LIP_REFRESH_SECONDS = 5 * 60
+    # Audit-9.1: tightened LIP refresh cadence from 5min → 2min so the
+    # watchlist adapts to LIP eligibility changes faster. Adds ~3
+    # extra REST calls/hour, well within the rate-limit budget.
+    LIP_REFRESH_SECONDS = 2 * 60
+    # Audit-9.1: FLB watchlist was previously built ONLY at runner
+    # startup, so settling-soon markets that closed mid-session left
+    # stale subscriptions until the next runner restart. Hourly
+    # rescan keeps the universe current without spamming the REST
+    # API (1 paginated call/hour).
+    FLB_REFRESH_SECONDS = 60 * 60
+    # Audit-9.1: PM watchlist refresh. Polymarket.US has dramatically
+    # fewer markets than Kalshi (~200 today, mostly long-dated NBA
+    # MVP futures). The system that liquid markets become available
+    # (e.g., NFL game day, election week) needs to detect them within
+    # minutes, not days. 30min cadence balances adaptation speed
+    # against noise; lower is fine if rate limits permit.
+    PM_REFRESH_SECONDS = 30 * 60
     MIDS_PERSIST_SECONDS = 60             # market_mids snapshot cadence (S29)
 
     def __init__(self, *, settings: Optional[Settings] = None) -> None:
@@ -497,6 +513,7 @@ class Runner:
                 self._run_ws(),
                 self._heartbeat_loop(),
                 self._lip_refresh_loop(),
+                self._flb_refresh_loop(),
                 self._fedwatch_refresh_loop(),
                 self._market_mids_persist_loop(),
             ]
@@ -524,6 +541,8 @@ class Runner:
                     await self._build_pm_watchlist()
                     self._wire_pm_callbacks()
                     tasks.append(self._run_pm_ws())
+                    # Periodic PM rescan — see _pm_refresh_loop docs.
+                    tasks.append(self._pm_refresh_loop())
                 except Exception as exc:
                     logger.warning(
                         "polymarket_us_startup_failed",
@@ -1547,6 +1566,88 @@ class Runner:
                 )
             except Exception as exc:
                 logger.warning("lip_refresh_failed", extra={"error": str(exc)})
+
+    async def _flb_refresh_loop(self) -> None:
+        """Re-scan the FLB watchlist hourly so settling-soon markets
+        roll off and new long-tail markets roll in. Audit-9.1 fix:
+        previously the FLB pool was built once at startup and stayed
+        stale until runner restart, leaving subscriptions on resolved
+        markets for hours.
+
+        The reuse of `_build_watchlist` is deliberate — it rebuilds
+        the LIP universe in the same pass, so this loop also picks
+        up brand-new LIP-eligible markets. Cost: ~2 paginated REST
+        calls/hour. Negligible vs the rate-limit budget.
+        """
+        while not self._stop.is_set():
+            await asyncio.sleep(self.FLB_REFRESH_SECONDS)
+            try:
+                await self._build_watchlist()
+                logger.info(
+                    "flb_watchlist_refreshed",
+                    extra={"watchlist_size": len(self._markets)},
+                )
+            except Exception as exc:
+                logger.warning(
+                    "flb_watchlist_refresh_failed",
+                    extra={"error": str(exc)},
+                )
+
+    async def _pm_refresh_loop(self) -> None:
+        """Re-scan the Polymarket.US watchlist on a fixed cadence.
+
+        Audit-9.1: PM has dramatically fewer markets than Kalshi.
+        At session start the watchlist may be entirely illiquid
+        long-dated futures; only later in the day do near-term
+        markets (NFL game day, election eve, weekly settlements)
+        become available. Without this loop the runner would never
+        notice them.
+
+        Logs a clear `pm_watchlist_no_liquid_markets` event when
+        the platform inventory has zero markets meeting the
+        volume>0 filter — operator can tell at a glance whether
+        PM is dormant or whether the runner is broken.
+        """
+        if self.pm_client is None or self.pm_ws is None:
+            return
+        while not self._stop.is_set():
+            await asyncio.sleep(self.PM_REFRESH_SECONDS)
+            try:
+                # Snapshot pre-rescan ticker set so we can log adds/drops
+                # for diagnostics.
+                prior = set(self.pm_ws.tickers) if hasattr(self.pm_ws, "tickers") else set()
+                await self._build_pm_watchlist()
+                current = set(self.pm_ws.tickers) if hasattr(self.pm_ws, "tickers") else set()
+                added = current - prior
+                dropped = prior - current
+                if not current:
+                    logger.warning(
+                        "pm_watchlist_no_liquid_markets",
+                        extra={
+                            "msg": (
+                                "Polymarket.US returned no markets meeting "
+                                "the volume>0 filter. Platform inventory is "
+                                "dormant or the universe is all long-dated "
+                                "futures. Will re-check in "
+                                f"{self.PM_REFRESH_SECONDS // 60}min."
+                            ),
+                        },
+                    )
+                else:
+                    logger.info(
+                        "pm_watchlist_refreshed",
+                        extra={
+                            "count": len(current),
+                            "added": len(added),
+                            "dropped": len(dropped),
+                            "tickers_sample": list(current)[:5],
+                        },
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "pm_watchlist_refresh_failed",
+                    extra={"error": f"{type(exc).__name__}: {exc}"},
+                )
 
     # CME FedWatch refresh cadence — Fed-funds futures move slowly so
     # hourly polling is more than enough. Per audit C5 (PR-5): replaces

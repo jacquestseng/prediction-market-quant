@@ -33,7 +33,7 @@ from decimal import Decimal
 from typing import Iterable, Optional
 
 from src.core.bayesian_calibration import BayesianCalibrator, get_default_calibrator
-from src.core.domain import Market, OrderBookSnapshot, Signal
+from src.core.domain import MIN_TICK, Market, OrderBookSnapshot, Signal
 from src.core.signal_aggregator import is_le_opposite_direction_bias_category
 from src.strategies.base import Strategy
 from src.strategies.flb_config import (
@@ -150,30 +150,47 @@ class FLBResidualStrategy(Strategy):
         # ---- favorite buy ----
         # Use the live YES ask. The kalshi-flb post-fill quote was
         # favorite_bid + 1¢; we approximate by joining the queue at the
-        # current YES ask.
+        # current YES ask. Audit-9.2 (PM math HIGH-3): require BOTH
+        # yes_ask AND yes_bid present before emitting a maker quote.
+        # On a one-sided book (PM markets sometimes show ask-only or
+        # bid-only inventory), posting `bid + 1¢` is undefined; falling
+        # back to the ask itself crosses the spread and would be
+        # rejected by post_only=True. Cleanest behaviour is to skip.
         yes_ask = snap.derived_yes_ask
+        yes_bid = snap.best_yes_bid
         if (
-            yes_ask is not None
+            yes_ask is not None and yes_bid is not None
             and self.FAVORITE_MIN_PRICE <= yes_ask <= self.FAVORITE_MAX_PRICE
         ):
             cal = self.calibrator.estimate(
-                price=yes_ask, category=market.category
+                price=yes_ask, category=market.category,
+                venue=getattr(market, "venue", None),
             )
             edge = Decimal(str(cal.edge_ci_lower_95))
             if edge > self.EDGE_FLOOR_DOLLARS and self._annualized_ev_acceptable(
                 edge=edge, cost=yes_ask, market=market
             ):
+                # CRITICAL (session-12): post at yes_bid + MIN_TICK to JOIN
+                # the queue, not at the calibrator's predicted win rate.
+                # Posting at calibrator output (e.g. 0.91) when market
+                # is yes_ask=0.85 produced 0 fills across 10s of thousands
+                # of orders. Match kalshi-flb's working pattern:
+                # `post_price = bid + 1¢` (kalshi-flb/src/trader.py:271).
+                quote_price = yes_bid + MIN_TICK
+                # Pin to legal range so post_only doesn't reject
+                quote_price = max(MIN_TICK, min(Decimal("0.99"), quote_price))
                 out.append(
                     Signal(
                         module_id=self.module_id,
                         market_ticker=market.ticker,
                         side="yes",
-                        fair_value=Decimal(str(round(cal.win_rate_mean, 4))),
+                        fair_value=quote_price,
                         confidence=self._confidence(cal, market),
                         urgency="maker_only",
                         horizon_seconds=self._horizon(market),
                         rationale=(
-                            f"FLB favorite buy YES @ ask={yes_ask} fv={cal.win_rate_mean:.4f} "
+                            f"FLB favorite buy YES @ {quote_price} (bid+1¢) "
+                            f"calibrated_wr={cal.win_rate_mean:.4f} "
                             f"edge_lo={edge:.4f} dom={cal.domain}"
                         ),
                         source_paper="research/papers/burgi_deng_whelan_2025_makers_takers_kalshi.pdf",
@@ -184,30 +201,35 @@ class FLBResidualStrategy(Strategy):
         # The longshot guard is on the IMPLIED FAVORITE side: the
         # equivalent NO favorite price must exceed LONGSHOT_GUARD_MIN_PRICE.
         # kalshi-flb config/strategy.yaml: longshot_guard_min_price_cents=50.
-        yes_bid = snap.best_yes_bid
         if yes_bid is not None and yes_bid <= self.LONGSHOT_MAX_PRICE:
             no_price = Decimal("1") - yes_bid
             if no_price < self.LONGSHOT_GUARD_MIN_PRICE:
                 return out
             cal_no = self.calibrator.estimate(
-                price=no_price, category=market.category
+                price=no_price, category=market.category,
+                venue=getattr(market, "venue", None),
             )
             yes_fair = Decimal(str(round(1 - cal_no.win_rate_mean, 4)))
             edge = yes_bid - yes_fair  # selling YES at yes_bid > yes_fair is +EV
             edge_lo = edge - Decimal(str(1.96 * cal_no.win_rate_se))  # 95% CI lower
             if edge_lo > self.EDGE_FLOOR_DOLLARS:
+                # CRITICAL (session-12): post at yes_bid (sit on top of book)
+                # so a NO buyer paying (1 - yes_bid) for NO sells YES to us.
+                # Previously posted at yes_fair (calibrated value) — never
+                # filled because that price is below the actual book.
+                quote_price = max(MIN_TICK, min(Decimal("0.99"), yes_bid))
                 out.append(
                     Signal(
                         module_id=self.module_id,
                         market_ticker=market.ticker,
                         side="yes",
-                        fair_value=yes_fair,
+                        fair_value=quote_price,
                         confidence=self._confidence(cal_no, market),
                         urgency="maker_only",
                         horizon_seconds=self._horizon(market),
                         rationale=(
-                            f"FLB longshot sell YES @ bid={yes_bid} yes_fair={yes_fair} "
-                            f"edge_lo={edge_lo:.4f} dom={cal_no.domain}"
+                            f"FLB longshot sell YES @ {quote_price} (bid) "
+                            f"yes_fair={yes_fair} edge_lo={edge_lo:.4f} dom={cal_no.domain}"
                         ),
                         source_paper="research/papers/burgi_deng_whelan_2025_makers_takers_kalshi.pdf",
                     )

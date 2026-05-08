@@ -232,12 +232,16 @@ class PaperSimulator:
                 break
         # Per session-9 audit: paper sim previously accumulated indefinitely
         # (LIP MM at QUOTE_REFRESH_SECONDS=5 produced 9k+ resting orders in
-        # 12h). Drop orders >60s old AND any prior order on the same
+        # 12h). Drop orders >90s old AND any prior order on the same
         # (ticker, side, action, module) — this approximates the cancel-
         # and-replace pattern a real maker would use. Without this, fills
         # would attribute to stale prices when a trade finally crossed.
+        # Audit-9.2 widened from 60s to 90s — LIP MM refreshes every
+        # 30s, so 90s = 3 refresh windows of slack before eviction.
+        # Catches the case where a quote sits valid for 60-89s waiting
+        # for a public trade to print through.
         now = datetime.now(timezone.utc)
-        _stale_age = timedelta(seconds=60)
+        _stale_age = timedelta(seconds=90)
         existing = self._resting[order.market_ticker]
         existing[:] = [
             r for r in existing
@@ -250,11 +254,12 @@ class PaperSimulator:
         ]
         # Cap initial queue position. Real maker fill rate matches Bürgi
         # θ=0.60 over a market's life; a 500-contract literal wall makes
-        # paper sim wait for centuries. Capping at 30 contracts (the
-        # tuned LIP MM nominal quote size) approximates "we got a
-        # reasonable spot in the queue" — paired with same-side queue
-        # advance below, this produces realistic paper fill rates.
-        capped_queue = min(same_level_size, Decimal("30"))
+        # paper sim wait for centuries. Capping at 50 contracts (audit
+        # MEDIUM-3) approximates "we got a reasonable spot in the queue"
+        # on Kalshi's deeper books while still being conservative for
+        # thinly-traded markets — paired with same-side queue advance
+        # below, this produces realistic paper fill rates.
+        capped_queue = min(same_level_size, Decimal("50"))
         existing.append(
             _RestingMakerOrder(
                 order=order,
