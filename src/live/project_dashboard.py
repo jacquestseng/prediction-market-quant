@@ -1192,17 +1192,23 @@ def _wtd_mtd_pnl(mode: Optional[str] = None) -> tuple[float, float]:
 
 
 def _bankroll_static_usd(mode: Optional[str] = None) -> Decimal:
-    """Configured static bankroll for the given mode. Audit-10.5:
-    paper and live are SEPARATE BOOKS with their own static bases
-    (KALSHI_BANKROLL_USD_PAPER / KALSHI_BANKROLL_USD_LIVE). Pre-fix
-    this returned the same number for both modes — caps for a paper
-    runner could compound off live realised P&L (and vice versa).
+    """Static bankroll for the given mode.
 
-    ``mode`` accepts:
-      • 'paper' / 'backtest' → bankroll_usd_paper (or KALSHI_BANKROLL_USD)
-      • 'live'  / 'demo'     → bankroll_usd_live  (or KALSHI_BANKROLL_USD)
-      • None / '' / 'all'    → SUM of paper and live (for the
-        "all modes" dashboard view).
+    Audit-10.5.1: paper and live have DIFFERENT SOURCES.
+      • Paper / backtest: env-configured notional
+        (KALSHI_BANKROLL_USD_PAPER, default KALSHI_BANKROLL_USD).
+        Paper is sim — there's no real account to read.
+      • Live / demo: REAL venue balance from the latest heartbeat
+        (Kalshi + Polymarket combined). The runner refreshes this
+        every minute via the venue APIs. If no heartbeat exists yet
+        (cold start before the runner has fetched balances), falls
+        back to env config so the dashboard can still render.
+      • None / "" / "all": the ACTIVE mode's bankroll
+        (settings.mode). Pre-fix this summed paper+live which
+        produced a >$2k figure for an operator with $1k of paper
+        notional and $20 of real PM funding — completely meaningless
+        as a single number. The runner only operates in one mode at
+        a time, so the unfiltered view should reflect that mode.
     """
     try:
         from src.core.config import get_settings
@@ -1210,9 +1216,14 @@ def _bankroll_static_usd(mode: Optional[str] = None) -> Decimal:
         if mode in ("paper", "backtest"):
             return Decimal(str(s.bankroll_for("paper")))
         if mode in ("live", "demo"):
+            live = db.latest_live_balance_usd()
+            if live is not None:
+                return live
+            # Cold start fallback — heartbeats not yet written.
             return Decimal(str(s.bankroll_for("live")))
-        # 'all' / unset → sum of both modes' static bases
-        return Decimal(str(s.bankroll_for("paper") + s.bankroll_for("live")))
+        # Unfiltered → active mode's bankroll, NOT a sum.
+        active = (s.mode or "paper").lower()
+        return _bankroll_static_usd(mode=active)
     except Exception:
         return Decimal("0")
 # Audit-10.4: dynamic bankroll cache (per-mode). Reflects compounding
@@ -1246,17 +1257,31 @@ def _bankroll_dynamic_usd(mode: Optional[str] = None) -> Decimal:
         return cached[1]
 
     static = _bankroll_static_usd(mode=mode)
-    # Cumulative realised P&L from the on-the-fly settlement-aware
-    # query (audit-9.9). _daily_pnl_rows_filtered handles mode=None
-    # as "all modes" — same shape we want here.
-    rows = _daily_pnl_rows_filtered(mode=mode if mode else None)
-    cum = Decimal("0")
-    for r in rows:
+    # Audit-10.5.1: live/demo bankroll comes straight from the venue
+    # API (which already reflects settled P&L on the venue side).
+    # Adding cum_realised on top would DOUBLE-COUNT every settled fill.
+    # Only paper / backtest synthesises compounded bankroll from sim
+    # fills, because there is no real account on the other end.
+    effective_mode = (mode or "").lower()
+    if effective_mode in ("", "all"):
         try:
-            cum += Decimal(str(r.get("realized_pnl_dollars") or 0))
-        except (TypeError, ArithmeticError):
-            continue
-    v = (static + cum).quantize(Decimal("0.01"))
+            from src.core.config import get_settings
+            effective_mode = (get_settings().mode or "paper").lower()
+        except Exception:
+            effective_mode = "paper"
+    if effective_mode in ("live", "demo"):
+        v = static.quantize(Decimal("0.01"))
+    else:
+        rows = _daily_pnl_rows_filtered(
+            mode=effective_mode if effective_mode else None
+        )
+        cum = Decimal("0")
+        for r in rows:
+            try:
+                cum += Decimal(str(r.get("realized_pnl_dollars") or 0))
+            except (TypeError, ArithmeticError):
+                continue
+        v = (static + cum).quantize(Decimal("0.01"))
     if v < Decimal("1"):
         v = Decimal("1")
     _DYNAMIC_BANKROLL_CACHE[cache_key] = (now, v)

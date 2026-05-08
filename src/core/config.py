@@ -134,18 +134,18 @@ class Settings:
     # ---- derived URLs ----
 
     def bankroll_for(self, mode: Optional[str]) -> Decimal:
-        """Return the bankroll appropriate for the given run mode.
+        """Return the configured bankroll for the given mode.
 
-        Audit-10.5: paper and live are SEPARATE BOOKS. The runner
-        operates in one mode at a time (settings.mode); the dashboard
-        toggles between them. Each mode has its own static base —
-        ``bankroll_usd_paper`` and ``bankroll_usd_live`` — both
-        defaulting to the legacy ``bankroll_usd`` when unset, so
-        existing single-bankroll deployments keep working.
+        Audit-10.5.1: paper and live have DIFFERENT primary sources.
+          • Paper / backtest: env config (notional, for the sim).
+          • Live / demo: the venue API balance is the source of
+            truth; this method only returns the env override (used
+            as a cold-start fallback before the first heartbeat
+            lands). Callers wanting the actual live bankroll should
+            go through ``db.latest_live_balance_usd()``.
 
-        backtest mode shares bankroll_usd_paper (the simulator's
-        starting capital). demo mode shares bankroll_usd_live (real
-        funds against the testbed).
+        The legacy single ``bankroll_usd`` env is the fallback for
+        either when the per-mode env vars are unset.
         """
         m = (mode or "").lower()
         if m in ("live", "demo"):

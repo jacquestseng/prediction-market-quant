@@ -354,10 +354,18 @@ def test_settings_bankroll_for_falls_back_to_legacy(monkeypatch):
 
 def test_dashboard_bankroll_static_per_mode(monkeypatch):
     """Dashboard _bankroll_static_usd(mode=...) returns the mode-
-    appropriate value when paper and live are different."""
+    appropriate value.
+
+    Audit-10.5.1: paper comes from env config; live comes from the
+    venue API (latest heartbeat). The test runs without a heartbeat
+    row so live falls back to the env override. The unfiltered
+    "all" view returns the ACTIVE mode's bankroll — pre-fix it
+    summed paper+live (giving an over-$2k bogus figure for an
+    operator with $1k paper notional and $20 of real PM funding).
+    """
     monkeypatch.setenv("KALSHI_BANKROLL_USD_PAPER", "500")
     monkeypatch.setenv("KALSHI_BANKROLL_USD_LIVE", "2500")
-    # Reload settings used by dashboard helpers.
+    monkeypatch.setenv("KALSHI_MODE", "paper")
     import src.core.config as cfg
     cfg.reset_settings_cache()
     import src.live.project_dashboard as dash
@@ -365,6 +373,41 @@ def test_dashboard_bankroll_static_per_mode(monkeypatch):
     live = float(dash._bankroll_static_usd(mode="live"))
     all_modes = float(dash._bankroll_static_usd(mode=None))
     assert paper == 500.0
+    # Live falls back to env (KALSHI_BANKROLL_USD_LIVE) when no
+    # heartbeat row exists in the test DB — exercising the cold-
+    # start path. In a running system live would be the venue API
+    # balance.
     assert live == 2500.0
-    # 'all' is the portfolio total — paper + live.
-    assert abs(all_modes - (paper + live)) < 0.01
+    # "all" → active mode (= paper since KALSHI_MODE=paper). NOT a sum.
+    assert all_modes == paper
+
+
+def test_live_bankroll_reads_heartbeat_balance(monkeypatch):
+    """Audit-10.5.1: live bankroll comes from the venue API
+    (latest heartbeat's combined balance_cents), NOT env config.
+
+    Pre-fix paper and live both read the same env var so an
+    operator funding their venue with real money saw a phantom
+    "live balance" matching the paper notional instead of the
+    actual deposit. This test seeds a heartbeat row and confirms
+    the dashboard surfaces those cents — not the env value."""
+    monkeypatch.setenv("KALSHI_BANKROLL_USD_PAPER", "500")
+    monkeypatch.setenv("KALSHI_BANKROLL_USD_LIVE", "999999")  # would be wrong
+    import src.core.config as cfg
+    cfg.reset_settings_cache()
+    from src.core import db
+    # Heartbeat with $73.42 combined balance.
+    db.insert_heartbeat(
+        mode="live",
+        balance_cents=7342,
+        n_open_orders=0,
+        fills_last_60s=0,
+        ws_connected=True,
+    )
+    import src.live.project_dashboard as dash
+    live = float(dash._bankroll_static_usd(mode="live"))
+    assert abs(live - 73.42) < 0.01, (
+        f"Live bankroll = {live}; expected $73.42 from heartbeat. "
+        "If this reads 999999, the dashboard is still consulting "
+        "the env override instead of the API balance."
+    )

@@ -867,6 +867,30 @@ def heartbeats_recent(limit: int = 50) -> list[sqlite3.Row]:
         return c.fetchall()
 
 
+def latest_live_balance_usd() -> Optional[Decimal]:
+    """Latest combined Kalshi+Polymarket account balance from heartbeats.
+
+    Audit-10.5.1: live bankroll comes from venue APIs, not env config.
+    The runner writes both the combined `balance_cents` column and the
+    per-venue `kalshi_balance_usd` / `polymarket_balance_usd` keys in
+    `raw_json` every minute; this helper returns the combined dollar
+    figure (or None if no heartbeat has landed yet — cold start).
+    """
+    try:
+        with cursor() as c:
+            c.execute(
+                "SELECT balance_cents FROM heartbeats "
+                "WHERE balance_cents IS NOT NULL "
+                "ORDER BY id DESC LIMIT 1"
+            )
+            row = c.fetchone()
+    except Exception:
+        return None
+    if row is None or row["balance_cents"] is None:
+        return None
+    return Decimal(int(row["balance_cents"])) / Decimal(100)
+
+
 def alerts_recent(limit: int = 50) -> list[sqlite3.Row]:
     with cursor() as c:
         c.execute("SELECT * FROM alerts ORDER BY id DESC LIMIT ?", (limit,))

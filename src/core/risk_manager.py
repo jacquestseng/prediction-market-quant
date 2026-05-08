@@ -551,14 +551,32 @@ class RiskManager:
         cached = getattr(self, "_bankroll_cache", None)
         if cached is not None and (now - cached[0] < self._BANKROLL_CACHE_TTL_SECONDS):
             return cached[1]
-        try:
-            cum_realised = self._cumulative_realised_pnl()
-        except Exception:
-            cum_realised = Decimal("0")
-        # Audit-10.5: per-mode static base. Caps for a paper-mode
-        # runner compound off paper bankroll only; live caps off live.
-        static_base = self.settings.bankroll_for(self.settings.mode)
-        v = (static_base + cum_realised).quantize(Decimal("0.01"))
+        # Audit-10.5.1: live and paper bankrolls have DIFFERENT SOURCES.
+        #   • Paper / backtest: env config + cum realised P&L from
+        #     simulated fills (the sim has no real account, so we
+        #     synthesise compounding ourselves).
+        #   • Live / demo: the venue API is the source of truth — its
+        #     reported balance already reflects every settled fill.
+        #     Adding cum_realised on top would double-count. We read
+        #     the latest heartbeat row's combined balance (refreshed
+        #     every minute by Runner._heartbeat_loop).
+        from src.core import db
+        mode = (self.settings.mode or "").lower()
+        if mode in ("live", "demo"):
+            live_bal = db.latest_live_balance_usd()
+            if live_bal is not None and live_bal > Decimal("0"):
+                v = live_bal.quantize(Decimal("0.01"))
+            else:
+                # Cold start: heartbeat not yet written. Use the
+                # configured fallback so caps don't deadlock at $0.
+                v = self.settings.bankroll_for("live").quantize(Decimal("0.01"))
+        else:
+            try:
+                cum_realised = self._cumulative_realised_pnl()
+            except Exception:
+                cum_realised = Decimal("0")
+            static_base = self.settings.bankroll_for("paper")
+            v = (static_base + cum_realised).quantize(Decimal("0.01"))
         # Floor at $1 — hard prevent caps going to 0 or negative
         # which would deadlock the runner.
         if v < Decimal("1"):
