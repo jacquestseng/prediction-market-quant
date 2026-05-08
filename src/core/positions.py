@@ -1,0 +1,522 @@
+"""Position lifecycle queries (session-14 dashboard rebuild).
+
+This module produces the shape the dashboard needs to render
+positions: open ts, close ts, settle ts, P&L (realised + MTM),
+term-to-expiry, average fill price, fees, strategy attribution.
+
+Single source of truth for "what positions does the bot have, in
+which mode, on which venue, by which strategy". Used by:
+
+- ``/positions`` page (open + recently closed tables, lifecycle viz).
+- ``/performance`` drilldown (per-module CLV scatter, term histogram).
+- ``/now`` page (open exposure KPI).
+
+DESIGN: positions are RECONSTRUCTED from the fills + market_resolutions
++ market_mids tables. We do NOT persist a positions table — fills are
+the source of truth. This keeps the schema minimal and the math
+auditable. The trade-off is per-page query cost; acceptable on the
+fill volume we expect (≤10k/day live).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from decimal import Decimal
+from typing import Optional
+
+from src.core import db
+
+
+@dataclass(frozen=True)
+class Position:
+    """Aggregate position over (market_ticker, venue, module_id, mode).
+
+    The (mode) split is critical: paper fills MUST never mix with live
+    fills in the operator's mental P&L (CLAUDE.md P6 mode discipline).
+    """
+
+    market_ticker: str
+    venue: str
+    module_id: str
+    mode: str
+    net_yes: int
+    open_ts: str           # first fill ts on this position
+    last_fill_ts: str
+    n_fills: int
+    avg_fill_price: Decimal
+    notional_usd: Decimal  # cost basis (signed by net_yes direction)
+    fees_paid: Decimal     # cumulative fees (positive=paid, negative=rebate)
+    # Settlement / closure (None if still open)
+    settled_ts: Optional[str] = None
+    settlement_value_cents: Optional[int] = None
+    market_result: Optional[str] = None  # 'yes' | 'no' | 'void' | None
+    realised_pnl_usd: Optional[Decimal] = None  # set on settlement
+    # Mark-to-market (None if no recent mid)
+    mtm_mid: Optional[Decimal] = None
+    mtm_ts: Optional[str] = None
+    unrealised_pnl_usd: Optional[Decimal] = None
+    # Term info (None if no expiration_time available)
+    expires_ts: Optional[str] = None
+    days_to_expiry: Optional[float] = None
+    # Session-16 enrichment: orders submitted (intent) for this
+    # position vs fills (actuality). High order/fill ratio means
+    # quotes weren't crossing — capital sat unused.
+    n_orders: int = 0
+    # Days from first fill to settlement (or to last_fill_ts if not
+    # settled). For FLB this is the capital-lockup duration.
+    days_held: Optional[float] = None
+    # Annualized return on locked capital (closed positions only).
+    # Formula: (realised_pnl / |notional|) × (365 / max(days_held, 1.0)).
+    # The 1-day floor in days_held caps the annualization multiplier
+    # at 365× — without it, sub-day positions produced 1,000,000%+
+    # ann numbers that swamped the dashboard.
+    annualized_return_pct: Optional[float] = None
+    # Raw realised return on locked capital (closed) — the "what
+    # actually happened" number that operators want alongside the
+    # annualized projection. Formula: realised_pnl / |notional| × 100.
+    # Always set when realised_pnl is set; doesn't depend on days_held.
+    realised_return_pct: Optional[float] = None
+
+
+def _row_decimal(row: dict, key: str, default: str = "0") -> Decimal:
+    val = row.get(key)
+    if val is None:
+        return Decimal(default)
+    try:
+        return Decimal(str(val))
+    except (ArithmeticError, TypeError, ValueError):
+        return Decimal(default)
+
+
+def _signed_qty(row: dict) -> int:
+    """Convert a fill row into signed YES contracts.
+
+    BUY YES → +qty.   SELL YES → −qty.
+    BUY NO  → −qty (long NO == short YES).   SELL NO → +qty.
+    """
+    qty = int(row["qty"])
+    if row["action"] == "sell":
+        qty = -qty
+    if row["side"] == "no":
+        qty = -qty
+    return qty
+
+
+def list_positions(
+    *,
+    mode_filter: Optional[str] = None,
+    venue_filter: Optional[str] = None,
+    module_filter: Optional[str] = None,
+    include_closed: bool = True,
+    limit_closed: int = 200,
+) -> list[Position]:
+    """Build the current position book by replaying fills.
+
+    Filters:
+      mode_filter   — 'paper' / 'backtest' / 'demo' / 'live' / None (all)
+      venue_filter  — 'kalshi' / 'polymarket' / None (all)
+      module_filter — module_id / None (all)
+      include_closed — set False to return only open (net_yes ≠ 0) positions
+      limit_closed  — keep only the most recent N closed positions
+                      (sorted by settled_ts) to bound dashboard queries
+
+    Returns list[Position] sorted: open first (by last_fill_ts desc),
+    then closed (by settled_ts desc).
+    """
+    where_parts = []
+    params: list = []
+    if mode_filter:
+        where_parts.append("f.mode = ?")
+        params.append(mode_filter)
+    if venue_filter:
+        where_parts.append("COALESCE(f.venue, 'kalshi') = ?")
+        params.append(venue_filter)
+    if module_filter:
+        where_parts.append("f.module_id = ?")
+        params.append(module_filter)
+    where_sql = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
+
+    # Pull every fill for matching filter, joined to resolutions.
+    sql = f"""
+        SELECT
+            f.id, f.ts, f.mode, f.module_id, f.market_ticker,
+            f.side, f.action, f.qty, f.fill_price, f.fee,
+            COALESCE(f.venue, 'kalshi') AS venue,
+            r.market_result, r.settlement_value_cents, r.settled_ts
+          FROM fills f
+          LEFT JOIN market_resolutions r ON r.market_ticker = f.market_ticker
+         {where_sql}
+         ORDER BY f.ts ASC
+    """
+    with db.cursor() as c:
+        c.execute(sql, params)
+        rows = list(c.fetchall())
+
+    # Group by (market_ticker, venue, module_id, mode). The grouping
+    # key matters: same ticker, two modules → two distinct positions.
+    grouped: dict[tuple, list[dict]] = {}
+    for r in rows:
+        key = (
+            r["market_ticker"],
+            r["venue"],
+            r["module_id"] or "unknown",
+            r["mode"],
+        )
+        grouped.setdefault(key, []).append(dict(r))
+
+    # Pull mids in one shot
+    mids: dict[tuple[str, str], dict] = {}
+    try:
+        with db.cursor() as c:
+            c.execute(
+                "SELECT market_ticker, venue, mid, expires_ts, ts FROM market_mids",
+            )
+            for m in c.fetchall():
+                mids[(m["market_ticker"], m["venue"])] = dict(m)
+    except Exception:
+        mids = {}
+
+    # Pull orders count per (ticker, module, venue, mode) for the
+    # orders-vs-fills enrichment (session-16 P57). One query, grouped.
+    orders_count: dict[tuple[str, str, str, str], int] = {}
+    try:
+        order_where_parts = []
+        order_params: list = []
+        if mode_filter:
+            order_where_parts.append("mode = ?")
+            order_params.append(mode_filter)
+        if venue_filter:
+            order_where_parts.append("COALESCE(venue, 'kalshi') = ?")
+            order_params.append(venue_filter)
+        if module_filter:
+            order_where_parts.append("module_id = ?")
+            order_params.append(module_filter)
+        order_where_sql = (
+            "WHERE " + " AND ".join(order_where_parts)
+            if order_where_parts else ""
+        )
+        with db.cursor() as c:
+            c.execute(
+                f"""SELECT market_ticker,
+                           COALESCE(venue, 'kalshi') AS venue,
+                           module_id,
+                           mode,
+                           COUNT(*) AS n
+                      FROM orders {order_where_sql}
+                     GROUP BY market_ticker, venue, module_id, mode""",
+                order_params,
+            )
+            for r in c.fetchall():
+                key = (
+                    r["market_ticker"],
+                    r["venue"],
+                    r["module_id"] or "unknown",
+                    r["mode"],
+                )
+                orders_count[key] = int(r["n"])
+    except Exception:
+        orders_count = {}
+
+    positions: list[Position] = []
+    for (ticker, venue, module_id, mode), fill_rows in grouped.items():
+        net_yes = sum(_signed_qty(r) for r in fill_rows)
+        n_fills = len(fill_rows)
+        if n_fills == 0:
+            continue
+        # Cost basis: sum of (signed_qty * fill_price). For BUY YES at
+        # 0.55 × 100 = +$55 cost. For SELL YES at 0.55 × 100 = -$55
+        # (cash freed). The absolute value is "capital deployed" up
+        # to settlement.
+        notional = sum(
+            Decimal(_signed_qty(r)) * _row_decimal(r, "fill_price")
+            for r in fill_rows
+        )
+        # Fee in the fills table is TOTAL for the fill (already includes
+        # qty). Pre-2026-05-08 this multiplied fee × qty AGAIN, inflating
+        # reported fees by the average qty per fill (~7×). Verified
+        # against fills row layout: fee=$0.0143 for qty=11 = $0.0013/contract,
+        # which matches Kalshi maker rate at p=0.08.
+        fees_paid = sum(
+            (_row_decimal(r, "fee") for r in fill_rows),
+            Decimal("0"),
+        )
+        avg_fill = (
+            sum(_row_decimal(r, "fill_price") * Decimal(int(r["qty"]))
+                for r in fill_rows)
+            / Decimal(sum(int(r["qty"]) for r in fill_rows))
+        ).quantize(Decimal("0.0001"))
+        first = min(fill_rows, key=lambda r: r["ts"])
+        last = max(fill_rows, key=lambda r: r["ts"])
+
+        # Settlement (any row in the group has the same resolution
+        # because the join is by market_ticker; pick the first that
+        # has a non-null result).
+        settled_ts = None
+        settle_cents = None
+        result = None
+        for r in fill_rows:
+            if r.get("market_result"):
+                settled_ts = r["settled_ts"]
+                settle_cents = r["settlement_value_cents"]
+                result = r["market_result"]
+                break
+
+        # Realised P&L on settlement: settlement_value − cost_basis − fees
+        # settlement_value: payout per YES contract at resolution
+        # — 100c for yes, 0c for no, raw value for scalar.
+        realised_pnl: Optional[Decimal] = None
+        if result is not None and settle_cents is not None:
+            payout_per_yes = Decimal(settle_cents) / Decimal(100)
+            # net_yes contracts * (payout_per_yes - avg_buy_cost) is the
+            # rough idea, but we already accumulated cost basis as
+            # net_notional. The relation: position_value_at_settle
+            # = net_yes * payout_per_yes. P&L = position_value − cost.
+            # Use the fills' own cash flow: terminal value (pos × payout)
+            # MINUS sum of (signed_qty × fill_price) MINUS fees.
+            # (sum of signed_qty × fill_price = "what we paid net";
+            #  fees come out of pocket regardless.)
+            terminal = Decimal(net_yes) * payout_per_yes
+            realised_pnl = (terminal - notional - fees_paid).quantize(
+                Decimal("0.01")
+            )
+
+        # Mark-to-market for open positions
+        mtm_mid: Optional[Decimal] = None
+        mtm_ts: Optional[str] = None
+        unrealised: Optional[Decimal] = None
+        if net_yes != 0 and result is None:
+            m = mids.get((ticker, venue))
+            if m and m.get("mid") is not None:
+                try:
+                    mtm_mid = Decimal(str(m["mid"]))
+                    mtm_ts = m.get("ts")
+                    terminal = Decimal(net_yes) * mtm_mid
+                    unrealised = (terminal - notional - fees_paid).quantize(
+                        Decimal("0.01")
+                    )
+                except (ArithmeticError, TypeError, ValueError):
+                    mtm_mid = None
+                    unrealised = None
+
+        # Term-to-expiry: prefer the live market's expiration from
+        # market_mids (session-18). For OPEN positions this is the
+        # actual scheduled resolution date. For closed (settled),
+        # fall back to settled_ts which has already happened.
+        market_mid_row = mids.get((ticker, venue))
+        market_expires = (
+            market_mid_row.get("expires_ts") if market_mid_row else None
+        )
+        expires_ts = market_expires or settled_ts
+        days_to_expiry: Optional[float] = None
+        if expires_ts:
+            try:
+                exp_dt = datetime.fromisoformat(
+                    expires_ts.replace("Z", "+00:00")
+                )
+                days_to_expiry = (
+                    exp_dt - datetime.now(timezone.utc)
+                ).total_seconds() / 86400.0
+            except (TypeError, ValueError):
+                pass
+
+        # Days held: open_ts → settled_ts (or last_fill_ts if open).
+        # Two horizons: actual (used for display) and ann_floor (used for
+        # annualization to avoid divide-by-near-zero blow-ups). Floor of
+        # 1 day caps the annualization multiplier at 365× — a 70%
+        # realised return on a 3-hour position used to display as
+        # "+204,400% ann" which is mathematically true but operationally
+        # noise. With the 1-day floor it shows as "+25,550% ann" capped
+        # for display by the dashboard layer.
+        days_held: Optional[float] = None
+        try:
+            t0 = datetime.fromisoformat(first["ts"].replace("Z", "+00:00"))
+            t1_str = settled_ts or last["ts"]
+            t1 = datetime.fromisoformat(t1_str.replace("Z", "+00:00"))
+            days_held = max(
+                1.0 / 24.0,  # min 1 hour for display
+                (t1 - t0).total_seconds() / 86400.0,
+            )
+        except (TypeError, ValueError):
+            pass
+
+        # Annualized return on locked capital — closed positions only,
+        # only meaningful when notional > 0 and days_held > 0. Formula:
+        # (realised_pnl / |notional|) × (365 / max(days_held, 1.0)).
+        # The 1-day floor is the annualization-stability fix; the FLB
+        # kill-criterion floor is 1% per CLAUDE.md §I.
+        annualized_return_pct: Optional[float] = None
+        realised_return_pct: Optional[float] = None
+        if (
+            realised_pnl is not None
+            and abs(notional) > Decimal("0.01")
+        ):
+            try:
+                base = abs(float(notional))
+                rate = float(realised_pnl) / base
+                realised_return_pct = rate * 100.0
+                if days_held is not None:
+                    days_for_ann = max(1.0, days_held)
+                    annualized_return_pct = rate * (365.0 / days_for_ann) * 100.0
+            except (ArithmeticError, TypeError, ValueError):
+                annualized_return_pct = None
+                realised_return_pct = None
+
+        n_orders = orders_count.get((ticker, venue, module_id, mode), 0)
+
+        positions.append(Position(
+            market_ticker=ticker,
+            venue=venue,
+            module_id=module_id,
+            mode=mode,
+            net_yes=net_yes,
+            open_ts=first["ts"],
+            last_fill_ts=last["ts"],
+            n_fills=n_fills,
+            avg_fill_price=avg_fill,
+            notional_usd=notional.quantize(Decimal("0.01")),
+            fees_paid=fees_paid.quantize(Decimal("0.0001")),
+            settled_ts=settled_ts,
+            settlement_value_cents=settle_cents,
+            market_result=result,
+            realised_pnl_usd=realised_pnl,
+            mtm_mid=mtm_mid,
+            mtm_ts=mtm_ts,
+            unrealised_pnl_usd=unrealised,
+            expires_ts=expires_ts,
+            days_to_expiry=days_to_expiry,
+            n_orders=n_orders,
+            days_held=days_held,
+            annualized_return_pct=annualized_return_pct,
+            realised_return_pct=realised_return_pct,
+        ))
+
+    # Three buckets:
+    #   open      — net_yes != 0, no settlement
+    #   resolved  — market settled (yes/no/void)
+    #   manual    — net_yes == 0 but no settlement (closed by offset
+    #                before the market resolved). The buy and the sell
+    #                already produced cash, so realised P&L is the
+    #                negation of notional minus fees.
+    open_pos = [p for p in positions if p.net_yes != 0 and p.market_result is None]
+    resolved_pos = [p for p in positions if p.market_result is not None]
+    manual_pos = [p for p in positions if p.net_yes == 0 and p.market_result is None]
+    # For manual closes, compute realised from cash flow. The positions
+    # we built above have notional_usd = sum(signed_qty * fill_price);
+    # for net_yes=0 the position is fully offset, so realised =
+    # -notional - fees. (Negative notional means net cash freed by
+    # selling at higher price than buying.)
+    rebuilt_manual: list[Position] = []
+    for p in manual_pos:
+        manual_realised = (-p.notional_usd - p.fees_paid).quantize(Decimal("0.01"))
+        # Realised + annualized for manual close. Annualization uses
+        # max(1.0, days_held) to cap the multiplier at 365× and avoid
+        # the +100,000% display artifacts on sub-day flips.
+        manual_ann: Optional[float] = None
+        manual_realised_ret: Optional[float] = None
+        if abs(p.notional_usd) > Decimal("0.01"):
+            try:
+                rate = float(manual_realised) / abs(float(p.notional_usd))
+                manual_realised_ret = rate * 100.0
+                if p.days_held:
+                    days_for_ann = max(1.0, p.days_held)
+                    manual_ann = rate * (365.0 / days_for_ann) * 100.0
+            except (ArithmeticError, TypeError, ValueError):
+                pass
+        rebuilt_manual.append(Position(
+            market_ticker=p.market_ticker,
+            venue=p.venue, module_id=p.module_id, mode=p.mode,
+            net_yes=0,
+            open_ts=p.open_ts, last_fill_ts=p.last_fill_ts,
+            n_fills=p.n_fills, avg_fill_price=p.avg_fill_price,
+            notional_usd=p.notional_usd, fees_paid=p.fees_paid,
+            settled_ts=p.last_fill_ts,
+            settlement_value_cents=None,
+            market_result="manual_close",
+            realised_pnl_usd=manual_realised,
+            mtm_mid=None, mtm_ts=None, unrealised_pnl_usd=None,
+            expires_ts=None, days_to_expiry=None,
+            n_orders=p.n_orders,
+            days_held=p.days_held,
+            annualized_return_pct=manual_ann,
+            realised_return_pct=manual_realised_ret,
+        ))
+    manual_pos = rebuilt_manual
+    open_pos.sort(key=lambda p: p.last_fill_ts, reverse=True)
+    resolved_pos.sort(key=lambda p: (p.settled_ts or ""), reverse=True)
+    manual_pos.sort(key=lambda p: p.last_fill_ts, reverse=True)
+    if not include_closed:
+        return open_pos
+    closed_combined = sorted(
+        resolved_pos + manual_pos,
+        key=lambda p: (p.settled_ts or p.last_fill_ts or ""),
+        reverse=True,
+    )[:limit_closed]
+    return open_pos + closed_combined
+
+
+def positions_summary(positions: list[Position]) -> dict:
+    """Aggregate KPIs for a list of positions: open count, closed count,
+    total notional, total fees, sum realised, sum unrealised, by-venue
+    splits, weighted-avg annualized return (closed). Used by /positions
+    and /now KPI strips."""
+    open_count = sum(1 for p in positions if p.market_result is None)
+    closed_count = len(positions) - open_count
+    total_notional = sum(
+        (abs(p.notional_usd) for p in positions if p.market_result is None),
+        Decimal("0"),
+    )
+    total_fees = sum(
+        (p.fees_paid for p in positions),
+        Decimal("0"),
+    )
+    realised = sum(
+        (p.realised_pnl_usd or Decimal("0") for p in positions),
+        Decimal("0"),
+    )
+    unrealised = sum(
+        (p.unrealised_pnl_usd or Decimal("0") for p in positions),
+        Decimal("0"),
+    )
+    by_venue: dict[str, dict[str, int]] = {}
+    for p in positions:
+        bucket = by_venue.setdefault(p.venue, {"open": 0, "closed": 0})
+        if p.market_result is None:
+            bucket["open"] += 1
+        else:
+            bucket["closed"] += 1
+    # Notional-weighted avg annualized return on CLOSED positions.
+    # Captures portfolio-level capital efficiency for the section-I
+    # FLB kill-criterion floor (1% ann return on locked cap).
+    weighted_ann_num = 0.0
+    weighted_ann_den = 0.0
+    for p in positions:
+        if p.market_result is None or p.annualized_return_pct is None:
+            continue
+        try:
+            w = abs(float(p.notional_usd))
+            weighted_ann_num += p.annualized_return_pct * w
+            weighted_ann_den += w
+        except (ArithmeticError, TypeError, ValueError):
+            continue
+    weighted_ann = (
+        weighted_ann_num / weighted_ann_den if weighted_ann_den > 0 else None
+    )
+    # Total orders intent vs fill counts — surfaces the orders-vs-fills
+    # ratio across the portfolio (high ratio = capital sat idle).
+    total_orders = sum(p.n_orders for p in positions)
+    total_fill_events = sum(p.n_fills for p in positions)
+    return {
+        "open_count": open_count,
+        "closed_count": closed_count,
+        "total_notional_usd": total_notional.quantize(Decimal("0.01")),
+        "total_fees_usd": total_fees.quantize(Decimal("0.0001")),
+        "realised_pnl_usd": realised.quantize(Decimal("0.01")),
+        "unrealised_pnl_usd": unrealised.quantize(Decimal("0.01")),
+        "by_venue": by_venue,
+        "weighted_annualized_return_pct": weighted_ann,
+        "n_orders_total": total_orders,
+        "n_fills_total": total_fill_events,
+    }
+
+
+__all__ = ["Position", "list_positions", "positions_summary"]
