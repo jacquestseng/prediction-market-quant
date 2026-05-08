@@ -154,3 +154,69 @@ def test_now_today_pnl_uses_settlement_aware_computation(monkeypatch):
             assert "module_id" in r
             assert "realized_pnl_dollars" in r
             assert "n_fills" in r
+
+
+# ---- Dispatcher passes query to ALL routes (audit-10.2) ---------------
+
+
+def _dispatch(url: str) -> str:
+    """Replicate _Handler.do_GET dispatch for unit-testing."""
+    import urllib.parse, inspect
+    import src.live.project_dashboard as dash
+    parsed = urllib.parse.urlparse(url)
+    query = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+    if parsed.path in dash._PARAM_ROUTES:
+        return dash._PARAM_ROUTES[parsed.path](query)
+    if parsed.path in dash._ROUTES:
+        renderer = dash._ROUTES[parsed.path]
+        try:
+            sig = inspect.signature(renderer)
+            if len(sig.parameters) >= 1:
+                return renderer(query)
+            return renderer()
+        except (TypeError, ValueError):
+            try:
+                return renderer(query)
+            except TypeError:
+                return renderer()
+    return ""
+
+
+def test_dispatcher_passes_query_to_static_routes():
+    """Audit-10.2 root cause: _ROUTES handlers were called WITHOUT
+    the query dict, so /now?mode=paper was dispatched to _page_now()
+    with no args, and the page-level filter never fired. Now both
+    _ROUTES and _PARAM_ROUTES receive the query."""
+    html_all = _dispatch("/now")
+    html_paper = _dispatch("/now?mode=paper")
+    # The two outputs MUST differ — paper-only suppresses the Live row.
+    assert html_all != html_paper, (
+        "Dispatcher is dropping the query — the all-modes and "
+        "paper-only renders are identical, which means mode=paper "
+        "was ignored."
+    )
+    # Specific signal: paper-only mode hides the "Live · Today" KPI.
+    assert "Live · Today" in html_all
+    assert "Live · Today" not in html_paper
+
+
+def test_overview_toggle_respected_via_dispatcher():
+    """End-to-end smoke: /now ?mode=paper / /now ?mode=live produce
+    different headline P&L rows."""
+    html_paper = _dispatch("/now?mode=paper")
+    html_live = _dispatch("/now?mode=live")
+    # Paper-only has the Paper row but not Live.
+    assert "Paper · Today" in html_paper
+    assert "Live · Today" not in html_paper
+    # Live-only has the Live row but not Paper.
+    assert "Live · Today" in html_live
+    assert "Paper · Today" not in html_live
+
+
+def test_risk_page_respects_mode_filter_through_dispatch():
+    """/risk?mode=paper renders different content than /risk
+    (default = all). Audit-10.1 made the page mode-aware via
+    flt_mode = _normalise_mode(query['mode'])."""
+    html_default = _dispatch("/risk")
+    html_paper = _dispatch("/risk?mode=paper")
+    assert html_default != html_paper

@@ -5883,11 +5883,33 @@ class _Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b"not found")
             return
+        # Audit-10.2 root-cause fix for "toggle still does not work":
+        # the dispatcher was DROPPING the query dict for _ROUTES
+        # entries (only _PARAM_ROUTES received it). So /now ?mode=paper
+        # was rendered as /now with no query — _page_now's filter
+        # branch never fired. Now ALL handlers receive the query;
+        # handlers that don't take a query param accept *args/**kwargs
+        # via their `query: dict | None = None` signature.
         try:
             if param_renderer is not None:
                 html_text = param_renderer(query)
             else:
-                html_text = renderer()
+                # Pass query if the handler accepts it; otherwise call
+                # bare. Detection via try/except keeps legacy lambda
+                # entries (e.g. /kalshi-flb → lambda) working.
+                import inspect
+                try:
+                    sig = inspect.signature(renderer)
+                    if len(sig.parameters) >= 1:
+                        html_text = renderer(query)
+                    else:
+                        html_text = renderer()
+                except (TypeError, ValueError):
+                    # Fallback: try with query first, then without
+                    try:
+                        html_text = renderer(query)
+                    except TypeError:
+                        html_text = renderer()
         except Exception as exc:
             import traceback
             tb = traceback.format_exc()
