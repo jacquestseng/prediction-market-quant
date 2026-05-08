@@ -1981,59 +1981,43 @@ def _fmt_age(seconds: Optional[float]) -> str:
 def _page_now(query: dict | None = None) -> str:
     """Operator landing — the **Overview**.
 
-    Audit-9.9: now respects the global mode toggle (paper / live /
-    all) like every other tab. Pre-fix this page deliberately ignored
-    the toggle — a deliberate decision in session 17 that the operator
-    has since pushed back on. Now the behavior is:
+    Audit-10.5.2: the page is now strictly mode-scoped. The toggle
+    switches between SEPARATE PAGES; there is no merged "all" view.
 
-      • mode=paper → show ONLY paper-mode KPIs.
-      • mode=live  → show ONLY live-mode KPIs.
-      • mode=all (or unset) → show the paper/live SPLIT so the operator
-        sees both at once. This is the audit-9.7 split rebuilt to be
-        toggle-aware.
+      • mode=paper → ONLY paper-mode KPIs.
+      • mode=live  → ONLY live-mode KPIs.
+      • mode=all (or unset) → defaults to settings.mode (whichever
+        venue the runner is currently operating in). The operator
+        is always running in exactly ONE mode at a time, so the
+        Overview reflects that mode by default.
 
-    Per-module status grid + equity chart respect the toggle too; if
-    mode=paper, modules with no paper fills show "no fills yet"
-    (rather than rolling-up paper+live).
+    Pre-fix the "all" branch rendered the paper+live SPLIT (audit-9.7),
+    showing two stacked blocks. Operators reported the split was
+    confusing — toggling Paper still showed the Live block below
+    because they were on /now with no query (the "all" default),
+    and the JS toggle's All button stripped ?mode= from the URL.
+    The split is gone; one page = one mode.
     """
     query = query or {}
-    flt_mode = _normalise_mode(query.get("mode"))  # '' = all
+    flt_mode = _normalise_mode(query.get("mode"))  # '' = no query / "all"
+    if flt_mode == "":
+        # No mode toggle (or "all") → default to whatever the runner
+        # is actively in. settings.mode is the canonical source.
+        try:
+            from src.core.config import get_settings
+            flt_mode = (get_settings().mode or "paper").lower()
+            if flt_mode not in ("paper", "live", "demo", "backtest"):
+                flt_mode = "paper"
+        except Exception:
+            flt_mode = "paper"
+
+    is_live = flt_mode in ("live", "demo")
     hb = _last_heartbeat()
     now = datetime.now(timezone.utc)
 
-    # Per-module dict: under "all" we sum paper+live; under a single
-    # mode we read just that mode. Used by the per-module status grid.
-    if flt_mode == "":
-        today_pnl_by_mod_paper = _today_pnl_by_module(mode="paper")
-        today_pnl_by_mod_live = _today_pnl_by_module(mode="live")
-        today_pnl_by_mod = {
-            mid: (today_pnl_by_mod_paper.get(mid, 0.0)
-                  + today_pnl_by_mod_live.get(mid, 0.0))
-            for mid in (set(today_pnl_by_mod_paper) | set(today_pnl_by_mod_live))
-        }
-        today_pnl_paper = sum(today_pnl_by_mod_paper.values())
-        today_pnl_live = sum(today_pnl_by_mod_live.values())
-    else:
-        single_dict = _today_pnl_by_module(mode=flt_mode)
-        today_pnl_by_mod = single_dict
-        if flt_mode == "paper":
-            today_pnl_paper = sum(single_dict.values())
-            today_pnl_live = 0.0
-        else:
-            today_pnl_paper = 0.0
-            today_pnl_live = sum(single_dict.values())
-    if flt_mode == "":
-        wtd_paper, mtd_paper = _wtd_mtd_pnl(mode="paper")
-        wtd_live, mtd_live = _wtd_mtd_pnl(mode="live")
-    elif flt_mode == "paper":
-        wtd_paper, mtd_paper = _wtd_mtd_pnl(mode="paper")
-        wtd_live, mtd_live = (0.0, 0.0)
-    else:
-        wtd_paper, mtd_paper = (0.0, 0.0)
-        wtd_live, mtd_live = _wtd_mtd_pnl(mode=flt_mode)
-    today_total = today_pnl_paper + today_pnl_live
-    wtd = wtd_paper + wtd_live
-    mtd = mtd_paper + mtd_live
+    today_pnl_by_mod = _today_pnl_by_module(mode=flt_mode)
+    today_pnl_active = sum(today_pnl_by_mod.values())
+    wtd_active, mtd_active = _wtd_mtd_pnl(mode=flt_mode)
     open_exposure, n_open = _open_exposure_dollars()
     counters = _pipeline_counters()
 
@@ -2072,26 +2056,32 @@ def _page_now(query: dict | None = None) -> str:
     fills_60s = counters.get("fills_60s", 0)
     bal_k = venue_balances.get("kalshi")
     bal_p = venue_balances.get("polymarket")
-    # Audit-9.7: Two split rows — paper P&L row, live P&L row.
-    # The operator sees at a glance "paper today: +$0.22 / live
-    # today: $0.00" and never confuses simulated returns with
-    # real-money returns.
-    paper_pnl_row = (
-        _pnl_card("Paper · Today", today_pnl_paper, sub="settled fills only")
-        + _pnl_card("Paper · WTD", wtd_paper, sub="week-to-date")
-        + _pnl_card("Paper · MTD", mtd_paper, sub="month-to-date")
-        + _kpi_card("Paper K/30", f"{paper_days_k}",
-                    tone="good" if paper_days_k >= 30 else "warn",
-                    sub="Kalshi paper-clock")
+
+    # Audit-10.5.2: one mode, one row — never both. Pre-fix this
+    # rendered both paper and live blocks on the "all" view; operators
+    # reported it was confusing because toggling Paper still showed
+    # the Live block stacked below.
+    label_prefix = "Live" if is_live else "Paper"
+    today_sub = "real-money" if is_live else "settled fills only"
+    active_pnl_row = (
+        _pnl_card(f"{label_prefix} · Today", today_pnl_active, sub=today_sub)
+        + _pnl_card(f"{label_prefix} · WTD", wtd_active, sub="week-to-date")
+        + _pnl_card(f"{label_prefix} · MTD", mtd_active, sub="month-to-date")
     )
-    live_pnl_row = (
-        _pnl_card("Live · Today", today_pnl_live, sub="real-money")
-        + _pnl_card("Live · WTD", wtd_live, sub="week-to-date")
-        + _pnl_card("Live · MTD", mtd_live, sub="month-to-date")
-        + _kpi_card("Paper P/30", f"{paper_days_p}",
-                    tone="good" if paper_days_p >= 30 else "warn",
-                    sub="Polymarket paper-clock")
-    )
+    # The paper-clock cards are only meaningful in paper mode; in live
+    # mode they're irrelevant (the gate has already been crossed). Show
+    # a venue-balance-driven KPI instead.
+    if is_live:
+        active_pnl_row += (
+            _kpi_card("Live K/$", f"${bal_k:,.2f}" if bal_k is not None else "—",
+                      sub="Kalshi venue balance")
+        )
+    else:
+        active_pnl_row += (
+            _kpi_card("Paper K/30", f"{paper_days_k}",
+                      tone="good" if paper_days_k >= 30 else "warn",
+                      sub="Kalshi paper-clock")
+        )
     # Audit-10.4: bankroll is now DYNAMIC (compounds with realised
     # P&L) per Kelly criterion. Pre-fix /now showed two numbers:
     # static "Bankroll (cfg)" $1000 and "Equity" $1012; the user's
@@ -2101,13 +2091,13 @@ def _page_now(query: dict | None = None) -> str:
     #   • Starting capital: static (settings.bankroll_usd) — for
     #     reference / total return computation.
     #   • Equity: bankroll + unrealised MTM (mark-to-market).
-    bankroll_static = float(_bankroll_static_usd(mode=flt_mode or None))
-    bankroll = float(_bankroll_dynamic_usd(mode=flt_mode or None))
+    bankroll_static = float(_bankroll_static_usd(mode=flt_mode))
+    bankroll = float(_bankroll_dynamic_usd(mode=flt_mode))
     cum_realised = bankroll - bankroll_static
     # Unrealised MTM from list_positions for this mode.
     from src.core.positions import list_positions, positions_summary
     open_positions = list_positions(
-        include_closed=False, mode_filter=flt_mode or None,
+        include_closed=False, mode_filter=flt_mode,
     )
     unreal_total = sum(
         (float(p.unrealised_pnl_usd or 0) for p in open_positions), 0.0,
@@ -2135,39 +2125,27 @@ def _page_now(query: dict | None = None) -> str:
                                     and 13 <= now.hour <= 23) else "",
                     sub="goes red after 4h US-business-hours")
     )
-    # Audit-9.9: render conditional on flt_mode so the page respects
-    # the global mode toggle.
-    #   flt_mode='' (= "all"): show BOTH rows (the audit-9.7 split).
-    #   flt_mode='paper':       show ONLY the paper row.
-    #   flt_mode='live'/'demo': show ONLY the live row.
-    if flt_mode == "":
-        kpi_grid = (
-            '<div class="text-xs text-gray-500 uppercase tracking-wider mb-1 mt-2">'
-            'Paper mode</div>'
-            '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-3">'
-            + paper_pnl_row + '</div>'
-            '<div class="text-xs text-gray-500 uppercase tracking-wider mb-1 mt-2">'
-            'Live mode</div>'
-            '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-3">'
-            + live_pnl_row + '</div>'
-            '<div class="text-xs text-gray-500 uppercase tracking-wider mb-1 mt-2">'
-            'Venue + activity</div>'
-            '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">'
-            + venue_row + "</div>"
-        )
-    else:
-        active_row = paper_pnl_row if flt_mode == "paper" else live_pnl_row
-        label = flt_mode.upper() + " MODE"
-        kpi_grid = (
-            f'<div class="text-xs text-gray-500 uppercase tracking-wider mb-1 mt-2">'
-            f'{label} (toggle "all" at top to compare with the other mode)</div>'
-            '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-3">'
-            + active_row + '</div>'
-            '<div class="text-xs text-gray-500 uppercase tracking-wider mb-1 mt-2">'
-            'Venue + activity</div>'
-            '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">'
-            + venue_row + "</div>"
-        )
+    # Audit-10.5.2: single-mode render. The toggle now switches
+    # between two strictly-separate Overview pages — there is no
+    # merged view. Operator always knows which mode they're looking
+    # at because the page only ever shows ONE.
+    mode_label_full = "LIVE MODE (real money)" if is_live else "PAPER MODE (sim)"
+    mode_pill_class = "bad" if is_live else "muted"
+    other_mode = "paper" if is_live else "live"
+    kpi_grid = (
+        '<div class="flex items-center gap-2 mb-2 mt-1">'
+        f'<span class="pill {mode_pill_class}" style="font-size:11px;">'
+        f'{mode_label_full}</span>'
+        f'<a class="text-xs" style="color:var(--fg-2);" '
+        f'href="?mode={other_mode}">switch to {other_mode}</a>'
+        '</div>'
+        '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-3">'
+        + active_pnl_row + '</div>'
+        '<div class="text-xs text-gray-500 uppercase tracking-wider mb-1 mt-2">'
+        'Venue + activity</div>'
+        '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">'
+        + venue_row + "</div>"
+    )
 
     # Pipeline pulse strip — distinguish quiet market from broken pipe
     def _pulse_pill(label: str, val: int, healthy_min: int = 1) -> str:
@@ -2198,11 +2176,12 @@ def _page_now(query: dict | None = None) -> str:
         "cme_macro", "cross_venue_retail_fade",
     ):
         mtoday = today_pnl_by_mod.get(mid, 0.0)
-        # Audit-9.9: per-module metrics + sparkline now respect the
-        # mode toggle. flt_mode='' falls through as None to the
-        # underlying readers which means "all modes" — same as before.
-        m = _per_module_metrics(mid, days=14, mode=flt_mode or None)
-        spark = _spark_html(_module_pnl_series(mid, mode=flt_mode or None))
+        # Audit-10.5.2: flt_mode is now ALWAYS a concrete mode
+        # (defaults to settings.mode when query is empty), so we
+        # always pass it through. Per-module metrics on /now reflect
+        # the active Overview mode, never a paper+live aggregate.
+        m = _per_module_metrics(mid, days=14, mode=flt_mode)
+        spark = _spark_html(_module_pnl_series(mid, mode=flt_mode))
         if m is None:
             metric_line = '<div class="text-xs text-gray-500">no fills yet</div>'
         else:
@@ -2276,14 +2255,13 @@ def _page_now(query: dict | None = None) -> str:
         '</div>'
     )
 
-    # Audit-9.9: equity chart respects flt_mode. flt_mode='' → all modes.
+    # Audit-10.5.2: equity chart strictly mode-scoped (always set).
     labels, total_series, per_module = _equity_curve_data(
-        days=14, mode=flt_mode or None,
+        days=14, mode=flt_mode,
     )
     if labels and total_series:
         chart_title = (
-            f"Cumulative P&L · last 14d · "
-            f"{flt_mode or 'all modes'}"
+            f"Cumulative P&L · last 14d · {flt_mode}"
         )
         equity_chart_html = _chart_block(
             chart_id="now-equity",

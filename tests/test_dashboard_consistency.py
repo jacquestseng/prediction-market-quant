@@ -30,21 +30,25 @@ if PROJECT_ROOT not in sys.path:
 
 
 def test_now_renders_under_each_toggle_state():
-    """/now must produce HTML under mode=paper, mode=live, mode=all
-    without raising. Pre-9.9 the page hardcoded the all-modes split;
-    post-9.9 it reads query['mode']."""
+    """/now is strictly mode-scoped (audit-10.5.2). The toggle
+    switches between SEPARATE PAGES — there is no merged "all"
+    view. mode=all defaults to settings.mode (the active runner
+    mode); paper and live never both render in the same HTML."""
     import src.live.project_dashboard as dash
     for mode in ("", "paper", "live", "all"):
         html = dash._page_now({"mode": mode})
         assert "<main>" in html
-        # Header row should label the active mode (or both, when 'all').
-        if mode in ("paper",):
-            assert "PAPER MODE" in html or "Paper · Today" in html
-        elif mode in ("live",):
-            assert "LIVE MODE" in html or "Live · Today" in html
-        else:  # all / unset
-            assert "Paper mode" in html
-            assert "Live mode" in html
+        if mode == "live":
+            # Strictly LIVE — must NOT contain a Paper P&L block.
+            assert "LIVE MODE" in html
+            assert "PAPER MODE" not in html
+            assert "Paper · Today" not in html
+        else:
+            # paper / all / unset → all default to paper for this
+            # runner (KALSHI_MODE=paper). Must NOT contain LIVE block.
+            assert "PAPER MODE" in html
+            assert "LIVE MODE" not in html
+            assert "Live · Today" not in html
 
 
 def test_normalise_mode_whitelists_values():
@@ -186,17 +190,22 @@ def test_dispatcher_passes_query_to_static_routes():
     """Audit-10.2 root cause: _ROUTES handlers were called WITHOUT
     the query dict, so /now?mode=paper was dispatched to _page_now()
     with no args, and the page-level filter never fired. Now both
-    _ROUTES and _PARAM_ROUTES receive the query."""
-    html_all = _dispatch("/now")
+    _ROUTES and _PARAM_ROUTES receive the query.
+
+    Audit-10.5.2 update: /now is strictly mode-scoped. With
+    KALSHI_MODE=paper, /now and /now?mode=paper render the SAME
+    page (both default to paper). To prove the dispatcher passes
+    the query we compare paper vs live — those must differ."""
     html_paper = _dispatch("/now?mode=paper")
-    # The two outputs MUST differ — paper-only suppresses the Live row.
-    assert html_all != html_paper, (
-        "Dispatcher is dropping the query — the all-modes and "
-        "paper-only renders are identical, which means mode=paper "
-        "was ignored."
+    html_live = _dispatch("/now?mode=live")
+    assert html_paper != html_live, (
+        "Dispatcher is dropping the query — paper and live renders "
+        "are identical, which means mode= was ignored."
     )
-    # Specific signal: paper-only mode hides the "Live · Today" KPI.
-    assert "Live · Today" in html_all
+    # Specific signal: live mode hides the "Paper · Today" KPI.
+    assert "Paper · Today" in html_paper
+    assert "Paper · Today" not in html_live
+    assert "Live · Today" in html_live
     assert "Live · Today" not in html_paper
 
 
