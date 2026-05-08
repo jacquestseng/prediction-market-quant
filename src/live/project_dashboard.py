@@ -2447,14 +2447,21 @@ def _page_performance(query: dict | None = None) -> str:
     body = ""
 
     # Top-of-page KPIs: bankroll + period total + best/worst module
-    bankroll = _bankroll_usd()
+    # Audit-10.5.3: read mode-scoped bankroll (was using legacy
+    # _bankroll_usd() shim which ignored the toggle — page would
+    # always show paper bankroll regardless of mode toggle).
+    bankroll = _bankroll_dynamic_usd(mode=flt_mode or None)
+    bankroll_source = (
+        "venue API balance" if flt_mode in ("live", "demo")
+        else "paper notional + realised P&L"
+    )
     period_total = sum(_today_pnl_by_module(mode=flt_mode or None).values())
     wtd, mtd = _wtd_mtd_pnl(mode=flt_mode or None)
     cum_pnl_total = period_total + (mtd - period_total)  # mtd captures longer
     body += (
         '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">'
         + _kpi_card("Bankroll", f"${float(bankroll):,.2f}",
-                    sub=f"bankroll_for({flt_mode or 'all'})")
+                    sub=f"{flt_mode or 'active mode'} · {bankroll_source}")
         + _kpi_card("Today P&L",
                     f"${period_total:+,.2f}",
                     tone="good" if period_total >= 0 else "bad",
@@ -4517,7 +4524,15 @@ def _page_positions(query: dict | None = None) -> str:
     # behaves. The number is dimensionally meaningless. Show
     # fills/hour over the closed-position window plus a separate
     # display of quote-refresh count.
-    bankroll = _bankroll_usd()
+    # Audit-10.5.3: was _bankroll_usd() (legacy shim, mode-blind).
+    # Read mode-scoped bankroll so the toggle actually changes the
+    # number — pre-fix /positions always showed paper bankroll
+    # ($1012) under the "live" toggle.
+    bankroll = _bankroll_dynamic_usd(mode=flt_mode or None)
+    bankroll_source = (
+        "venue API balance" if flt_mode in ("live", "demo")
+        else "paper notional + realised P&L"
+    )
     # Fill cadence over the closed-position window (or last 24h if
     # no closed positions yet).
     avg_cap = summary.get("avg_capital_locked_usd")
@@ -4544,7 +4559,7 @@ def _page_positions(query: dict | None = None) -> str:
     body += (
         '<div class="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-8 gap-3 mb-5">'
         + _kpi_card("Bankroll", f"${float(bankroll):,.2f}",
-                    sub=f"bankroll_for({flt_mode or 'all'})")
+                    sub=f"{flt_mode or 'active mode'} · {bankroll_source}")
         + _kpi_card("Open", str(summary["open_count"]),
                     sub="net_yes ≠ 0 · unsettled")
         + _kpi_card("Closed", str(summary["closed_count"]),
