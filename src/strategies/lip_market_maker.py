@@ -456,33 +456,64 @@ class LIPMarketMaker(Strategy):
         # snapshot entirely. We post both or neither.
         both_pass = (score_bid > score_floor) and (score_ask > score_floor)
 
-        # Audit-9.7: HARD inventory cap. The original
-        # ``per_market_inventory_cap=50`` was a SOFT signal — it only
-        # normalised q for the Avellaneda-Stoikov skew computation
-        # but did not refuse fills that would push position past it.
-        # In paper-mode session 9, LIP MM accumulated -167 YES on a
-        # single market (3.3× the documented cap) by getting filled
-        # on sells repeatedly without compensating buys. The skew
-        # widened the ASK by 2¢ at full load but didn't disable it.
-        # Now we hard-skip the side that would worsen inventory.
-        # The two-sided LIP rebate forfeits when only one side is
-        # quoted (per docs above), but that's the correct cost of
-        # safety — we don't accumulate directional risk just to
-        # collect a rebate.
+        # Audit-9.8: PROPER EV-based inventory penalty (replaces the
+        # session-9.7 hard cap, which was overly conservative).
+        # The user pointed out: you ALWAYS want the LIP rebate when
+        # the total EV is positive. A hard skip at the cap forfeits
+        # rebates that would have been profitable even with inventory
+        # risk priced in. The right answer is to price inventory risk
+        # INTO the score, then let the existing score_floor gate do
+        # the EV math.
+        #
+        # The score is recomputed per-side with a side-asymmetric
+        # penalty proportional to how much the new fill would worsen
+        # |q_signed| beyond cap. Per Avellaneda-Stoikov, the inventory
+        # risk dollar cost ≈ γ × σ² × T × q² — but on Kalshi binary
+        # contracts γσ²T is tiny. We add a tick-scaled floor so the
+        # penalty actually bites at extreme inventory.
+        # MIN_TICK already imported at module top.
         cap = max(1, self.per_market_inventory_cap)
-        emit_buy = both_pass
-        emit_sell = both_pass
-        if abs(q_signed) >= cap:
-            if q_signed >= cap:
-                # Already long YES at cap — can't buy more; sell-only
-                # to flatten. But sell alone forfeits the LIP rebate
-                # (one-sided), so we still need a guard against
-                # adverse-selection burning capital while one-sided.
-                emit_buy = False
-            else:
-                # Already short YES (= long NO) at cap — can't sell
-                # more. Buy-only to flatten.
-                emit_sell = False
+
+        def _inventory_penalty_for(action: str, qty: int) -> Decimal:
+            """Dollar cost of being filled on (action, qty) given
+            current q_signed. ≥0 (we never reward worsening trades).
+            Asymmetric: zero penalty for trades that flatten."""
+            delta = qty if action == "buy" else -qty
+            new_q = q_signed + delta
+            # Old inventory excess vs cap, new inventory excess.
+            old_excess = max(0, abs(q_signed) - cap)
+            new_excess = max(0, abs(new_q) - cap)
+            # Worsening = excess grew. Improving = excess shrank.
+            # Zero-cost trades that don't change excess (well-inside cap).
+            extra_excess = max(0, new_excess - old_excess)
+            if extra_excess == 0:
+                return Decimal("0")
+            # Penalty = INV_RISK_PER_TICK × extra_excess × tick.
+            # 4 ticks-per-extra-contract is calibrated so that at
+            # extra_excess = qty (i.e. fully worsening fill of size
+            # `qty`), the penalty is qty × 4¢. With per_quote LIP
+            # rebate typically 0.5¢-2¢/contract, this dominates the
+            # rebate when we're already past cap — but rebates that
+            # are 4×+ larger than tick (rare LIP-bonus markets) can
+            # still pass.
+            INV_RISK_PER_EXTRA_CONTRACT_TICKS = 4
+            return Decimal(extra_excess) * Decimal(INV_RISK_PER_EXTRA_CONTRACT_TICKS) * MIN_TICK
+
+        inv_pen_bid = _inventory_penalty_for("buy", size)
+        inv_pen_ask = _inventory_penalty_for("sell", size)
+        # Re-evaluate the gate with the inventory cost folded in.
+        emit_buy = (score_bid - inv_pen_bid) > score_floor
+        emit_sell = (score_ask - inv_pen_ask) > score_floor
+        # Two-sided LIP rebate gate still applies — both must clear or
+        # rebate is fictitious. But the side-asymmetric penalty means:
+        #   • At q_signed=0: both penalties zero, original gate applies.
+        #   • At q_signed=+cap: buy_penalty kicks in, sell_penalty=0.
+        #     If LIP rebate is huge enough to cover, both pass. If not,
+        #     buy fails and one-sided emit_sell flattens us.
+        #   • At q_signed=+3×cap: buy_penalty dominates rebate; emit_sell
+        #     alone flattens (but we forfeit rebate for that snapshot).
+        # User intuition preserved: we ALWAYS quote when total EV is
+        # positive, even at high inventory.
 
         out: list[Signal] = []
         if emit_buy:
