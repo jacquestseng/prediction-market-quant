@@ -71,6 +71,46 @@ def test_seq_check_independent_sids():
     assert m.check_seq(sid=2, seq=2) is True
 
 
+def test_notify_suppressed_during_resync():
+    """Audit M5: while a sid is in `_gap_detected`, _notify must
+    suppress callbacks for tickers mapped to that sid. Strategies
+    must not act on a stale orderbook between gap detection and
+    snapshot resync arrival."""
+    m = OrderbookMirror()
+    # Prime: ticker "X-1" maps to sid=7 with a clean book
+    m.apply_snapshot({
+        "market_ticker": "X-1",
+        "yes_dollars_fp": [["0.50", "100"]],
+        "no_dollars_fp": [["0.49", "50"]],
+    })
+    m._ticker_sid["X-1"] = 7
+    m._last_seq[7] = 5
+
+    fired: list = []
+
+    def cb(snap):
+        fired.append(snap)
+
+    m.subscribe("X-1", cb)
+
+    # No gap yet — callback fires.
+    asyncio.run(m._notify("X-1"))
+    assert len(fired) == 1
+
+    # Inject a gap: seq jumps from 5 to 8 (missed 6 + 7).
+    m.check_seq(sid=7, seq=8)
+    assert 7 in m._gap_detected
+
+    # Notify during gap — callback MUST be suppressed.
+    asyncio.run(m._notify("X-1"))
+    assert len(fired) == 1, "callback fired during resync window"
+
+    # Resync: snapshot lands and clears the gap.
+    m._gap_detected.discard(7)
+    asyncio.run(m._notify("X-1"))
+    assert len(fired) == 2, "callback should resume after resync"
+
+
 def test_mirror_reset_clears_state():
     m = OrderbookMirror()
     # Apply a snapshot so there's state to clear

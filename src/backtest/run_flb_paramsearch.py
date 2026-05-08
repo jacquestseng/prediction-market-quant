@@ -1,4 +1,23 @@
-"""Parameter grid search over the FLB strategy.
+"""Parameter grid search over the FLB strategy — the canonical
+retuning tool.
+
+Run when:
+- Bürgi prior drift suspected (e.g. 70-80¢ band hit-rate falls below
+  paper expectation of ~78%).
+- Adding a new domain to LE_DOMAIN_ALPHA in bayesian_calibration.py.
+- After ≥30 days of live (non-paper) data has accumulated and you
+  want to recalibrate against your own corpus instead of Becker's.
+
+Don't run more often than ~quarterly; each rerun risks overfitting
+Becker training data.
+
+Invocation:
+    venv/Scripts/python.exe -m src.backtest.run_flb_paramsearch \
+        --max-trades 5000 --queue-priority
+
+Output: logs/flb_param_search_<ts>.json with full grid + selected.
+The selected params replace flb_config.py constants by hand (the
+operator reviews + commits — no automated overwrite).
 
 Per CLAUDE.md F4: take kalshi-flb's parameters as starting point. Run
 grid search (≤50 configs) over price thresholds, time-to-resolution
@@ -6,8 +25,6 @@ gates, Kelly fraction (1/8, 1/4, 1/2), per-market inventory cap. Pick
 the max-Sharpe config subject to:
 - max DD < 15% of bankroll
 - n_trades > 200 over backtest period
-
-Output: logs/flb_param_search_<ts>.json with full grid + selected.
 
 DESIGN CHOICE (not from research): we sweep a small explicit grid
 rather than doing a Bayesian / Optuna search. The cost surface is

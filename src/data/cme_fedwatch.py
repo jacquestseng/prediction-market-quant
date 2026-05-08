@@ -73,17 +73,30 @@ def load_implied_probs_from_csv(path: Path) -> list[FedWatchProb]:
     """Load a manually-curated CME FedWatch snapshot from CSV.
 
     Schema: meeting_date,bucket_low_bps,bucket_high_bps,probability
-    `meeting_date` is YYYY-MM-DD.
-    `probability` is a fraction in [0, 1]. The lows/highs are basis points
-    (e.g. 425, 450 for the 4.25–4.50% bucket).
+    `meeting_date` MUST be strictly YYYY-MM-DD (10 chars, no time
+    component). Audit L2: previously used datetime.fromisoformat()
+    which silently accepts ISO variants like "2026-05-08T13:00:00"
+    and silently widens the contract — meeting_date should be a
+    pure date for the FOMC ticker mapping to be deterministic.
+
+    `probability` is a fraction in [0, 1]. The lows/highs are basis
+    points (e.g. 425, 450 for the 4.25–4.50% bucket).
     """
     out: list[FedWatchProb] = []
     with open(path, newline="", encoding="utf-8") as fh:
         rdr = csv.DictReader(fh)
-        for row in rdr:
+        for row_idx, row in enumerate(rdr, start=2):  # 2 = first data row (1=header)
+            md_raw = (row.get("meeting_date") or "").strip()
+            try:
+                md = datetime.strptime(md_raw, "%Y-%m-%d").date()
+            except ValueError as exc:
+                raise ValueError(
+                    f"meeting_date in {path} row {row_idx} must be strict "
+                    f"YYYY-MM-DD, got {md_raw!r}: {exc}"
+                ) from exc
             out.append(
                 FedWatchProb(
-                    meeting_date=datetime.fromisoformat(row["meeting_date"]).date(),
+                    meeting_date=md,
                     bucket_low_bps=int(row["bucket_low_bps"]),
                     bucket_high_bps=int(row["bucket_high_bps"]),
                     probability=Decimal(row["probability"]),

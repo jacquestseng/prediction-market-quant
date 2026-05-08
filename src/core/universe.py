@@ -48,7 +48,8 @@ def _flb_eligible(m: Market) -> bool:
     cat = (m.category or "").lower()
     if "weather" in cat or "entertainment" in cat:
         return False
-    yes_ask_imp = (Decimal("1") - m.no_bid) if m.no_bid is not None else None
+    from src.core.domain import derive_yes_ask
+    yes_ask_imp = derive_yes_ask(m.no_bid)
     if yes_ask_imp is None or m.yes_bid is None:
         return False
     # Bias-zone gate: favorite buy 0.78-0.99 OR longshot sell <= 0.18

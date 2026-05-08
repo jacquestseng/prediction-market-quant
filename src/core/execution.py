@@ -661,8 +661,10 @@ class ExecutionLayer:
 
     def _best_mid_for(self, market: Market) -> Decimal:
         if market.yes_bid is not None and market.no_bid is not None:
-            yes_ask = Decimal("1") - market.no_bid
-            return ((market.yes_bid + yes_ask) / Decimal("2")).quantize(Decimal("0.0001"))
+            from src.core.domain import derive_yes_ask
+            yes_ask = derive_yes_ask(market.no_bid)
+            if yes_ask is not None:
+                return ((market.yes_bid + yes_ask) / Decimal("2")).quantize(Decimal("0.0001"))
         return market.last_price or Decimal("0.5")
 
     def update_book(self, snap: OrderBookSnapshot) -> None:

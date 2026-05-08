@@ -183,6 +183,20 @@ class OrderbookMirror:
         self._callbacks[ticker].append(callback)
 
     async def _notify(self, ticker: str) -> None:
+        # Audit M5: while a sequence gap is open for this ticker's sid,
+        # the mirror state is potentially stale (we missed deltas
+        # between the last in-order seq and the gap detection point).
+        # Suppress strategy callbacks until the resync snapshot lands
+        # and clears _gap_detected for this sid. Fixes the race where
+        # strategies could quote against a stale book during the
+        # ~50-300ms snapshot-resync RTT.
+        sid = self._ticker_sid.get(ticker)
+        if sid is not None and sid in self._gap_detected:
+            logger.debug(
+                "orderbook_callback_suppressed_during_resync",
+                extra={"ticker": ticker, "sid": sid},
+            )
+            return
         snap = self.get(ticker)
         for cb in self._callbacks.get(ticker, ()):
             try:
@@ -241,7 +255,15 @@ class KalshiWS:
     # jitter; reset to base on a successful 30-second connection.
     RECONNECT_BASE_DELAY = 1.0
     RECONNECT_MAX_DELAY = 60.0
-    HEARTBEAT_TIMEOUT_SECONDS = 30
+    # Bumped from 30s → 120s after session-9 audit found we were
+    # reconnecting every 35s during quiet weekend/overnight windows.
+    # The websockets library handles WS-protocol keepalive pings under
+    # the hood; this watchdog is for *application-data* silence. On
+    # subscribed markets without orderbook activity (a real condition
+    # for low-volume tickers), 30s of silence is normal — the previous
+    # value was guaranteeing we'd flap continuously and miss every
+    # short trade burst that printed during a reconnect.
+    HEARTBEAT_TIMEOUT_SECONDS = 120
     SUCCESSFUL_RECONNECT_THRESHOLD = 30  # seconds before backoff resets
 
     def __init__(
@@ -632,6 +654,20 @@ class KalshiWS:
             return
 
         if t == "trade":
+            # Audit M5 (extended): symmetric resync suppression for
+            # public-trade callbacks. While this ticker's sid is in
+            # _gap_detected, the orderbook mirror is stale; processing
+            # a public trade against it could let the paper simulator
+            # emit a fill that wouldn't happen against the live book.
+            ticker = body.get("market_ticker")
+            if ticker:
+                tsid = self.mirror._ticker_sid.get(ticker)
+                if tsid is not None and tsid in self.mirror._gap_detected:
+                    logger.debug(
+                        "trade_callback_suppressed_during_resync",
+                        extra={"ticker": ticker, "sid": tsid},
+                    )
+                    return
             for cb in self._trade_callbacks:
                 try:
                     res = cb(body)

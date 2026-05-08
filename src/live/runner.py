@@ -448,6 +448,12 @@ class Runner:
                 mode=self.settings.mode,
                 raw={
                     "kalshi_env": self.settings.kalshi_env,
+                    # Per-venue mode captured for post-hoc audit per
+                    # CLAUDE.md P6.d. Without polymarket_mode here, a
+                    # later analysis could not tell whether a Kalshi-paper
+                    # / PM-live session actually placed PM orders.
+                    "polymarket_mode": self.settings.polymarket_mode,
+                    "polymarket_enabled": self._pm_enabled,
                     "bankroll_usd": str(self.settings.bankroll_usd),
                     "rate_limit_tier": self.settings.rate_limit_tier,
                     "per_event_cap_pct": self.settings.per_event_cap_pct,
@@ -618,7 +624,10 @@ class Runner:
             Kalshi's orderbook returns yes_bids and no_bids only."""
             if m.yes_bid is None or m.no_bid is None:
                 return None
-            yes_ask = Decimal("1") - m.no_bid
+            from src.core.domain import derive_yes_ask
+            yes_ask = derive_yes_ask(m.no_bid)
+            if yes_ask is None:
+                return None
             spread = yes_ask - m.yes_bid
             return int((spread * Decimal(100)).quantize(Decimal("1")))
 

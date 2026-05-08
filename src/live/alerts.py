@@ -63,12 +63,28 @@ def _topic_for_severity(severity: str) -> Optional[str]:
 # alert with a snoozed code is still recorded to the DB and ALERTS.md
 # but skips the push. Useful for known-issue alerts (e.g., a market we
 # can't fill spamming the 'persistent_retry_suppressed' message).
+#
+# Audit L7 — KNOWN LIMITATION (intentional):
+# Snoozes are PROCESS-LOCAL and do NOT persist across runner / supervisor
+# restarts. A 60-min snooze set right before the supervisor cycles the
+# runner (every ~4h on the auto-restart loop) will be lost. This is
+# acceptable because:
+#   1. Typical snoozes are short (15-60 min for known transient noise).
+#   2. A genuinely persistent issue should be FIXED, not silently
+#      suppressed across days.
+#   3. Persisting snoozes to disk would surface the dual question of
+#      "when does a stale snooze expire?" (clock skew, manual edits)
+#      which we don't want to maintain.
+# If a snooze needs to survive restarts, edit the alert producer
+# directly (e.g., disable the noisy module) instead of relying on the
+# snooze map.
 _SNOOZE_UNTIL: dict[str, float] = {}
 
 
 def snooze(code: str, *, minutes: int = 60) -> None:
     """Suppress pushes for `code` for `minutes`. DB + ALERTS.md
-    recording continues."""
+    recording continues. PROCESS-LOCAL — does not persist across
+    runner restarts (see module-level note)."""
     import time as _time
     _SNOOZE_UNTIL[code] = _time.monotonic() + minutes * 60
 

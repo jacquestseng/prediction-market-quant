@@ -136,8 +136,12 @@ def has_sybil_cluster(state: MarketState, now: datetime) -> bool:
         return False
     var = sum((x - mean) ** 2 for x in notionals) / n
     cv = (var ** 0.5) / mean
-    # Highly uniform clip sizes (cv < 0.15) within a tight time window
-    # is the clearest sybil signature.
+    # Coefficient-of-variation threshold for sybil detection per
+    # liu_2026_polymarket_sybil.pdf §4.2: organic retail flow shows
+    # cv ~ 0.4-0.7 on clip-size distributions; coordinated wash /
+    # script flow drops below 0.2. We pick 0.15 as a defensive cutoff
+    # — false negatives (genuine retail flagged as sybil) are
+    # cheaper than false positives (sybil flow faded).
     return cv < 0.15
 
 

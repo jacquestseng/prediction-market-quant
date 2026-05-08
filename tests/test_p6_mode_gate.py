@@ -193,6 +193,95 @@ def test_paper_mode_default_when_unspecified(monkeypatch):
     assert s.mode == "paper"
 
 
+# ---- Per-venue P6.c gating (audit C1 — most dangerous bug pre-fix) ----------
+
+
+def test_pm_live_mode_refuses_without_paper_log(tmp_path, monkeypatch):
+    """POLYMARKET_MODE=live must refuse to start without 30 days of
+    PM-active paper sessions in logs/paper/. Audit C1 — previously
+    PM had ZERO gating; this test guards the fix."""
+    from src.live import runner as runner_mod
+
+    # Empty paper dir — no PM activity history
+    monkeypatch.setattr(runner_mod, "LOGS_PAPER_DIR", tmp_path / "paper")
+    (tmp_path / "paper").mkdir()
+
+    with pytest.raises(SystemExit, match="polymarket live mode refused"):
+        runner_mod.assert_polymarket_live_gating(active_module_ids=["flb_residual"])
+
+
+def test_pm_live_mode_refuses_with_only_kalshi_paper_history(tmp_path, monkeypatch):
+    """30 days of KALSHI-only paper sessions does NOT count toward
+    PM's gate. The PM-side gate looks for `pmus_subscribed` markers
+    in session logs, not just any file mtime."""
+    from src.live import runner as runner_mod
+
+    paper_dir = tmp_path / "paper"
+    paper_dir.mkdir()
+    import os as _os
+    import time as _time
+    # Create 35 daily sessions tagged Kalshi-only (api.elections.kalshi)
+    # but with no PM markers.
+    for i in range(35):
+        f = paper_dir / f"session_{i:02d}.jsonl"
+        f.write_text(
+            '{"msg":"ws_subscribed","host":"api.elections.kalshi.com"}\n'
+        )
+        ts = _time.time() - i * 86400
+        _os.utime(f, (ts, ts))
+    monkeypatch.setattr(runner_mod, "LOGS_PAPER_DIR", paper_dir)
+
+    with pytest.raises(SystemExit, match="polymarket live mode refused"):
+        runner_mod.assert_polymarket_live_gating(active_module_ids=["flb_residual"])
+
+
+def test_pm_live_mode_refuses_without_backtest(tmp_path, monkeypatch):
+    """30 days of PM paper sessions but no positive backtest for an
+    active PM-relevant module → refused."""
+    from src.live import runner as runner_mod
+
+    paper_dir = tmp_path / "paper"
+    paper_dir.mkdir()
+    import os as _os
+    import time as _time
+    # 35 PM-active sessions
+    for i in range(35):
+        f = paper_dir / f"session_{i:02d}.jsonl"
+        f.write_text('{"msg":"pmus_subscribed"}\n')
+        ts = _time.time() - i * 86400
+        _os.utime(f, (ts, ts))
+    monkeypatch.setattr(runner_mod, "LOGS_PAPER_DIR", paper_dir)
+    monkeypatch.setattr(runner_mod, "LOGS_DIR", tmp_path)
+    # No backtest_<flb_residual>_*.json files for the active module
+    with pytest.raises(SystemExit, match="polymarket live mode refused"):
+        runner_mod.assert_polymarket_live_gating(
+            active_module_ids=["flb_residual"]
+        )
+
+
+def test_pm_live_mode_with_only_lip_mm_skips_backtest_check(tmp_path, monkeypatch):
+    """Module lip_mm is Kalshi-only — pm_relevant filter must skip it,
+    so a runner with only lip_mm active passes the PM-side backtest
+    gate (the only PM-relevant active modules are zero, vacuously true).
+    Still requires the paper-log gate to fire correctly."""
+    from src.live import runner as runner_mod
+
+    paper_dir = tmp_path / "paper"
+    paper_dir.mkdir()
+    import os as _os
+    import time as _time
+    for i in range(35):
+        f = paper_dir / f"session_{i:02d}.jsonl"
+        f.write_text('{"msg":"pmus_subscribed"}\n')
+        ts = _time.time() - i * 86400
+        _os.utime(f, (ts, ts))
+    monkeypatch.setattr(runner_mod, "LOGS_PAPER_DIR", paper_dir)
+    monkeypatch.setattr(runner_mod, "LOGS_DIR", tmp_path)
+
+    # Should NOT raise — pm_relevant=[] → vacuous backtest pass.
+    runner_mod.assert_polymarket_live_gating(active_module_ids=["lip_mm"])
+
+
 def test_invalid_mode_rejected():
     """KALSHI_MODE must be one of backtest|paper|demo|live."""
     from src.core.config import ConfigError
