@@ -239,8 +239,17 @@ class Runner:
     # the paper sim significantly more cross opportunities while
     # staying within the per-event/per-module risk caps (5%/20% of
     # bankroll). Net: ~2.5x more concurrent fill opportunities.
-    DEFAULT_WATCHLIST_SIZE = 30           # LIP-MM near-term (was 10)
-    DEFAULT_FLB_WATCHLIST_SIZE = 20       # FLB long-tail extreme (was 10)
+    # Audit-9.3 universe expansion. The per-event cap (5% × bankroll)
+    # is the binding constraint — once you have ≥1 market per event,
+    # adding more markets in the same event just queues quotes that
+    # mostly risk-block. So the goal of universe expansion is to fan
+    # OUT across more EVENT_TICKER buckets, not pile more markets per
+    # event. _diversify_by_event_ticker round-robins the picks per
+    # event, so widening DEFAULT_WATCHLIST_SIZE adds more events.
+    # Bürgi θ=0.60 expected fills scale roughly linearly with N
+    # active markets at our scale (well below saturation).
+    DEFAULT_WATCHLIST_SIZE = 50           # LIP-MM near-term (was 30)
+    DEFAULT_FLB_WATCHLIST_SIZE = 35       # FLB long-tail extreme (was 20)
     # Audit-9.1: tightened LIP refresh cadence from 5min → 2min so the
     # watchlist adapts to LIP eligibility changes faster. Adds ~3
     # extra REST calls/hour, well within the rate-limit budget.
@@ -1150,7 +1159,7 @@ class Runner:
 
     # ---- Polymarket.US watcher ----------------------------------------
 
-    DEFAULT_PM_WATCHLIST_SIZE = 10
+    DEFAULT_PM_WATCHLIST_SIZE = 15  # audit-9.3: raised 10 → 15 to widen PM coverage
 
     async def _build_pm_watchlist(self) -> None:
         """Build a small Polymarket.US watchlist and stage it on the PM

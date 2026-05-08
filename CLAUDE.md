@@ -123,7 +123,7 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of session 8 (2026-05-08):
 
 - **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq`. Polymarket added as second venue per revised P5.
-- **~25,000 LOC src + 6,000 LOC tests, 282 tests (all passing) across 34 test files.** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (target ~15s end-to-end).
+- **~25,500 LOC src + 6,500 LOC tests, 303 tests (all passing) across 35 test files.** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (target ~17s end-to-end).
 - **Modules**:
   - Module 0 lip_mm — Kalshi-only market maker (LIP is a Kalshi-specific incentive program)
   - Module 5 flb_residual — favorite-longshot residual; venue-agnostic (Bürgi calibration applies to both K and P)
@@ -268,6 +268,65 @@ decisions in `notes/decisions.md`.
 ---
 
 ## Changelog
+
+2026-05-08 (session 9 — PM operational + volume tunables + structure cleanup):
+- **PM diagnosis**: Polymarket.US is connected, authed ($70 balance,
+  Ed25519 working), and the runner subscribes correctly via WS. The
+  reason "only Kalshi trades happen" is that the **PM platform itself
+  is dormant** at the time of writing — `gateway.polymarket.us`
+  returns 200 markets but ALL are NBA MVP futures (47-day close, zero
+  volume, no bids). Liquid markets will appear when near-term events
+  arrive (NFL game day, election eve). Pre-fix the runner only
+  scanned PM at startup, so newly-liquid markets would never be
+  noticed during a long session.
+- **PM watchlist auto-rescan**: `_pm_refresh_loop` runs every 30 min
+  via `runner.PM_REFRESH_SECONDS=1800`. Logs `pm_watchlist_no_liquid_markets`
+  WARNING when zero markets meet the volume>0 filter so the operator
+  can tell the platform is dormant vs the runner is broken.
+  STATE.md now surfaces "PM watchlist: N markets subscribed".
+- **FLB watchlist auto-rescan**: `_flb_refresh_loop` runs hourly.
+  Pre-fix the FLB pool was built ONCE at runner startup, so settling-
+  this-week markets that closed mid-session left stale subscriptions
+  for hours.
+- **Volume tunables** (combined ~2-3x expected fill rate):
+  - LIP refresh tightened 5min → 2min.
+  - Edge floor lowered $0.005 → $0.003 in `flb_config.py`. Bürgi
+    paper specifies no hard floor; the per-band hit-rate kill
+    criterion (Section I) is the substantive guardrail. Monitor
+    weekly hit rate; raise back if any band drops >2pp below
+    Bürgi target.
+  - Queue cap raised 30 → 50 in `PaperSimulator`. Real Kalshi books
+    have 50-200 contracts at a level on liquid markets.
+  - Order TTL widened 60s → 90s to align with the 30s LIP refresh
+    cadence (3 refresh windows of slack before eviction).
+  - Universe expansion: LIP_MM watchlist 30 → 50, FLB watchlist
+    20 → 35, PM watchlist 10 → 15 (audit-9.3).
+- **PM math tailoring**:
+  - One-sided book guard added in FLB favorite-buy: requires BOTH
+    yes_ask AND yes_bid present before emitting. Pre-fix the
+    fallback `quote_price = yes_ask` would have crossed the spread
+    on a one-sided PM book and been rejected by post_only=True.
+  - `venue=` parameter now passed through to `bayesian_calibration.estimate()`
+    so the existing "Bürgi prior is Kalshi-calibrated" warning fires
+    on PM markets.
+- **Structure cleanup**:
+  - `src/data/cme_fedwatch_scraper.py` deleted (zero callers; the
+    runner uses the in-process `_fedwatch_refresh_loop` from
+    session 8).
+  - Matching daily Task Scheduler entry removed from
+    `scripts/install-autostart.ps1`.
+  - IFF docstring upgraded with a STATUS block making the disabled
+    state and revival criteria explicit (was only an inline comment
+    in runner.py).
+- **Operator-actionable lucrativity recommendations** (configuration,
+  not code):
+  - Raise `KALSHI_BANKROLL_USD` from $1,000 to $2,500 in `.env` —
+    per-event cap becomes $125 vs $50, removing the primary bottleneck.
+  - OR raise `KALSHI_CAP_EVENT_PCT` from 0.05 to 0.07-0.08.
+  - Re-run `pmq backtest flb_residual` paramsearch quarterly; the
+    Kelly fraction (currently 0.125) may be safely raised to 0.20-0.25
+    once the kill-criterion-relevant max-DD profile validates.
+- All 303 tests still passing.
 
 2026-05-08 (session 8 — Comprehensive audit fixes / paper-stage polish):
 - **PR-1 (safety blockers)**: per-venue P6.c gating implemented.
