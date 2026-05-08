@@ -140,37 +140,107 @@ def _parse_iso(s: Optional[str]) -> Optional[datetime]:
 def parse_market(raw: dict) -> Market:
     """Convert a Polymarket.US market payload to our Market type.
 
-    Polymarket.US market shape (per
-    `research/polymarket_us_docs/api_reference/markets/get_market_by_slug.md`):
-        {
-          "id": "...", "slug": "aec-nfl-kc-phi-2026-02-09",
-          "name": "...", "category": "NFL",
-          "bestBid": "0.42", "bestAsk": "0.45",
-          "lastTradePrice": "0.43",
-          "volume": "12500", "openInterest": "8000",
-          "endDate": "2026-12-15T00:00:00Z",
-          "closed": false
-        }
+    Polymarket.US market shape (per real responses observed via
+    `gateway.polymarket.us/v1/markets` 2026-05-08 — the OpenAPI spec
+    in research/polymarket_us_docs/oapi-schemas/markets-schema.json
+    documents the field NAMES but the actual responses serialise
+    prices as nested ``{"value": "0.55", "currency": "USD"}`` quote
+    objects, not bare strings). The audit-9.5 fix reads the right
+    fields:
 
-    We map: ticker = slug (it's URL-safe and stable), event_ticker = slug
-    (Polymarket.US doesn't distinguish events from markets the way Kalshi
-    does — each market is its own event). series_ticker = slug.
+        bestBidQuote: {"value": "0.980", "currency": "USD"}   <-- YES bid
+        bestAskQuote: {"value": "0.986", "currency": "USD"}   <-- YES ask
+        marketSides: [
+          {"description": "Yes", "price": "0.986",
+           "quote": {"value": "0.986", "currency": "USD"}},
+          {"description": "No",  "price": "0.020", ...},
+        ]
+        outcomes:      ["No","Yes"]      OR ["Yes","No"]   <-- ordering varies
+        outcomePrices: ["0.986","0.02"]   (paired with outcomes by index)
+        feeCoefficient: 0.05
+        endDate: "2026-06-24T16:20:09Z"
+        closed: false  active: true
+        category: "sports"
+        sportsMarketTypeV2: "SPORTS_MARKET_TYPE_FUTURE"
+        slug: "tec-nba-mvp-2026-06-10-shagil"
 
-    NO side is derived from YES (bid_no = 1 - ask_yes; ask_no = 1 - bid_yes)
-    — same convention we use everywhere internally for binary contracts.
+    Pre-fix (sessions 6-9): we read bare ``bestBid``/``bestAsk`` which
+    are NOT present in the response — every PM market parsed as
+    ``yes_bid=None ask=None volume=0``, so the watchlist builder
+    rejected every market with the volume>0 filter. Result: PM
+    watchlist contained only futures-market metadata, no orderbook
+    state, and no signals were ever generated despite PM being
+    properly connected and authed.
+
+    Canonical price source: ``marketSides`` (per-side ``description`` +
+    ``price``). Falls back to ``bestBidQuote.value``/``bestAskQuote.value``
+    (which are observed to track the YES leg). The
+    ``outcomes``/``outcomePrices`` arrays are NOT canonical — their
+    ordering is inconsistent across markets (some "Yes","No", some
+    reversed) so they're consulted only as a third-tier fallback.
+
+    NO side is derived from YES (bid_no = 1 - ask_yes; ask_no = 1 -
+    bid_yes) — same convention we use everywhere internally for
+    binary contracts.
     """
     slug = raw.get("slug") or raw.get("id") or ""
     closed = bool(raw.get("closed", False))
     status = "closed" if closed else "open"
 
-    yes_bid = _as_decimal(raw.get("bestBid"))
-    yes_ask = _as_decimal(raw.get("bestAsk"))
-    last_price = _as_decimal(raw.get("lastTradePrice"))
+    # ---- Price extraction (audit-9.5) ----
+    # Tier 1 (canonical): marketSides[] with description="Yes"
+    yes_side_price: Optional[Decimal] = None
+    no_side_price: Optional[Decimal] = None
+    for ms in (raw.get("marketSides") or []):
+        desc = (ms.get("description") or "").strip().lower()
+        # Polymarket pairs the leg's quote/price as the LAST traded
+        # price for that leg, not its bid/ask. Use as the per-leg
+        # midpoint when bestBidQuote/bestAskQuote are absent.
+        p = _as_decimal(ms.get("price"))
+        if p is None and isinstance(ms.get("quote"), dict):
+            p = _as_decimal(ms["quote"].get("value"))
+        if desc == "yes":
+            yes_side_price = p
+        elif desc == "no":
+            no_side_price = p
+
+    # Tier 2 (canonical bid/ask spread): bestBidQuote / bestAskQuote
+    # appear to be the YES-leg bid and ask respectively (verified
+    # against several markets 2026-05-08).
+    bbq = raw.get("bestBidQuote")
+    baq = raw.get("bestAskQuote")
+    yes_bid = (
+        _as_decimal(bbq.get("value")) if isinstance(bbq, dict) else None
+    )
+    yes_ask = (
+        _as_decimal(baq.get("value")) if isinstance(baq, dict) else None
+    )
+
+    # Tier 3 fallback: bare bestBid/bestAsk (older API shape, kept for
+    # future compatibility).
+    if yes_bid is None:
+        yes_bid = _as_decimal(raw.get("bestBid"))
+    if yes_ask is None:
+        yes_ask = _as_decimal(raw.get("bestAsk"))
+
+    # If only marketSides has prices (no bid/ask quote), use the
+    # per-leg LAST price as the mid — better than None for routing
+    # decisions, even if the spread is unknown.
+    if yes_bid is None and yes_ask is None and yes_side_price is not None:
+        yes_bid = yes_side_price
+        yes_ask = yes_side_price
+
+    last_price = _as_decimal(raw.get("lastTradePrice")) or yes_side_price
 
     no_bid = (Decimal("1") - yes_ask) if yes_ask is not None else None
     no_ask = (Decimal("1") - yes_bid) if yes_bid is not None else None
 
-    volume = int(_as_decimal(raw.get("volume")) or 0)
+    # Volume: PM doesn't always populate volumeNum at the markets-list
+    # endpoint. Treat None / 0 as "unknown volume" rather than
+    # "definitely zero." This is paired with the watchlist builder's
+    # liquidity filter — markets without bestBidQuote OR a marketSides
+    # YES price are skipped regardless of `volume`.
+    volume = int(_as_decimal(raw.get("volumeNum")) or _as_decimal(raw.get("volume")) or 0)
     open_interest = int(_as_decimal(raw.get("openInterest")) or 0)
     end_iso = raw.get("endDate")
     expiration = _parse_iso(end_iso)
@@ -458,12 +528,40 @@ class PolymarketClient(VenueClient):
     async def list_markets(
         self, *, limit: int = 100, status: str = "open"
     ) -> list[Market]:
-        """List markets via gateway. status='open' filters closed=false."""
-        params: dict[str, Any] = {"limit": limit}
+        """List markets via gateway. status='open' filters closed=false.
+
+        Audit-9.5: also passes ``active=true`` so the response is the
+        actual currently-tradable subset, not a default-ordered slice
+        that puts long-dated futures first.
+        """
+        params: dict[str, Any] = {"limit": limit, "active": "true"}
         if status == "open":
             params["closed"] = "false"
         elif status == "closed":
             params["closed"] = "true"
+        raw = await self._get(GATEWAY_BASE, "/v1/markets", params=params)
+        if isinstance(raw, dict):
+            raw = raw.get("markets") or raw.get("data") or []
+        return [parse_market(m) for m in raw]
+
+    async def list_markets_by_category(
+        self, *, category: str, limit: int = 100,
+    ) -> list[Market]:
+        """List active+open markets in a specific category. Audit-9.5
+        adds this so the watchlist builder can scan politics + sports +
+        weather etc. in parallel rather than relying on the
+        default-ordered list which only surfaces long-dated futures.
+
+        ``category`` is the slug from
+        gateway.polymarket.us/v1/categories — e.g. 'politics', 'nba',
+        'mlb', 'weather', 'epl', 'ufc', 'golf'. Empty string returns
+        the same data as list_markets() (no category filter).
+        """
+        params: dict[str, Any] = {
+            "limit": limit, "active": "true", "closed": "false",
+        }
+        if category:
+            params["categories"] = category
         raw = await self._get(GATEWAY_BASE, "/v1/markets", params=params)
         if isinstance(raw, dict):
             raw = raw.get("markets") or raw.get("data") or []

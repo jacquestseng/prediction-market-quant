@@ -1161,65 +1161,173 @@ class Runner:
 
     DEFAULT_PM_WATCHLIST_SIZE = 15  # audit-9.3: raised 10 → 15 to widen PM coverage
 
+    # Audit-9.5: PM platforms its market data across categories on the
+    # mobile app and the gateway exposes them via the categories=
+    # query param. Pulling from multiple categories — sports + politics
+    # + weather — guarantees the watchlist reflects what an operator
+    # actually sees, not whichever futures the default-ordered list
+    # happens to surface.
+    PM_CATEGORIES_TO_SCAN = ("politics", "sports", "weather")
+    # Per-category fetch size. Default-ordered listings put long-dated
+    # futures first, so a wide N gives us enough to filter to truly-
+    # liquid markets after pass.
+    PM_PER_CATEGORY_LIMIT = 100
+
     async def _build_pm_watchlist(self) -> None:
-        """Build a small Polymarket.US watchlist and stage it on the PM
-        WS. v1 uses gateway.polymarket.us list_markets — categories
-        with the most cross-venue overlap (politics, NFL, NBA) bubble
-        up by volume. Decorates each Market with outcome_id from
+        """Build a Polymarket.US watchlist by scanning the categories
+        the operator can actually trade on the mobile app
+        (politics + sports + weather, plus an uncategorised fallback).
+        Audit-9.5: pre-fix this only pulled the default-ordered list
+        which returned 200 NBA MVP futures with no liquidity, leading
+        to zero PM signals despite the platform being healthy.
+
+        Liquidity filter is now ``yes_bid is not None and yes_ask is
+        not None`` — the canonical "this market actually has both
+        sides quoted" signal. We sort the candidate pool by tightness
+        of spread (= maker-friendliness) and take the top
+        DEFAULT_PM_WATCHLIST_SIZE.
+
+        Decorates each Market with outcome_id from
         config/outcome_mappings.yaml so the cross_venue_outcome_lock
-        can act on them.
+        can act on them when cross-venue strategies activate.
         """
         if self.pm_client is None or self.pm_ws is None:
             return
+        # Pull from each category. Per-category errors don't abort the
+        # whole rebuild — we just log and continue with what we got.
+        all_mkts: list[Market] = []
+        for cat in self.PM_CATEGORIES_TO_SCAN:
+            try:
+                mkts = await self.pm_client.list_markets_by_category(
+                    category=cat, limit=self.PM_PER_CATEGORY_LIMIT,
+                )
+                all_mkts.extend(mkts)
+                logger.info(
+                    "pm_category_scan",
+                    extra={"category": cat, "count": len(mkts)},
+                )
+            except Exception as exc:
+                logger.warning(
+                    "pm_category_scan_failed",
+                    extra={"category": cat, "error": str(exc)},
+                )
+        # Also include the uncategorised default listing — covers any
+        # category not in PM_CATEGORIES_TO_SCAN (e.g. new platform
+        # additions).
         try:
-            # Pull a wider window than we need so we can prefer markets
-            # with non-zero volume after the filter pass.
-            mkts = await self.pm_client.list_markets(
-                limit=self.DEFAULT_PM_WATCHLIST_SIZE * 10, status="open",
+            default_mkts = await self.pm_client.list_markets(
+                limit=self.PM_PER_CATEGORY_LIMIT, status="open",
             )
+            all_mkts.extend(default_mkts)
         except Exception as exc:
             logger.warning("pm_list_markets_failed", extra={"error": str(exc)})
-            return
-        # Note: gateway.polymarket.us /v1/markets does NOT populate
-        # bestBid/bestAsk in the list response — only volume/openInterest
-        # and metadata. Bid/ask comes via the WS book channel after we
-        # subscribe. So we sort by volume desc and take the top N
-        # without filtering on bid/ask. Markets with volume=0 are
-        # de-prioritized but still admitted if there aren't enough
-        # higher-volume options.
-        # Liveness gates parallel to Kalshi. NBA MVP futures close June
-        # 2026 (~30+ days out) and have low daily trade rate despite
-        # high LIFETIME volume — they dominated v1 watchlists and
-        # caused the PM WS heartbeat-timeout reconnect cycle.
-        # Strategy: prefer near-term (≤7d), fall back to 30d, fall back
-        # to volume sort. PM gateway does not expose volume_24h, so
-        # close-time proximity is our best recency proxy.
-        now = datetime.now(timezone.utc)
-        near_term_horizon = timedelta(days=7)
-        max_horizon = timedelta(days=30)
+            if not all_mkts:
+                return
 
-        def _pm_is_open(m: Market) -> bool:
+        # De-duplicate by ticker — categories overlap (e.g. NFL
+        # markets show up under "sports" AND under their league-
+        # specific category).
+        seen: set[str] = set()
+        mkts: list[Market] = []
+        for m in all_mkts:
+            if m.ticker in seen:
+                continue
+            seen.add(m.ticker)
+            mkts.append(m)
+
+        now = datetime.now(timezone.utc)
+
+        def _pm_is_liquid(m: Market) -> bool:
+            """Audit-9.5: real liquidity signal.
+
+            Pre-fix the filter was ``volume > 0`` which rejected every
+            PM market because the API doesn't populate volumeNum on
+            the list endpoint. Now the filter requires:
+              1. Both yes_bid AND yes_ask present (= real two-sided
+                 quote, not a synthetic bid==ask from a single resting
+                 order).
+              2. yes_ask > yes_bid (= actual bid-ask spread, so a
+                 maker quote can land between them and earn the
+                 spread). Markets where bid==ask are
+                 fully-crossed-or-empty — no maker edge available.
+              3. Prices not at the legal-range edge (avoid 0.001/0.999
+                 longshots where the implied probability has no room
+                 to move).
+            """
             if m.status not in ("active", "open"):
                 return False
             if m.close_time is not None and m.close_time <= now:
                 return False
-            return m.volume > 0
+            if m.yes_bid is None or m.yes_ask is None:
+                return False
+            if m.yes_ask <= m.yes_bid:
+                return False  # no spread → no maker opportunity
+            # Avoid sub-1¢ extremes — strategies have nothing to do
+            # at those prices and any fill is settlement-noise risk.
+            if m.yes_bid < Decimal("0.02") or m.yes_ask > Decimal("0.98"):
+                return False
+            return True
 
-        open_mkts = [m for m in mkts if _pm_is_open(m)]
-        near_term = [
-            m for m in open_mkts
-            if m.close_time is not None and (m.close_time - now) <= near_term_horizon
-        ]
-        within_30d = [
-            m for m in open_mkts
-            if m.close_time is not None and (m.close_time - now) <= max_horizon
-        ]
-        # Tier the pool: prefer near-term volume, then 30d volume, then
-        # whatever's open. Keeps the watchlist responsive to settling-
-        # this-week markets which see real flow.
-        pool = near_term or within_30d or open_mkts or mkts
-        pool.sort(key=lambda x: (x.volume, x.open_interest), reverse=True)
-        chosen = pool[: self.DEFAULT_PM_WATCHLIST_SIZE]
+        liquid = [m for m in mkts if _pm_is_liquid(m)]
+
+        def _spread_cents(m: Market) -> int:
+            try:
+                return int(((m.yes_ask - m.yes_bid) * Decimal(100)).quantize(Decimal("1")))
+            except (TypeError, ArithmeticError):
+                return 999
+
+        # Sort: tighter spread first (more maker-friendly), then by
+        # close-time proximity (near-term events see more flow).
+        def _sort_key(m: Market) -> tuple:
+            close_secs = (
+                int((m.close_time - now).total_seconds())
+                if m.close_time is not None else 10 ** 9
+            )
+            return (_spread_cents(m), close_secs)
+
+        liquid.sort(key=_sort_key)
+
+        # Audit-9.5: diversify across categories rather than letting one
+        # category (almost always 'sports') dominate. Round-robin pick
+        # from each category until DEFAULT_PM_WATCHLIST_SIZE is filled.
+        # Also caps any single category to ~50% so even when sports has
+        # 50× more markets than politics, we still subscribe to the
+        # politics ones.
+        from collections import defaultdict
+        per_cat: dict[str, list[Market]] = defaultdict(list)
+        for m in liquid:
+            per_cat[m.category or "?"].append(m)
+        max_per_cat = max(2, self.DEFAULT_PM_WATCHLIST_SIZE // 2)
+        chosen: list[Market] = []
+        cat_used: dict[str, int] = defaultdict(int)
+        # Round-robin until the pool is exhausted or watchlist is full.
+        while len(chosen) < self.DEFAULT_PM_WATCHLIST_SIZE:
+            advanced = False
+            for cat, lst in per_cat.items():
+                if cat_used[cat] >= max_per_cat:
+                    continue
+                if cat_used[cat] >= len(lst):
+                    continue
+                chosen.append(lst[cat_used[cat]])
+                cat_used[cat] += 1
+                advanced = True
+                if len(chosen) >= self.DEFAULT_PM_WATCHLIST_SIZE:
+                    break
+            if not advanced:
+                break
+        # Diagnostic: how many from each category bubbled up?
+        by_cat: dict[str, int] = {}
+        for m in chosen:
+            by_cat[m.category or "?"] = by_cat.get(m.category or "?", 0) + 1
+        logger.info(
+            "pm_watchlist_filter_pass",
+            extra={
+                "total_pulled": len(mkts),
+                "liquid": len(liquid),
+                "chosen": len(chosen),
+                "by_category": by_cat,
+            },
+        )
         # Decorate outcome_id from the cross-venue mapping table
         mapping = reload_mappings()
         for m in chosen:
