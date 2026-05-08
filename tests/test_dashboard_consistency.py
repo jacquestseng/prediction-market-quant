@@ -220,3 +220,89 @@ def test_risk_page_respects_mode_filter_through_dispatch():
     html_default = _dispatch("/risk")
     html_paper = _dispatch("/risk?mode=paper")
     assert html_default != html_paper
+
+
+# ---- Dynamic bankroll (audit-10.4) -------------------------------------
+
+
+def test_dynamic_bankroll_compounds_with_realised_pnl():
+    """RiskManager.dynamic_bankroll() = static + cumulative realised.
+    Pre-audit-10.4 caps were computed off static bankroll forever
+    (gains didn't compound, losses didn't shrink size per Kelly)."""
+    from src.core.risk_manager import RiskManager
+    rm = RiskManager()
+    static = rm.settings.bankroll_usd
+    dyn = rm.dynamic_bankroll()
+    realised = rm._cumulative_realised_pnl()
+    # Identity: dyn == static + realised (within rounding).
+    expected = static + realised
+    assert abs(float(dyn - expected)) < 0.01, (
+        f"dynamic_bankroll={dyn} should equal static+realised={expected}"
+    )
+
+
+def test_caps_compound_with_dynamic_bankroll():
+    """Per-event / per-module / daily-loss caps all use the dynamic
+    bankroll (audit-10.4). At realised P&L=$12, a 5% per-event cap
+    grows from $50 to $50.60."""
+    from src.core.risk_manager import RiskManager
+    rm = RiskManager()
+    dyn = float(rm.dynamic_bankroll())
+    expected_event_cap = round(dyn * rm.settings.per_event_cap_pct, 2)
+    expected_module_cap = round(dyn * rm.settings.per_module_cap_pct, 2)
+    expected_daily_loss = round(dyn * rm.MAX_DAILY_LOSS_PCT, 2)
+    assert abs(float(rm.per_event_cap()) - expected_event_cap) < 0.01
+    assert abs(float(rm.per_module_cap()) - expected_module_cap) < 0.01
+    assert abs(float(rm.daily_loss_cap()) - expected_daily_loss) < 0.01
+
+
+def test_dashboard_bankroll_matches_risk_manager():
+    """Cross-tab consistency: /now Bankroll, /risk Bankroll, and
+    risk_manager.dynamic_bankroll() must agree."""
+    from src.core.risk_manager import RiskManager
+    import src.live.project_dashboard as dash
+    rm = RiskManager()
+    truth = float(rm.dynamic_bankroll())
+    dash_v = float(dash._bankroll_dynamic_usd(mode=None))
+    assert abs(truth - dash_v) < 0.01, (
+        f"Dashboard bankroll {dash_v} != risk_manager {truth}. "
+        "If these diverge, caps will be checked against a different "
+        "base than the dashboard displays."
+    )
+
+
+def test_lip_mm_bankroll_property_uses_callable():
+    """LIP MM bankroll_fn callable returns dynamic value when set,
+    falls back to static otherwise (audit-10.4)."""
+    from src.strategies.lip_market_maker import LIPMarketMaker
+    from decimal import Decimal
+    # Static fallback
+    lip_static = LIPMarketMaker(
+        module_id="lip_mm",
+        bankroll_usd=Decimal("500"),
+    )
+    assert lip_static.bankroll_usd == Decimal("500")
+
+    # Dynamic via callable
+    counter = [0]
+    def fn():
+        counter[0] += 1
+        return Decimal("1500")
+    lip_dynamic = LIPMarketMaker(
+        module_id="lip_mm",
+        bankroll_usd=Decimal("500"),
+        bankroll_fn=fn,
+    )
+    assert lip_dynamic.bankroll_usd == Decimal("1500")
+    assert counter[0] == 1
+    # Each access calls fn() — used for live compounding.
+    _ = lip_dynamic.bankroll_usd
+    assert counter[0] == 2
+
+    # Defensive: fn returning 0 falls back to static (Kelly deadlock guard)
+    lip_zero = LIPMarketMaker(
+        module_id="lip_mm",
+        bankroll_usd=Decimal("500"),
+        bankroll_fn=lambda: Decimal("0"),
+    )
+    assert lip_zero.bankroll_usd == Decimal("500")

@@ -1191,13 +1191,11 @@ def _wtd_mtd_pnl(mode: Optional[str] = None) -> tuple[float, float]:
     return wtd, mtd
 
 
-def _bankroll_usd() -> Decimal:
-    """Operator-stated risk capital from settings. Drives caps + sizing.
-    Distinct from venue balances (which are actual money on Kalshi/PM).
-
-    Cached on first call — settings can't change at runtime without a
-    runner restart, so this avoids reloading config every page render.
-    """
+def _bankroll_static_usd() -> Decimal:
+    """Configured bankroll (settings.bankroll_usd). The INITIAL deposit;
+    used only for displaying "starting capital" alongside dynamic
+    bankroll. All cap math + Kelly sizing now use the DYNAMIC bankroll
+    (= static + realised) per audit-10.4."""
     global _BANKROLL_CACHE
     try:
         if _BANKROLL_CACHE is None:
@@ -1209,6 +1207,60 @@ def _bankroll_usd() -> Decimal:
 
 
 _BANKROLL_CACHE: Optional[Decimal] = None
+# Audit-10.4: dynamic bankroll cache (per-mode). Reflects compounding
+# (settings.bankroll_usd + cumulative realised P&L). 30s TTL so the
+# dashboard updates within seconds of new settlements without
+# hitting the DB on every page load.
+_DYNAMIC_BANKROLL_CACHE: dict[str, tuple[float, Decimal]] = {}
+_DYNAMIC_BANKROLL_TTL_SECONDS = 30.0
+
+
+def _bankroll_dynamic_usd(mode: Optional[str] = None) -> Decimal:
+    """Dynamic bankroll = static + cumulative realised P&L (mode-aware).
+
+    This is the live value the dashboard should display as "your money
+    right now" and that all caps + Kelly sizing should compound off.
+
+    Pre-audit-10.4 the dashboard showed only the STATIC configured
+    bankroll, which never changed. Operator's mental model is
+    bankroll = current capital available to deploy; gains should
+    compound it.
+
+    ``mode``:
+      • None / "" / "all" → sum across all modes (paper + live).
+      • "paper" / "live"  → only that mode's realised P&L.
+    """
+    cache_key = mode or "all"
+    import time as _time
+    now = _time.time()
+    cached = _DYNAMIC_BANKROLL_CACHE.get(cache_key)
+    if cached is not None and (now - cached[0] < _DYNAMIC_BANKROLL_TTL_SECONDS):
+        return cached[1]
+
+    static = _bankroll_static_usd()
+    # Cumulative realised P&L from the on-the-fly settlement-aware
+    # query (audit-9.9). _daily_pnl_rows_filtered handles mode=None
+    # as "all modes" — same shape we want here.
+    rows = _daily_pnl_rows_filtered(mode=mode if mode else None)
+    cum = Decimal("0")
+    for r in rows:
+        try:
+            cum += Decimal(str(r.get("realized_pnl_dollars") or 0))
+        except (TypeError, ArithmeticError):
+            continue
+    v = (static + cum).quantize(Decimal("0.01"))
+    if v < Decimal("1"):
+        v = Decimal("1")
+    _DYNAMIC_BANKROLL_CACHE[cache_key] = (now, v)
+    return v
+
+
+# Backwards-compat shim. Existing call sites that read _bankroll_usd()
+# get the dynamic value (mode='all' aggregate). Audit-10.4 migration
+# strategy: leave the old name; gradually update specific call sites
+# to pass mode= when filter context is available.
+def _bankroll_usd() -> Decimal:
+    return _bankroll_dynamic_usd(mode=None)
 
 
 def _open_exposure_dollars() -> tuple[float, int]:
@@ -2007,30 +2059,36 @@ def _page_now(query: dict | None = None) -> str:
                     tone="good" if paper_days_p >= 30 else "warn",
                     sub="Polymarket paper-clock")
     )
-    # Audit-10.1: Equity row — ALL-TIME settled P&L is the live
-    # "what is my paper bankroll worth right now" number. Pre-fix the
-    # /now page only showed today/WTD/MTD which obscures cumulative
-    # progress. Equity = settings.bankroll_usd + sum(realised over
-    # period). For paper mode this tracks the simulator's running
-    # balance; for live mode it should converge with hb.balance_cents.
-    bankroll_static = float(_bankroll_usd())
-    if flt_mode == "":
-        all_time_realised = sum(today_pnl_by_mod_paper.values()) + sum(today_pnl_by_mod_live.values())
-        # MTD is the closest "all-time-ish" number we have without a
-        # cumulative ledger; use mtd as the displayed cumulative.
-        cum_realised = mtd
-    elif flt_mode == "paper":
-        cum_realised = mtd_paper
-    else:
-        cum_realised = mtd_live
-    equity = bankroll_static + cum_realised
-    equity_tone = "good" if cum_realised > 0 else "bad" if cum_realised < 0 else ""
+    # Audit-10.4: bankroll is now DYNAMIC (compounds with realised
+    # P&L) per Kelly criterion. Pre-fix /now showed two numbers:
+    # static "Bankroll (cfg)" $1000 and "Equity" $1012; the user's
+    # mental model is one number — bankroll = your money right now.
+    # We now display:
+    #   • Bankroll: dynamic (cfg + cumulative realised)
+    #   • Starting capital: static (settings.bankroll_usd) — for
+    #     reference / total return computation.
+    #   • Equity: bankroll + unrealised MTM (mark-to-market).
+    bankroll_static = float(_bankroll_static_usd())
+    bankroll = float(_bankroll_dynamic_usd(mode=flt_mode or None))
+    cum_realised = bankroll - bankroll_static
+    # Unrealised MTM from list_positions for this mode.
+    from src.core.positions import list_positions, positions_summary
+    open_positions = list_positions(
+        include_closed=False, mode_filter=flt_mode or None,
+    )
+    unreal_total = sum(
+        (float(p.unrealised_pnl_usd or 0) for p in open_positions), 0.0,
+    )
+    equity = bankroll + unreal_total
+    realised_tone = "good" if cum_realised > 0 else "bad" if cum_realised < 0 else ""
+    equity_tone = "good" if (equity - bankroll_static) > 0 else "bad" if (equity - bankroll_static) < 0 else ""
     venue_row = (
-        _kpi_card("Bankroll (cfg)", f"${bankroll_static:,.2f}",
-                  sub="settings.bankroll_usd")
-        + _kpi_card("Equity", f"${equity:+,.2f}",
+        _kpi_card("Bankroll", f"${bankroll:,.2f}",
+                  tone=realised_tone,
+                  sub=f"start ${bankroll_static:,.0f} · {cum_realised:+,.2f} realised")
+        + _kpi_card("Equity (MTM)", f"${equity:,.2f}",
                     tone=equity_tone,
-                    sub=f"= cfg + MTD ({flt_mode or 'all'} realised)")
+                    sub=f"bankroll + ${unreal_total:+,.2f} unrealised")
         + _kpi_card("Kalshi $", f"${bal_k:,.2f}" if bal_k is not None else "—",
                     sub=f"venue · hb {_fmt_age(hb_age_s)}")
         + _kpi_card("Polymarket $",
@@ -5303,10 +5361,15 @@ def _page_risk(query: dict | None = None) -> str:
     flt_mode = _normalise_mode(query.get("mode"))
     body = ""
 
-    # Bankroll = operator-declared risk capital (settings.bankroll_usd),
-    # adjusted for realised P&L (settlement-aware) so the cap math
-    # tracks the actual capital available. Audit-10.1 fix.
-    bankroll_static = float(_bankroll_usd())
+    # Audit-10.4: dynamic bankroll for cap math. Pre-fix this page
+    # used (static_bankroll + today_realised) which was wrong on two
+    # counts: (1) only counted TODAY's gains, missed cumulative
+    # session/all-time gains; (2) was duplicating the cap logic that
+    # now lives in RiskManager.dynamic_bankroll().
+    bankroll_static = float(_bankroll_static_usd())
+    bankroll = float(_bankroll_dynamic_usd(mode=flt_mode or None))
+    cum_realised = bankroll - bankroll_static
+    # Today P&L for daily-loss-cap display only.
     realised_today_paper = sum(_today_pnl_by_module(mode="paper").values())
     realised_today_live = sum(_today_pnl_by_module(mode="live").values())
     if flt_mode == "paper":
@@ -5315,7 +5378,6 @@ def _page_risk(query: dict | None = None) -> str:
         realised_today = realised_today_live
     else:
         realised_today = realised_today_paper + realised_today_live
-    bankroll = bankroll_static + realised_today
 
     # Pull caps from settings (NOT hardcoded).
     try:
@@ -5328,6 +5390,7 @@ def _page_risk(query: dict | None = None) -> str:
         per_event_pct = 0.05
         per_category_pct = 0.25
         per_module_pct = 0.20
+    # Caps are pct × DYNAMIC bankroll (compounds with gains).
     per_event_cap = bankroll * per_event_pct
     per_category_cap = bankroll * per_category_pct
     per_module_cap = bankroll * per_module_pct
@@ -5367,15 +5430,12 @@ def _page_risk(query: dict | None = None) -> str:
         100.0 * (1.0 - total_exposure / bankroll)
         if bankroll > 0 else 0.0
     )
+    realised_tone = "good" if cum_realised > 0 else "bad" if cum_realised < 0 else ""
     body += (
         '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">'
-        + _kpi_card("Bankroll (cfg)", f"${bankroll_static:,.2f}",
-                    sub="settings.bankroll_usd")
-        + _kpi_card("Equity",
-                    f"${bankroll:+,.2f}",
-                    sub=f"cfg + realised today ({flt_mode or 'all'})",
-                    tone="good" if realised_today > 0
-                         else "bad" if realised_today < 0 else "")
+        + _kpi_card("Bankroll", f"${bankroll:,.2f}",
+                    tone=realised_tone,
+                    sub=f"start ${bankroll_static:,.0f} · {cum_realised:+,.2f} realised")
         + _kpi_card("Open exposure",
                     f"${total_exposure:,.2f}",
                     sub=f"{len(positions)} positions")
@@ -5383,6 +5443,10 @@ def _page_risk(query: dict | None = None) -> str:
                     f"{headroom_pct:.0f}%",
                     sub="bankroll un-deployed",
                     tone="warn" if headroom_pct < 20 else "good")
+        + _kpi_card("Today P&L", f"${realised_today:+,.2f}",
+                    tone="good" if realised_today > 0
+                         else "bad" if realised_today < 0 else "",
+                    sub=f"{flt_mode or 'all'} realised today")
         + '</div>'
     )
 

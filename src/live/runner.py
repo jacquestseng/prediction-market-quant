@@ -312,6 +312,12 @@ class Runner:
                 module_id="lip_mm",
                 capital_allocation=0.25,
                 bankroll_usd=self.settings.bankroll_usd,
+                # Audit-10.4: also wire DYNAMIC bankroll so per-quote
+                # Kelly sizing compounds with realised P&L. Without
+                # this LIP MM was sizing off the initial $1k forever
+                # even after net gains; per Kelly the right base
+                # is current wealth.
+                bankroll_fn=self.risk.dynamic_bankroll,
                 # Wire live realised adverse selection so the EV gate
                 # adapts to recent performance (S2.2 — single biggest
                 # lever on Module 0 lucrativity per the session-8 plan).

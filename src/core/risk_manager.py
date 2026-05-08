@@ -513,24 +513,110 @@ class RiskManager:
 
     # ---- caps ---------------------------------------------------------
 
+    # Audit-10.4: dynamic bankroll. Pre-fix every cap was a fixed
+    # percentage of settings.bankroll_usd (the configured INITIAL
+    # deposit). After +$50 of realised gains, the per-event cap
+    # was still $50 instead of $52.50 — the bankroll didn't
+    # compound. Per Kelly criterion, position sizing is a fraction
+    # of CURRENT wealth, not initial wealth. Dynamic bankroll makes
+    # every cap, every Kelly call, every sizing decision compound
+    # correctly.
+    #
+    # dynamic_bankroll = settings.bankroll_usd + cumulative realised
+    # P&L (settlement-aware, mode-filtered). Cached 60s so each
+    # cap-check doesn't re-query the DB.
+    _BANKROLL_CACHE_TTL_SECONDS = 60.0
+
+    def dynamic_bankroll(self) -> Decimal:
+        """Configured bankroll + cumulative realised P&L.
+
+        This is the live value all caps + Kelly sizing should use.
+        Reflects compounding: as gains accumulate, position sizes
+        grow proportionally; as losses accumulate, sizes shrink.
+
+        Mode-filtered to ``settings.mode`` so a paper-mode runner
+        doesn't compound off live P&L (and vice versa).
+
+        Cached for ``_BANKROLL_CACHE_TTL_SECONDS`` to keep the
+        cap-check fast — caps are evaluated on every signal, and
+        re-querying the DB each time would dominate evaluate()
+        latency on a busy book.
+
+        Returns ``settings.bankroll_usd`` if the DB query fails or
+        no settled fills exist (the conservative fallback —
+        operator's stated capital is the floor).
+        """
+        import time as _time
+        now = _time.time()
+        cached = getattr(self, "_bankroll_cache", None)
+        if cached is not None and (now - cached[0] < self._BANKROLL_CACHE_TTL_SECONDS):
+            return cached[1]
+        try:
+            cum_realised = self._cumulative_realised_pnl()
+        except Exception:
+            cum_realised = Decimal("0")
+        v = (self.settings.bankroll_usd + cum_realised).quantize(Decimal("0.01"))
+        # Floor at $1 — hard prevent caps going to 0 or negative
+        # which would deadlock the runner.
+        if v < Decimal("1"):
+            v = Decimal("1")
+        self._bankroll_cache = (now, v)
+        return v
+
+    def _cumulative_realised_pnl(self) -> Decimal:
+        """Sum of realised P&L across all settled fills in the
+        active mode. Settlement-aware; matches db_rollup._realised_pnl.
+        """
+        from src.core import db
+        total = Decimal("0")
+        with db.cursor() as c:
+            c.execute(
+                "SELECT f.fill_price, f.qty, f.fee, f.action, f.side,"
+                "       r.settlement_value_cents"
+                "  FROM fills f"
+                "  JOIN market_resolutions r"
+                "         ON r.market_ticker = f.market_ticker"
+                " WHERE f.mode = ?"
+                "   AND r.settlement_value_cents IS NOT NULL",
+                (str(self.settings.mode),),
+            )
+            for row in c.fetchall():
+                try:
+                    settle_yes = Decimal(row["settlement_value_cents"]) / Decimal(100)
+                    leg_payout = (
+                        settle_yes if row["side"] == "yes"
+                        else (Decimal(1) - settle_yes)
+                    )
+                    sign = Decimal(-1) if row["action"] == "buy" else Decimal(1)
+                    qty = Decimal(row["qty"])
+                    fill_price = Decimal(row["fill_price"])
+                    fee = Decimal(row["fee"])
+                    cost = sign * qty * fill_price
+                    payout = -sign * qty * leg_payout
+                    total += cost + payout - fee
+                except (TypeError, ArithmeticError):
+                    continue
+        return total.quantize(Decimal("0.01"))
+
     def per_event_cap(self) -> Decimal:
-        return (self.settings.bankroll_usd * Decimal(str(self.settings.per_event_cap_pct))).quantize(
+        return (self.dynamic_bankroll() * Decimal(str(self.settings.per_event_cap_pct))).quantize(
             Decimal("0.01")
         )
 
     def per_category_cap(self) -> Decimal:
-        return (self.settings.bankroll_usd * Decimal(str(self.settings.per_category_cap_pct))).quantize(
+        return (self.dynamic_bankroll() * Decimal(str(self.settings.per_category_cap_pct))).quantize(
             Decimal("0.01")
         )
 
     def per_module_cap(self) -> Decimal:
-        return (self.settings.bankroll_usd * Decimal(str(self.settings.per_module_cap_pct))).quantize(
+        return (self.dynamic_bankroll() * Decimal(str(self.settings.per_module_cap_pct))).quantize(
             Decimal("0.01")
         )
 
     def daily_loss_cap(self) -> Decimal:
-        """Per CLAUDE.md Section E: daily loss cap = 5% of bankroll."""
-        return (self.settings.bankroll_usd * Decimal(str(self.MAX_DAILY_LOSS_PCT))).quantize(
+        """Per CLAUDE.md Section E: daily loss cap = 5% of bankroll.
+        Audit-10.4: now compounds with realised gains."""
+        return (self.dynamic_bankroll() * Decimal(str(self.MAX_DAILY_LOSS_PCT))).quantize(
             Decimal("0.01")
         )
 
@@ -783,10 +869,12 @@ class RiskManager:
 
         At price P each contract costs $P, so contracts = floor($size / P).
         """
+        # Audit-10.4: Kelly sized off DYNAMIC bankroll so position
+        # sizing compounds with realised gains (per Kelly criterion).
         size_usd = kelly_size_dollars(
             edge=edge,
             price=price,
-            bankroll_usd=self.settings.bankroll_usd,
+            bankroll_usd=self.dynamic_bankroll(),
             fraction=self.settings.kelly_fraction,
         )
         if size_usd <= Decimal("0"):

@@ -151,6 +151,7 @@ class LIPMarketMaker(Strategy):
         module_id: str = "lip_mm",
         capital_allocation: float = 0.40,
         bankroll_usd: Decimal = Decimal("1000"),
+        bankroll_fn: Optional[Callable[[], Decimal]] = None,
         per_market_inventory_cap: int = 50,
         gamma: float = 0.1,
         target_pool_size_dollars: Decimal = Decimal("100"),
@@ -172,7 +173,14 @@ class LIPMarketMaker(Strategy):
         where realised adverse selection is just-barely-below the tolerance.
         """
         super().__init__(module_id=module_id, capital_allocation=capital_allocation)
-        self.bankroll_usd = bankroll_usd
+        # Audit-10.4: bankroll is dynamic. Callers may pass either a
+        # static ``bankroll_usd`` (snapshot at construction — legacy)
+        # or a ``bankroll_fn`` callable that returns the current
+        # dynamic bankroll on each call. The runner wires
+        # ``risk.dynamic_bankroll`` so per-quote sizing compounds
+        # with realised P&L (per Kelly criterion).
+        self._bankroll_fn = bankroll_fn
+        self._bankroll_static = bankroll_usd
         self.per_market_inventory_cap = per_market_inventory_cap
         self.gamma = gamma
         # Audit-9.6 universe contribution band — see preferred_markets_kalshi.
@@ -203,6 +211,24 @@ class LIPMarketMaker(Strategy):
         # Per-bucket counters for observability (read by /performance/lip).
         self.n_quotes_emitted = 0
         self.n_quotes_rejected_low_ev = 0
+
+    @property
+    def bankroll_usd(self) -> Decimal:
+        """Live bankroll for sizing decisions (audit-10.4).
+
+        Returns the DYNAMIC value when a ``bankroll_fn`` was injected
+        (compounds with realised P&L per Kelly criterion); falls back
+        to the static snapshot for legacy callers / tests that pass
+        only ``bankroll_usd``. Defensive: a fn returning <=0 falls
+        through to the static value to prevent Kelly deadlock."""
+        if self._bankroll_fn is not None:
+            try:
+                v = self._bankroll_fn()
+                if v is not None and v > Decimal("0"):
+                    return v
+            except Exception:
+                pass
+        return self._bankroll_static
 
     # ---- Universe contribution (audit-9.6) ----
 
