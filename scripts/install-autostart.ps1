@@ -53,6 +53,31 @@ Register-ScheduledTask `
     -Force | Out-Null
 
 Write-Host "registered scheduled task '$TaskName'." -ForegroundColor Green
+
+# CME FedWatch scrape: previously a daily scheduled task running
+# `src.data.cme_fedwatch_scraper`. As of session 9.1 (2026-05-08), the
+# runner pulls FedWatch implied probabilities INTERNALLY every hour via
+# `_fedwatch_refresh_loop` (see src/live/runner.py). The standalone
+# scheduled task is no longer needed — removed.
+
+# ---- Weekly cross-venue mapping discovery -----------------------------
+# Auto-promotes high-confidence cross-venue mappings via the structural
+# matcher. Sunday 06:00 UTC.
+$MapTaskName = "pmq discover mappings"
+$MapAction = New-ScheduledTaskAction `
+    -Execute $PY `
+    -Argument "-m tools.discover_outcome_mappings --from-structural --auto-promote" `
+    -WorkingDirectory $ROOT
+$MapTrigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At 06:00
+Register-ScheduledTask `
+    -TaskName $MapTaskName `
+    -Action $MapAction `
+    -Trigger $MapTrigger `
+    -Settings $Settings `
+    -Principal $Principal `
+    -Description "Weekly structural cross-venue mapping discovery (Sunday 06:00)." `
+    -Force | Out-Null
+Write-Host "registered scheduled task '$MapTaskName' (weekly Sunday 06:00)." -ForegroundColor Green
 Write-Host ""
 Write-Host "Verify with:"
 Write-Host "  Get-ScheduledTask -TaskName '$TaskName'"

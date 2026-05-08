@@ -104,6 +104,38 @@ def _last_heartbeat() -> Optional[dict]:
     return None
 
 
+def _last_pm_watchlist_count() -> Optional[int]:
+    """Read the last `pm_watchlist_built` (or `pm_watchlist_refreshed`)
+    event from the latest paper-mode session log. Returns None if
+    no event found (PM disabled or runner just started)."""
+    try:
+        from src.core.config import LOGS_PAPER_DIR
+        if not LOGS_PAPER_DIR.exists():
+            return None
+        sessions = sorted(
+            LOGS_PAPER_DIR.glob("session_*.jsonl"),
+            key=lambda p: p.stat().st_mtime, reverse=True,
+        )
+        for path in sessions[:3]:
+            # Read backwards (last lines first via tail-like approach)
+            try:
+                content = path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            # Scan from end for fastest hit
+            for line in reversed(content.splitlines()):
+                if "pm_watchlist_built" in line or "pm_watchlist_refreshed" in line:
+                    try:
+                        d = json.loads(line)
+                        if "count" in d:
+                            return int(d["count"])
+                    except (ValueError, KeyError, TypeError):
+                        continue
+        return None
+    except Exception:
+        return None
+
+
 def _ws_health() -> tuple[bool, Optional[float]]:
     """Returns (ws_connected, age_of_last_message_seconds)."""
     hb = _last_heartbeat()
@@ -310,6 +342,29 @@ def render() -> str:
         lines.append(f"- **Last reconciliation**: {recon_age} ago, "
                      f"source={recon.get('source')}, drift={recon.get('drift') or '—'}")
     lines.append(f"- **Paper days**: {days} / 30 needed for P6.c live promotion")
+    # PM market liveness — surfaces the "PM is connected but no
+    # liquid markets exist right now" state explicitly. Counts the
+    # number of PM tickers in the last pm_watchlist_built log line.
+    # This was an opaque failure mode pre-audit-9.1 — the operator
+    # would see PM mode 'paper' + balance present + zero PM fills
+    # and not know whether the platform was dormant or the runner
+    # was broken.
+    if pm_configured:
+        n_pm_tickers = _last_pm_watchlist_count()
+        if n_pm_tickers is None:
+            lines.append(
+                "- **PM watchlist**: `?` (no `pm_watchlist_built` event yet — "
+                "runner just started or PM init failed)"
+            )
+        elif n_pm_tickers == 0:
+            lines.append(
+                f"- **PM watchlist**: `0` ⚠ Polymarket.US has no markets meeting "
+                f"the volume>0 filter; rescanning every 30 min"
+            )
+        else:
+            lines.append(
+                f"- **PM watchlist**: `{n_pm_tickers}` markets subscribed"
+            )
     # Cross-venue outcome-lock status: count of mappings loaded from
     # config/outcome_mappings.yaml. 0 = no overlap markets configured;
     # cross-venue strategies (Modules 7-9) have nothing to operate on

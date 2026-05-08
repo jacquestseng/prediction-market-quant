@@ -1,5 +1,26 @@
 """Module 6 — informed_flow_fader.
 
+**STATUS — disabled (capital_allocation=0.0) since session-12.**
+
+Backtest on Becker 2024 corpus produced Sortino = -30 (catastrophic).
+The "retail is wrong, fade them" thesis is INVERTED for the Kalshi
+2024 corpus — i.e., retail flow on Kalshi was directionally
+**correct** (events resolved the way retail leaned), so a fader
+strategy bled. The strategy still runs ``on_orderbook`` and
+``on_trade`` so signals + the MZ diagnostic continue to accumulate
+(useful as a calibration cross-check), but ZERO capital is allocated
+and orders never reach the execution layer.
+
+To revive: either (a) gather forward Kalshi/PM data showing retail is
+now wrong (a regime shift), or (b) repair the strategy's filter so it
+only fades the SUBSET of retail flow that is actually informed-against
+(e.g., off-hours, sybil-cluster, sub-$5 clips on certain domains).
+See iff_config.py for the thresholds that would need re-tuning.
+
+DO NOT delete this module — the calibration cross-check + sybil
+detection logic in retail_flow.py is consumed by the cross-venue
+retail-fade strategy (Module 8) when it activates.
+
 Identifies retail-flow signatures in public trade prints and fades
 them. The thesis: retail traders systematically pay edge to informed
 makers; if we can identify that retail flow has moved the price
