@@ -63,7 +63,11 @@ def render() -> Table:
     t.add_column("Value")
     t.add_row("REST base", settings.rest_base)
     t.add_row("WS URL", settings.ws_url)
-    t.add_row("Bankroll", f"${settings.bankroll_usd:,.2f}")
+    t.add_row(
+        "Bankroll (paper / live)",
+        f"${settings.bankroll_for('paper'):,.2f} / "
+        f"${settings.bankroll_for('live'):,.2f}",
+    )
     t.add_row("Mode color", _mode_color(settings.mode))
     t.add_row("Latest paper fills log", str(fills_path) if fills_path else "(none yet)")
     t.add_row("Last fill ts", last_fills[-1]["ts"] if last_fills else "-")

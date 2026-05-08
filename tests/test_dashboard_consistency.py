@@ -257,17 +257,25 @@ def test_caps_compound_with_dynamic_bankroll():
 
 
 def test_dashboard_bankroll_matches_risk_manager():
-    """Cross-tab consistency: /now Bankroll, /risk Bankroll, and
-    risk_manager.dynamic_bankroll() must agree."""
+    """Cross-tab consistency: dashboard's per-mode bankroll
+    matches RiskManager.dynamic_bankroll() under the same mode.
+
+    Audit-10.5: paper and live are SEPARATE BOOKS. The dashboard's
+    "all modes" view sums paper+live (a portfolio total) which is
+    intentionally NOT what risk_manager sees — risk_manager always
+    works in one mode at a time.
+    """
     from src.core.risk_manager import RiskManager
     import src.live.project_dashboard as dash
     rm = RiskManager()
     truth = float(rm.dynamic_bankroll())
-    dash_v = float(dash._bankroll_dynamic_usd(mode=None))
+    # The risk manager runs in a specific mode (settings.mode);
+    # the dashboard's matching mode-filtered view should agree.
+    dash_v = float(dash._bankroll_dynamic_usd(mode=str(rm.settings.mode)))
     assert abs(truth - dash_v) < 0.01, (
-        f"Dashboard bankroll {dash_v} != risk_manager {truth}. "
-        "If these diverge, caps will be checked against a different "
-        "base than the dashboard displays."
+        f"Dashboard bankroll mode={rm.settings.mode} = {dash_v} "
+        f"!= risk_manager {truth}. If these diverge, caps will be "
+        "checked against a different base than the dashboard displays."
     )
 
 
@@ -306,3 +314,57 @@ def test_lip_mm_bankroll_property_uses_callable():
         bankroll_fn=lambda: Decimal("0"),
     )
     assert lip_zero.bankroll_usd == Decimal("500")
+
+
+# ---- Per-mode bankroll separation (audit-10.5) ----------------------------
+
+
+def test_settings_bankroll_for_mode_separation(monkeypatch):
+    """KALSHI_BANKROLL_USD_PAPER and KALSHI_BANKROLL_USD_LIVE feed
+    Settings.bankroll_for(mode) independently. Paper and live bankrolls
+    must NOT be conflated.
+
+    Audit-10.5: prior to this change, both modes shared a single
+    bankroll_usd field which made it impossible to risk paper at a
+    different scale than live (e.g. paper at $1k for testing while
+    live grows past it on real P&L compounding)."""
+    monkeypatch.setenv("KALSHI_BANKROLL_USD_PAPER", "750")
+    monkeypatch.setenv("KALSHI_BANKROLL_USD_LIVE", "3000")
+    # Force a fresh load.
+    from src.core.config import load_settings
+    s = load_settings()
+    assert s.bankroll_for("paper") == Decimal("750")
+    assert s.bankroll_for("backtest") == Decimal("750")
+    assert s.bankroll_for("live") == Decimal("3000")
+    assert s.bankroll_for("demo") == Decimal("3000")
+
+
+def test_settings_bankroll_for_falls_back_to_legacy(monkeypatch):
+    """If only the legacy KALSHI_BANKROLL_USD is set, both paper and
+    live read it (back-compat — operators with only a legacy env should
+    still see consistent caps under either mode)."""
+    monkeypatch.delenv("KALSHI_BANKROLL_USD_PAPER", raising=False)
+    monkeypatch.delenv("KALSHI_BANKROLL_USD_LIVE", raising=False)
+    monkeypatch.setenv("KALSHI_BANKROLL_USD", "1234")
+    from src.core.config import load_settings
+    s = load_settings()
+    assert s.bankroll_for("paper") == Decimal("1234")
+    assert s.bankroll_for("live") == Decimal("1234")
+
+
+def test_dashboard_bankroll_static_per_mode(monkeypatch):
+    """Dashboard _bankroll_static_usd(mode=...) returns the mode-
+    appropriate value when paper and live are different."""
+    monkeypatch.setenv("KALSHI_BANKROLL_USD_PAPER", "500")
+    monkeypatch.setenv("KALSHI_BANKROLL_USD_LIVE", "2500")
+    # Reload settings used by dashboard helpers.
+    import src.core.config as cfg
+    cfg.reset_settings_cache()
+    import src.live.project_dashboard as dash
+    paper = float(dash._bankroll_static_usd(mode="paper"))
+    live = float(dash._bankroll_static_usd(mode="live"))
+    all_modes = float(dash._bankroll_static_usd(mode=None))
+    assert paper == 500.0
+    assert live == 2500.0
+    # 'all' is the portfolio total — paper + live.
+    assert abs(all_modes - (paper + live)) < 0.01

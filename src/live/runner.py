@@ -311,7 +311,11 @@ class Runner:
             LIPMarketMaker(
                 module_id="lip_mm",
                 capital_allocation=0.25,
-                bankroll_usd=self.settings.bankroll_usd,
+                # Audit-10.5: pass the MODE-APPROPRIATE static bankroll,
+                # not the legacy `bankroll_usd` shared between paper
+                # and live. The bankroll_fn below also reads the
+                # right one via settings.bankroll_for(mode).
+                bankroll_usd=self.settings.bankroll_for(self.settings.mode),
                 # Audit-10.4: also wire DYNAMIC bankroll so per-quote
                 # Kelly sizing compounds with realised P&L. Without
                 # this LIP MM was sizing off the initial $1k forever
@@ -426,36 +430,35 @@ class Runner:
         # for hours. The threshold (cap > $5) is chosen so a single
         # contract at any legal price can fit.
         per_event_cap = self.risk.per_event_cap()
+        active_bankroll = self.settings.bankroll_for(self.settings.mode)
         if per_event_cap < Decimal("5"):
             raise SystemExit(
                 f"per_event_cap=${per_event_cap:.2f} is too tight for any quote "
-                f"to fit (bankroll=${self.settings.bankroll_usd:.2f}, "
+                f"to fit (bankroll=${active_bankroll:.2f} for mode={self.settings.mode}, "
                 f"per_event_cap_pct={self.settings.per_event_cap_pct:.4f}). "
-                f"Increase KALSHI_BANKROLL_USD or KALSHI_CAP_EVENT_PCT in .env."
+                f"Increase KALSHI_BANKROLL_USD_{self.settings.mode.upper()} (or "
+                f"KALSHI_BANKROLL_USD) or KALSHI_CAP_EVENT_PCT in .env."
             )
 
-        # Bankroll-vs-actual-balance sanity check (2026-05-08 audit).
-        # All caps + Kelly sizing are computed against settings.bankroll_usd.
-        # If KALSHI_BANKROLL_USD vastly exceeds the actual venue balance,
-        # caps allow exposure the account can't realistically cover —
-        # fine in paper mode (it's just simulated leverage) but a
-        # foot-gun on promotion to live. Log loudly at startup so the
-        # mismatch is visible. We don't refuse to start — the user may
-        # intentionally configure a target bankroll for promotion.
+        # Bankroll-vs-actual-balance sanity check. Audit-10.5: uses
+        # mode-appropriate bankroll. Only meaningful for live/demo —
+        # paper mode is by design a simulated leverage of arbitrary
+        # paper capital against whatever real venue balance you have.
         try:
             actual_k = await self.client.get_balance()
-            ratio = float(self.settings.bankroll_usd / actual_k) if actual_k > 0 else float("inf")
-            if ratio >= 5.0:
+            ratio = float(active_bankroll / actual_k) if actual_k > 0 else float("inf")
+            if ratio >= 5.0 and self.settings.mode in ("live", "demo"):
                 logger.warning(
                     "bankroll_vs_actual_balance_mismatch",
                     extra={
-                        "configured_bankroll_usd": str(self.settings.bankroll_usd),
+                        "configured_bankroll_usd": str(active_bankroll),
+                        "mode": self.settings.mode,
                         "actual_balance_usd": str(actual_k),
                         "ratio": round(ratio, 2),
                         "implication": (
                             f"daily_loss_cap=${self.risk.daily_loss_cap()} exceeds "
-                            f"actual balance ${actual_k} — paper losses are "
-                            f"simulating leverage you don't have on the real account"
+                            f"actual balance ${actual_k} — caps may allow exposure "
+                            f"the account can't cover"
                         ),
                     },
                 )
@@ -485,7 +488,11 @@ class Runner:
                     # / PM-live session actually placed PM orders.
                     "polymarket_mode": self.settings.polymarket_mode,
                     "polymarket_enabled": self._pm_enabled,
-                    "bankroll_usd": str(self.settings.bankroll_usd),
+                    "bankroll_usd": str(
+                        self.settings.bankroll_for(self.settings.mode)
+                    ),
+                    "bankroll_usd_paper": str(self.settings.bankroll_for("paper")),
+                    "bankroll_usd_live": str(self.settings.bankroll_for("live")),
                     "rate_limit_tier": self.settings.rate_limit_tier,
                     "per_event_cap_pct": self.settings.per_event_cap_pct,
                     "per_category_cap_pct": self.settings.per_category_cap_pct,
@@ -1949,7 +1956,7 @@ class Runner:
 
         Locked in by ``tests/test_venue_internal_balance.py``.
         """
-        startup_bankroll = self.settings.bankroll_usd
+        startup_bankroll = self.settings.bankroll_for(self.settings.mode)
         spent = Decimal("0")
         try:
             with db.cursor() as c:

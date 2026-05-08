@@ -96,8 +96,17 @@ class Settings:
     api_key_id: str
     private_key_path: Path
 
-    # Money
+    # Money — paper and live are SEPARATE BOOKS per audit-10.5. Pre-fix
+    # there was a single `bankroll_usd` shared by both modes; an
+    # operator with $1k paper play-money and $5k of real-money deposit
+    # would have caps computed against $1k for both. That breaks the
+    # whole point of P6 mode discipline (paper and live treated as
+    # totally distinct). `bankroll_usd` is now legacy "default" — when
+    # `bankroll_usd_paper` / `bankroll_usd_live` are unset they fall
+    # back to it. Helper `bankroll_for(mode)` is the canonical reader.
     bankroll_usd: Decimal
+    bankroll_usd_paper: Optional[Decimal] = None
+    bankroll_usd_live: Optional[Decimal] = None
 
     # Tier (used by the rate limiter; defaults to Basic per Kalshi default)
     rate_limit_tier: str = "basic"
@@ -123,6 +132,26 @@ class Settings:
     polymarket_mode: RunMode = "paper"
 
     # ---- derived URLs ----
+
+    def bankroll_for(self, mode: Optional[str]) -> Decimal:
+        """Return the bankroll appropriate for the given run mode.
+
+        Audit-10.5: paper and live are SEPARATE BOOKS. The runner
+        operates in one mode at a time (settings.mode); the dashboard
+        toggles between them. Each mode has its own static base —
+        ``bankroll_usd_paper`` and ``bankroll_usd_live`` — both
+        defaulting to the legacy ``bankroll_usd`` when unset, so
+        existing single-bankroll deployments keep working.
+
+        backtest mode shares bankroll_usd_paper (the simulator's
+        starting capital). demo mode shares bankroll_usd_live (real
+        funds against the testbed).
+        """
+        m = (mode or "").lower()
+        if m in ("live", "demo"):
+            return self.bankroll_usd_live or self.bankroll_usd
+        # paper, backtest, or unknown all map to paper bankroll
+        return self.bankroll_usd_paper or self.bankroll_usd
 
     @property
     def rest_base(self) -> str:
@@ -154,7 +183,9 @@ class Settings:
             f"WS URL:          {self.ws_url}",
             f"Key ID:          {self.api_key_id}",
             f"Key path:        {self.private_key_path}",
-            f"Bankroll:        ${self.bankroll_usd:,.2f}",
+            f"Bankroll (paper): ${self.bankroll_for('paper'):,.2f}",
+            f"Bankroll (live):  ${self.bankroll_for('live'):,.2f}",
+            f"Active bankroll: ${self.bankroll_for(self.mode):,.2f} (mode={self.mode})",
             f"Rate tier:       {self.rate_limit_tier}",
             "=" * 64,
         ]
@@ -244,6 +275,30 @@ def load_settings(*, override_mode: Optional[RunMode] = None) -> Settings:
             f"sizing degenerate at 0; negative bankroll makes caps permissive."
         )
 
+    # Audit-10.5: per-mode bankrolls. paper and live are separate books;
+    # caps + Kelly should size off the right one based on mode.
+    # Env-var resolution:
+    #   KALSHI_BANKROLL_USD_PAPER  → paper-mode static base (default = KALSHI_BANKROLL_USD)
+    #   KALSHI_BANKROLL_USD_LIVE   → live/demo-mode static base (default = KALSHI_BANKROLL_USD)
+    # When the operator doesn't separate them, both fall back to the
+    # legacy single number — single-bankroll setups keep working.
+    bankroll_paper_env = os.environ.get("KALSHI_BANKROLL_USD_PAPER", "").strip()
+    bankroll_live_env = os.environ.get("KALSHI_BANKROLL_USD_LIVE", "").strip()
+    bankroll_paper: Optional[Decimal] = None
+    bankroll_live: Optional[Decimal] = None
+    if bankroll_paper_env:
+        bankroll_paper = Decimal(bankroll_paper_env)
+        if bankroll_paper <= 0:
+            raise ConfigError(
+                f"KALSHI_BANKROLL_USD_PAPER must be > 0, got {bankroll_paper}."
+            )
+    if bankroll_live_env:
+        bankroll_live = Decimal(bankroll_live_env)
+        if bankroll_live <= 0:
+            raise ConfigError(
+                f"KALSHI_BANKROLL_USD_LIVE must be > 0, got {bankroll_live}."
+            )
+
     # Ensure log dirs exist so callers don't have to defensively mkdir
     for d in (LOGS_DIR, LOGS_PAPER_DIR, LOGS_LIVE_DIR, LOGS_DEMO_DIR, LOGS_BACKTEST_DIR):
         d.mkdir(parents=True, exist_ok=True)
@@ -254,6 +309,8 @@ def load_settings(*, override_mode: Optional[RunMode] = None) -> Settings:
         api_key_id=key_id,
         private_key_path=key_path,
         bankroll_usd=bankroll,
+        bankroll_usd_paper=bankroll_paper,
+        bankroll_usd_live=bankroll_live,
         rate_limit_tier=os.environ.get("KALSHI_RATE_TIER", "basic"),
         per_event_cap_pct=float(os.environ.get("KALSHI_CAP_EVENT_PCT", "0.05")),
         per_category_cap_pct=float(os.environ.get("KALSHI_CAP_CATEGORY_PCT", "0.25")),

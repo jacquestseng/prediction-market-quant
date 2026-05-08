@@ -1191,22 +1191,30 @@ def _wtd_mtd_pnl(mode: Optional[str] = None) -> tuple[float, float]:
     return wtd, mtd
 
 
-def _bankroll_static_usd() -> Decimal:
-    """Configured bankroll (settings.bankroll_usd). The INITIAL deposit;
-    used only for displaying "starting capital" alongside dynamic
-    bankroll. All cap math + Kelly sizing now use the DYNAMIC bankroll
-    (= static + realised) per audit-10.4."""
-    global _BANKROLL_CACHE
+def _bankroll_static_usd(mode: Optional[str] = None) -> Decimal:
+    """Configured static bankroll for the given mode. Audit-10.5:
+    paper and live are SEPARATE BOOKS with their own static bases
+    (KALSHI_BANKROLL_USD_PAPER / KALSHI_BANKROLL_USD_LIVE). Pre-fix
+    this returned the same number for both modes — caps for a paper
+    runner could compound off live realised P&L (and vice versa).
+
+    ``mode`` accepts:
+      • 'paper' / 'backtest' → bankroll_usd_paper (or KALSHI_BANKROLL_USD)
+      • 'live'  / 'demo'     → bankroll_usd_live  (or KALSHI_BANKROLL_USD)
+      • None / '' / 'all'    → SUM of paper and live (for the
+        "all modes" dashboard view).
+    """
     try:
-        if _BANKROLL_CACHE is None:
-            from src.core.config import get_settings
-            _BANKROLL_CACHE = Decimal(str(get_settings().bankroll_usd))
-        return _BANKROLL_CACHE
+        from src.core.config import get_settings
+        s = get_settings()
+        if mode in ("paper", "backtest"):
+            return Decimal(str(s.bankroll_for("paper")))
+        if mode in ("live", "demo"):
+            return Decimal(str(s.bankroll_for("live")))
+        # 'all' / unset → sum of both modes' static bases
+        return Decimal(str(s.bankroll_for("paper") + s.bankroll_for("live")))
     except Exception:
         return Decimal("0")
-
-
-_BANKROLL_CACHE: Optional[Decimal] = None
 # Audit-10.4: dynamic bankroll cache (per-mode). Reflects compounding
 # (settings.bankroll_usd + cumulative realised P&L). 30s TTL so the
 # dashboard updates within seconds of new settlements without
@@ -1237,7 +1245,7 @@ def _bankroll_dynamic_usd(mode: Optional[str] = None) -> Decimal:
     if cached is not None and (now - cached[0] < _DYNAMIC_BANKROLL_TTL_SECONDS):
         return cached[1]
 
-    static = _bankroll_static_usd()
+    static = _bankroll_static_usd(mode=mode)
     # Cumulative realised P&L from the on-the-fly settlement-aware
     # query (audit-9.9). _daily_pnl_rows_filtered handles mode=None
     # as "all modes" — same shape we want here.
@@ -2068,7 +2076,7 @@ def _page_now(query: dict | None = None) -> str:
     #   • Starting capital: static (settings.bankroll_usd) — for
     #     reference / total return computation.
     #   • Equity: bankroll + unrealised MTM (mark-to-market).
-    bankroll_static = float(_bankroll_static_usd())
+    bankroll_static = float(_bankroll_static_usd(mode=flt_mode or None))
     bankroll = float(_bankroll_dynamic_usd(mode=flt_mode or None))
     cum_realised = bankroll - bankroll_static
     # Unrealised MTM from list_positions for this mode.
@@ -2443,7 +2451,7 @@ def _page_performance(query: dict | None = None) -> str:
     body += (
         '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">'
         + _kpi_card("Bankroll", f"${float(bankroll):,.2f}",
-                    sub="settings.bankroll_usd")
+                    sub=f"bankroll_for({flt_mode or 'all'})")
         + _kpi_card("Today P&L",
                     f"${period_total:+,.2f}",
                     tone="good" if period_total >= 0 else "bad",
@@ -4533,7 +4541,7 @@ def _page_positions(query: dict | None = None) -> str:
     body += (
         '<div class="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-8 gap-3 mb-5">'
         + _kpi_card("Bankroll", f"${float(bankroll):,.2f}",
-                    sub="settings.bankroll_usd")
+                    sub=f"bankroll_for({flt_mode or 'all'})")
         + _kpi_card("Open", str(summary["open_count"]),
                     sub="net_yes ≠ 0 · unsettled")
         + _kpi_card("Closed", str(summary["closed_count"]),
@@ -5366,7 +5374,7 @@ def _page_risk(query: dict | None = None) -> str:
     # counts: (1) only counted TODAY's gains, missed cumulative
     # session/all-time gains; (2) was duplicating the cap logic that
     # now lives in RiskManager.dynamic_bankroll().
-    bankroll_static = float(_bankroll_static_usd())
+    bankroll_static = float(_bankroll_static_usd(mode=flt_mode or None))
     bankroll = float(_bankroll_dynamic_usd(mode=flt_mode or None))
     cum_realised = bankroll - bankroll_static
     # Today P&L for daily-loss-cap display only.

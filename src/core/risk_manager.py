@@ -555,7 +555,10 @@ class RiskManager:
             cum_realised = self._cumulative_realised_pnl()
         except Exception:
             cum_realised = Decimal("0")
-        v = (self.settings.bankroll_usd + cum_realised).quantize(Decimal("0.01"))
+        # Audit-10.5: per-mode static base. Caps for a paper-mode
+        # runner compound off paper bankroll only; live caps off live.
+        static_base = self.settings.bankroll_for(self.settings.mode)
+        v = (static_base + cum_realised).quantize(Decimal("0.01"))
         # Floor at $1 — hard prevent caps going to 0 or negative
         # which would deadlock the runner.
         if v < Decimal("1"):

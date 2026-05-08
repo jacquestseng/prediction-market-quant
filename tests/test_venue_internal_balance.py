@@ -69,12 +69,16 @@ def _make_runner_helper(bankroll_usd: str):
     from src.live import runner as runner_mod
 
     # Minimal stub mimicking Runner's settings.bankroll_usd surface
+    # plus settings.bankroll_for(mode) added in audit-10.5 (per-mode
+    # paper/live separation).
     class _Stub:
         pass
 
     s = _Stub()
     s.settings = _Stub()
     s.settings.bankroll_usd = Decimal(bankroll_usd)
+    s.settings.mode = "paper"
+    s.settings.bankroll_for = lambda _mode: Decimal(bankroll_usd)
 
     # Bind the unbound method
     return runner_mod.Runner._venue_internal_balance.__get__(s, type(s))
