@@ -34,7 +34,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import pandas as pd
 
@@ -167,6 +167,14 @@ def run_backtest(
         raise SystemExit("no settled markets in Becker dataset")
     print(f"[flb-backtest] settled markets: {len(markets):,}")
     settle_lookup = dict(zip(markets["ticker"], markets["result"]))
+    # Per-ticker close_time so we can compute REAL holding_days per fill
+    # (audit H6: align backtest's ann_return_on_locked_capital with live
+    # metrics, which uses mean(holding_days) per-fill instead of the
+    # window/2 uniform-distribution approximation).
+    close_time_lookup: dict[str, Any] = (
+        dict(zip(markets["ticker"], markets["close_time"]))
+        if "close_time" in markets.columns else {}
+    )
 
     # Backtest writeback: per-fill rows go to backtest_fills + market
     # resolutions are upserted as `source='backtest'`. The same metric
@@ -199,14 +207,18 @@ def run_backtest(
     per_band_hits: dict[str, int] = defaultdict(int)
     seen_per_market: dict[str, int] = defaultdict(int)
     trades_processed = 0
-    # Locked-capital tracking. Capital is locked from fill until the
-    # market settles; for a backtest we don't have per-trade resolution
-    # times, so we approximate with a uniform "locked for window/2"
-    # assumption (an FLB trade enters mid-stream and resolves mid-window
-    # on average). Sum of (cost × locked_seconds) / window_seconds gives
-    # average locked capital. Per CLAUDE.md P5 this is the dominant
-    # cost on Kalshi.
-    cost_locked_dollar_seconds = 0.0
+    # Locked-capital tracking (audit H6: live-aligned). Per-fill
+    # (cost_dollars, holding_days) where holding_days is the gap
+    # between the fill's created_time and the market's actual
+    # close_time from Becker. Aggregate later as
+    #   ann_return_pct = (total_pnl / mean_cost) × (365 / mean_days)
+    # mirroring src/core/metrics.py:_ann_return_on_locked_capital().
+    # The previous "uniform window/2" approximation was decoupled from
+    # the live formula — same kill criterion produced different
+    # numbers on the same data.
+    per_fill_cost: list[float] = []
+    per_fill_days: list[float] = []
+    cost_locked_dollar_seconds = 0.0  # kept for backwards-compat reporting
 
     for chunk in iter_trades(after=after, before=before):
         for row in chunk.itertuples(index=False):
@@ -262,6 +274,22 @@ def run_backtest(
             )
             cost_locked = cost_per_unit * float(effective_count)
             cost_locked_dollar_seconds += cost_locked  # scaled at end
+            # Per-fill holding_days for live-aligned formula (audit H6).
+            ct = close_time_lookup.get(ticker)
+            ft = getattr(row, "created_time", None)
+            holding_days: float = 0.0
+            if ct is not None and ft is not None:
+                try:
+                    delta_secs = (
+                        pd.Timestamp(ct).tz_convert("UTC")
+                        - pd.Timestamp(ft).tz_convert("UTC")
+                    ).total_seconds()
+                    holding_days = max(1.0, delta_secs / 86400.0)
+                except Exception:
+                    holding_days = 0.0
+            if holding_days > 0 and cost_locked > 0:
+                per_fill_cost.append(cost_locked)
+                per_fill_days.append(holding_days)
             if write_db:
                 try:
                     db.insert_backtest_fill(
@@ -345,26 +373,45 @@ def run_backtest(
     # The clean CLV form: avg per-trade P&L before fees * n_trades.
     clv_total = total_pnl + n_trades * float(maker_fee_per_contract(Decimal("0.5")))
 
-    # Locked-capital metric. Each trade's cost is locked from fill until
-    # market resolution; we approximate average locked capital as
-    # (sum of fill costs) × (window_days / 2) / window_days
-    #   = sum_costs / 2
-    # which is the time-average over uniform entry+exit. Then ann return
-    # = total_pnl / avg_locked_capital × (365 / window_days).
-    avg_locked_capital = cost_locked_dollar_seconds / 2.0  # see comment above
-    if avg_locked_capital > 0 and window_days > 0:
-        ann_return_on_locked = (
-            total_pnl / avg_locked_capital * (365.0 / window_days) * 100.0
-        )
+    # Locked-capital metric (audit H6: live-aligned).
+    # Live formula in src/core/metrics.py:
+    #   ann = (total_pnl / mean_cost_per_fill) × (365 / mean_holding_days) × 100
+    # Backtest now mirrors this. mean_cost_per_fill represents the
+    # capital tied up by an average fill until settlement;
+    # mean_holding_days is computed from real Becker close_time per
+    # ticker minus the fill's created_time. Falls back to the legacy
+    # window/2 approximation only if close_time data is unavailable
+    # (very old Becker snapshots without that column).
+    if per_fill_cost and per_fill_days:
+        mean_cost = sum(per_fill_cost) / len(per_fill_cost)
+        mean_days = sum(per_fill_days) / len(per_fill_days)
+        avg_locked_capital = mean_cost
+        if mean_cost > 0 and mean_days > 0:
+            ann_return_on_locked = (
+                (total_pnl / mean_cost) * (365.0 / mean_days) * 100.0
+            )
+        else:
+            ann_return_on_locked = 0.0
     else:
-        ann_return_on_locked = 0.0
+        # Legacy window/2 fallback (no close_time available).
+        avg_locked_capital = cost_locked_dollar_seconds / 2.0
+        if avg_locked_capital > 0 and window_days > 0:
+            ann_return_on_locked = (
+                total_pnl / avg_locked_capital * (365.0 / window_days) * 100.0
+            )
+        else:
+            ann_return_on_locked = 0.0
 
     methodology = (
         "Sharpe is computed PER MARKET (not per trade) and annualized by "
         "markets_per_year — both inflate the figure. Use the queue-priority "
         "variant (--queue-priority) for realistic fill rates per Bürgi/Deng/"
         "Whelan 2026 p.36 (theta=0.60). The kill criterion is "
-        "ann_return_on_locked_capital_pct >= 1%/week, NOT Sharpe."
+        "ann_return_on_locked_capital_pct >= 1%/week, NOT Sharpe. "
+        "ann_return_on_locked_capital is now computed with the same "
+        "per-fill (mean_cost, mean_holding_days) formula used by the live "
+        "metrics suite (audit H6 alignment) — backtest and live numbers "
+        "are directly comparable."
     )
 
     summary = BacktestSummary(

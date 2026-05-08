@@ -38,13 +38,15 @@ from src.core.domain import Fill, Order, Signal
 
 
 DB_PATH = PROJECT_ROOT / "db" / "pmq.sqlite"
+# Ensure db/ directory exists for fresh installs even when no legacy
+# file is present (session-11 audit fix).
+DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 # Legacy path before the 2026-05-06 (session 6) project rename. If the
 # new file doesn't exist but the old one does, we copy it on first
 # import so paper-mode history is preserved.
 _LEGACY_DB_PATH = PROJECT_ROOT / "db" / "kalshi_quant.sqlite"
 if (not DB_PATH.exists()) and _LEGACY_DB_PATH.exists():
     import shutil as _shutil
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     _shutil.copy2(_LEGACY_DB_PATH, DB_PATH)
 
 
@@ -130,15 +132,64 @@ CREATE TABLE IF NOT EXISTS heartbeats (
 );
 CREATE INDEX IF NOT EXISTS idx_heartbeats_ts ON heartbeats(ts);
 
-CREATE TABLE IF NOT EXISTS lip_predicted_vs_realized (
+-- Latest mid-price snapshot per (venue, market_ticker). Updated by the
+-- runner's WS handlers every N seconds so the dashboard can compute
+-- MTM (mark-to-market) for open positions without re-querying the
+-- venue REST API. Per session-14 dashboard rebuild — surfaces
+-- unrealised P&L on /positions.
+--
+-- Single-row-per-(venue, ticker) — we UPSERT on every update.
+-- ingested_ts lets the dashboard mark stale rows as "inactive" if
+-- the WS hasn't refreshed in > N minutes.
+CREATE TABLE IF NOT EXISTS market_mids (
+    market_ticker TEXT NOT NULL,
+    venue TEXT NOT NULL DEFAULT 'kalshi',
+    yes_bid TEXT,
+    yes_ask TEXT,
+    mid TEXT,
+    -- ISO-8601 expected market expiration. Set by the runner when it
+    -- snapshots mids; lets the dashboard show real "time to resolve"
+    -- on open positions (session-18). Nullable for backward-compat.
+    expires_ts TEXT,
+    ts TEXT NOT NULL,
+    ingested_ts TEXT NOT NULL,
+    raw_json TEXT,
+    PRIMARY KEY (market_ticker, venue)
+);
+CREATE INDEX IF NOT EXISTS idx_market_mids_ts ON market_mids(ts);
+
+-- Risk-rejected order intents (session-16 T49). When the risk manager
+-- rejects an order via ``risk.evaluate()`` the intent never reaches
+-- the DB ``orders`` table — leaving the funnel diagnostic with no
+-- record of WHY signals failed to become orders. This table captures
+-- every rejection: ts, mode, venue, module, ticker, attempted price/qty,
+-- and the list of binding reasons. The dashboard joins it on /funnel
+-- and per-module pages so the operator sees concretely "X signals
+-- failed: Y were per-event-cap, Z were daily-loss-kill, etc."
+CREATE TABLE IF NOT EXISTS risk_blocks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    venue TEXT NOT NULL DEFAULT 'kalshi',
+    module_id TEXT,
     market_ticker TEXT NOT NULL,
-    predicted_score REAL NOT NULL,
-    realized_reward_dollars REAL NOT NULL,
-    period_id TEXT NOT NULL
+    side TEXT,
+    action TEXT,
+    qty INTEGER,
+    limit_price TEXT,
+    -- Pipe-separated list of rejection reasons (RiskManager.evaluate
+    -- returns a tuple of strings; we join them so the operator can grep
+    -- a single row to find the binding cap/lock/etc.).
+    reasons TEXT NOT NULL,
+    -- Primary reason code prefix (the part before ":") for fast
+    -- aggregation queries — e.g. 'per_event_cap_exceeded',
+    -- 'daily_loss_kill_switch', 'persistent_retry_suppressed', etc.
+    primary_code TEXT,
+    raw_json TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_lip_recon_period ON lip_predicted_vs_realized(period_id);
+CREATE INDEX IF NOT EXISTS idx_risk_blocks_ts ON risk_blocks(ts);
+CREATE INDEX IF NOT EXISTS idx_risk_blocks_module_ts ON risk_blocks(module_id, ts);
+CREATE INDEX IF NOT EXISTS idx_risk_blocks_code ON risk_blocks(primary_code);
 
 CREATE TABLE IF NOT EXISTS reconciliation (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -217,6 +268,29 @@ CREATE TABLE IF NOT EXISTS backtest_fills (
 );
 CREATE INDEX IF NOT EXISTS idx_backtest_fills_id ON backtest_fills(backtest_id);
 CREATE INDEX IF NOT EXISTS idx_backtest_fills_market ON backtest_fills(market_ticker);
+-- Audit H5: prevent duplicate inserts on backtest re-runs with the
+-- same backtest_id. Determinism is a contract — two runs with the
+-- same inputs should produce the same row count, not double it.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_backtest_fills_dedupe
+    ON backtest_fills(backtest_id, market_ticker, ts, qty, fill_price);
+
+-- Polymarket.US public-trade firehose. Distinct from `fills` (which
+-- records OUR own fills, real or simulated). pm_trades captures the
+-- public-trade WS stream so we can recalibrate Bürgi/Le priors against
+-- .US data once ≥30 days accumulate. Per session-7 D7-8 (Polymarket
+-- parity = read+ingest+cross-venue, not per-module ports).
+CREATE TABLE IF NOT EXISTS pm_trades (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    market_slug TEXT NOT NULL,
+    outcome_id TEXT,
+    price TEXT NOT NULL,
+    size TEXT NOT NULL,
+    taker_side TEXT,
+    raw_json TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_pm_trades_ts ON pm_trades(ts);
+CREATE INDEX IF NOT EXISTS idx_pm_trades_slug ON pm_trades(market_slug);
 """
 
 # Source precedence for market_resolutions upsert. Higher number = more
@@ -257,6 +331,11 @@ def get_conn() -> sqlite3.Connection:
             _conn.row_factory = sqlite3.Row
             _conn.execute("PRAGMA journal_mode=WAL;")
             _conn.execute("PRAGMA synchronous=NORMAL;")
+            # Audit C4: SQLite defaults FK enforcement OFF. Without
+            # this pragma, ON DELETE / ON UPDATE clauses are inert and
+            # orphaned rows can accumulate (e.g., a fill row pointing
+            # at a deleted market_resolution).
+            _conn.execute("PRAGMA foreign_keys=ON;")
             _conn.executescript(SCHEMA_SQL)
             _ensure_schema_columns(_conn)
         return _conn
@@ -273,6 +352,25 @@ def _ensure_schema_columns(conn: sqlite3.Connection) -> None:
     additions = [
         ("fills", "fee_type", "TEXT"),
         ("fills", "fee_model_version", "TEXT"),
+        # Per session-13 R1: venue column lets pm_reconcile filter
+        # fills by venue without needing a separate per-venue table.
+        # New rows write 'kalshi' / 'polymarket'; legacy rows are NULL
+        # which pm_reconcile treats as 'kalshi' (the only venue when
+        # those rows were written).
+        ("fills", "venue", "TEXT"),
+        # Per session-14 S2: rename kalshi_value -> venue_value because
+        # the reconciliation table is now multi-venue (Kalshi + PM).
+        # We add the new column and backfill from the legacy one;
+        # legacy `kalshi_value` is kept as a transition column so any
+        # external query against it doesn't 404.
+        ("reconciliation", "venue_value", "TEXT"),
+        # Session-14 S1: orders table also needs venue for PM open-order
+        # reconciliation (count orders the runner thinks are resting on
+        # PM vs PM-reported `/v1/orders/open`).
+        ("orders", "venue", "TEXT"),
+        # Session-18: market_mids gains expires_ts so dashboard shows
+        # real "time to resolve" for open positions.
+        ("market_mids", "expires_ts", "TEXT"),
     ]
     for table, col, typ in additions:
         try:
@@ -281,6 +379,16 @@ def _ensure_schema_columns(conn: sqlite3.Connection) -> None:
             # column already exists or table missing; the schema script
             # will have created the table fresh, so this is harmless
             pass
+    # Backfill: copy any existing kalshi_value rows into venue_value the
+    # first time the new column appears. Idempotent — if venue_value
+    # has already been populated, the WHERE clause skips rows.
+    try:
+        conn.execute(
+            "UPDATE reconciliation SET venue_value = kalshi_value "
+            "  WHERE venue_value IS NULL AND kalshi_value IS NOT NULL"
+        )
+    except sqlite3.OperationalError:
+        pass
 
 
 def close_conn() -> None:
@@ -324,14 +432,15 @@ def insert_fill(
     fee_model_version: Optional[str] = None,
     raw: Optional[dict] = None,
 ) -> None:
+    venue = getattr(fill, "venue", "kalshi") or "kalshi"
     with cursor() as c:
         try:
             c.execute(
                 """INSERT INTO fills
                 (ts, mode, module_id, market_ticker, side, action, qty,
                  fill_price, fee, simulated, client_order_id, kalshi_order_id,
-                 fee_type, fee_model_version, raw_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                 fee_type, fee_model_version, venue, raw_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     fill.fill_time.isoformat(),
                     mode,
@@ -347,6 +456,7 @@ def insert_fill(
                     fill.order_id,
                     fee_type,
                     fee_model_version or FEE_MODEL_VERSION_CURRENT,
+                    venue,
                     json.dumps(raw or {}),
                 ),
             )
@@ -384,14 +494,15 @@ def insert_order(
     kalshi_order_id: Optional[str] = None, module_id: Optional[str] = None,
     raw: Optional[dict] = None,
 ) -> None:
+    venue = getattr(order, "venue", "kalshi") or "kalshi"
     with cursor() as c:
         try:
             c.execute(
                 """INSERT INTO orders
                 (ts, mode, module_id, market_ticker, side, action, qty,
                  limit_price, client_order_id, status, kalshi_order_id,
-                 order_group_id, raw_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                 order_group_id, venue, raw_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     _ts_now(),
                     mode,
@@ -405,6 +516,7 @@ def insert_order(
                     status,
                     kalshi_order_id,
                     order.order_group_id,
+                    venue,
                     json.dumps(raw or {}),
                 ),
             )
@@ -449,6 +561,25 @@ def insert_config_snapshot(*, mode: str, raw: dict) -> None:
         )
 
 
+def insert_pm_trade(
+    *, ts: str, market_slug: str, outcome_id: Optional[str],
+    price: str, size: str, taker_side: Optional[str],
+    raw: dict,
+) -> None:
+    """Persist a Polymarket.US public-trade WS message.
+
+    Per session-7 D7-8: distinct from `fills` (our own orders).
+    This table captures the public firehose so the Bayesian
+    calibrator can re-fit .US priors once ≥30 days accumulate."""
+    with cursor() as c:
+        c.execute(
+            """INSERT INTO pm_trades
+            (ts, market_slug, outcome_id, price, size, taker_side, raw_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (ts, market_slug, outcome_id, price, size, taker_side, json.dumps(raw)),
+        )
+
+
 def insert_alert(*, severity: str, code: str, message: str, payload: Optional[dict] = None) -> None:
     with cursor() as c:
         c.execute(
@@ -458,20 +589,143 @@ def insert_alert(*, severity: str, code: str, message: str, payload: Optional[di
 
 
 def insert_reconciliation(
-    *, source: str, kalshi_value: Any, bot_value: Any, drift: Any, note: str = ""
+    *,
+    source: str,
+    bot_value: Any,
+    drift: Any,
+    note: str = "",
+    venue_value: Any = None,
+    kalshi_value: Any = None,
 ) -> None:
+    """Insert a row into the multi-venue reconciliation table.
+
+    The canonical kwarg is ``venue_value``. ``kalshi_value`` is a
+    deprecated alias accepted for backwards compatibility — callers
+    written before session-14 S2 used it. Internally we write the
+    same value to both columns during the transition so external
+    SQL against the legacy column doesn't break.
+    """
+    val = venue_value if venue_value is not None else kalshi_value
     with cursor() as c:
         c.execute(
             """INSERT INTO reconciliation
-            (ts, source, kalshi_value, bot_value, drift, note)
-            VALUES (?, ?, ?, ?, ?, ?)""",
+            (ts, source, kalshi_value, venue_value, bot_value, drift, note)
+            VALUES (?, ?, ?, ?, ?, ?, ?)""",
             (
                 _ts_now(),
                 source,
-                None if kalshi_value is None else str(kalshi_value),
+                None if val is None else str(val),
+                None if val is None else str(val),
                 None if bot_value is None else str(bot_value),
                 None if drift is None else str(drift),
                 note,
+            ),
+        )
+
+
+def insert_risk_block(
+    *,
+    mode: str,
+    module_id: Optional[str],
+    market_ticker: str,
+    venue: str = "kalshi",
+    side: Optional[str] = None,
+    action: Optional[str] = None,
+    qty: Optional[int] = None,
+    limit_price: Optional[Decimal] = None,
+    reasons: tuple[str, ...] = (),
+    raw: Optional[dict] = None,
+) -> None:
+    """Persist a single risk-rejection event.
+
+    Called from ExecutionLayer.place() when ``risk.evaluate()`` returns
+    a non-empty reasons tuple. The funnel-diagnostic page reads this
+    table to surface "why signals never became orders" without making
+    operators dig through stderr logs.
+
+    `primary_code` is parsed from the first reason — everything before
+    the first ':' (the convention RiskManager.evaluate uses).
+    """
+    if not reasons:
+        return  # nothing to record
+    pipe_reasons = " | ".join(str(r) for r in reasons)
+    primary = str(reasons[0]).split(":", 1)[0].strip() or "unknown"
+    with cursor() as c:
+        c.execute(
+            """INSERT INTO risk_blocks
+               (ts, mode, venue, module_id, market_ticker, side, action, qty,
+                limit_price, reasons, primary_code, raw_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                _ts_now(),
+                mode,
+                venue or "kalshi",
+                module_id,
+                market_ticker,
+                side,
+                action,
+                int(qty) if qty is not None else None,
+                str(limit_price) if limit_price is not None else None,
+                pipe_reasons,
+                primary,
+                json.dumps(raw or {}),
+            ),
+        )
+
+
+def upsert_market_mid(
+    *,
+    market_ticker: str,
+    venue: str = "kalshi",
+    yes_bid: Optional[Decimal] = None,
+    yes_ask: Optional[Decimal] = None,
+    mid: Optional[Decimal] = None,
+    expires_ts: Optional[str] = None,
+    ts: Optional[str] = None,
+    raw: Optional[dict] = None,
+) -> None:
+    """Upsert latest mid-price snapshot for a (venue, market) pair.
+
+    Called by the runner's WS book handler every N seconds (or on
+    every book update — best to throttle on the caller side). The
+    dashboard reads this to compute MTM + time-to-resolve for open
+    positions.
+
+    Session-18: ``expires_ts`` is the ISO-8601 expected market
+    expiration. Pulled from `Market.expiration_time` by the runner.
+    Nullable so legacy callers (and markets with no scheduled expiry)
+    don't break.
+
+    Idempotent UPSERT keyed on (market_ticker, venue). Each call
+    overwrites the prior row for that key — we keep the LATEST
+    snapshot, not history.
+    """
+    now = _ts_now()
+    ts_value = ts or now
+    with cursor() as c:
+        c.execute(
+            """INSERT INTO market_mids
+               (market_ticker, venue, yes_bid, yes_ask, mid, expires_ts,
+                ts, ingested_ts, raw_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(market_ticker, venue) DO UPDATE SET
+                   yes_bid = excluded.yes_bid,
+                   yes_ask = excluded.yes_ask,
+                   mid = excluded.mid,
+                   expires_ts = excluded.expires_ts,
+                   ts = excluded.ts,
+                   ingested_ts = excluded.ingested_ts,
+                   raw_json = excluded.raw_json""",
+            (
+                market_ticker,
+                venue,
+                None if yes_bid is None else str(yes_bid),
+                None if yes_ask is None else str(yes_ask),
+                None if mid is None else str(mid),
+                expires_ts,
+                ts_value,
+                now,
+                json.dumps(raw or {}),
             ),
         )
 
@@ -550,9 +804,13 @@ def insert_backtest_fill(
     fee_model_version: Optional[str] = None,
     raw: Optional[dict] = None,
 ) -> None:
+    """Insert one backtest fill. Audit H5: re-running the same
+    backtest_id is now idempotent via INSERT OR IGNORE against the
+    uq_backtest_fills_dedupe unique index — two runs produce the same
+    row count instead of doubling P&L."""
     with cursor() as c:
         c.execute(
-            """INSERT INTO backtest_fills
+            """INSERT OR IGNORE INTO backtest_fills
                (backtest_id, ts, module_id, market_ticker, side, action, qty,
                 fill_price, fee, fee_type, fee_model_version, raw_json)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
@@ -641,9 +899,12 @@ __all__ = [
     "insert_heartbeat",
     "insert_config_snapshot",
     "insert_alert",
+    "insert_pm_trade",
     "insert_reconciliation",
     "upsert_daily_pnl",
     "upsert_market_resolution",
+    "upsert_market_mid",
+    "insert_risk_block",
     "latest_resolution_settled_ts",
     "insert_backtest_fill",
     "fills_since",

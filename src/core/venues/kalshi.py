@@ -422,8 +422,15 @@ class KalshiClient:
         cursor: Optional[str] = None,
         event_ticker: Optional[str] = None,
         series_ticker: Optional[str] = None,
+        mve_filter: Optional[str] = None,
     ) -> tuple[list[Market], Optional[str]]:
-        """Returns (markets, next_cursor)."""
+        """Returns (markets, next_cursor).
+
+        ``mve_filter='exclude'`` drops multivariate-event compound markets
+        (KXMV*) at the API level — useful for cross-venue matching where
+        compound sports props produce only false positives.
+        Per research/kalshi_docs/api_reference/get_markets.md.
+        """
         params: dict[str, Any] = {"limit": limit, "status": status}
         if cursor:
             params["cursor"] = cursor
@@ -431,6 +438,8 @@ class KalshiClient:
             params["event_ticker"] = event_ticker
         if series_ticker:
             params["series_ticker"] = series_ticker
+        if mve_filter:
+            params["mve_filter"] = mve_filter
         data = await self.get("/markets", params=params)
         markets = [parse_market(m) for m in data.get("markets", [])]
         return markets, data.get("cursor") or None
@@ -480,6 +489,22 @@ class KalshiClient:
         FixedPointDollars/FixedPointCount strings.
         """
         body = self._order_to_v2_body(order)
+
+        # Audit C3 reinforcement: every Kalshi order in live/demo MUST
+        # belong to an Order Group so the server-side 15s rolling
+        # contract-limit circuit breaker covers us if the runner crashes
+        # mid-quoting (CLAUDE.md Section E + P4). Warn loudly if the
+        # caller forgot to attach one — the runner sets _order_group_id
+        # at startup but a regression could silently disable the breaker.
+        if not order.order_group_id and self.settings.mode in ("live", "demo"):
+            logger.warning(
+                "kalshi_order_without_group_id",
+                extra={
+                    "ticker": order.market_ticker,
+                    "client_order_id": order.client_order_id,
+                    "msg": "server-side circuit breaker is NOT covering this order",
+                },
+            )
 
         async def _go() -> Any:
             data = await self.post(

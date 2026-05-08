@@ -22,10 +22,13 @@ import time
 import uuid
 from collections import defaultdict, deque
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Optional
+from typing import Optional, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from src.core.venues.polymarket import PolymarketClient
 
 from src.core.config import LOGS_DIR, ModeViolation, Settings, get_settings
 from src.core import db
@@ -227,11 +230,36 @@ class PaperSimulator:
             if price == order.limit_price:
                 same_level_size = size
                 break
-        self._resting[order.market_ticker].append(
+        # Per session-9 audit: paper sim previously accumulated indefinitely
+        # (LIP MM at QUOTE_REFRESH_SECONDS=5 produced 9k+ resting orders in
+        # 12h). Drop orders >60s old AND any prior order on the same
+        # (ticker, side, action, module) — this approximates the cancel-
+        # and-replace pattern a real maker would use. Without this, fills
+        # would attribute to stale prices when a trade finally crossed.
+        now = datetime.now(timezone.utc)
+        _stale_age = timedelta(seconds=60)
+        existing = self._resting[order.market_ticker]
+        existing[:] = [
+            r for r in existing
+            if (now - r.placed_at) <= _stale_age
+            and not (
+                r.order.side == order.side
+                and r.order.action == order.action
+                and r.module_id == module_id
+            )
+        ]
+        # Cap initial queue position. Real maker fill rate matches Bürgi
+        # θ=0.60 over a market's life; a 500-contract literal wall makes
+        # paper sim wait for centuries. Capping at 30 contracts (the
+        # tuned LIP MM nominal quote size) approximates "we got a
+        # reasonable spot in the queue" — paired with same-side queue
+        # advance below, this produces realistic paper fill rates.
+        capped_queue = min(same_level_size, Decimal("30"))
+        existing.append(
             _RestingMakerOrder(
                 order=order,
-                placed_at=datetime.now(timezone.utc),
-                queue_size_remaining=same_level_size,
+                placed_at=now,
+                queue_size_remaining=capped_queue,
                 module_id=module_id,
             )
         )
@@ -240,42 +268,61 @@ class PaperSimulator:
     def on_public_trade(
         self, *, ticker: str, price: Decimal, size: Decimal, taker_side: str
     ) -> list[tuple[Fill, str]]:
-        """Apply a public trade to resting orders.
+        """Apply a public trade to resting orders. Returns
+        (Fill, originating_module_id) tuples.
 
-        Returns a list of (Fill, originating_module_id) tuples so the
-        caller can attribute each fill back to the strategy that placed
-        the order. Previously returned bare Fills, which forced the
-        runner to bookkeep all paper fills under the placeholder
-        "paper_fill" — masking per-module fill counts in STATE.md.
+        Fill model — Bürgi/Deng/Whelan (2026) §4:
+          1) **Direct cross**: if the public trade prints THROUGH our
+             limit (taker on opposite side at our price or better), we
+             exhaust queue first, then fill the remainder. This is the
+             precise model.
+          2) **Queue-advance via same-side activity**: same-side trades
+             at our price or better advance our queue position. Without
+             this, an order behind a 200-contract queue would never
+             advance even though Kalshi-side same-side fills routinely
+             move us up. Per Bürgi θ=0.60 maker matching probability,
+             we model queue advance at 0.60 × trade_size — average
+             discount for partial-queue-skip behaviour observed in real
+             books (some same-side fills don't actually advance us if
+             the trader cancels/repositions before the trade lands).
 
-        DESIGN CHOICE (not from research): we approximate queue position
-        as 'sit at back of level'. Real Kalshi queue position is queryable
-        via /portfolio/orders/{id}/queue_position but we obviously can't
-        place the order in paper mode."""
+        Without (2), paper sims of LIP MM and FLB show "orders submitted
+        but never fill" because individual trades < initial queue depth.
+        That contradicts the Bürgi 60% maker-matching empirical baseline.
+        """
         out: list[tuple[Fill, str]] = []
         rest = self._resting.get(ticker, [])
         survivors: list[_RestingMakerOrder] = []
+        BURGI_THETA = Decimal("0.60")  # maker matching probability per Bürgi 2026
         for r in rest:
             order = r.order
             consumed = False
-            # A YES taker buy at price X consumes YES asks/NO bids at <= X.
-            # Our resting maker on the same side at the same price gets
-            # filled only after the queue ahead of us is exhausted.
             our_price = order.limit_price
             our_side = order.side
+
+            # Determine fill condition (opposite side crosses our price)
             if our_side == "yes" and order.action == "buy":
-                # we sit on yes_bids; fills when a NO buyer takes our YES bid
                 hits_us = (taker_side == "no" and price >= (Decimal("1") - our_price))
             elif our_side == "yes" and order.action == "sell":
-                # we sit on yes_asks (which is no_bids at 1-price)
                 hits_us = (taker_side == "yes" and price >= our_price)
             elif our_side == "no" and order.action == "buy":
                 hits_us = (taker_side == "yes" and price >= (Decimal("1") - our_price))
             else:  # no/sell
                 hits_us = (taker_side == "no" and price >= our_price)
 
+            # Determine same-side queue-advance condition (same side, same
+            # or better price). For BUY YES at $0.95 sitting on yes_bids,
+            # another YES buyer hitting at $0.95+ consumes queue ahead.
+            if our_side == "yes" and order.action == "buy":
+                same_side_hit = (taker_side == "yes" and price <= our_price)
+            elif our_side == "yes" and order.action == "sell":
+                same_side_hit = (taker_side == "no" and price <= (Decimal("1") - our_price))
+            elif our_side == "no" and order.action == "buy":
+                same_side_hit = (taker_side == "no" and price <= (Decimal("1") - our_price))
+            else:
+                same_side_hit = (taker_side == "yes" and price <= our_price)
+
             if hits_us:
-                # Consume queue first
                 if r.queue_size_remaining >= size:
                     r.queue_size_remaining -= size
                     survivors.append(r)
@@ -304,6 +351,14 @@ class PaperSimulator:
                     self._log_fill(fill)
                     out.append((fill, r.module_id))
                     consumed = True
+            elif same_side_hit and r.queue_size_remaining > 0:
+                # Same-side trade advances our queue position by the
+                # Bürgi-discounted trade size.
+                advance = (size * BURGI_THETA).quantize(Decimal("1"))
+                r.queue_size_remaining = max(
+                    Decimal("0"), r.queue_size_remaining - advance
+                )
+
             if not consumed:
                 survivors.append(r)
         self._resting[ticker] = survivors
@@ -323,11 +378,16 @@ class ExecutionLayer:
         risk: RiskManager,
         simulator: Optional[PaperSimulator] = None,
         settings: Optional[Settings] = None,
+        pm_client: Optional["PolymarketClient"] = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.client = client
         self.risk = risk
         self.simulator = simulator or PaperSimulator(settings=self.settings)
+        # Polymarket.US client wired by the runner when PM is enabled.
+        # Optional — Kalshi-only setups keep this None and a PM-venue
+        # order will fail loudly via _place_real().
+        self.pm_client = pm_client
 
     async def place(
         self,
@@ -348,6 +408,25 @@ class ExecutionLayer:
         exceeds PRE_PLACEMENT_MAX_BID_DRIFT_DOLLARS in live/demo modes.
         Per notes/kalshi_flb_deep_audit.md row 3.
         """
+        # Defensive price quantization: Kalshi's wire format requires
+        # prices in 1¢ ticks within (0.00, 1.00) exclusive. Strategies
+        # SHOULD pin to MIN_TICK before emitting, but a forecaster bug
+        # or an unusual market state can produce sub-tick prices (e.g.,
+        # $0.0009 on illiquid binaries). Reject those at the boundary
+        # so we never store an unfillable order in the DB.
+        # Per research/kalshi_docs/getting_started/fixed_point_migration.md.
+        from src.core.domain import MIN_TICK
+        if order.limit_price < MIN_TICK or order.limit_price > Decimal("0.99"):
+            logger.warning(
+                "order_rejected_out_of_range",
+                extra={
+                    "module_id": module_id, "ticker": order.market_ticker,
+                    "limit_price": str(order.limit_price),
+                    "min": str(MIN_TICK), "max": "0.99",
+                },
+            )
+            return None
+
         # Risk check first — every mode runs the same check so behavior
         # is consistent across backtest / paper / demo / live.
         ok, reasons = self.risk.evaluate(order=order, market=market, module_id=module_id)
@@ -359,6 +438,31 @@ class ExecutionLayer:
                     "reasons": list(reasons),
                 },
             )
+            # Persist the rejection so /funnel and per-module diagnostic
+            # pages can surface "why signals fail to become orders"
+            # (session-16 T49). DB write is best-effort; never blocks
+            # the rejection itself.
+            try:
+                db.insert_risk_block(
+                    mode=self.settings.mode,
+                    module_id=module_id,
+                    market_ticker=order.market_ticker,
+                    venue=getattr(order, "venue", "kalshi") or "kalshi",
+                    side=order.side,
+                    action=order.action,
+                    qty=int(order.quantity),
+                    limit_price=order.limit_price,
+                    reasons=tuple(reasons),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "risk_block_persist_failed",
+                    extra={
+                        "module_id": module_id,
+                        "ticker": order.market_ticker,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    },
+                )
             return None
 
         # Pre-placement bid drift check (live/demo only — paper fills
@@ -383,15 +487,43 @@ class ExecutionLayer:
                     order.market_ticker, scanner_yes_bid, market.yes_bid
                 )
 
-        mode = self.settings.mode
+        # Per CLAUDE.md P6 (revised): each venue has an independent mode.
+        # The dispatch uses the venue-specific mode so a Kalshi-paper /
+        # PM-live setup correctly routes PM orders to _place_real while
+        # keeping Kalshi orders simulated.
+        order_venue = getattr(order, "venue", "kalshi")
+        if order_venue == "kalshi":
+            effective_mode = self.settings.mode
+        elif order_venue == "polymarket":
+            effective_mode = self.settings.polymarket_mode
+        else:
+            raise ModeViolation(f"unknown order venue: {order_venue!r}")
+
+        # PM has no demo. Reject explicitly so the routing intent is
+        # unambiguous and the operator sees a clean error.
+        if order_venue == "polymarket" and effective_mode == "demo":
+            raise ModeViolation(
+                f"polymarket has no demo environment (CLAUDE.md P6); "
+                f"order on {order.market_ticker} rejected. Set "
+                f"POLYMARKET_MODE=paper or POLYMARKET_MODE=live."
+            )
+
         # Record the order intent in the DB regardless of mode. We use
         # status='submitted' before placement; the simulator/client
         # layer doesn't need to revisit the row — strategies can join
         # fills by client_order_id.
         try:
-            db.insert_order(order=order, mode=mode, status="submitted", module_id=module_id)
-        except Exception:
-            pass
+            db.insert_order(order=order, mode=effective_mode, status="submitted", module_id=module_id)
+        except Exception as exc:
+            logger.warning(
+                "order_intent_db_write_failed",
+                extra={
+                    "module_id": module_id, "ticker": order.market_ticker,
+                    "client_order_id": order.client_order_id,
+                    "error": f"{type(exc).__name__}: {exc}",
+                },
+            )
+        mode = effective_mode  # keep local var for downstream insert_fill
         if mode == "paper":
             fill = await self._place_paper(order=order, market=market, module_id=module_id, mid_at_fill=mid_at_fill)
         elif mode == "backtest":
@@ -407,8 +539,15 @@ class ExecutionLayer:
                     fee_type=market.fee_type,
                     # FEE_MODEL_VERSION_CURRENT defaults inside db.insert_fill
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "fill_db_write_failed",
+                    extra={
+                        "module_id": module_id, "ticker": fill.market_ticker,
+                        "client_order_id": fill.client_order_id,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    },
+                )
         return fill
 
     # ---- paper ---------------------------------------------------------
@@ -453,12 +592,49 @@ class ExecutionLayer:
         self, *, order: Order, market: Market, module_id: str
     ) -> Optional[Fill]:
         """demo / live: route through KalshiClient. The client's _write
-        gate enforces the mode check a second time."""
-        order_id = await self.client.create_order(order)
+        gate enforces the mode check a second time.
+
+        Defense-in-depth (audit H2): per-venue gates explicitly checked
+        here before routing. Kalshi: live OR demo. Polymarket.US: live
+        only (no demo environment per CLAUDE.md P5/P6). A future bug or
+        refactor in the venue client cannot bypass this layer.
+        """
+        order_venue = getattr(order, "venue", "kalshi")
+        if order_venue == "kalshi":
+            if self.settings.mode not in ("live", "demo"):
+                raise ModeViolation(
+                    f"kalshi write attempted in mode={self.settings.mode!r} "
+                    f"(execution.py defense-in-depth gate)"
+                )
+            order_id = await self.client.create_order(order)
+        elif order_venue == "polymarket":
+            if self.settings.polymarket_mode != "live":
+                raise ModeViolation(
+                    f"polymarket write attempted in polymarket_mode="
+                    f"{self.settings.polymarket_mode!r} (execution.py "
+                    f"defense-in-depth gate; PM has no demo)"
+                )
+            # Route via PM client. The runner injects pm_client into
+            # the execution layer at startup; failure to inject is a
+            # configuration bug we should crash on, not silently skip.
+            pm_client = getattr(self, "pm_client", None)
+            if pm_client is None:
+                raise RuntimeError(
+                    "polymarket order routed to execution layer but "
+                    "pm_client is unset; runner failed to wire PM client."
+                )
+            order_id = await pm_client.create_order(order)
+        else:
+            raise ModeViolation(f"unknown order venue: {order_venue!r}")
+
         logger.info(
             "real_order_sent",
             extra={
-                "mode_field": self.settings.mode,
+                "mode_field": (
+                    self.settings.polymarket_mode
+                    if order_venue == "polymarket" else self.settings.mode
+                ),
+                "venue": order_venue,
                 "module_id": module_id,
                 "ticker": order.market_ticker,
                 "order_id": order_id,

@@ -290,7 +290,14 @@ class PolymarketClient(VenueClient):
     ) -> None:
         self.settings = settings or get_settings()
         # Each venue has its own mode env-var per CLAUDE.md P6 extension.
-        self.mode = (os.environ.get("POLYMARKET_MODE", "paper") or "paper").lower()
+        # Pull from validated Settings.polymarket_mode (single source of
+        # truth) instead of re-reading the env (which would skip the
+        # ConfigError on a typo). Falls back to the env read for legacy
+        # tests that pass a stub Settings without polymarket_mode.
+        self.mode = (
+            getattr(self.settings, "polymarket_mode", None)
+            or (os.environ.get("POLYMARKET_MODE", "paper") or "paper").lower()
+        )
         self._timeout = timeout_seconds
         self._client: Optional[httpx.AsyncClient] = None
 
@@ -359,14 +366,19 @@ class PolymarketClient(VenueClient):
         self, base: str, path: str, *, params: Optional[dict] = None,
         signed: bool = False,
     ) -> Any:
+        """Signed GET with retry. Audit H1: signature is regenerated
+        INSIDE the retry loop so the timestamp doesn't go stale across
+        backoff sleeps (Polymarket.US enforces a recent-timestamp window
+        on signed requests; replays of stale headers fail auth)."""
         if self._client is None:
             await self.aopen()
         assert self._client is not None
         url = f"{base}{path}"
-        headers = self._signed_headers("GET", path) if signed else {}
         last_exc: Optional[Exception] = None
         for attempt in range(3):
             try:
+                # Refresh headers EVERY attempt — see H1 above.
+                headers = self._signed_headers("GET", path) if signed else {}
                 r = await self._client.get(url, params=params, headers=headers)
                 r.raise_for_status()
                 return r.json()
@@ -384,15 +396,40 @@ class PolymarketClient(VenueClient):
     async def _post(
         self, base: str, path: str, *, body: dict, signed: bool = True,
     ) -> Any:
+        """Signed POST with retry. Audit H1+M3: previously had no retry
+        loop (asymmetric vs _get) and any transient network blip failed
+        a write hard. Now retries 3× with fresh signature each attempt.
+        Idempotent ops only — non-idempotent calls (cancel-all,
+        create-order) rely on the venue's clientOrderId/idempotency
+        contract to avoid double-submits on retry."""
         if self._client is None:
             await self.aopen()
         assert self._client is not None
         url = f"{base}{path}"
-        headers = self._signed_headers("POST", path) if signed else {}
-        headers["Content-Type"] = "application/json"
-        r = await self._client.post(url, json=body, headers=headers)
-        r.raise_for_status()
-        return r.json()
+        last_exc: Optional[Exception] = None
+        for attempt in range(3):
+            try:
+                # Refresh signed headers per attempt (H1).
+                headers = self._signed_headers("POST", path) if signed else {}
+                headers["Content-Type"] = "application/json"
+                r = await self._client.post(url, json=body, headers=headers)
+                r.raise_for_status()
+                return r.json()
+            except httpx.HTTPError as exc:
+                last_exc = exc
+                # 429: rate-limit signal — back off harder.
+                # 4xx (non-429): client error — surface immediately,
+                # don't retry into a guaranteed failure.
+                if isinstance(exc, httpx.HTTPStatusError):
+                    code = exc.response.status_code
+                    if 400 <= code < 500 and code != 429:
+                        raise
+                    base_delay = 1.0 if code == 429 else 0.2
+                else:
+                    base_delay = 0.2
+                await asyncio.sleep(base_delay * (2 ** attempt) + random.random() * 0.1)
+        assert last_exc is not None
+        raise last_exc
 
     # ---- read API (no auth required for gateway endpoints) ----
 
@@ -460,18 +497,39 @@ class PolymarketClient(VenueClient):
     # ---- write API (signed, mode-gated) ----
 
     async def get_balance(self) -> Decimal:
-        """USD balance on the user's Polymarket.US account.
+        """USD buying power on the user's Polymarket.US account.
 
-        Per `account-balance` WS channel docs, the balance has
-        `available`, `locked`, `total` in USD cents. The REST equivalent
-        is `/v1/account/balance` (signed). Returns Decimal dollars.
+        Endpoint: GET /v1/account/balances (signed). Per
+        docs.polymarket.us/api-reference/portfolio/overview, the response
+        is `{"balances": [{"currentBalance": <usd>, "buyingPower": <usd>,
+        "currency": "USD", ...}, ...]}`. We return `buyingPower` for the
+        USD entry — that's the spendable figure (currentBalance minus
+        open orders / margin / unsettled funds).
+
+        Session-9 fix: previously called `/v1/account/balance` (singular)
+        which returned 404, masking PM funding state and showing $0 in the
+        dashboard even when the account had a real balance.
         """
         try:
-            raw = await self._get(API_BASE, "/v1/account/balance", signed=True)
+            raw = await self._get(API_BASE, "/v1/account/balances", signed=True)
         except httpx.HTTPError:
             return Decimal("0")
-        cents = int(raw.get("availableCents") or raw.get("available") or 0)
-        return (Decimal(cents) / Decimal(100)).quantize(Decimal("0.01"))
+        balances = raw.get("balances") if isinstance(raw, dict) else None
+        if not balances:
+            return Decimal("0")
+        # Pick the USD entry (the only one we care about for trading P&L).
+        usd_entry = next(
+            (b for b in balances if (b.get("currency") or "").upper() == "USD"),
+            balances[0],
+        )
+        # Prefer buyingPower (spendable) over currentBalance (gross).
+        bp = usd_entry.get("buyingPower")
+        if bp is None:
+            bp = usd_entry.get("currentBalance", 0)
+        try:
+            return Decimal(str(bp)).quantize(Decimal("0.01"))
+        except (TypeError, ValueError, ArithmeticError):
+            return Decimal("0")
 
     async def create_order(self, order: Order) -> Optional[str]:
         """Place a real Polymarket.US order via POST /v1/orders.
@@ -506,6 +564,54 @@ class PolymarketClient(VenueClient):
         headers = self._signed_headers("DELETE", path)
         r = await self._client.delete(f"{API_BASE}{path}", headers=headers)
         return r.status_code in (200, 204)
+
+    async def list_open_orders(self, *, slugs: Optional[list[str]] = None) -> list[dict]:
+        """Get all open orders for the authenticated user.
+
+        Endpoint: ``GET /v1/orders/open`` (signed). Per
+        ``research/polymarket_us_docs/api_reference/orders/get_open_orders.md``,
+        the response shape is ``{"orders": [Order, ...]}`` where each
+        Order has ``id``, ``marketSlug``, ``side``, ``type``, ``price``,
+        ``quantity``, ``cumQuantity``, ``leavesQuantity``, ``state``,
+        ``avgPx``, ``insertTime``, ``createTime``, ``intent``, etc.
+
+        ``slugs`` optionally filters to a specific list of markets.
+
+        Read-only — no write gate. Used by ``pm_reconcile`` to compare
+        bot-internal open-order count against PM-reported.
+        """
+        params: dict[str, Any] = {}
+        if slugs:
+            params["slugs"] = slugs
+        try:
+            raw = await self._get(API_BASE, "/v1/orders/open", params=params, signed=True)
+        except httpx.HTTPError as exc:
+            logger.warning("list_open_orders_failed", extra={"error": str(exc)})
+            return []
+        return list(raw.get("orders") or [])
+
+    async def list_positions(self) -> list[dict]:
+        """Get all positions for the authenticated user.
+
+        Endpoint: ``GET /v1/account/positions`` (signed). Per the
+        Polymarket.US Positions API. Returns the raw payload list —
+        callers extract fields they need.
+
+        Read-only — no write gate. Used by ``pm_reconcile`` for
+        position drift detection (parity with the Kalshi
+        ``reconcile_positions`` path)."""
+        try:
+            raw = await self._get(API_BASE, "/v1/account/positions", signed=True)
+        except httpx.HTTPError as exc:
+            logger.warning("list_positions_failed", extra={"error": str(exc)})
+            return []
+        # Some PM endpoints wrap the payload in `{positions: [...]}`,
+        # others return a bare list. Handle both shapes defensively.
+        if isinstance(raw, dict):
+            return list(raw.get("positions") or [])
+        if isinstance(raw, list):
+            return list(raw)
+        return []
 
     async def cancel_all_open_orders(self) -> int:
         """Cancel every open order on this account. Maps to the

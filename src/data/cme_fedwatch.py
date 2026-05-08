@@ -92,6 +92,74 @@ def load_implied_probs_from_csv(path: Path) -> list[FedWatchProb]:
     return out
 
 
+def fetch_implied_probs_yahoo(
+    *,
+    fomc_meeting_dates: Optional[list[date]] = None,
+    year: Optional[int] = None,
+) -> list[FedWatchProb]:
+    """Free CME-FedWatch substitute via Yahoo Finance ZQ futures.
+
+    Audit C5 path forward: replaces both the broken CmeWS endpoint and
+    the manual-CSV workflow. Pulls 30-day Fed Funds futures (ZQ*) from
+    Yahoo, derives implied avg-monthly EFFR per contract, then
+    distributes probability across 25bp buckets via two-bucket
+    interpolation (see src/data/cme_fedwatch_yahoo.py for the model).
+
+    Each ZQ contract (one per month) maps to the FOMC meeting in that
+    month — the contract's implied avg EFFR proxies the post-meeting
+    rate. The caller passes the FOMC meeting calendar (`fomc_meeting_dates`)
+    so we can label each FedWatchProb with the right meeting_date.
+    Without a calendar we use the 1st of the contract month as a
+    placeholder (callers should override).
+    """
+    from src.data.cme_fedwatch_yahoo import (
+        fetch_fedwatch_via_yahoo,
+        MONTH_CODES,
+    )
+
+    rows = fetch_fedwatch_via_yahoo(year=year)
+    if not rows:
+        return []
+
+    # Build month_code -> meeting_date
+    meeting_by_month: dict[int, date] = {}
+    if fomc_meeting_dates:
+        for md in fomc_meeting_dates:
+            meeting_by_month[md.month] = md
+    out: list[FedWatchProb] = []
+    yyyy = year or date.today().year
+    for r in rows:
+        if r.probability <= 0:
+            continue
+        month_code = r.contract_month
+        month_num = MONTH_CODES.get(month_code, None)
+        if month_num is None:
+            continue
+        md = meeting_by_month.get(month_num) or date(yyyy, month_num, 1)
+        out.append(FedWatchProb(
+            meeting_date=md,
+            bucket_low_bps=r.bucket_low_bps,
+            bucket_high_bps=r.bucket_high_bps,
+            probability=Decimal(str(r.probability)),
+        ))
+    return out
+
+
+# 2026 FOMC meeting calendar — public schedule, hardcoded so the
+# strategy works offline. Update annually from
+# https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm
+FOMC_2026_MEETINGS: list[date] = [
+    date(2026, 1, 28),
+    date(2026, 3, 18),
+    date(2026, 4, 29),
+    date(2026, 6, 17),
+    date(2026, 7, 29),
+    date(2026, 9, 16),
+    date(2026, 10, 28),
+    date(2026, 12, 9),
+]
+
+
 def map_kalshi_kxfed_ticker(
     *, meeting_date: date, bucket_low_bps: int, bucket_high_bps: int
 ) -> str:

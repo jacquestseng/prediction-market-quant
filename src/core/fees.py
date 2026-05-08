@@ -71,14 +71,22 @@ def taker_fee_per_contract(price: Decimal) -> Decimal:
     return _ceil_to_centicent(raw)
 
 
-def maker_fee_per_contract(price: Decimal, *, fee_type: str = "standard") -> Decimal:
+def maker_fee_per_contract(
+    price: Decimal, *, fee_type: Optional[str] = "standard"
+) -> Decimal:
     """Maker fee per contract, in dollars.
 
     Per research/kalshi_docs/kalshi_fee_formula.md: typically ~25% of the
     taker fee, ceiled to centicent. Some LIP-flagged markets carry zero
     maker fees — the caller must pass Market.fee_type so we return 0 in
     those cases.
+
+    Audit H4: fee_type=None now defaults to 'standard' rather than
+    silently failing the zero-maker check (which previously charged
+    25% of taker on a zero-maker market with a malformed REST payload).
     """
+    if fee_type is None:
+        fee_type = "standard"
     if fee_type in ("zero_maker", "zero", "lip_zero", "no_fee"):
         return _ZERO
     raw = _TAKER_COEFF * _QUARTER * price * (_ONE - price)
@@ -90,7 +98,7 @@ def fee_for_fill(
     price: Decimal,
     quantity: int | Decimal,
     role: str,
-    fee_type: str = "standard",
+    fee_type: Optional[str] = "standard",
     fee_overrides: Optional[dict[str, str]] = None,
     venue: str = "kalshi",
 ) -> Decimal:
@@ -113,6 +121,8 @@ def fee_for_fill(
             price=price, quantity=quantity, role=role,
         )
     # Kalshi (default)
+    if fee_type is None:
+        fee_type = "standard"
     qty = Decimal(quantity)
     if qty <= _ZERO:
         return _ZERO

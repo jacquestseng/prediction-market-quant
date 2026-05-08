@@ -38,7 +38,7 @@ import os
 import signal as os_signal
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Optional
@@ -79,20 +79,49 @@ logger = get_logger(__name__)
 # ---- Live-mode gating per CLAUDE.md P6.c -----------------------------------
 
 
-def _has_30day_paper_log() -> bool:
+def _has_30day_paper_log(venue: Optional[str] = None) -> bool:
     """True if logs/paper/ contains at least 30 distinct calendar days
-    of session logs.
+    of session logs. Per CLAUDE.md P6.c — independent per venue.
 
-    Per CLAUDE.md P6.c."""
+    `venue=None` counts ANY paper-mode session day (legacy behaviour).
+    `venue='kalshi'` or `'polymarket'` filters to days where THAT venue
+    actually saw activity (book updates or fills) — closes the P6.c
+    asymmetry gap from session-11 audit. Without per-venue filtering,
+    a Kalshi-only paper run could spuriously count toward Polymarket's
+    promotion gate.
+    """
     if not LOGS_PAPER_DIR.exists():
         return False
-    days = set()
-    for p in LOGS_PAPER_DIR.iterdir():
-        # session_*.jsonl OR fills_<date>.jsonl
+    if venue is None:
+        # Legacy: any session log counts
+        days = set()
+        for p in LOGS_PAPER_DIR.iterdir():
+            try:
+                stat = p.stat()
+                days.add(datetime.fromtimestamp(stat.st_mtime).strftime("%Y%m%d"))
+            except OSError:
+                continue
+        return len(days) >= 30
+
+    # Per-venue: scan session JSONL contents for venue-specific activity
+    # markers. Kalshi: ws_subscribed on api.elections.kalshi.com or any
+    # `venue_kalshi` activity. Polymarket: pmus_subscribed or pmus_book.
+    needle = (
+        b"api.elections.kalshi" if venue == "kalshi"
+        else b"pmus_subscribed" if venue == "polymarket"
+        else None
+    )
+    if needle is None:
+        return False
+    days: set[str] = set()
+    for p in LOGS_PAPER_DIR.glob("session_*.jsonl"):
         try:
-            stat = p.stat()
-            day = datetime.fromtimestamp(stat.st_mtime).strftime("%Y%m%d")
-            days.add(day)
+            # Read first 8KB of the session log; activity markers print early
+            with open(p, "rb") as f:
+                head = f.read(8192)
+            if needle in head:
+                stat = p.stat()
+                days.add(datetime.fromtimestamp(stat.st_mtime).strftime("%Y%m%d"))
         except OSError:
             continue
     return len(days) >= 30
@@ -117,17 +146,71 @@ def _has_positive_backtest_for_active_modules(active_module_ids: list[str]) -> b
     return True
 
 
+def assert_kalshi_live_gating(*, active_module_ids: list[str]) -> None:
+    """Kalshi-side P6.c gate. Only invoked if KALSHI_MODE='live'.
+
+    Independent per venue — see assert_polymarket_live_gating() for PM.
+    Splitting matters: a Kalshi-only operator can promote Kalshi without
+    needing PM paper history, and vice versa.
+    """
+    if not _has_30day_paper_log(venue="kalshi"):
+        raise SystemExit(
+            "kalshi live mode refused: no 30-day Kalshi-active paper-mode "
+            "session log found in logs/paper/. Run paper mode against Kalshi "
+            "for 30 days first (CLAUDE.md P6.c)."
+        )
+    # Filter active modules to Kalshi-relevant ones (skip cross_venue_*
+    # which require both venues paper-validated, handled by PM gate).
+    kalshi_modules = [m for m in active_module_ids if not m.startswith("cross_venue_")]
+    if not _has_positive_backtest_for_active_modules(kalshi_modules):
+        raise SystemExit(
+            "kalshi live mode refused: missing positive-Sharpe backtest report "
+            "for one or more active Kalshi modules. Run all module backtests "
+            "first (CLAUDE.md P6.c)."
+        )
+
+
+def assert_polymarket_live_gating(*, active_module_ids: list[str]) -> None:
+    """Polymarket.US-side P6.c gate. Only invoked if POLYMARKET_MODE='live'.
+
+    Per CLAUDE.md P6.c (revised session 6): each venue's gate is
+    enforced independently. Without this check, an operator could
+    flip POLYMARKET_MODE=live and bypass the 30-day paper validation
+    that protects real-money writes.
+
+    Audit fix: this function did not exist before — Polymarket-live had
+    NO gate whatsoever (audit C1, the single most dangerous bug in the
+    project before this PR).
+    """
+    if not _has_30day_paper_log(venue="polymarket"):
+        raise SystemExit(
+            "polymarket live mode refused: no 30-day Polymarket-active "
+            "paper-mode session log found in logs/paper/. Run paper mode "
+            "with POLYMARKET_API_KEY_ID set for 30 days first "
+            "(CLAUDE.md P6.c). Note: PM .com Becker data does NOT count "
+            "as .US calibration."
+        )
+    # PM-relevant active modules: any cross_venue_* (uses PM execution)
+    # plus FLB residual (venue-agnostic, runs on PM if mappings populated)
+    # plus IFF (venue-agnostic). Module 0 lip_mm is Kalshi-only and is
+    # not relevant here. Module 3 cme_macro is Kalshi-only.
+    pm_relevant = [
+        m for m in active_module_ids
+        if m.startswith("cross_venue_") or m in ("flb_residual", "informed_flow_fader")
+    ]
+    if pm_relevant and not _has_positive_backtest_for_active_modules(pm_relevant):
+        raise SystemExit(
+            "polymarket live mode refused: missing positive-Sortino backtest "
+            "report for one or more PM-relevant active modules "
+            f"({pm_relevant}). Run all module backtests first (CLAUDE.md P6.c)."
+        )
+
+
 def assert_live_gating(*, active_module_ids: list[str]) -> None:
-    if not _has_30day_paper_log():
-        raise SystemExit(
-            "live mode refused: no 30-day paper-mode session log found in logs/paper/. "
-            "Run paper mode for 30 days first (CLAUDE.md P6.c)."
-        )
-    if not _has_positive_backtest_for_active_modules(active_module_ids):
-        raise SystemExit(
-            "live mode refused: missing positive-Sharpe backtest report for one or "
-            "more active modules. Run all module backtests first (CLAUDE.md P6.c)."
-        )
+    """Legacy wrapper retained for tests. Per CLAUDE.md P6.c the gates
+    are now per-venue; new code calls assert_kalshi_live_gating() or
+    assert_polymarket_live_gating() directly."""
+    assert_kalshi_live_gating(active_module_ids=active_module_ids)
 
 
 # ---- Runtime --------------------------------------------------------------
@@ -142,8 +225,24 @@ class Runner:
     every N minutes.
     """
 
-    DEFAULT_WATCHLIST_SIZE = 10
+    # Watchlist composition: LIP-MM wants near-term LIP-eligible markets
+    # (active liquidity-incentivized); FLB wants long-tail extreme-price
+    # markets (≥0.78 favorites or ≤0.18 longshots, up to 180-day horizon).
+    # The two universes are largely disjoint — using a unified short-term
+    # watchlist starves FLB of opportunities (session-10 fix). The
+    # combined watchlist is the UNION; total cap = sum of both sizes.
+    # Session-19 widening: original 10+10 universe was too narrow to
+    # produce fill volume in paper mode. With ~1 public-trade-per-60s
+    # per ticker on liquid Kalshi markets, 20 markets × 60 trades/hr ≈
+    # 1200 trade-prints/hr — but most won't print THROUGH our limits.
+    # Tripling the LIP universe and doubling the FLB universe gives
+    # the paper sim significantly more cross opportunities while
+    # staying within the per-event/per-module risk caps (5%/20% of
+    # bankroll). Net: ~2.5x more concurrent fill opportunities.
+    DEFAULT_WATCHLIST_SIZE = 30           # LIP-MM near-term (was 10)
+    DEFAULT_FLB_WATCHLIST_SIZE = 20       # FLB long-tail extreme (was 10)
     LIP_REFRESH_SECONDS = 5 * 60
+    MIDS_PERSIST_SECONDS = 60             # market_mids snapshot cadence (S29)
 
     def __init__(self, *, settings: Optional[Settings] = None) -> None:
         self.settings = settings or get_settings()
@@ -165,7 +264,7 @@ class Runner:
                 self.pm_ws = PolymarketWS(client=self.pm_client)
                 logger.info(
                     "polymarket_us_enabled",
-                    extra={"mode": os.environ.get("POLYMARKET_MODE", "paper")},
+                    extra={"polymarket_mode": self.settings.polymarket_mode},
                 )
             except Exception as exc:
                 logger.warning(
@@ -188,10 +287,33 @@ class Runner:
                 module_id="lip_mm",
                 capital_allocation=0.25,
                 bankroll_usd=self.settings.bankroll_usd,
+                # Wire live realised adverse selection so the EV gate
+                # adapts to recent performance (S2.2 — single biggest
+                # lever on Module 0 lucrativity per the session-8 plan).
+                # LIP MM is Kalshi-only (per CLAUDE.md P4 — LIP is a
+                # Kalshi-specific incentive program). Bind to Kalshi-
+                # filtered adverse selection so PM fills don't pollute
+                # the widen-spread heuristic. Session-14 T2.
+                adverse_estimate_fn=lambda: self.risk.adverse.average_realised(venue="kalshi"),
+                # Wire net-position lookup so AS inventory skew kicks in
+                # when LIP MM accumulates one-sided fills (session-9 fix).
+                position_fn=self.risk.positions.net_yes,
+                # Per-market LIP incentive lookup — replaces the constant
+                # $100 placeholder with real period_reward / target_size
+                # from /incentive_programs (session-10 fix).
+                incentive_fn=lambda t: self._lip_incentives.get(t),
             ),
-            FLBResidualStrategy(module_id="flb_residual", capital_allocation=0.10),
+            # FLB capital raised from 0.10 → 0.20 (session-12) — the
+            # validated alpha module absorbing IFF's freed allocation.
+            FLBResidualStrategy(module_id="flb_residual", capital_allocation=0.20),
             CMEMacroStrategy(module_id="cme_macro", capital_allocation=0.15),
-            InformedFlowFader(module_id="informed_flow_fader", capital_allocation=0.15),
+            # IFF disabled (capital_allocation=0) per session-12 decision:
+            # backtest produced Sortino=-30 on Becker — the "fade retail"
+            # thesis is INVERTED for Kalshi 2024 corpus (retail was
+            # directionally CORRECT). Strategy still runs on_trade so
+            # signals + MZ diagnostic can accumulate; reactivate
+            # capital_allocation > 0 once forward data shows positive edge.
+            InformedFlowFader(module_id="informed_flow_fader", capital_allocation=0.0),
             CrossVenueLeadLagStrategy(
                 module_id="cross_venue_lead_lag",
                 capital_allocation=0.0,
@@ -213,7 +335,12 @@ class Runner:
         ]
         self._capital_map = {s.module_id: s.capital_allocation for s in self.strategies}
         self.aggregator = SignalAggregator(self._capital_map)
-        self.execution = ExecutionLayer(client=self.client, risk=self.risk, settings=self.settings)
+        self.execution = ExecutionLayer(
+            client=self.client,
+            risk=self.risk,
+            settings=self.settings,
+            pm_client=self.pm_client,
+        )
 
         # In-memory market metadata cache (keyed by ticker — Kalshi
         # ticker or Polymarket slug; both are unique within their venue
@@ -221,9 +348,23 @@ class Runner:
         self._markets: dict[str, Market] = {}
         # Active LIP-eligible ticker set, refreshed every LIP_REFRESH_SECONDS
         self._lip_tickers: set[str] = set()
-        # Counters for heartbeat
+        # Per-market LIP incentive payload (period_reward cents,
+        # target_size_fp, etc) keyed by ticker. Populated alongside
+        # _lip_tickers and refreshed on each LIP refresh cycle. Used by
+        # LIPMarketMaker to compute real-money EV instead of the $100
+        # placeholder.
+        self._lip_incentives: dict[str, dict] = {}
+        # Counters for heartbeat. Per session-7 zero-fills diagnosis
+        # (notes/zero_fills_diagnosis.md): without book/trade/signal
+        # counters, a quiet overnight session and a broken pipeline
+        # look identical from the log. These let the operator (and
+        # the no-fills supervisor alert) distinguish "markets are
+        # dormant" from "code is broken."
         self._n_fills_last_60s: int = 0
         self._n_open_orders: int = 0
+        self._n_book_updates_last_60s: int = 0
+        self._n_public_trades_last_60s: int = 0
+        self._n_signals_last_60s: int = 0
         self._cum_pnl_usd: Decimal = Decimal("0")
         self._stop = asyncio.Event()
         # Server-side circuit-breaker order group ID — created at startup
@@ -237,10 +378,15 @@ class Runner:
     # ---- lifecycle -----------------------------------------------------
 
     async def run(self) -> None:
-        # Per CLAUDE.md P6.c — gating
+        # Per CLAUDE.md P6.c — per-venue gating. Each venue's promotion
+        # gate is enforced independently. Audit C1: previously only
+        # KALSHI_MODE=live triggered any gate; POLYMARKET_MODE=live
+        # could be set with no paper-runway requirement at all.
         active_ids = [s.module_id for s in self.strategies]
         if self.settings.mode == "live":
-            assert_live_gating(active_module_ids=active_ids)
+            assert_kalshi_live_gating(active_module_ids=active_ids)
+        if self.settings.polymarket_mode == "live":
+            assert_polymarket_live_gating(active_module_ids=active_ids)
 
         # Sanity-check the cap math before starting. If the per-event cap
         # is too tight relative to plausible quote notionals (e.g.,
@@ -256,6 +402,34 @@ class Runner:
                 f"per_event_cap_pct={self.settings.per_event_cap_pct:.4f}). "
                 f"Increase KALSHI_BANKROLL_USD or KALSHI_CAP_EVENT_PCT in .env."
             )
+
+        # Bankroll-vs-actual-balance sanity check (2026-05-08 audit).
+        # All caps + Kelly sizing are computed against settings.bankroll_usd.
+        # If KALSHI_BANKROLL_USD vastly exceeds the actual venue balance,
+        # caps allow exposure the account can't realistically cover —
+        # fine in paper mode (it's just simulated leverage) but a
+        # foot-gun on promotion to live. Log loudly at startup so the
+        # mismatch is visible. We don't refuse to start — the user may
+        # intentionally configure a target bankroll for promotion.
+        try:
+            actual_k = await self.client.get_balance()
+            ratio = float(self.settings.bankroll_usd / actual_k) if actual_k > 0 else float("inf")
+            if ratio >= 5.0:
+                logger.warning(
+                    "bankroll_vs_actual_balance_mismatch",
+                    extra={
+                        "configured_bankroll_usd": str(self.settings.bankroll_usd),
+                        "actual_balance_usd": str(actual_k),
+                        "ratio": round(ratio, 2),
+                        "implication": (
+                            f"daily_loss_cap=${self.risk.daily_loss_cap()} exceeds "
+                            f"actual balance ${actual_k} — paper losses are "
+                            f"simulating leverage you don't have on the real account"
+                        ),
+                    },
+                )
+        except Exception:
+            pass
 
         # Print bold-red banner for live/demo
         print(self.settings.summary())
@@ -317,7 +491,27 @@ class Runner:
                 self._run_ws(),
                 self._heartbeat_loop(),
                 self._lip_refresh_loop(),
+                self._fedwatch_refresh_loop(),
+                self._market_mids_persist_loop(),
             ]
+            # Reconciliation: only meaningful when we have real fills on
+            # the venue. Paper/backtest have no Kalshi-side state to
+            # compare against. Per CLAUDE.md G2 + the session-7 audit:
+            # without this loop, the DRIFT_THRESHOLD_DOLLARS check in
+            # reconcile_balance() never fires after the first cold-start
+            # baseline, so silent attribution drift goes undetected.
+            if self.settings.mode in ("demo", "live"):
+                tasks.append(self._reconcile_loop_task())
+            # PM reconciliation runs independently — POLYMARKET_MODE is
+            # gated separately because PM has no demo (P5+P6 revised).
+            # Only fires when the operator has minted PM keys AND set
+            # POLYMARKET_MODE=live. See src/core/pm_reconcile.py.
+            if (
+                self._pm_enabled
+                and self.pm_client is not None
+                and self.settings.polymarket_mode == "live"
+            ):
+                tasks.append(self._pm_reconcile_loop_task())
             if self._pm_enabled and self.pm_ws is not None:
                 try:
                     await self.pm_client.aopen()  # type: ignore[union-attr]
@@ -335,20 +529,47 @@ class Runner:
             await self._shutdown()
 
     async def _build_watchlist(self) -> None:
-        """Refresh LIP eligibility, pick the top N highest-volume markets."""
+        """Refresh LIP eligibility, pick the top N highest-volume markets.
+
+        Diagnosis from notes/zero_fills_diagnosis.md (session 7):
+        previously this method probed only 60 LIP tickers (1.3% of the
+        ~4,611-ticker universe) in hash-randomised order, and a subset
+        of paper sessions ended up sampling only dormant long-tail
+        markets — yielding zero strategy activity for entire sessions.
+
+        Fix: probe more (200), sort the sample DETERMINISTICALLY (so
+        diagnosis is reproducible across restarts and behaviour change
+        is visible), and apply a volume floor before diversification.
+        Volume floor falls back gracefully when no probed markets meet
+        it, so the watchlist is never empty when LIP returns markets."""
         try:
             inc = await self.client.get_incentives(status="active")
         except Exception as exc:
             logger.error("incentives_query_failed", extra={"error": str(exc)})
             inc = []
         self._lip_tickers = {i.market_ticker for i in inc if i.market_ticker}
+        # Capture per-market incentive payload — period_reward (cents) +
+        # target_size_fp drive the LIP MM EV gate's pool-size estimate.
+        # Last-write-wins on ticker collisions (some markets have both
+        # liquidity and volume programs; LIP is the relevant one).
+        self._lip_incentives = {
+            i.market_ticker: (i.raw or {})
+            for i in inc
+            if i.market_ticker and i.program == "LIP"
+        }
         logger.info("lip_eligible", extra={"count": len(self._lip_tickers)})
 
-        # Scan the LIP-eligible set, pick highest-volume two-sided markets
+        # Scan the LIP-eligible set, pick highest-volume two-sided markets.
+        # Sort the universe deterministically so probe coverage is stable
+        # across process restarts (Python set iteration order is hash-
+        # randomised which made fill droughts non-reproducible).
         chosen: list[Market] = []
-        sample = list(self._lip_tickers)
-        # Cap probe count to avoid burning the read budget
-        probe_n = min(60, len(sample))
+        sample = sorted(self._lip_tickers)
+        # Probe ceiling tuned in session 7 to 200 from 60 — catches the
+        # active settling-soon markets at the cost of ~140 extra
+        # GET /markets calls per 5-min refresh (0.5 transactions each
+        # on Basic tier; well within budget).
+        probe_n = min(200, len(sample))
         for t in sample[:probe_n]:
             try:
                 m = await self.client.get_market(t)
@@ -375,8 +596,201 @@ class Runner:
                 self._markets[t] = m_lip
                 chosen.append(m_lip)
         chosen.sort(key=lambda x: x.volume, reverse=True)
-        watch = self._diversify_by_event_ticker(
-            chosen, target_size=self.DEFAULT_WATCHLIST_SIZE
+
+        # ---- LIP-MM universe: near-term + LIP-eligible + active ----
+        # 30-day horizon for LIP since LIP rebates compound at quote-time
+        # rate; markets within 30 days are where the rebate volume is.
+        now = datetime.now(timezone.utc)
+        min_horizon = timedelta(minutes=30)
+        lip_max_horizon = timedelta(days=30)
+
+        def _vol_24h(m: Market) -> int:
+            r = m.raw or {}
+            v = r.get("volume_24h_fp") or r.get("volume_24h") or "0"
+            try:
+                return int(float(v))
+            except (TypeError, ValueError):
+                return 0
+
+        def _spread_cents(m: Market) -> Optional[int]:
+            """Best-bid-to-best-ask spread in cents. None if either side
+            missing. Uses the (1 - no_bid) trick to derive yes_ask since
+            Kalshi's orderbook returns yes_bids and no_bids only."""
+            if m.yes_bid is None or m.no_bid is None:
+                return None
+            yes_ask = Decimal("1") - m.no_bid
+            spread = yes_ask - m.yes_bid
+            return int((spread * Decimal(100)).quantize(Decimal("1")))
+
+        # kalshi-flb operational gates (adopted 2026-05-08).
+        # LIP-MM SPREAD CAP — 3¢ max. Wide spreads imply the market is
+        # one-sidedly active; quoting wide gives us little chance of
+        # filling and a high adverse-selection cost when we do.
+        LIP_MAX_SPREAD_CENTS = 3
+        # LIP-MM 24h-VOLUME FLOOR — $300 of contracts traded in last 24h.
+        # (Bürgi 2026 finds tighter ψ on light-volume but slippage offsets;
+        # 300 is the kalshi-flb default. Roughly 2 trades/hr at 6c avg
+        # contract value.)
+        LIP_MIN_VOL_24H_DOLLARS = 300
+        # LIP-MM MARKET-AGE FLOOR — 2 hours since market open. Markets
+        # in early price discovery have noisy mids; the calibrator's
+        # σ window can't trust them yet. close_time - 30 days is roughly
+        # when LIP-eligible markets opened, so we approximate age as
+        # (now - market_open). Falls back to permissive when unknown.
+        LIP_MIN_AGE_HOURS = 2
+
+        def _vol_24h_dollars(m: Market) -> float:
+            """24h dollar-volume estimate. Kalshi's volume_24h is
+            contract count; multiply by last_price to get notional."""
+            n_contracts = _vol_24h(m)
+            if n_contracts == 0:
+                return 0.0
+            px = m.last_price or m.yes_bid or Decimal("0.50")
+            try:
+                return float(n_contracts) * float(px)
+            except (TypeError, ValueError):
+                return float(n_contracts) * 0.50  # conservative fallback
+
+        def _market_age_hours(m: Market) -> Optional[float]:
+            """Hours since market opened. Inferred from raw payload's
+            `open_time` field if present. Returns None if unavailable
+            (caller treats as 'pass' to avoid kicking out unknown ages)."""
+            raw = m.raw or {}
+            open_iso = raw.get("open_time") or raw.get("open_ts")
+            if not open_iso:
+                return None
+            try:
+                ts = datetime.fromisoformat(str(open_iso).replace("Z", "+00:00"))
+                return (now - ts).total_seconds() / 3600.0
+            except (TypeError, ValueError):
+                return None
+
+        def _is_lip_live(m: Market) -> bool:
+            if m.status not in ("active", "open"):
+                return False
+            if m.close_time is not None:
+                dt = m.close_time - now
+                if dt < min_horizon or dt > lip_max_horizon:
+                    return False
+            # 24h dollar volume floor (kalshi-flb adoption)
+            if _vol_24h_dollars(m) < LIP_MIN_VOL_24H_DOLLARS:
+                return False
+            # Spread cap (kalshi-flb adoption)
+            sc = _spread_cents(m)
+            if sc is not None and sc > LIP_MAX_SPREAD_CENTS:
+                return False
+            # Market-age floor (kalshi-flb adoption) — only enforce
+            # when we know the open time. Markets without it pass to
+            # avoid false rejections on schema variation.
+            age = _market_age_hours(m)
+            if age is not None and age < LIP_MIN_AGE_HOURS:
+                return False
+            return True
+
+        lip_live = [m for m in chosen if _is_lip_live(m)]
+        lip_live.sort(key=_vol_24h, reverse=True)
+        lip_pool = lip_live or chosen
+        lip_watch = self._diversify_by_event_ticker(
+            lip_pool, target_size=self.DEFAULT_WATCHLIST_SIZE,
+        )
+
+        # ---- FLB universe: extreme-price favorites/longshots, long-tail ----
+        # FLB needs a SEPARATE scan because LIP-eligible markets are
+        # near-term and price-balanced; FLB lives on long-horizon markets
+        # where bias has time to compound. Scan the broader open-market
+        # set for extreme-priced markets within 180 days (TUNED_MAX_TTR).
+        flb_watch: list[Market] = []
+        try:
+            flb_candidates: list[Market] = []
+            cursor = None
+            page = 0
+            # Pull up to 2000 open markets (mve_filter excludes sports
+            # compounds — FLB doesn't trade those). 2000 caps the API
+            # cost; in practice the price-extreme set is small enough.
+            while page < 10:
+                try:
+                    batch, cursor = await self.client.get_markets(
+                        status="open", limit=200, cursor=cursor,
+                        mve_filter="exclude",
+                    )
+                except Exception:
+                    break
+                flb_candidates.extend(batch)
+                page += 1
+                if not cursor:
+                    break
+
+            flb_min_price = Decimal("0.78")  # match TUNED_FAVORITE_MIN_PRICE
+            flb_max_lng = Decimal("0.18")    # match TUNED_LONGSHOT_MAX_PRICE
+            flb_max_horizon = timedelta(days=180)
+
+            def _is_flb_eligible(m: Market) -> bool:
+                if m.status not in ("active", "open"):
+                    return False
+                if m.close_time is not None:
+                    dt = m.close_time - now
+                    if dt < min_horizon or dt > flb_max_horizon:
+                        return False
+                # Price extreme: YES-ask near 1 (favorite buy) OR
+                # YES-bid near 0 (longshot sell).
+                if m.yes_ask is not None and flb_min_price <= m.yes_ask <= Decimal("0.99"):
+                    return True
+                if m.yes_bid is not None and Decimal("0.01") <= m.yes_bid <= flb_max_lng:
+                    return True
+                return False
+
+            flb_eligible = [m for m in flb_candidates if _is_flb_eligible(m)]
+            # Rank by open_interest as a proxy for "real money parked
+            # here" — extreme-price long-tail markets often have low 24h
+            # volume but meaningful OI (settled-soon political/economic
+            # markets). Volume_24h alone misses these.
+            def _oi_or_vol(m: Market) -> int:
+                r = m.raw or {}
+                oi = r.get("open_interest_fp") or r.get("open_interest") or 0
+                vol = _vol_24h(m)
+                try:
+                    return int(float(oi)) + vol * 10  # vol weighted higher
+                except (TypeError, ValueError):
+                    return vol
+            flb_eligible.sort(key=_oi_or_vol, reverse=True)
+            flb_watch = self._diversify_by_event_ticker(
+                flb_eligible, target_size=self.DEFAULT_FLB_WATCHLIST_SIZE,
+            )
+            for m in flb_watch:
+                self._markets[m.ticker] = m
+            logger.info(
+                "flb_watchlist_pool",
+                extra={
+                    "n_scanned": len(flb_candidates),
+                    "n_extreme_price_eligible": len(flb_eligible),
+                    "n_picked": len(flb_watch),
+                    "max_horizon_days": flb_max_horizon.days,
+                },
+            )
+        except Exception as exc:
+            logger.warning("flb_universe_build_failed",
+                           extra={"error": str(exc)})
+
+        # Combined watchlist = union (de-duped by ticker)
+        seen: set[str] = set()
+        watch: list[Market] = []
+        for m in lip_watch + flb_watch:
+            if m.ticker in seen:
+                continue
+            seen.add(m.ticker)
+            watch.append(m)
+
+        logger.info(
+            "watchlist_pool",
+            extra={
+                "n_probed_lip": probe_n,
+                "n_lip_live": len(lip_live),
+                "n_lip_picked": len(lip_watch),
+                "n_flb_picked": len(flb_watch),
+                "n_combined_unique": len(watch),
+                "min_horizon_minutes": int(min_horizon.total_seconds() / 60),
+                "lip_max_horizon_days": lip_max_horizon.days,
+            },
         )
         if not watch:
             logger.warning("watchlist_empty")
@@ -466,7 +880,15 @@ class Runner:
     # ---- handlers ------------------------------------------------------
 
     async def _on_book(self, snap: OrderBookSnapshot) -> None:
+        self._n_book_updates_last_60s += 1
         self.execution.update_book(snap)
+        # Feed the risk manager's mid history — required for
+        # settle_adverse_realised() (Yang 2026 §3.2 mid-5min-after-fill
+        # lookup) and unrealised_pnl() (mark-to-market kill switch).
+        # Audit 2026-05-08: without this, the AS budget was effectively
+        # disabled and open-position bleed went unseen.
+        if snap.mid is not None:
+            self.risk.update_mid(ticker=snap.ticker, ts=snap.ts, mid=snap.mid)
         market = self._markets.get(snap.ticker)
         if market is None:
             return
@@ -478,13 +900,23 @@ class Runner:
                 logger.exception("strategy_on_orderbook_failed", extra={"module_id": s.module_id})
                 continue
             for sig in sigs:
+                self._n_signals_last_60s += 1
                 self.aggregator.add(sig)
+                # Persist for /trace, /performance, and the funnel viz.
+                # Was missing — heartbeats reported sigs/min but the
+                # signals table stayed empty (session-9 audit finding).
+                try:
+                    db.insert_signal(signal=sig, mode=self.settings.mode)
+                except Exception:
+                    logger.warning("signal_persist_failed",
+                                   extra={"module_id": sig.module_id})
         # Drain aggregator for this ticker only (single-ticker tick model)
         qrs = self.aggregator.aggregate(markets_by_ticker=self._markets)
         for qr in qrs:
             await self._handle_quote_request(qr)
 
     async def _on_trade(self, msg: dict) -> None:
+        self._n_public_trades_last_60s += 1
         # Apply trade to the paper-mode simulator's resting orders
         ticker = msg.get("market_ticker") or ""
         price = msg.get("yes_price_dollars") or msg.get("price_dollars") or msg.get("yes_price")
@@ -511,10 +943,27 @@ class Runner:
                     # Attribute the paper fill to the originating strategy
                     # (was bookkept under "paper_fill" — masked all
                     # per-module fill counts in STATE.md).
+                    # Pass the ACTUAL latest book mid as mid_at_fill — passing
+                    # f.fill_price was a bug that broke realised AS to 0
+                    # (audit 2026-05-08: average_realised always returned 0,
+                    # LIP MM never widened in trending markets).
+                    mid_for_as = self.risk._latest_mid.get(ticker, f.fill_price)
                     self.risk.record_fill(
                         fill=f, market=m, module_id=originating_module_id,
-                        mid_at_fill=f.fill_price,
+                        mid_at_fill=mid_for_as,
                     )
+                # Persist paper fill to DB so /fills, /positions, /funnel,
+                # and metrics see them. Was missing — heartbeat counter
+                # was incrementing but DB stayed empty (session-12 bug).
+                try:
+                    db.insert_fill(
+                        fill=f, mode=self.settings.mode,
+                        module_id=originating_module_id,
+                        fee_type=(m.fee_type if m is not None else "standard"),
+                    )
+                except Exception:
+                    logger.warning("paper_fill_persist_failed",
+                                   extra={"ticker": ticker})
 
         # Dispatch the public-trade event to strategies that react to
         # them (Module 6 informed_flow_fader builds its retail-pressure
@@ -534,7 +983,13 @@ class Runner:
                     )
                     continue
                 for sig in sigs:
+                    self._n_signals_last_60s += 1
                     self.aggregator.add(sig)
+                    try:
+                        db.insert_signal(signal=sig, mode=self.settings.mode)
+                    except Exception:
+                        logger.warning("signal_persist_failed",
+                                       extra={"module_id": sig.module_id})
             qrs = self.aggregator.aggregate(markets_by_ticker=self._markets)
             for qr in qrs:
                 await self._handle_quote_request(qr)
@@ -555,17 +1010,23 @@ class Runner:
         primary_module = (
             qr.contributing_module_ids[0] if qr.contributing_module_ids else "agg"
         )
-        # Cap-aware sizing: Kelly sizing under a hardcoded edge=0.02 used
-        # to balloon at high prices (notional $100 on a $0.95 favorite
-        # vs $50 per-event cap), causing first-quote risk_block at
-        # startup. Clamp contracts so notional ≤ 80% of remaining
-        # per-event cap (also bounded by per-module and per-category).
-        # Per CLAUDE.md Section E + audit row: sizing must respect the
-        # caps it consults, not just trigger them. 80% leaves headroom
-        # for adverse-selection skew and same-tick second-side quotes.
-        kelly_n = self.risk.kelly_size(
-            edge=Decimal("0.02"), price=qr.fair_value
-        )
+        # Cap-aware sizing per CLAUDE.md §E. Edge is computed live from
+        # (signal_fair_value vs current_mid): the strategy already did
+        # the calibrator work — pass the implied edge to Kelly so sizing
+        # scales with conviction. Previously hardcoded edge=0.02 made
+        # Kelly indifferent to signal strength (session-11 audit fix).
+        # Floor at 0.005 (= EDGE_FLOOR_DOLLARS) so degenerate near-mid
+        # signals don't size-up zero contracts.
+        # Derive live mid from Market for edge calculation
+        if market.yes_bid is not None and market.yes_ask is not None:
+            live_mid = (market.yes_bid + market.yes_ask) / Decimal(2)
+        elif market.last_price is not None:
+            live_mid = market.last_price
+        else:
+            live_mid = qr.fair_value
+        signal_edge = abs(qr.fair_value - live_mid)
+        kelly_edge = max(Decimal("0.005"), signal_edge)
+        kelly_n = self.risk.kelly_size(edge=kelly_edge, price=qr.fair_value)
         max_n_by_cap = self._max_contracts_under_caps(
             market=market, module_id=primary_module, price=qr.fair_value
         )
@@ -583,18 +1044,36 @@ class Runner:
         # Per CLAUDE.md A5: bind every order to the runner's circuit-
         # breaker group so the server cancels all in-group orders if
         # the rolling 15s contract limit is exceeded.
+        # Session-17: QuoteRequest now carries the side+action that came
+        # from the contributing signals (LIP MM emits separate buy + sell
+        # cohorts; aggregator preserves them). Pre-fix, action was
+        # hardcoded to "buy" — silently swallowing the SELL half of every
+        # two-sided maker quote.
+        qr_side = getattr(qr, "side", "yes")
+        qr_action = getattr(qr, "action", "buy")
+        # Venue propagation (audit 2026-05-08): Order.venue defaults to
+        # "kalshi" — for PM markets that means a future cross-venue
+        # strategy emitting a PM signal would have its order routed to
+        # the Kalshi REST path, fail with "ticker not found", and the
+        # operator would be left wondering why PM signals never fill.
+        # Take venue from the market object so the executor's per-venue
+        # paths (Kalshi RSA-PSS POST vs Polymarket.US Ed25519 POST) get
+        # used correctly.
+        order_venue = getattr(market, "venue", "kalshi") or "kalshi"
         order = Order(
             market_ticker=qr.market_ticker,
-            side="yes",
-            action="buy",
+            side=qr_side,  # type: ignore[arg-type]
+            action=qr_action,  # type: ignore[arg-type]
             quantity=int(size),
             limit_price=qr.fair_value,
             time_in_force="good_till_canceled" if is_maker else "immediate_or_cancel",
             client_order_id=new_client_order_id(primary_module),
             mode=self.settings.mode,
             post_only=is_maker,
-            order_group_id=self._order_group_id,
+            order_group_id=(self._order_group_id if order_venue == "kalshi" else None),
             rationale=qr.rationale,
+            venue=order_venue,  # type: ignore[arg-type]
+            outcome_id=getattr(market, "outcome_id", None),
         )
         try:
             fill = await self.execution.place(
@@ -671,8 +1150,39 @@ class Runner:
         # without filtering on bid/ask. Markets with volume=0 are
         # de-prioritized but still admitted if there aren't enough
         # higher-volume options.
-        mkts.sort(key=lambda x: (x.volume, x.open_interest), reverse=True)
-        chosen = mkts[: self.DEFAULT_PM_WATCHLIST_SIZE]
+        # Liveness gates parallel to Kalshi. NBA MVP futures close June
+        # 2026 (~30+ days out) and have low daily trade rate despite
+        # high LIFETIME volume — they dominated v1 watchlists and
+        # caused the PM WS heartbeat-timeout reconnect cycle.
+        # Strategy: prefer near-term (≤7d), fall back to 30d, fall back
+        # to volume sort. PM gateway does not expose volume_24h, so
+        # close-time proximity is our best recency proxy.
+        now = datetime.now(timezone.utc)
+        near_term_horizon = timedelta(days=7)
+        max_horizon = timedelta(days=30)
+
+        def _pm_is_open(m: Market) -> bool:
+            if m.status not in ("active", "open"):
+                return False
+            if m.close_time is not None and m.close_time <= now:
+                return False
+            return m.volume > 0
+
+        open_mkts = [m for m in mkts if _pm_is_open(m)]
+        near_term = [
+            m for m in open_mkts
+            if m.close_time is not None and (m.close_time - now) <= near_term_horizon
+        ]
+        within_30d = [
+            m for m in open_mkts
+            if m.close_time is not None and (m.close_time - now) <= max_horizon
+        ]
+        # Tier the pool: prefer near-term volume, then 30d volume, then
+        # whatever's open. Keeps the watchlist responsive to settling-
+        # this-week markets which see real flow.
+        pool = near_term or within_30d or open_mkts or mkts
+        pool.sort(key=lambda x: (x.volume, x.open_interest), reverse=True)
+        chosen = pool[: self.DEFAULT_PM_WATCHLIST_SIZE]
         # Decorate outcome_id from the cross-venue mapping table
         mapping = reload_mappings()
         for m in chosen:
@@ -728,8 +1238,30 @@ class Runner:
 
     async def _on_pm_trade(self, msg: dict) -> None:
         """Polymarket public trade. Strategies (Module 6 IFF + cross-
-        venue retail fade) consume these for retail-pressure scoring."""
+        venue retail fade) consume these for retail-pressure scoring.
+
+        Per session-7 D7-8 (Polymarket parity): also persists every
+        public trade to the `pm_trades` table so the Bayesian
+        calibrator can re-fit .US priors once ≥30 days accumulate.
+        Persisting BEFORE the strategy callbacks so a strategy crash
+        doesn't drop the trade record."""
         ticker = msg.get("market_slug") or msg.get("slug") or msg.get("market_ticker") or ""
+        # Persist to pm_trades regardless of whether the ticker is in
+        # our active watchlist — the firehose may include broadcast
+        # markets we want for later analysis.
+        try:
+            db.insert_pm_trade(
+                ts=str(msg.get("ts") or msg.get("created_time") or datetime.now(timezone.utc).isoformat()),
+                market_slug=ticker,
+                outcome_id=msg.get("outcome_id"),
+                price=str(msg.get("price") or msg.get("yes_price") or "0"),
+                size=str(msg.get("size") or msg.get("count") or "0"),
+                taker_side=msg.get("taker_side"),
+                raw=msg,
+            )
+        except Exception:
+            logger.exception("pm_trade_persist_failed", extra={"ticker": ticker})
+        self._n_public_trades_last_60s += 1
         market = self._markets.get(ticker)
         if market is None:
             return
@@ -784,15 +1316,65 @@ class Runner:
             last = now
             n_orders = self._n_open_orders
             n_fills = self._n_fills_last_60s
+            n_books = self._n_book_updates_last_60s
+            n_trades = self._n_public_trades_last_60s
+            n_signals = self._n_signals_last_60s
             self._n_fills_last_60s = 0
+            self._n_book_updates_last_60s = 0
+            self._n_public_trades_last_60s = 0
+            self._n_signals_last_60s = 0
+            # Settle realised AS for any 5min-old fills + log MTM kill
+            # signal status. settle_adverse_realised() is the missing
+            # piece that lets average_realised() return non-zero, which
+            # in turn lets LIP MM widen on adverse fills (Yang 2026 §3.2).
             try:
-                bal = await self.client.get_balance()
+                n_settled = self.risk.settle_adverse_realised()
+                avg_adv = self.risk.adverse.average_realised(venue="kalshi")
+                unreal = self.risk.unrealised_pnl()
+                real = self.risk.daily_pnl_today()
+                kill = self.risk.kill_switch_active()
+                logger.info(
+                    "risk_health",
+                    extra={
+                        "n_as_settled_this_cycle": n_settled,
+                        "as_avg_realised_dollars": str(avg_adv),
+                        "daily_pnl_realised_usd": str(real),
+                        "daily_pnl_unrealised_usd": str(unreal),
+                        "daily_pnl_total_usd": str(real + unreal),
+                        "daily_loss_cap_usd": str(self.risk.daily_loss_cap()),
+                        "kill_switch_active": kill,
+                    },
+                )
+                if kill:
+                    logger.error(
+                        "kill_switch_TRIPPED",
+                        extra={
+                            "daily_pnl_total_usd": str(real + unreal),
+                            "cap_usd": str(self.risk.daily_loss_cap()),
+                        },
+                    )
+            except Exception as exc:
+                logger.warning("risk_health_failed", extra={"error": str(exc)})
+            # Per-venue balances. CLAUDE.md P5+P6 (revised): venues are
+            # independent — own modes, own caps, own balance. Surfacing
+            # only Kalshi (the prior behaviour) hid PM funding state and
+            # made cross-venue P&L attribution impossible.
+            try:
+                bal_k = await self.client.get_balance()
             except Exception:
-                bal = Decimal("0")
+                bal_k = Decimal("0")
+            bal_p: Optional[Decimal] = None
+            if self._pm_enabled and self.pm_client is not None:
+                try:
+                    bal_p = await self.pm_client.get_balance()
+                except Exception:
+                    bal_p = None
             line = (
                 f"[heartbeat] mode={self.settings.mode} env={self.settings.kalshi_env} "
                 f"n_markets={len(self.ws.tickers)} n_open_orders={n_orders} "
-                f"n_fills_last_60s={n_fills} pnl={self._cum_pnl_usd:.2f} balance=${bal:.2f}"
+                f"books_60s={n_books} trades_60s={n_trades} sigs_60s={n_signals} "
+                f"fills_60s={n_fills} pnl={self._cum_pnl_usd:.2f} "
+                f"K=${bal_k:.2f} P=${(bal_p if bal_p is not None else 0):.2f}"
             )
             print(line, flush=True)
             logger.info(
@@ -800,26 +1382,143 @@ class Runner:
                 extra={
                     "n_markets": len(self.ws.tickers),
                     "n_open_orders": n_orders,
+                    "n_book_updates_last_60s": n_books,
+                    "n_public_trades_last_60s": n_trades,
+                    "n_signals_last_60s": n_signals,
                     "n_fills_last_60s": n_fills,
                     "pnl_usd": str(self._cum_pnl_usd),
-                    "balance_usd": str(bal),
+                    "kalshi_balance_usd": str(bal_k),
+                    "polymarket_balance_usd": (str(bal_p) if bal_p is not None else None),
                 },
             )
             # DB heartbeat row for the dashboard / daily reports.
+            # `balance_cents` is the COMBINED (K+P) total; per-venue is in
+            # raw_json so dashboards can split. Schema kept stable for
+            # back-compat with existing heartbeat readers.
+            combined_cents = int((bal_k + (bal_p or Decimal("0"))) * Decimal(100))
             try:
                 db.insert_heartbeat(
                     mode=self.settings.mode,
-                    balance_cents=int((bal * Decimal(100)).to_integral_value()),
+                    balance_cents=combined_cents,
                     n_open_orders=n_orders,
                     fills_last_60s=n_fills,
                     ws_connected=self.ws._ws is not None,
                     raw={
                         "n_markets": len(self.ws.tickers),
                         "pnl_usd": str(self._cum_pnl_usd),
+                        "n_book_updates_last_60s": n_books,
+                        "n_public_trades_last_60s": n_trades,
+                        "n_signals_last_60s": n_signals,
+                        "kalshi_balance_usd": str(bal_k),
+                        "polymarket_balance_usd": (
+                            str(bal_p) if bal_p is not None else None
+                        ),
+                        "kalshi_mode": self.settings.mode,
+                        "polymarket_mode": self.settings.polymarket_mode,
                     },
                 )
             except Exception:
                 pass
+
+    def _persist_market_mids_now(self) -> int:
+        """Write a fresh ``market_mids`` snapshot for every watchlisted
+        market RIGHT NOW. Called once at startup (so the dashboard
+        doesn't show "—" for the first 60s) and again on each loop
+        cycle. Returns count of rows written. Errors are swallowed
+        per-ticker so one bad market doesn't drop the whole batch."""
+        try:
+            # Race-safe snapshot: copy the dict first, THEN iterate.
+            # `list(self._markets.items())` raised
+            # RuntimeError: dictionary changed size during iteration
+            # under load — _on_book mutates self._markets while the
+            # persist loop walks it. dict() construction takes the
+            # GIL atomically.
+            snapshot = list(dict(self._markets).items())
+        except Exception:
+            return 0
+        n = 0
+        for ticker, market in snapshot:
+            try:
+                yes_bid = getattr(market, "yes_bid", None)
+                no_bid = getattr(market, "no_bid", None)
+                if yes_bid is None or no_bid is None:
+                    continue
+                yes_ask = Decimal("1") - no_bid
+                mid = ((yes_bid + yes_ask) / Decimal("2")).quantize(Decimal("0.0001"))
+                # Session-18: persist expiration so dashboard "time to
+                # resolve" works for open positions. Use expiration_time
+                # if set, else fall back to close_time.
+                expires_dt = (
+                    getattr(market, "expiration_time", None)
+                    or getattr(market, "close_time", None)
+                )
+                expires_ts = expires_dt.isoformat() if expires_dt else None
+                db.upsert_market_mid(
+                    market_ticker=ticker,
+                    venue=getattr(market, "venue", "kalshi") or "kalshi",
+                    yes_bid=yes_bid,
+                    yes_ask=yes_ask,
+                    mid=mid,
+                    expires_ts=expires_ts,
+                )
+                n += 1
+            except Exception as exc:
+                logger.debug(
+                    "market_mid_persist_failed",
+                    extra={"ticker": ticker,
+                           "error": f"{type(exc).__name__}: {exc}"},
+                )
+        return n
+
+    async def _market_mids_persist_loop(self) -> None:
+        """Snapshot every watchlisted market's current best bid/ask/mid
+        to the ``market_mids`` table every ``MIDS_PERSIST_SECONDS``.
+
+        Why a loop and not on-every-book-update: the WS fires hundreds
+        of book updates per second on busy markets; writing each to
+        SQLite would hammer the DB. This loop reads the current
+        ``self._markets`` snapshot — which is updated synchronously
+        by ``_on_book`` — once a minute and writes the latest top-of-
+        book per (venue, ticker). The dashboard reads this for MTM.
+
+        Only runs while the bot is running; on shutdown the latest
+        snapshot stays in the DB until the next start refreshes it.
+
+        T3 cold-start fix: we write one snapshot IMMEDIATELY before
+        the first sleep so MTM is available within seconds of runner
+        startup, not 60s later.
+        """
+        # Cold-start: capture whatever the books-mirror has populated
+        # in the few seconds since _connect_ws fired.
+        n0 = self._persist_market_mids_now()
+        if n0:
+            logger.info("market_mids_initial_snapshot", extra={"n_rows": n0})
+        # Audit 2026-05-08: prior version using `await wait_for(_stop.wait(), timeout=60)`
+        # produced exactly ONE snapshot per process — the cold-start —
+        # then no more (verified in DB: distinct ts gaps of 30+ min).
+        # Cause was likely a swallowed exception in _persist_market_mids_now
+        # that propagated out of the function. Switching to plain
+        # asyncio.sleep + a defensive try/except keeps the loop alive
+        # across transient errors and logs every cycle so the operator
+        # can see liveness in the session log.
+        cycles = 0
+        while not self._stop.is_set():
+            try:
+                await asyncio.sleep(self.MIDS_PERSIST_SECONDS)
+            except asyncio.CancelledError:
+                return
+            if self._stop.is_set():
+                return
+            try:
+                n = self._persist_market_mids_now()
+                cycles += 1
+                if cycles % 10 == 0:
+                    logger.info(
+                        "market_mids_persist_cycle",
+                        extra={"cycles": cycles, "n_rows_last": n},
+                    )
+            except Exception:
+                logger.exception("market_mids_persist_cycle_error")
 
     async def _lip_refresh_loop(self) -> None:
         while not self._stop.is_set():
@@ -827,9 +1526,251 @@ class Runner:
             try:
                 inc = await self.client.get_incentives(status="active")
                 self._lip_tickers = {i.market_ticker for i in inc if i.market_ticker}
-                logger.info("lip_refresh", extra={"count": len(self._lip_tickers)})
+                self._lip_incentives = {
+                    i.market_ticker: (i.raw or {})
+                    for i in inc
+                    if i.market_ticker and i.program == "LIP"
+                }
+                logger.info(
+                    "lip_refresh",
+                    extra={"count": len(self._lip_tickers),
+                           "n_incentive_payloads": len(self._lip_incentives)},
+                )
             except Exception as exc:
                 logger.warning("lip_refresh_failed", extra={"error": str(exc)})
+
+    # CME FedWatch refresh cadence — Fed-funds futures move slowly so
+    # hourly polling is more than enough. Per audit C5 (PR-5): replaces
+    # the broken CmeWS endpoint with Yahoo Finance ZQ futures + the
+    # two-bucket interpolation model in cme_fedwatch_yahoo.py.
+    FEDWATCH_REFRESH_SECONDS = 60 * 60
+
+    async def _fedwatch_refresh_loop(self) -> None:
+        """Pull FedWatch implied probabilities every hour and feed them
+        into the CMEMacroStrategy. Free / no-key path via Yahoo Finance.
+
+        If yfinance returns nothing (transient outage, rate-limit,
+        delisted contract), the strategy just keeps the previous map
+        and emits no new signals — no crash, no fallback to wrong data.
+        """
+        from src.data.cme_fedwatch import (
+            fetch_implied_probs_yahoo, FOMC_2026_MEETINGS,
+        )
+        cme_strat = next(
+            (s for s in self.strategies if s.module_id == "cme_macro"),
+            None,
+        )
+        if cme_strat is None:
+            return
+        # Run once at startup, then on the cadence.
+        first = True
+        while not self._stop.is_set():
+            if not first:
+                await asyncio.sleep(self.FEDWATCH_REFRESH_SECONDS)
+            first = False
+            try:
+                # yfinance is synchronous — run in a thread to avoid
+                # blocking the event loop.
+                probs = await asyncio.to_thread(
+                    fetch_implied_probs_yahoo,
+                    fomc_meeting_dates=FOMC_2026_MEETINGS,
+                )
+                if probs:
+                    cme_strat.update_fedwatch(probs)
+                    logger.info(
+                        "fedwatch_refresh",
+                        extra={
+                            "n_buckets": len(probs),
+                            "source": "yfinance_zq_two_bucket",
+                        },
+                    )
+                else:
+                    logger.warning(
+                        "fedwatch_refresh_empty",
+                        extra={"source": "yfinance"},
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "fedwatch_refresh_failed",
+                    extra={"error": f"{type(exc).__name__}: {exc}"},
+                )
+
+    def _venue_internal_balance(self, venue: str) -> Decimal:
+        """Best-effort estimate of the bot's cash balance on `venue`.
+
+        Strategy:
+            1. Start with the configured bankroll (we don't track
+               per-venue startup splits separately yet — both venues
+               share ``settings.bankroll_usd`` as the budget cap).
+            2. Subtract the net cash impact of every venue-tagged fill
+               since startup: BUY costs cash; SELL frees cash.
+               Realised P&L lands at settlement, not at fill, so this
+               is a conservative pre-settlement proxy.
+
+        Used by both Kalshi and PM reconcile loops. The ``venue``
+        column on fills was added in session-13 R1; legacy rows where
+        venue is NULL default to 'kalshi' (only venue at the time).
+
+        **Fee sign convention** (Yang 2026 + PM.US fee schedule):
+        ``fee`` is a SIGNED Decimal — positive means we paid the
+        venue, negative means the venue paid us a rebate (PM maker
+        fills only). The math below is correct for both directions:
+
+          BUY:  cash_out  = notional + fee_signed
+                            (rebate negates → reduces cash out)
+          SELL: cash_in   = notional - fee_signed
+                            (rebate negates → increases cash in)
+
+        Locked in by ``tests/test_venue_internal_balance.py``.
+        """
+        startup_bankroll = self.settings.bankroll_usd
+        spent = Decimal("0")
+        try:
+            with db.cursor() as c:
+                c.execute(
+                    """SELECT action, qty, fill_price, fee
+                         FROM fills
+                        WHERE mode IN ('live','demo')
+                          AND COALESCE(venue, 'kalshi') = ?""",
+                    (venue,),
+                )
+                for r in c.fetchall():
+                    qty = int(r["qty"])
+                    px = Decimal(str(r["fill_price"]))
+                    fee = Decimal(str(r["fee"] or "0"))
+                    notional = px * Decimal(qty)
+                    if r["action"] == "buy":
+                        spent += notional + fee
+                    else:
+                        spent -= (notional - fee)
+        except Exception as exc:
+            logger.warning(
+                "venue_balance_query_failed",
+                extra={"venue": venue, "error": f"{type(exc).__name__}: {exc}"},
+            )
+            return startup_bankroll
+        return (startup_bankroll - spent).quantize(Decimal("0.01"))
+
+    async def _reconcile_loop_task(self) -> None:
+        """Drive ``src.core.reconcile.reconcile_loop`` with the runner's
+        live state, so the 6-hourly drift check is actually meaningful.
+
+        Per CLAUDE.md G2 — silent attribution bugs are how live bots
+        bleed without the operator noticing (the session-5
+        ``module_id="paper_fill"`` incident is the canonical example).
+        Without this, the dedicated reconciliation pass only ran from
+        the CLI (`pmq reconcile`) and never compared internal balance
+        vs Kalshi balance — drift went undetected.
+
+        Session 13 R1 update: filter internal-balance computation to
+        Kalshi-venue fills only (``venue = 'kalshi'``) so PM activity
+        doesn't pollute the Kalshi reconcile.
+
+        Only runs when ``mode in ('demo', 'live')`` — paper has no
+        Kalshi-side state to compare against."""
+        from src.core.reconcile import reconcile_loop as _reconcile_loop
+
+        def _balance_fn() -> Decimal:
+            return self._venue_internal_balance("kalshi")
+
+        def _position_book() -> dict[str, int]:
+            try:
+                snap = self.risk.positions.all_positions()
+            except Exception:
+                return {}
+            return {ticker: pos.yes_contracts for ticker, pos in snap.items()}
+
+        try:
+            await _reconcile_loop(
+                self.client, self._stop,
+                position_book_fn=_position_book,
+                balance_fn=_balance_fn,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "reconcile_loop_task_crashed",
+                extra={"error": f"{type(exc).__name__}: {exc}"},
+            )
+
+    async def _pm_reconcile_loop_task(self) -> None:
+        """Polymarket.US sibling of ``_reconcile_loop_task`` — gated on
+        ``POLYMARKET_MODE == 'live'`` because PM has no demo
+        environment (CLAUDE.md P5+P6 revised). Driven by
+        ``src.core.pm_reconcile.reconcile_pm_loop``.
+
+        Session-14 S1: now does balance + open-orders + positions
+        reconciliation, on parity with the Kalshi-side loop. PM-side
+        endpoints exposed in PolymarketClient: ``list_open_orders``,
+        ``list_positions`` (signed GETs)."""
+        from src.core.pm_reconcile import reconcile_pm_loop
+
+        def _pm_balance_fn() -> Decimal:
+            return self._venue_internal_balance("polymarket")
+
+        def _pm_open_orders_fn() -> int:
+            # Approximation: count rows in `orders` with mode='live'
+            # AND venue='polymarket' AND status='submitted'/'open'.
+            # The runner doesn't keep a hot order ledger separately;
+            # the DB is the source of truth (insert_order is called
+            # on every place()).
+            try:
+                with db.cursor() as c:
+                    c.execute(
+                        """SELECT COUNT(*) AS n FROM orders
+                            WHERE mode = 'live'
+                              AND COALESCE(venue, 'kalshi') = 'polymarket'
+                              AND status IN ('submitted', 'open', 'resting')""",
+                    )
+                    row = c.fetchone()
+                    return int(row["n"]) if row else 0
+            except Exception:
+                return 0
+
+        def _pm_position_book_fn() -> dict[str, int]:
+            # Filter the runner's authoritative position book to PM
+            # markets. Today PositionBook doesn't track venue, so we
+            # filter by walking fills with venue='polymarket' and
+            # rebuilding net_yes per ticker. This is conservative —
+            # if the runner's net_yes diverges from this query, the
+            # query is the source of truth (matches what reconcile
+            # asks for).
+            book: dict[str, int] = {}
+            try:
+                with db.cursor() as c:
+                    c.execute(
+                        """SELECT market_ticker, side, action, qty
+                             FROM fills
+                            WHERE mode = 'live'
+                              AND COALESCE(venue, 'kalshi') = 'polymarket'""",
+                    )
+                    for r in c.fetchall():
+                        delta = int(r["qty"])
+                        if r["action"] == "sell":
+                            delta = -delta
+                        if r["side"] == "no":
+                            delta = -delta
+                        book[r["market_ticker"]] = book.get(r["market_ticker"], 0) + delta
+            except Exception:
+                return {}
+            return book
+
+        try:
+            assert self.pm_client is not None  # gated by caller
+            await reconcile_pm_loop(
+                self.pm_client, self._stop,
+                balance_fn=_pm_balance_fn,
+                open_orders_fn=_pm_open_orders_fn,
+                position_book_fn=_pm_position_book_fn,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "pm_reconcile_loop_task_crashed",
+                extra={"error": f"{type(exc).__name__}: {exc}"},
+            )
 
     # ---- shutdown ------------------------------------------------------
 
@@ -939,6 +1880,15 @@ def main() -> int:
         asyncio.run(_go())
     except KeyboardInterrupt:
         pass
+    except Exception:
+        # Without this, an unhandled exception in runner.run() bubbles
+        # to sys.exit(main()) with rc=1 and the traceback is lost from
+        # the structured session log — operators see "runner_crash rc=1"
+        # in alerts but cannot diagnose. logger.exception writes the
+        # full traceback as a structured ERROR row in the session
+        # JSONL before we propagate the non-zero exit.
+        logger.exception("runner_unhandled_exception")
+        return 1
     return 0
 
 

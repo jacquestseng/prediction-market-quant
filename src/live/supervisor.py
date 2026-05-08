@@ -22,6 +22,7 @@ import time
 from collections import deque
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from typing import Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
@@ -38,6 +39,63 @@ SUPERVISOR_HEARTBEAT_SECONDS = 60
 RESTART_DELAY_SECONDS = 30
 MAX_RESTARTS_PER_HOUR = 10
 STATE_REFRESH_SECONDS = 5 * 60   # STATE.md refresh interval (P3.1)
+# Shutdown sentinel: writing this file triggers graceful supervisor exit.
+# Required on Windows where backgrounded Python processes can't receive
+# SIGTERM/SIGINT — `pmq stop` writes the file and the supervisor's
+# heartbeat loop notices within ~5s. The supervisor deletes the sentinel
+# before exiting so a follow-up `pmq start` doesn't re-trigger shutdown.
+SHUTDOWN_SENTINEL_PATH = LOGS_DIR / "_shutdown_requested.tmp"
+# How long to wait for a graceful runner shutdown (SIGTERM → flush DB,
+# close WS, write STATE.md) before escalating to SIGKILL. The runner's
+# `_shutdown()` typically completes in < 3s; 10s leaves headroom for a
+# slow settlement-ingest cycle without hanging the supervisor.
+SHUTDOWN_GRACE_SECONDS = 10.0
+
+
+# Shared shutdown state between signal handlers and the lifecycle loop.
+# Asyncio.Event lets us interrupt sleeps/awaits cleanly without raising
+# KeyboardInterrupt mid-DB-write (which historically corrupted SQLite
+# journal files when the runner held a write transaction).
+_SHUTDOWN_EVENT: Optional[asyncio.Event] = None
+_ACTIVE_PROC: Optional[asyncio.subprocess.Process] = None
+
+
+async def _terminate_runner_gracefully(
+    proc: asyncio.subprocess.Process,
+    *, grace_seconds: float = SHUTDOWN_GRACE_SECONDS,
+) -> int:
+    """SIGTERM the runner, give it `grace_seconds` to flush state,
+    then SIGKILL if still alive. Returns the final returncode.
+
+    Why this exists: a hard SIGKILL while the runner holds a SQLite
+    write transaction can leave a stale ``-journal`` file and silently
+    truncate fills. The graceful path lets ``_shutdown()`` close the
+    DB, cancel resting maker orders, and write STATE.md before exit.
+    """
+    if proc.returncode is not None:
+        return proc.returncode
+    try:
+        proc.terminate()
+    except ProcessLookupError:
+        return proc.returncode or 0
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=grace_seconds)
+        return proc.returncode or 0
+    except asyncio.TimeoutError:
+        print(
+            f"[supervisor] runner did not exit within {grace_seconds}s "
+            f"of SIGTERM; escalating to SIGKILL",
+            flush=True,
+        )
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+        except asyncio.TimeoutError:
+            print("[supervisor] runner still alive 5s after SIGKILL; abandoning", flush=True)
+        return proc.returncode if proc.returncode is not None else -9
 
 
 def _write_health(payload: dict) -> None:
@@ -69,12 +127,101 @@ def _daily_snapshot(today: date) -> None:
     target.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
+def _is_clean_max_seconds_exit(rc: int) -> bool:
+    """True if the most recently modified paper session log ends with
+    `runner_max_seconds_reached`. Used to distinguish a periodic
+    intentional restart from an actual crash. Idempotent and read-only."""
+    try:
+        from src.core.config import LOGS_PAPER_DIR
+        if not LOGS_PAPER_DIR.exists():
+            return False
+        candidates = sorted(
+            LOGS_PAPER_DIR.glob("session_*.jsonl"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if not candidates:
+            return False
+        latest = candidates[0]
+        with open(latest, "rb") as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            fh.seek(max(0, size - 8192))
+            tail = fh.read().decode("utf-8", errors="replace")
+        return "runner_max_seconds_reached" in tail
+    except Exception:
+        return False
+
+
+async def _check_no_fills_drought() -> None:
+    """Fire a single WARNING alert if the runner has been alive but
+    produced zero fills in the last 6 hours during US business hours.
+
+    Wired from `_emit_health` per session-7 zero-fills diagnosis
+    (notes/zero_fills_diagnosis.md). The 2-day silent fill drought
+    that motivated this diagnostic was invisible because the
+    supervisor only watches restart count and clean-exit code; a
+    runner can be perfectly healthy by those signals while emitting
+    no strategy activity at all.
+
+    Sentinel file `_NO_FILLS_ALERT_FIRED.tmp` ensures we alert at
+    most once per drought; deleted as soon as a fill arrives. Kept
+    in LOGS_DIR so it doesn't accumulate in the project root."""
+    DROUGHT_HOURS = 6
+    BUSINESS_START_UTC = 13  # 09:00 ET / 06:00 PT — generous early
+    BUSINESS_END_UTC = 26    # 22:00 ET (i.e., 02:00 UTC next day)
+    sentinel = LOGS_DIR / "_NO_FILLS_ALERT_FIRED.tmp"
+
+    now = datetime.now(timezone.utc)
+    hour = now.hour + (24 if now.hour < 6 else 0)  # wrap pre-dawn UTC
+    if not (BUSINESS_START_UTC <= hour <= BUSINESS_END_UTC):
+        return  # outside business window, fewer markets are active anyway
+    cutoff = now - timedelta(hours=DROUGHT_HOURS)
+    try:
+        from src.core import db
+        with db.cursor() as c:
+            c.execute(
+                "SELECT COUNT(*) AS n FROM fills WHERE fill_time >= ?",
+                (cutoff.isoformat(),),
+            )
+            row = c.fetchone()
+            n_fills = int(row["n"]) if row else 0
+    except Exception as exc:
+        print(f"[supervisor] no-fills check DB error: {exc}", flush=True)
+        return
+    if n_fills > 0:
+        if sentinel.exists():
+            try:
+                sentinel.unlink()
+            except OSError:
+                pass
+        return
+    if sentinel.exists():
+        return  # already alerted on this drought; wait for fills
+    alerts.warn(
+        "no_fills_drought",
+        f"Zero fills in the last {DROUGHT_HOURS}h during US business "
+        f"hours. Common causes: dormant watchlist (check "
+        f"watchlist_pool log line), WS dead, all strategies disabled. "
+        f"See notes/zero_fills_diagnosis.md.",
+    )
+    try:
+        sentinel.parent.mkdir(parents=True, exist_ok=True)
+        sentinel.write_text(now.isoformat(), encoding="utf-8")
+    except OSError:
+        pass
+
+
 async def _runner_lifecycle() -> None:
+    global _ACTIVE_PROC, _SHUTDOWN_EVENT
+    if _SHUTDOWN_EVENT is None:
+        _SHUTDOWN_EVENT = asyncio.Event()
     restart_history: deque[float] = deque()
     last_daily_snapshot: date | None = None
     last_settlement_ingest: date | None = None
+    last_no_fills_check: float = 0.0
 
-    while True:
+    while not _SHUTDOWN_EVENT.is_set():
         # Cap restarts per hour
         now = time.monotonic()
         while restart_history and now - restart_history[0] > 3600:
@@ -98,6 +245,7 @@ async def _runner_lifecycle() -> None:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
         )
+        _ACTIVE_PROC = proc
         restart_history.append(time.monotonic())
         start_ts = time.monotonic()
         last_health_emit = 0.0
@@ -117,9 +265,31 @@ async def _runner_lifecycle() -> None:
                     pass
 
         async def _emit_health() -> None:
-            nonlocal last_health_emit, last_daily_snapshot, last_state_refresh, last_settlement_ingest
+            nonlocal last_health_emit, last_daily_snapshot, last_state_refresh, last_settlement_ingest, last_no_fills_check
+            global _SHUTDOWN_EVENT
+            # Sentinel-file polling cadence — shorter than the main
+            # heartbeat so `pmq stop` feels responsive (5s wait instead
+            # of 60s). Using asyncio.sleep so the loop yields to other
+            # tasks and respects cancellation.
+            sentinel_check_interval = 5.0
+            ticks_per_heartbeat = max(1, int(SUPERVISOR_HEARTBEAT_SECONDS / sentinel_check_interval))
+            tick = 0
             while proc.returncode is None:
-                await asyncio.sleep(SUPERVISOR_HEARTBEAT_SECONDS)
+                await asyncio.sleep(sentinel_check_interval)
+                tick += 1
+                # Sentinel check (every 5s) — operator's `pmq stop`
+                # writes this file. We translate it into the same
+                # _SHUTDOWN_EVENT path that SIGINT/SIGTERM use, so the
+                # main task sequence (graceful runner termination,
+                # cancel-all watchdog, db close) runs unchanged.
+                if SHUTDOWN_SENTINEL_PATH.exists():
+                    print("[supervisor] shutdown sentinel detected — initiating graceful stop", flush=True)
+                    if _SHUTDOWN_EVENT is not None:
+                        _SHUTDOWN_EVENT.set()
+                    return  # exit _emit_health; outer wait sees shutdown
+                if tick < ticks_per_heartbeat:
+                    continue
+                tick = 0
                 last_health_emit = time.time()
                 _write_health({
                     "ts": datetime.now(timezone.utc).isoformat(),
@@ -128,6 +298,13 @@ async def _runner_lifecycle() -> None:
                     "runner_pid": proc.pid,
                     "n_restarts_last_hour": len(restart_history),
                 })
+                # No-fills drought check — at most every 30 min
+                if time.monotonic() - last_no_fills_check > 30 * 60:
+                    try:
+                        await _check_no_fills_drought()
+                        last_no_fills_check = time.monotonic()
+                    except Exception as exc:
+                        print(f"[supervisor] no-fills check failed: {exc}", flush=True)
                 today = datetime.now(timezone.utc).date()
                 # Settlement ingest runs FIRST (non-blocking on failure)
                 # so today's daily snapshot reads enriched data when
@@ -146,6 +323,23 @@ async def _runner_lifecycle() -> None:
                         last_daily_snapshot = today
                     except Exception as exc:
                         print(f"[supervisor] daily snapshot failed: {exc}", flush=True)
+                    # Materialize daily_pnl rollup so the dashboard's
+                    # equity curve reads from the rollup table instead
+                    # of reconstructing per-fill on every request
+                    # (audit M6: the table existed but was never
+                    # written). Idempotent — re-running the rollup on
+                    # the same day overwrites prior rows.
+                    try:
+                        from src.core.db_rollup import materialize
+                        rollup = materialize(since_days=30)
+                        print(
+                            f"[supervisor] daily_pnl rollup: "
+                            f"{rollup.get('rows', 0)} rows / "
+                            f"{rollup.get('days', 0)} days",
+                            flush=True,
+                        )
+                    except Exception as exc:
+                        print(f"[supervisor] daily_pnl rollup failed: {exc}", flush=True)
                 # STATE.md refresh — at most every STATE_REFRESH_SECONDS
                 if time.monotonic() - last_state_refresh > STATE_REFRESH_SECONDS:
                     try:
@@ -167,10 +361,27 @@ async def _runner_lifecycle() -> None:
         if rc == 0:
             print("[supervisor] clean exit — not restarting", flush=True)
             return
-        alerts.warn(
-            "runner_crash",
-            f"runner exited with code {rc}; restarting in {RESTART_DELAY_SECONDS}s",
-        )
+        # Classify rc != 0: peek the most recent paper session log for
+        # `runner_max_seconds_reached` near the end. Python on Windows
+        # reports os._exit(-1) as 4294967295 which historically tripped
+        # the runner_crash alert on every clean periodic restart.
+        # See notes/zero_fills_diagnosis.md (P1.2).
+        clean_restart = _is_clean_max_seconds_exit(rc)
+        if clean_restart:
+            print(
+                f"[supervisor] runner exited rc={rc} but log shows "
+                f"runner_max_seconds_reached — classifying as clean restart",
+                flush=True,
+            )
+            alerts.info(
+                "runner_clean_restart",
+                f"Runner reached max_seconds; restarting in {RESTART_DELAY_SECONDS}s.",
+            )
+        else:
+            alerts.warn(
+                "runner_crash",
+                f"runner exited with code {rc}; restarting in {RESTART_DELAY_SECONDS}s",
+            )
         # Polymarket.US has NO server-side circuit breaker (Kalshi has
         # Order Groups; PM does not). When the runner crashes in live
         # PM mode, any resting maker orders stay on the book — exposed
@@ -224,10 +435,71 @@ def main() -> int:
         proc = subprocess.run(RUNNER_CMD)
         return proc.returncode or 0
 
+    # Signal handling: SIGINT (Ctrl-C) and SIGTERM (systemd / pkill /
+    # Task Scheduler stop) both should cleanly terminate the runner
+    # subprocess before exiting. Without this, a SIGTERM would tear
+    # down the supervisor leaving the runner orphaned (Windows) or
+    # mid-DB-write (Linux). The asyncio.Event lets the lifecycle loop
+    # see the shutdown signal at its next await point — no race with
+    # an in-flight subprocess.create.
+    async def _go() -> None:
+        global _SHUTDOWN_EVENT, _ACTIVE_PROC
+        _SHUTDOWN_EVENT = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def _request_shutdown() -> None:
+            print("\n[supervisor] shutdown signal received", flush=True)
+            assert _SHUTDOWN_EVENT is not None
+            _SHUTDOWN_EVENT.set()
+
+        # Windows asyncio doesn't support add_signal_handler — fall
+        # back to signal.signal which fires on the main thread. SIGINT
+        # only on Windows; SIGTERM doesn't exist there.
+        if sys.platform == "win32":
+            signal.signal(signal.SIGINT, lambda *_: _request_shutdown())
+        else:
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                try:
+                    loop.add_signal_handler(sig, _request_shutdown)
+                except (NotImplementedError, RuntimeError):
+                    signal.signal(sig, lambda *_: _request_shutdown())
+
+        lifecycle_task = asyncio.create_task(_runner_lifecycle())
+        # Wait until either the lifecycle ends (restart cap hit) or
+        # shutdown is requested.
+        shutdown_wait = asyncio.create_task(_SHUTDOWN_EVENT.wait())
+        done, pending = await asyncio.wait(
+            {lifecycle_task, shutdown_wait},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if shutdown_wait in done and lifecycle_task not in done:
+            # Tear down the active runner gracefully before cancelling
+            # the lifecycle task. The lifecycle's own loop check will
+            # see _SHUTDOWN_EVENT and bail out of the restart cycle.
+            if _ACTIVE_PROC is not None and _ACTIVE_PROC.returncode is None:
+                rc = await _terminate_runner_gracefully(_ACTIVE_PROC)
+                print(f"[supervisor] runner exited rc={rc} (graceful)", flush=True)
+            lifecycle_task.cancel()
+            try:
+                await lifecycle_task
+            except (asyncio.CancelledError, Exception):
+                pass
+
     try:
-        asyncio.run(_runner_lifecycle())
+        asyncio.run(_go())
     except KeyboardInterrupt:
+        # Belt-and-braces: if the signal handler didn't fire (e.g.,
+        # interrupt during asyncio.run startup), still attempt a
+        # clean exit message.
         print("\n[supervisor] SIGINT — shutting down", flush=True)
+    finally:
+        # Clean up the shutdown sentinel so the next `pmq start` boots
+        # without immediately re-triggering shutdown.
+        try:
+            if SHUTDOWN_SENTINEL_PATH.exists():
+                SHUTDOWN_SENTINEL_PATH.unlink()
+        except OSError:
+            pass
     return 0
 
 

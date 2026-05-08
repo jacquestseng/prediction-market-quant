@@ -24,15 +24,22 @@ _INSTALLED = False
 
 
 class _JsonFormatter(logging.Formatter):
-    def __init__(self, mode: str) -> None:
+    def __init__(self, mode: str, polymarket_mode: str = "paper") -> None:
         super().__init__()
+        # `mode` is Kalshi mode for back-compat (every existing dashboard
+        # query and log-grep depends on this field name). `polymarket_mode`
+        # is added alongside per CLAUDE.md P6.d (audit H7) so an operator
+        # tailing a multi-venue session can never confuse which venue is
+        # in which mode.
         self.mode = mode
+        self.polymarket_mode = polymarket_mode
 
     def format(self, record: logging.LogRecord) -> str:
         ts = datetime.fromtimestamp(record.created, tz=timezone.utc).isoformat()
         payload: dict[str, Any] = {
             "ts": ts,
             "mode": self.mode,
+            "polymarket_mode": self.polymarket_mode,
             "level": record.levelname,
             "logger": record.name,
             "msg": record.getMessage(),
@@ -72,7 +79,10 @@ def install(settings: Settings, *, log_file: Path | None = None) -> None:
     root = logging.getLogger()
     root.setLevel(settings.log_level.upper())
 
-    fmt = _JsonFormatter(mode=settings.mode)
+    fmt = _JsonFormatter(
+        mode=settings.mode,
+        polymarket_mode=getattr(settings, "polymarket_mode", "paper"),
+    )
 
     # Stdout handler — humans tail this in dev
     stdout = logging.StreamHandler(stream=sys.stdout)

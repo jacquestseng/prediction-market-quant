@@ -120,15 +120,16 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 
 ## Section B — Project state
 
-The project is a working multi-module Kalshi quant trading system, paper-mode by default. As of session 5 (2026-05-06):
+The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of session 8 (2026-05-08):
 
 - **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq`. Polymarket added as second venue per revised P5.
-- **~9,000 LOC**, 108 tests (all passing) + 10 in test_informed_flow_fader
+- **~25,000 LOC src + 6,000 LOC tests, 282 tests (all passing) across 34 test files.** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (target ~15s end-to-end).
 - **Modules**:
   - Module 0 lip_mm — Kalshi-only market maker (LIP is a Kalshi-specific incentive program)
   - Module 5 flb_residual — favorite-longshot residual; venue-agnostic (Bürgi calibration applies to both K and P)
-  - Module 3 cme_macro — Kalshi-only, **blocked** on missing FedWatch CSV
+  - Module 3 cme_macro — Kalshi-only. UNBLOCKED in session 8 via Yahoo-Finance ZQ futures + two-bucket interpolation (audit C5 / PR-5). No paid CME, no manual CSV.
   - Module 6 informed_flow_fader — venue-agnostic retail-flow fader (Akey 2026 + Liu 2026)
+  - Modules 7/8/9 — cross-venue lead-lag / retail-fade / calibration-residual; enabled=False pending outcome_mappings.yaml population (Stage 2 deferred)
   - Modules 1, 2, 4 are infra/defensive (signal_aggregator, news_killswitch, risk_manager)
 - **Venues** at `src/core/venues/` — common `VenueClient` ABC; concrete `kalshi.py` (RSA-PSS REST + WS at `api.elections.kalshi.com`); `polymarket.py` targets **Polymarket.US** specifically (CFTC DCM #49571, QCX LLC) — Ed25519 signed REST + WS at `api.polymarket.us`, USD fiat, no crypto/wallet. **Not polymarket.com.** Read API works without credentials; writes need API key minted at `polymarket.us/developer` (see `notes/polymarket_setup.md`).
 - **Runner** at `src/live/runner.py` wires WS + REST + strategies + RiskManager + ExecutionLayer + heartbeats. Cap-aware sizing (clamps Kelly contracts to remaining per-event/module/category headroom). Universe selector diversifies by `event_ticker`. Startup guard fails fast on impossibly tight caps.
@@ -151,7 +152,7 @@ Python venv lives at `venv/` (Windows). Install deps:
 pip install -r requirements.txt
 ```
 
-There is no build, lint, or test command configured yet. `tests/` is empty. If you add tooling (pytest, ruff, etc.) update this section.
+Test command: `venv/Scripts/python.exe -m pytest tests/ -q` (282 tests; ~15s on a typical Windows dev box). pytest is installed in the venv. There is no lint or build step — keep it that way unless ruff catches a real bug class. `conftest.py` redirects `db.DB_PATH` to a per-session tmp file so tests never touch `db/pmq.sqlite`.
 
 `research/datasets/becker/` is a separately-managed third-party project (uv + Make based) with its own `pyproject.toml`, `Makefile`, and `data/` cache. Treat it as a vendored dataset/tool, not part of this project's build. Its commands (`uv sync`, `make setup`, `make index`, `make analyze`) only apply inside that subdirectory.
 
@@ -267,6 +268,137 @@ decisions in `notes/decisions.md`.
 ---
 
 ## Changelog
+
+2026-05-08 (session 8 — Comprehensive audit fixes / paper-stage polish):
+- **PR-1 (safety blockers)**: per-venue P6.c gating implemented.
+  `assert_kalshi_live_gating()` and `assert_polymarket_live_gating()`
+  in `src/live/runner.py` enforce the 30-day paper log + positive
+  backtest gate INDEPENDENTLY for each venue. Audit had identified
+  the missing PM gate as the most dangerous bug — `POLYMARKET_MODE=live`
+  could previously be set without ANY paper validation. Also: PM
+  defense-in-depth gate added in `src/core/execution.py:_place_real`
+  (defense doesn't rely solely on the venue client). Logging now
+  carries BOTH `mode` (Kalshi) and `polymarket_mode` fields per P6.d.
+  `Settings` now has `polymarket_mode` (validated; PM has no demo,
+  so legal values are backtest|paper|live). Bankroll validation:
+  `KALSHI_BANKROLL_USD <= 0` raises ConfigError at load time
+  instead of silently degenerate-capping every order.
+- **PR-2 (capital safety)**: `RiskManager` persistent-retry suppression
+  switched from `time.monotonic()` to `time.time()` so the 120-min
+  block window survives supervisor restarts (a low-fill ticker no
+  longer re-engages on every cycle). Daily-loss kill switch
+  comparison rewritten as `total <= -cap` (no negation, more
+  numerically stable near zero). MTM cost-basis recomputed cleanly
+  on side flips (was carrying stale prior-leg cost into the new
+  direction, inflating unrealized P&L). Kalshi
+  `create_order` now logs a WARNING if `order_group_id` is missing
+  in live/demo — the server-side 15-second contract-limit circuit
+  breaker is required by Section E and a missing group ID silently
+  disables it.
+- **PR-3 (data correctness)**: `PRAGMA foreign_keys=ON` added to
+  the SQLite connection so FK constraints actually enforce. Maker
+  fee no longer mis-charges 25%-of-taker on a market with
+  `fee_type=None` (defaults to 'standard' at function entry).
+  `_post()` on the Polymarket.US client now refreshes the Ed25519
+  signature inside the retry loop (was using a stale timestamp on
+  retry — auth-fail loop). Outcome-mapping discovery tool
+  (`tools/discover_outcome_mappings.py`) detects Kalshi→multi-PM
+  collisions and refuses to auto-promote conflicting pairs (the
+  schema requires one Kalshi ticker → at most one PM slug).
+  `backtest_fills` now has UNIQUE (backtest_id, market_ticker, ts,
+  qty, fill_price) so re-running the same backtest_id is idempotent
+  rather than doubling rows.
+- **PR-4 (backtest/live alignment)**: `ann_return_on_locked_capital_pct`
+  in `src/backtest/run_flb.py` now uses the SAME per-fill
+  (mean_cost, mean_holding_days) formula as the live metrics suite.
+  Becker's `close_time` per ticker provides the actual settlement
+  timestamp; the previous "uniform window/2" approximation produced
+  a different number than the live formula on the same data, which
+  made the kill criterion ambiguous.
+- **PR-5 (CME FedWatch unblocked)**: replaced the broken Yahoo
+  single-bucket "mass-point" probability model with a proper
+  two-bucket linear interpolation that produces a smooth, sums-to-
+  1.0 distribution across 25bp FOMC buckets. Free path, no manual
+  CSV, no paid CME data feed. Runner now has a `_fedwatch_refresh_loop`
+  that pulls every hour and feeds `CMEMacroStrategy.update_fedwatch`.
+  Module 1 is no longer dark. `pyfedwatch` was tried but depends
+  on `pandas_datareader` which is broken on Python 3.12 (distutils
+  removed); we kept the dep tree small.
+- **PR-6 (housekeeping)**: this changelog entry. CLAUDE.md test
+  count updated (was claiming 108 tests / 9k LOC). `tests/` is no
+  longer "empty" per Section C — there are 34 test files / 282
+  tests; pytest command documented.
+- All 282 tests passing.
+
+
+2026-05-07 (session 7 — Diagnostics + observability + parity scope):
+- **Zero-fills diagnosis** (`notes/zero_fills_diagnosis.md`). The
+  audit's "0 fills in 2 days" claim was misleading: yesterday's
+  20:45 UTC session had **1,080 fill_recorded + 19,861 risk_block**
+  events. Fills were tagged `module_id="paper_fill"` because they
+  ran before the session-5 attribution fix landed. Today's
+  overnight sessions (post-fix) had 0 fills because the universe
+  selector probed only 60 of 4,611 LIP-eligible tickers in
+  hash-randomised order, and the probed sample missed every
+  active settling-soon market. **Fixed:** `_build_watchlist`
+  probes 200, sorts deterministically alphabetically, applies a
+  volume floor of ≥100 contracts before diversification.
+- **Heartbeat observability counters** added: `n_book_updates_last_60s`,
+  `n_public_trades_last_60s`, `n_signals_last_60s`. Make
+  "quiet overnight market" distinguishable from "broken pipeline."
+  STATE.md now surfaces them in the System block as
+  "Pipeline (last 60s)".
+- **No-fills supervisor alert**: WARNING fires once per drought
+  if zero fills in last 6h during US business hours
+  (13:00–02:00 UTC). Sentinel-file suppression prevents repeat
+  alerts; auto-resets on next fill. The two-day silent fail mode
+  cannot recur.
+- **Clean-shutdown rc classifier**: supervisor peeks last 8KB of
+  the latest paper session log for `runner_max_seconds_reached`;
+  if found, downgrades the alert from WARNING runner_crash to
+  INFO runner_clean_restart. Python-on-Windows reports
+  os._exit(-1) as 4294967295 so the periodic restart was
+  spuriously tripping the crash alert.
+- **Verification (P1.4)**: restarted runner produced **4 paper
+  fills + 3,705 book updates/min + 278 public trades/min** in
+  the first heartbeat of the verification window. Pipeline
+  confirmed healthy.
+- **Polymarket parity scope decision (D7-8)**: PM parity is
+  read+ingest+cross-venue, NOT per-Kalshi-module ports. PM has
+  no LIP rebate so MM port is structurally inapplicable; FLB
+  on PM is a recalibration not a re-implementation; macro on PM
+  has too few markets. Cross-venue Modules 7/8/9 carry the
+  PM-side trading. See `DESIGN_DECISIONS.md` D7-8.
+- **PM trade ingestion live**: new `pm_trades` SQLite table +
+  `db.insert_pm_trade`; runner._on_pm_trade now persists every
+  PM public-trade WS message. The Becker dataset's PM data is
+  .com (proxy only); .US prior recalibration becomes possible
+  once ≥30 days accumulate.
+- **Cross-venue backtest scaffold** at `src/backtest/run_cross_venue.py`:
+  --discover mode emits candidate overlap-pair JSON for hand-
+  curating outcome_mappings.yaml. Strategy replay against multi-
+  venue trade streams is TODO — explicit scaffold-only status,
+  no fantasy backtest numbers.
+- **Outcome-mappings discovery tool** at `tools/discover_outcome_mappings.py`:
+  --from-becker (offline, fast, .com slugs as proxy) and
+  --from-live (live REST, .US slugs, slower). Output:
+  `config/outcome_mappings_candidates.yaml` for operator review.
+- **Research README rebuilt**: 9 papers all accounted for. Fixed
+  filename typos (akey double-"harvie", mitts wrong filename).
+  Liu and Feng now in the index. Feng explicitly tagged
+  context-only (D7-5 — equity-side mechanism, outside scope).
+  Ng (2025) cited under canonical filename
+  `ng_peng_tao_zhou_2025_price_discovery.pdf` with
+  `_PENDING_DOWNLOAD.md` placeholder (SSRN 403s anonymous fetches).
+- **CME macro decision (D7-7)**: defer 90 days, re-eval 2026-08-06.
+  Don't reallocate the 15% capital allocation yet — premature
+  while FLB hasn't been forward-validated.
+- **Memory bootstrap**: 8 entries in
+  `~/.claude/projects/.../memory/` (user profile, two priorities,
+  mode discipline, FLB-as-alpha, cross-venue inert, .US
+  distinction, project rename, universe selector caveat,
+  operator cadence).
+- All 153 tests passing.
 
 2026-05-06 (session 6.5 — PIVOT to Polymarket.US):
 - **Discovered the Stage 1 client targeted the wrong platform.** The

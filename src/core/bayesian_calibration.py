@@ -195,12 +195,35 @@ class BayesianCalibrator:
         price: Decimal,
         category: Optional[str] = None,
         domain: Optional[Domain] = None,
+        venue: Optional[str] = None,
     ) -> CalibrationResult:
         """Posterior mean + 95% CI on the true win probability.
 
         Caller may pass either the raw `category` string from Get Market
         or an already-bucketed `domain`. Domain wins if both supplied.
+
+        Audit M8: when ``venue='polymarket'`` is passed, log a one-time
+        warning that the prior is calibrated on Kalshi 2024 + Becker's
+        polymarket.com data — neither directly applies to .US until ≥30
+        days of .US trade data has been ingested. Returning the
+        Kalshi-prior estimate is the right BEHAVIOUR (better than no
+        calibration) but the operator should know.
         """
+        if venue == "polymarket" and not getattr(self, "_pm_caveat_logged", False):
+            import logging as _logging
+            _logging.getLogger(__name__).warning(
+                "bayesian_calibration_pm_caveat",
+                extra={
+                    "msg": (
+                        "Bürgi prior is calibrated on Kalshi + Becker .com "
+                        "data; .US-specific recalibration pending ≥30 days "
+                        "of pm_trades ingest. Estimates are a proxy, not "
+                        "calibrated for Polymarket.US specifically."
+                    ),
+                    "venue": "polymarket",
+                },
+            )
+            object.__setattr__(self, "_pm_caveat_logged", True)
         d: Domain = domain if domain is not None else _domain_of(category)
         # Per-cent units in the regression
         P_cents = float(price) * 100.0

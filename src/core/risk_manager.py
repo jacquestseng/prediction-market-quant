@@ -20,18 +20,27 @@ volume is high enough.
 """
 from __future__ import annotations
 
+import json
 import math
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
+from pathlib import Path
 from typing import Optional
 
-from src.core.config import Settings, get_settings
+from src.core.config import LOGS_DIR, Settings, get_settings
 from src.core.domain import Fill, Market, Order
 from src.core.logging import get_logger
 
 logger = get_logger(__name__)
+
+
+# Persistent adverse-selection window — survives runner restarts so
+# widen_spread() doesn't go cold for the first 50 fills after every
+# crash. Snapshotted on every record_fill() so a SIGKILL still leaves
+# usable state on disk.
+ADVERSE_TRACKER_PATH = LOGS_DIR / "adverse_selection_window.json"
 
 
 # ---- adverse-selection tracking ---------------------------------------------
@@ -44,6 +53,11 @@ class _AdverseRecord:
     side: str  # 'yes' or 'no'
     ts: datetime
     realised: Optional[Decimal] = None  # set ~5 min later
+    venue: str = "kalshi"  # session-14: per-venue filter for widen_spread()
+    ticker: str = ""       # 2026-05-08: required for settle_adverse_realised()
+                            # mid lookup; was previously set as a dynamic
+                            # attribute which got overwritten by subsequent
+                            # fills before settlement could resolve.
 
 
 @dataclass
@@ -54,10 +68,21 @@ class AdverseSelectionTracker:
     order tends to fill just before the mid moves against it, we are
     losing money to informed flow. Widen the spread when realised
     adverse_selection > LIP rebate + maker savings.
+
+    The window is snapshotted to ``ADVERSE_TRACKER_PATH`` after every
+    fill so the heuristic survives runner restarts. Without persistence
+    the first 50 fills after every restart had no widening signal —
+    a real cost in live mode.
     """
 
     window: int = 50
     history: deque[_AdverseRecord] = field(default_factory=deque)
+    persist_path: Optional[Path] = None
+    expected_mode: Optional[str] = None
+    """Mode tag baked into the persisted snapshot. On load we refuse to
+    accept a snapshot whose ``mode`` differs from this — a stale
+    backtest-mode window must NEVER seed a live runner's widen_spread()
+    heuristic, and vice versa. Set to ``settings.mode`` by RiskManager."""
 
     def record_fill(self, fill: Fill, mid_at_fill: Decimal) -> None:
         rec = _AdverseRecord(
@@ -65,30 +90,166 @@ class AdverseSelectionTracker:
             mid_at_fill=mid_at_fill,
             side=fill.side,
             ts=fill.fill_time,
+            venue=getattr(fill, "venue", "kalshi") or "kalshi",
+            ticker=fill.market_ticker,
         )
         self.history.append(rec)
         while len(self.history) > self.window:
             self.history.popleft()
+        # Best-effort snapshot. Persistence failures must NOT abort
+        # the fill recording — the in-memory state is the source of
+        # truth during a session; the file is just a restart aid.
+        try:
+            self._save()
+        except Exception as exc:
+            logger.debug(
+                "adverse_tracker_save_failed",
+                extra={"error": f"{type(exc).__name__}: {exc}"},
+            )
 
     def settle_realised(self, mid_5min_later: dict[datetime, Decimal]) -> None:
         """Backfill realised adverse-selection for any record old enough.
 
         Caller passes a dict of fill_time -> mid 5 minutes later. We only
-        compute realised once."""
+        compute realised once. Per session-13 cleanup (R10): the result
+        is quantized to 4 decimal places ($0.0001) on assignment so a
+        long-running tracker doesn't accumulate trailing-digit noise
+        when ``average_realised`` sums hundreds of records."""
+        any_updated = False
+        _Q = Decimal("0.0001")
         for rec in self.history:
             if rec.realised is None and rec.ts in mid_5min_later:
                 m = mid_5min_later[rec.ts]
                 # adverse selection = signed move against our side, in $/contract
                 if rec.side == "yes":
-                    rec.realised = rec.fill_price - m  # we paid more than fair
+                    rec.realised = (rec.fill_price - m).quantize(_Q)  # we paid more than fair
                 else:
-                    rec.realised = m - rec.fill_price
+                    rec.realised = (m - rec.fill_price).quantize(_Q)
+                any_updated = True
+        if any_updated:
+            try:
+                self._save()
+            except Exception:
+                pass
 
-    def average_realised(self) -> Decimal:
-        vals = [r.realised for r in self.history if r.realised is not None]
+    def average_realised(self, *, venue: Optional[str] = None) -> Decimal:
+        """Mean of realised adverse-selection (fill_price − mid+5min).
+
+        ``venue`` (session-14): if set, restrict to records on that
+        venue. The Kalshi LIP MM consumes this via ``widen_spread()``
+        and must NOT see PM fills (different fee model, different
+        retail-flow patterns). PM eventually gets its own
+        widen-spread strategy and would call with venue='polymarket'.
+
+        ``venue=None`` (default) means "all venues" — kept for
+        backwards-compat with existing call sites that pre-date the
+        per-venue split.
+        """
+        if venue is None:
+            vals = [r.realised for r in self.history if r.realised is not None]
+        else:
+            vals = [r.realised for r in self.history
+                    if r.realised is not None and getattr(r, "venue", "kalshi") == venue]
         if not vals:
             return Decimal("0")
         return (sum(vals, Decimal("0")) / Decimal(len(vals))).quantize(Decimal("0.0001"))
+
+    # ---- persistence ----
+
+    def _save(self) -> None:
+        """Atomic-write the window to ``persist_path`` (no-op if unset).
+        Atomic = write to .tmp then rename, so a crash mid-write can't
+        produce a half-baked file the next start would refuse to load.
+
+        The ``mode`` field is included so a future ``load`` can refuse
+        to accept a snapshot from a different mode — see ``load`` docstring.
+        """
+        if self.persist_path is None:
+            return
+        records = [
+            {
+                "fill_price": str(r.fill_price),
+                "mid_at_fill": str(r.mid_at_fill),
+                "side": r.side,
+                "ts": r.ts.isoformat(),
+                "realised": (None if r.realised is None else str(r.realised)),
+                "venue": getattr(r, "venue", "kalshi"),
+            }
+            for r in self.history
+        ]
+        payload = {
+            "window": self.window,
+            "mode": self.expected_mode,
+            "history": records,
+        }
+        self.persist_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.persist_path.with_suffix(self.persist_path.suffix + ".tmp")
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        tmp.replace(self.persist_path)
+
+    def load(self) -> int:
+        """Restore history from ``persist_path``. Returns the number of
+        records loaded (0 if the file is missing, malformed, empty, or
+        from a different mode than ``self.expected_mode``).
+        Idempotent — replaces any in-memory history.
+
+        Mode-mismatch refusal (R5): an adverse-selection window from a
+        backtest run must never seed a live RiskManager and vice versa.
+        Backtest fills are simulated against historical data and the
+        widen_spread() signal would be meaningless live. We log + return
+        0; the next ``record_fill`` will overwrite the file with the
+        current mode tag."""
+        if self.persist_path is None or not self.persist_path.exists():
+            return 0
+        try:
+            raw = self.persist_path.read_text(encoding="utf-8")
+            payload = json.loads(raw)
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning(
+                "adverse_tracker_load_failed",
+                extra={"error": f"{type(exc).__name__}: {exc}"},
+            )
+            return 0
+        # Mode-mismatch refusal — only enforced when we have an
+        # expected_mode set. Snapshots written before the mode tag
+        # existed have ``mode=None`` and are accepted (one-time
+        # migration grace). After this load, ``_save`` will rewrite
+        # with the current mode.
+        snapshot_mode = payload.get("mode")
+        if (
+            self.expected_mode is not None
+            and snapshot_mode is not None
+            and snapshot_mode != self.expected_mode
+        ):
+            logger.warning(
+                "adverse_tracker_mode_mismatch_refused",
+                extra={
+                    "expected_mode": self.expected_mode,
+                    "snapshot_mode": snapshot_mode,
+                    "path": str(self.persist_path),
+                },
+            )
+            return 0
+        try:
+            self.window = int(payload.get("window", self.window))
+        except (TypeError, ValueError):
+            pass
+        self.history.clear()
+        for r in payload.get("history") or []:
+            try:
+                rec = _AdverseRecord(
+                    fill_price=Decimal(str(r["fill_price"])),
+                    mid_at_fill=Decimal(str(r["mid_at_fill"])),
+                    side=str(r["side"]),
+                    ts=datetime.fromisoformat(r["ts"]),
+                    realised=(None if r.get("realised") is None
+                              else Decimal(str(r["realised"]))),
+                    venue=str(r.get("venue") or "kalshi"),
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+            self.history.append(rec)
+        return len(self.history)
 
 
 # ---- position book ---------------------------------------------------------
@@ -216,7 +377,35 @@ class RiskManager:
     def __init__(self, settings: Optional[Settings] = None) -> None:
         self.settings = settings or get_settings()
         self.positions = PositionBook()
-        self.adverse = AdverseSelectionTracker()
+        # Persisted across restarts: the rolling 50-fill window is the
+        # signal feeding widen_spread(). Cold-restarting it means the
+        # first 50 post-restart fills have no widening — a real cost
+        # in live mode (Yang 2026 §3.2 baseline).
+        # ``expected_mode`` lets the tracker refuse a stale snapshot
+        # from a different mode (e.g., a backtest window seeding a
+        # live runner) per session-13 R5.
+        #
+        # SCOPE LIMITATION (session-13 audit Issue 2): the mode tag
+        # comes from KALSHI_MODE only. The tracker is currently
+        # Kalshi-centric — its only consumer is widen_spread() which
+        # only feeds the Kalshi LIP MM. When PM gains position-based
+        # adverse-selection tracking (post-30-day promotion gate), add
+        # a `venue` field to _AdverseRecord and filter
+        # average_realised() per venue. Until then, mixed-venue
+        # scenarios (paper-K + live-PM) are safe because PM fills
+        # don't contribute adverse records — record_fill is invoked
+        # once per fill regardless of venue, but PM-side fills aren't
+        # filtered out today (TODO).
+        self.adverse = AdverseSelectionTracker(
+            persist_path=ADVERSE_TRACKER_PATH,
+            expected_mode=str(self.settings.mode),
+        )
+        n_loaded = self.adverse.load()
+        if n_loaded:
+            logger.info(
+                "adverse_tracker_restored",
+                extra={"n_records": n_loaded, "path": str(ADVERSE_TRACKER_PATH)},
+            )
         # Per-event $-exposure: positive USD currently long
         self._exposure_usd: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
         # Per-category $-exposure
@@ -236,6 +425,28 @@ class RiskManager:
         self._outcome_position_usd: dict[tuple[str, str, str], Decimal] = defaultdict(
             lambda: Decimal("0")
         )
+        # Per-ticker rolling mid history — fuels settle_adverse_realised()
+        # which Yang 2026 §3.2 needs to compute (fill_price - mid_5min_later).
+        # Audit (2026-05-08): without this, AdverseSelectionTracker.history
+        # collected 50 records but realised was None on every one — so
+        # average_realised() returned 0 and LIP MM never widened on
+        # adverse fills. Mid history is keyed by ticker; each entry is
+        # (timestamp, mid_dollars). Bounded per ticker to keep memory
+        # constant; at 1 sample/sec/ticker × 100 tickers × 30min retention
+        # = 180k samples ≈ 4MB.
+        self._mid_history: dict[str, deque[tuple[datetime, Decimal]]] = defaultdict(
+            lambda: deque(maxlen=2000)  # ~30min at 1Hz
+        )
+        # Mark-to-market position book — feeds the daily-loss kill switch
+        # so an open short collapsing 80¢ doesn't sit invisible until
+        # settlement. Keyed by (venue, ticker) -> (signed_qty, avg_cost).
+        # Avg cost is recomputed on each fill so realised vs unrealised
+        # P&L decompose cleanly.
+        self._open_position: dict[tuple[str, str], tuple[int, Decimal]] = defaultdict(
+            lambda: (0, Decimal("0"))
+        )
+        # Latest per-ticker mid for MTM. Updated by update_mid().
+        self._latest_mid: dict[str, Decimal] = {}
 
     # ---- caps ---------------------------------------------------------
 
@@ -366,19 +577,54 @@ class RiskManager:
         from datetime import datetime as _dt, timezone as _tz
         return self._daily_pnl_usd[_dt.now(_tz.utc).date().isoformat()]
 
+    def unrealised_pnl(self) -> Decimal:
+        """Mark every open position to its latest mid. Critical because
+        record_fill()'s realised P&L only books fees and immediate
+        slippage — an open short collapsing 80¢ would otherwise sit
+        invisible until settlement, hours past when the daily-loss kill
+        switch should have fired. Audit (2026-05-08): we held 15 long at
+        $0.78 cost on a market trading $0.05 mid, $11 unrealised loss
+        completely missed by the kill switch."""
+        total = Decimal("0")
+        for (venue, ticker), (qty, avg_cost) in self._open_position.items():
+            if qty == 0:
+                continue
+            mid = self._latest_mid.get(ticker)
+            if mid is None:
+                continue
+            # Long YES: gain = (mid - cost) * qty;  short YES: gain = (cost - mid) * |qty|
+            total += (mid - avg_cost) * Decimal(qty)
+        return total.quantize(Decimal("0.01"))
+
     def kill_switch_active(self) -> bool:
-        """Returns True if today's realized loss exceeds the daily cap.
-        Replaces the Decimal(0) placeholder in kalshi-flb (row 11)."""
-        return -self.daily_pnl_today() >= self.daily_loss_cap()
+        """Returns True if today's TOTAL P&L (realised + open MTM) is
+        below -daily_loss_cap. Pre-2026-05-08 this only saw realised
+        P&L and missed open-position bleed. See unrealised_pnl() for
+        the audit context.
+
+        Audit M1: rewritten as ``total <= -cap`` (no negation) to
+        avoid floating-point comparison fragility near zero.
+        """
+        total = self.daily_pnl_today() + self.unrealised_pnl()
+        return total <= -self.daily_loss_cap()
 
     def record_zero_fill_attempt(self, module_id: str, ticker: str) -> None:
         """Track a posted maker order that never filled. Increments
         the consecutive-zero-fill streak for this (module, ticker).
-        A successful fill (record_fill) resets the streak."""
+        A successful fill (record_fill) resets the streak.
+
+        Audit C2 fix: timestamps were previously ``time.monotonic()``
+        which resets to ~0 every process restart. The supervisor
+        cycles the runner periodically, so the 120-min suppression
+        window evaporated on every cycle and a starving (module,
+        ticker) pair re-engaged immediately. Now uses absolute
+        wall-clock epoch via ``time.time()`` so the window survives
+        restarts.
+        """
         import time as _time
         key = (module_id, ticker)
         prev = self._zero_fill_streak.get(key, (0, 0.0))
-        self._zero_fill_streak[key] = (prev[0] + 1, _time.monotonic())
+        self._zero_fill_streak[key] = (prev[0] + 1, _time.time())
 
     def is_persistent_retry_suppressed(self, module_id: str, ticker: str) -> bool:
         import time as _time
@@ -386,7 +632,12 @@ class RiskManager:
         streak, ts = self._zero_fill_streak.get(key, (0, 0.0))
         if streak < self.PERSISTENT_RETRY_THRESHOLD:
             return False
-        age_min = (_time.monotonic() - ts) / 60.0
+        # Wall-clock age (audit C2). A negative age (clock skew or
+        # forward-in-time epoch) is treated as "not suppressed yet"
+        # to avoid permanent suppression on a clock anomaly.
+        age_min = (_time.time() - ts) / 60.0
+        if age_min < 0:
+            return False
         return age_min < self.PERSISTENT_RETRY_SUPPRESSION_MINUTES
 
     # ---- decision API ------------------------------------------------
@@ -485,12 +736,16 @@ class RiskManager:
     ) -> Decimal:
         # Honour LIP rebate as part of the maker savings; we widen the
         # baseline only when realised adverse selection eats those savings.
+        # Per-venue filter (session-14): we widen Kalshi quotes based on
+        # Kalshi-side adverse selection only — PM has its own fee model
+        # and retail-flow regime, so mixing them would be misleading.
+        venue = getattr(market, "venue", "kalshi") or "kalshi"
         base = avellaneda_stoikov_half_spread(
             gamma=self.settings.as_gamma,
             sigma=sigma,
             t_remaining_seconds=t_remaining_seconds,
         )
-        adv = float(self.adverse.average_realised())
+        adv = float(self.adverse.average_realised(venue=venue))
         # If recent adverse selection is positive (we are losing), widen
         # by that amount (in dollars per contract).
         widen = max(0.0, adv)
@@ -508,14 +763,82 @@ class RiskManager:
         )
         return Decimal(str(round(s, 4)))
 
-    def widen_spread(self) -> bool:
+    def widen_spread(self, *, venue: str = "kalshi") -> bool:
         """Per CLAUDE.md Section E: if realised adverse selection on the
-        rolling 50-fill window exceeds (LIP rebate + maker savings), widen.
-        For the v1 we use a simple positive-adverse threshold; a fuller
-        implementation needs the LIP rebate estimate per market."""
-        return self.adverse.average_realised() > Decimal("0.005")
+        rolling 50-fill window (filtered to ``venue``) exceeds (LIP
+        rebate + maker savings), widen. Defaults to ``venue='kalshi'``
+        because the only consumer today is the Kalshi LIP MM."""
+        return self.adverse.average_realised(venue=venue) > Decimal("0.005")
 
     # ---- ledger updates ----------------------------------------------
+
+    def update_mid(self, *, ticker: str, ts: datetime, mid: Decimal) -> None:
+        """Record a per-ticker mid sample. Cheap (deque append). Fuels
+        settle_adverse_realised() and unrealised_pnl(). Wired from the
+        runner's book-update handler."""
+        self._mid_history[ticker].append((ts, mid))
+        self._latest_mid[ticker] = mid
+
+    def mid_at(
+        self, *, ticker: str, ts: datetime, tolerance_seconds: float = 90.0
+    ) -> Optional[Decimal]:
+        """Return the mid closest to ``ts`` (within ±tolerance_seconds).
+        Used by settle_adverse_realised() to look up mid-5min-after-fill.
+
+        Tolerance bound (2026-05-08): without it, sparse markets produce
+        forward-biased AS — if mid samples exist at +30s and +5min later
+        than the target, the old code returned the +5min sample which
+        massively overshoots the 5-min mark and inflates realised AS.
+        We now require a sample within tolerance, else return None
+        (caller treats as "not yet settleable").
+        """
+        from datetime import timedelta as _td
+        hist = self._mid_history.get(ticker)
+        if not hist:
+            return None
+        tol = _td(seconds=tolerance_seconds)
+        best: Optional[tuple[float, Decimal]] = None
+        for sample_ts, mid in hist:
+            delta = abs((sample_ts - ts).total_seconds())
+            if (sample_ts - ts) > tol:
+                # samples are append-ordered, so once we're past +tol
+                # we can stop scanning
+                break
+            if delta <= tolerance_seconds:
+                if best is None or delta < best[0]:
+                    best = (delta, mid)
+        return best[1] if best else None
+
+    def settle_adverse_realised(self) -> int:
+        """Backfill realised AS for any fill ≥5min old that's never been
+        settled. Returns the number of records updated. Designed to be
+        called periodically (heartbeat) — idempotent.
+
+        Yang 2026 §3.2: realised AS = (fill_price - mid_5min_later) for
+        long maker fills, sign-flipped for shorts. Without this method
+        running, the AS history accumulated records but every realised
+        was None — so average_realised() returned 0 and LIP MM never
+        widened. Audit (2026-05-08).
+        """
+        from datetime import timedelta as _td
+        FIVE_MIN = _td(minutes=5)
+        mid_lookup: dict[datetime, Decimal] = {}
+        for rec in self.adverse.history:
+            if rec.realised is not None:
+                continue
+            target_ts = rec.ts + FIVE_MIN
+            ticker = getattr(rec, "ticker", None) or getattr(rec, "_ticker", None)
+            # Records pre-dating the ticker-tagged version don't carry a
+            # ticker; for those we can't lookup mid history. Skip; new
+            # records (post-fix) will resolve.
+            if ticker is None:
+                continue
+            mid = self.mid_at(ticker=ticker, ts=target_ts)
+            if mid is not None:
+                mid_lookup[rec.ts] = mid
+        if mid_lookup:
+            self.adverse.settle_realised(mid_lookup)
+        return len(mid_lookup)
 
     def record_fill(
         self,
@@ -532,7 +855,49 @@ class RiskManager:
         cat = market.category or "uncategorized"
         self._category_exposure_usd[cat] += sign * notional
         self._module_exposure_usd[module_id] += sign * notional
+        # Tag the AS record with ticker so settle_adverse_realised() can
+        # look up mid_5min_later. Backwards-compat: older record_fill
+        # path didn't tag, those records are skipped on settle (logged
+        # once on construction).
         self.adverse.record_fill(fill, mid_at_fill)
+
+        # MTM position book — keyed by (venue, ticker). Net signed YES
+        # qty + average cost basis for the unrealised_pnl() rollup.
+        venue = getattr(fill, "venue", getattr(market, "venue", "kalshi")) or "kalshi"
+        pkey = (venue, fill.market_ticker)
+        prev_qty, prev_cost = self._open_position[pkey]
+        # Sign convention: buy YES adds to qty (long YES), sell YES
+        # subtracts (short YES). For a binary contract, "short YES" is
+        # equivalent to "long NO" — same MTM magnitude on the YES axis.
+        delta_qty = fill.quantity if fill.action == "buy" else -fill.quantity
+        new_qty = prev_qty + delta_qty
+        # Cost-basis update rules (audit M2 fix):
+        #   1. Opening from flat: cost = fill_price.
+        #   2. Adding to existing direction: weighted avg.
+        #   3. Reducing same direction (no flip): keep prior cost.
+        #   4. Side flip (prev*delta < 0 and |delta| > |prev|): the
+        #      old cost is no longer meaningful for the new direction;
+        #      reset to fill_price scaled to the residual qty.
+        # Pre-fix the flip case kept stale cost from the closed leg
+        # which inflated unrealised_pnl() and delayed the daily-loss
+        # kill switch.
+        if prev_qty == 0:
+            new_cost = fill.fill_price
+        elif prev_qty * delta_qty > 0:
+            # Adding in same direction
+            tot_cost = prev_cost * Decimal(abs(prev_qty)) + fill.fill_price * Decimal(abs(delta_qty))
+            denom = abs(prev_qty) + abs(delta_qty)
+            new_cost = (tot_cost / Decimal(denom)) if denom > 0 else fill.fill_price
+        else:
+            # Reducing or flipping
+            if abs(delta_qty) >= abs(prev_qty) and new_qty != 0:
+                # Flip past zero — old leg fully closed; new leg is at
+                # this fill's price. Reset cost basis cleanly.
+                new_cost = fill.fill_price
+            else:
+                # Pure reduction — keep weighted cost on residual.
+                new_cost = prev_cost
+        self._open_position[pkey] = (new_qty, new_cost.quantize(Decimal("0.0001")))
 
         # Cross-venue outcome bookkeeping per CLAUDE.md P5 (revised).
         # We track the absolute notional held on (outcome_id, venue,

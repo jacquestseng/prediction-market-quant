@@ -200,8 +200,18 @@ def _diagnose() -> str:
 
     ws_connected, age = _ws_health()
     if age is not None and age > 600:
-        return (f"⚠ Last heartbeat {_format_age(age)} ago — WS may be down. "
-                f"Check supervisor logs.")
+        # Suppress the false alarm right after a supervisor restart:
+        # the heartbeats table still holds the last row from the
+        # previous runner, but the new runner needs ~60s to write
+        # its first heartbeat. If the supervisor has been alive for
+        # less than max(2 × heartbeat cadence, 180s), trust that
+        # the runner is still booting and skip the alarm.
+        sup_uptime = float(_supervisor_health().get("supervisor_uptime_seconds", 0) or 0)
+        if 0 < sup_uptime < 180:
+            pass  # supervisor just restarted; first heartbeat pending
+        else:
+            return (f"⚠ Last heartbeat {_format_age(age)} ago — WS may be down. "
+                    f"Check supervisor logs.")
 
     days = _paper_session_days()
     if days < 30:
@@ -268,6 +278,28 @@ def render() -> str:
     if ws_age is not None:
         ws_label = "✅ live" if ws_ok and ws_age < 120 else "⚠ stale"
         lines.append(f"- **WS**: {ws_label} (last msg {_format_age(ws_age)} ago)")
+    # Pipeline activity counters from latest heartbeat (session 7).
+    # Lets the operator see "is the firehose alive?" without reading
+    # the session log. Quiet overnight = low book/trade counts but
+    # nonzero; broken pipeline = all zeros.
+    last_hb = _last_heartbeat() or {}
+    raw_hb: dict = {}
+    try:
+        if last_hb.get("raw_json"):
+            raw_hb = json.loads(last_hb["raw_json"])
+    except (TypeError, ValueError):
+        pass
+    n_books = raw_hb.get("n_book_updates_last_60s")
+    n_trades = raw_hb.get("n_public_trades_last_60s")
+    n_signals = raw_hb.get("n_signals_last_60s")
+    if any(v is not None for v in (n_books, n_trades, n_signals)):
+        lines.append(
+            f"- **Pipeline (last 60s)**: "
+            f"book updates `{n_books or 0}`, "
+            f"public trades `{n_trades or 0}`, "
+            f"strategy signals `{n_signals or 0}`, "
+            f"fills `{last_hb.get('fills_last_60s') or 0}`"
+        )
     if recon:
         recon_age = "—"
         try:
@@ -301,6 +333,19 @@ def render() -> str:
     lines.append("|---|---|---:|---:|---:|---:|---:|")
     # Module list expanded for session 6 to include Module 6 IFF and
     # the three cross-venue Modules 7-9 (which currently observe-only).
+    # Suppress per-module risk-adjusted stats below MIN_FILLS_FOR_STATS
+    # to keep the "100% hit rate / 730% return on 2 fills" noise out of
+    # the operator's headline. Until we have ≥10 fills, the column
+    # reads "—" and the operator sees only the raw fill count.
+    MIN_FILLS_FOR_STATS = 10
+    # Cross-venue modules are disabled by design until outcome_mappings.yaml
+    # is populated (Stage 2 deferred per DESIGN_DECISIONS.md D7-5). Tag
+    # them in the status column so an operator never confuses inert
+    # with broken (audit M9).
+    DISABLED_BY_DESIGN = {
+        "cross_venue_lead_lag", "cross_venue_retail_fade",
+        "cross_venue_calibration_residual",
+    }
     for mid in (
         "lip_mm", "flb_residual", "cme_macro", "informed_flow_fader",
         "cross_venue_lead_lag", "cross_venue_retail_fade",
@@ -308,15 +353,25 @@ def render() -> str:
     ):
         m = metrics.get(mid, {})
         st = status.get(mid, "—")
-        sort = "—" if m.get("sortino") is None else f"{m['sortino']:.2f}"
-        hr = "—" if m.get("hit_rate") is None else f"{m['hit_rate']:.1%}"
-        ann = "—" if m.get("ann_capital_return_pct") is None else f"{m['ann_capital_return_pct']:.1f}%"
+        if mid in DISABLED_BY_DESIGN:
+            st = "off (Stage 2)"
         n_f = m.get("n_fills", 0)
+        enough = n_f >= MIN_FILLS_FOR_STATS
+        sort = (f"{m['sortino']:.2f}" if (enough and m.get("sortino") is not None) else "—")
+        hr = (f"{m['hit_rate']:.1%}" if (enough and m.get("hit_rate") is not None) else "—")
+        ann = (f"{m['ann_capital_return_pct']:.1f}%" if (enough and m.get("ann_capital_return_pct") is not None) else "—")
         kc_for = next((c for c in kc if c["module_id"] == mid), None)
         d = "—" if kc_for is None else (
             "BREACHED" if kc_for["breached"] else str(kc_for["distance"])
         )
         lines.append(f"| {mid} | {st} | {sort} | {hr} | {ann} | {n_f} | {d} |")
+    lines.append("")
+    lines.append(
+        "_Modules `cross_venue_*` show `off (Stage 2)` because they are "
+        "disabled until `config/outcome_mappings.yaml` has populated "
+        "entries — see `DESIGN_DECISIONS.md` D7-5. This is by design, "
+        "not a fault state._"
+    )
     lines.append("")
 
     # Kill criteria

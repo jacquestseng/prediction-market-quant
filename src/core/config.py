@@ -117,6 +117,11 @@ class Settings:
     # Misc
     log_level: str = "INFO"
 
+    # Polymarket.US mode (independent of Kalshi per CLAUDE.md P6 revised).
+    # PM has NO demo environment; legal values are 'backtest'|'paper'|'live'.
+    # The runner falls back to 'paper' when POLYMARKET_MODE is unset.
+    polymarket_mode: RunMode = "paper"
+
     # ---- derived URLs ----
 
     @property
@@ -142,22 +147,23 @@ class Settings:
         """
         lines = [
             "=" * 64,
-            f"KALSHI_MODE: {self.mode}",
-            f"KALSHI_ENV:  {self.kalshi_env}",
-            f"REST base:   {self.rest_base}",
-            f"WS URL:      {self.ws_url}",
-            f"Key ID:      {self.api_key_id}",
-            f"Key path:    {self.private_key_path}",
-            f"Bankroll:    ${self.bankroll_usd:,.2f}",
-            f"Rate tier:   {self.rate_limit_tier}",
+            f"KALSHI_MODE:     {self.mode}",
+            f"POLYMARKET_MODE: {self.polymarket_mode}",
+            f"KALSHI_ENV:      {self.kalshi_env}",
+            f"REST base:       {self.rest_base}",
+            f"WS URL:          {self.ws_url}",
+            f"Key ID:          {self.api_key_id}",
+            f"Key path:        {self.private_key_path}",
+            f"Bankroll:        ${self.bankroll_usd:,.2f}",
+            f"Rate tier:       {self.rate_limit_tier}",
             "=" * 64,
         ]
         body = "\n".join(lines)
-        if self.mode in ("live", "demo"):
-            warn = (
-                "REAL ORDERS WILL BE PLACED" if self.mode == "live"
-                else "DEMO ORDERS (FAKE MONEY) WILL BE PLACED"
-            )
+        if self.mode in ("live", "demo") or self.polymarket_mode == "live":
+            if self.mode == "live" or self.polymarket_mode == "live":
+                warn = "REAL ORDERS WILL BE PLACED"
+            else:
+                warn = "DEMO ORDERS (FAKE MONEY) WILL BE PLACED"
             return _red_bold(f"{body}\n!!! {warn} !!!")
         return body
 
@@ -214,9 +220,29 @@ def load_settings(*, override_mode: Optional[RunMode] = None) -> Settings:
         )
     mode: RunMode = raw_mode  # type: ignore[assignment]
 
+    # POLYMARKET_MODE: independent gating per CLAUDE.md P6 (revised). PM
+    # has NO demo environment so 'demo' is not a legal value here. Fail
+    # fast on a typo (M4 audit fix — silent permissive comparison was a
+    # latent foot-gun on promotion).
+    raw_pm_mode = (os.environ.get("POLYMARKET_MODE", "paper") or "paper").lower()
+    if raw_pm_mode not in ("backtest", "paper", "live"):
+        raise ConfigError(
+            f"POLYMARKET_MODE must be one of backtest|paper|live, got "
+            f"{raw_pm_mode!r}. Polymarket.US has no demo environment."
+        )
+    pm_mode: RunMode = raw_pm_mode  # type: ignore[assignment]
+
     key_id, key_path = _resolve_keys(env_name)
 
+    # Bankroll validation (M3 audit fix). 0 makes every cap 0 (silent
+    # risk-block); negative makes caps permissive. Either way the runner
+    # is misconfigured. We require strictly positive.
     bankroll = Decimal(os.environ.get("KALSHI_BANKROLL_USD", "1000"))
+    if bankroll <= 0:
+        raise ConfigError(
+            f"KALSHI_BANKROLL_USD must be > 0, got {bankroll}. Caps + Kelly "
+            f"sizing degenerate at 0; negative bankroll makes caps permissive."
+        )
 
     # Ensure log dirs exist so callers don't have to defensively mkdir
     for d in (LOGS_DIR, LOGS_PAPER_DIR, LOGS_LIVE_DIR, LOGS_DEMO_DIR, LOGS_BACKTEST_DIR):
@@ -235,6 +261,7 @@ def load_settings(*, override_mode: Optional[RunMode] = None) -> Settings:
         as_gamma=float(os.environ.get("AS_GAMMA", "0.1")),
         kelly_fraction=float(os.environ.get("KELLY_FRACTION", "0.25")),
         log_level=os.environ.get("LOG_LEVEL", "INFO"),
+        polymarket_mode=pm_mode,
     )
     return s
 
