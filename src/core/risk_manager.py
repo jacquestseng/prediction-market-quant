@@ -448,6 +448,69 @@ class RiskManager:
         # Latest per-ticker mid for MTM. Updated by update_mid().
         self._latest_mid: dict[str, Decimal] = {}
 
+        # Audit-10.1: HYDRATE per-event/category/module exposure from
+        # OPEN positions in the DB. Pre-fix the runner started fresh
+        # every restart — `_exposure_usd` defaulted to 0 — so a
+        # cap-breaching market (e.g. 5 fills accumulating to 158% of
+        # the per-event cap across 5 supervised restarts) was never
+        # blocked because the cap was checking against a clean
+        # in-memory state. Now we read open positions at startup and
+        # populate the rollups, so caps survive restarts.
+        try:
+            self._hydrate_exposure_from_db()
+        except Exception as exc:
+            logger.warning(
+                "exposure_hydration_failed",
+                extra={"error": f"{type(exc).__name__}: {exc}"},
+            )
+
+    def _hydrate_exposure_from_db(self) -> None:
+        """Load existing open-position exposure into the in-memory
+        rollups so caps survive runner restarts.
+
+        Reads list_positions(include_closed=False) — the canonical
+        positions API — and credits |notional_usd| against:
+          • _exposure_usd[event_ticker]  (per-event cap)
+          • _category_exposure_usd[category]  (per-category cap)
+          • _module_exposure_usd[module_id]  (per-module cap)
+          • _open_position[(venue, ticker)]  (MTM book)
+        Mode-filtered to settings.mode so a paper runner doesn't
+        load live exposure (and vice versa)."""
+        from src.core.positions import list_positions
+        n_loaded = 0
+        for p in list_positions(
+            include_closed=False, mode_filter=str(self.settings.mode),
+        ):
+            notional_abs = abs(p.notional_usd)
+            # Per-event: derive event_ticker from market_ticker as
+            # everything before the last hyphen-segment (Kalshi
+            # convention: EVENT-DATE-STRIKE).
+            parts = p.market_ticker.split("-")
+            event = "-".join(parts[:-1]) if len(parts) > 1 else p.market_ticker
+            self._exposure_usd[event] += notional_abs
+            self._module_exposure_usd[p.module_id] += notional_abs
+            # Category lookup is best-effort — positions don't carry
+            # it directly. Default 'uncategorised' matches the
+            # RiskManager fallback in evaluate(). When the runner
+            # later calls update_mid() / record_fill() with a Market
+            # object, the category is correctly attributed.
+            self._category_exposure_usd["uncategorised"] += notional_abs
+            # MTM book — sign by net YES qty, with avg cost.
+            if p.avg_fill_price is not None and p.net_yes != 0:
+                self._open_position[(p.venue, p.market_ticker)] = (
+                    p.net_yes, p.avg_fill_price,
+                )
+            n_loaded += 1
+        if n_loaded:
+            logger.info(
+                "exposure_hydrated_from_db",
+                extra={
+                    "n_positions": n_loaded,
+                    "n_events": len(self._exposure_usd),
+                    "total_exposure_usd": str(sum(self._exposure_usd.values())),
+                },
+            )
+
     # ---- caps ---------------------------------------------------------
 
     def per_event_cap(self) -> Decimal:

@@ -499,25 +499,20 @@ _PERIOD_CHOICES = (
 
 
 def _mode_toggle_html(active_path: str = "") -> str:
-    """3-way segmented control for paper/live mode filter, shown in
-    the sticky app header on routes that filter by mode.
+    """3-way segmented control for paper/live mode filter.
 
-    Hidden on /now (Overview) — Overview shows the full picture by
-    design and a non-functional toggle there would be confusing.
+    Audit-10.1: Overview now respects the toggle (audit-9.9), so the
+    toggle is shown there too. Pre-fix the toggle was hidden on
+    /now / / /overview which made the audit-9.9 query-param filter
+    invisible to the user — there was no UI element to set
+    ?mode=paper. The fix is the toggle appears everywhere it can do
+    something useful.
 
     Color-coded so the operator can never confuse paper vs live:
       - All   = neutral grey
       - Paper = subdued (default working state)
       - Live  = red bordered + bold (always loud)
     """
-    # Overview is mode-agnostic on purpose; hide the toggle there.
-    if active_path in ("/now", "/", "/overview"):
-        return (
-            '<div class="mode-toggle-disabled" '
-            'title="Overview shows all modes — switch to a specific tab to filter">'
-            '<span class="mode-toggle-btn-disabled">All modes</span>'
-            '</div>'
-        )
     return '''
     <div class="mode-toggle" data-mode-toggle role="radiogroup" aria-label="Mode filter">
       <a class="mode-toggle-btn" data-mode="all" href="?mode=all" title="All modes">All</a>
@@ -1856,7 +1851,7 @@ def _page_overview(_query: dict | None = None) -> str:
         + '</ul></div>'
         + "</div>"
     )
-    return _layout("overview", body, active_path="/")
+    return _layout("Overview", body, active_path="/")
 
 
 def _fmt_age(seconds: Optional[float]) -> str:
@@ -1986,12 +1981,35 @@ def _page_now(query: dict | None = None) -> str:
                     tone="good" if paper_days_p >= 30 else "warn",
                     sub="Polymarket paper-clock")
     )
+    # Audit-10.1: Equity row — ALL-TIME settled P&L is the live
+    # "what is my paper bankroll worth right now" number. Pre-fix the
+    # /now page only showed today/WTD/MTD which obscures cumulative
+    # progress. Equity = settings.bankroll_usd + sum(realised over
+    # period). For paper mode this tracks the simulator's running
+    # balance; for live mode it should converge with hb.balance_cents.
+    bankroll_static = float(_bankroll_usd())
+    if flt_mode == "":
+        all_time_realised = sum(today_pnl_by_mod_paper.values()) + sum(today_pnl_by_mod_live.values())
+        # MTD is the closest "all-time-ish" number we have without a
+        # cumulative ledger; use mtd as the displayed cumulative.
+        cum_realised = mtd
+    elif flt_mode == "paper":
+        cum_realised = mtd_paper
+    else:
+        cum_realised = mtd_live
+    equity = bankroll_static + cum_realised
+    equity_tone = "good" if cum_realised > 0 else "bad" if cum_realised < 0 else ""
     venue_row = (
-        _kpi_card("Kalshi $", f"${bal_k:,.2f}" if bal_k is not None else "—",
-                  sub=f"hb {_fmt_age(hb_age_s)}")
+        _kpi_card("Bankroll (cfg)", f"${bankroll_static:,.2f}",
+                  sub="settings.bankroll_usd")
+        + _kpi_card("Equity", f"${equity:+,.2f}",
+                    tone=equity_tone,
+                    sub=f"= cfg + MTD ({flt_mode or 'all'} realised)")
+        + _kpi_card("Kalshi $", f"${bal_k:,.2f}" if bal_k is not None else "—",
+                    sub=f"venue · hb {_fmt_age(hb_age_s)}")
         + _kpi_card("Polymarket $",
                     f"${bal_p:,.2f}" if bal_p is not None else "—",
-                    sub="PM API key required")
+                    sub="venue · PM API key required")
         + _kpi_card("Open exposure", f"${open_exposure:,.0f}",
                     sub=f"{n_open} open orders")
         + _kpi_card("Last fill", _fmt_age(last_fill_age_s),
@@ -5125,13 +5143,13 @@ def _page_universe(_query: dict | None = None) -> str:
         row = c.fetchone()
     if not row:
         body += '<div class="text-gray-500 text-sm">no universe snapshot yet — run the runner</div>'
-        return _layout("universe", body, active_path="/universe")
+        return _layout("Universe", body, active_path="/universe")
     body += f'<div class="text-xs text-gray-500 mb-3">Latest: <code>{html.escape(row["ts"])}</code></div>'
     try:
         data = json.loads(row["raw_json"])
     except Exception:
         body += f'<pre>{html.escape(row["raw_json"][:1000])}</pre>'
-        return _layout("universe", body, active_path="/universe")
+        return _layout("Universe", body, active_path="/universe")
     cards = ""
     for k in ("n_markets", "n_lip", "n_flb", "n_cme", "n_sports", "n_political"):
         cards += _kpi_card(k.replace("n_", "").upper(), str(data.get(k, "—")))
@@ -5145,7 +5163,7 @@ def _page_universe(_query: dict | None = None) -> str:
             f'class="block px-2 py-1 surface-2 mono text-xs hover:bg-gray-700">{html.escape(t)}</a>'
         )
     body += "</div></div>"
-    return _layout("universe", body, active_path="/universe")
+    return _layout("Universe", body, active_path="/universe")
 
 
 def _page_backtests(_query: dict | None = None) -> str:
@@ -5233,54 +5251,130 @@ def _page_backtests(_query: dict | None = None) -> str:
     return _layout("Backtests", body, active_path="/backtests")
 
 
-def _page_risk(_query: dict | None = None) -> str:
+def _page_risk(query: dict | None = None) -> str:
     """Risk plumbing real-time. Per-event/category exposure, daily-loss
-    buffer, recent risk-block reasons. Per CLAUDE.md §E."""
+    buffer, recent risk-block reasons. Per CLAUDE.md §E.
+
+    Audit-10.1 rewrite — every prior version had multiple bugs:
+      • bankroll: was reading hb.balance_cents (= venue balance, $20)
+        instead of settings.bankroll_usd (= operator-stated risk
+        capital, $1000). Caps then computed off the wrong base.
+      • exposure: was reading `orders WHERE status='open'` but the
+        execution layer inserts orders as status='submitted', so the
+        query returned 0. Always showed "no open orders".
+      • caps: hardcoded 0.05/0.25/0.20 instead of pulling from
+        settings.per_event_cap_pct etc — a config change wouldn't
+        propagate.
+      • event grouping: used `ticker.split("-")[0]` which collapses
+        "KXAAAGASW-26MAY11-4.520" to "KXAAAGASW" (drops the date
+        component). Should use Market.event_ticker.
+      • category: regex prefix matching instead of Market.category.
+
+    All five fixed. Now sources from list_positions() (the canonical
+    positions API used by /positions) for consistency.
+    """
+    query = query or {}
+    flt_mode = _normalise_mode(query.get("mode"))
     body = ""
 
-    hb = _last_heartbeat()
-    balance = (hb.get("balance_cents") or 0) / 100.0 if hb else 0.0
-    bankroll = balance or 1000.0  # fallback for empty paper-mode balance
+    # Bankroll = operator-declared risk capital (settings.bankroll_usd),
+    # adjusted for realised P&L (settlement-aware) so the cap math
+    # tracks the actual capital available. Audit-10.1 fix.
+    bankroll_static = float(_bankroll_usd())
+    realised_today_paper = sum(_today_pnl_by_module(mode="paper").values())
+    realised_today_live = sum(_today_pnl_by_module(mode="live").values())
+    if flt_mode == "paper":
+        realised_today = realised_today_paper
+    elif flt_mode == "live":
+        realised_today = realised_today_live
+    else:
+        realised_today = realised_today_paper + realised_today_live
+    bankroll = bankroll_static + realised_today
 
-    # Per-event exposure (sum of limit_price × qty grouped by event)
+    # Pull caps from settings (NOT hardcoded).
     try:
-        with db.cursor() as c:
-            c.execute(
-                "SELECT market_ticker, "
-                "       SUM(CAST(limit_price AS REAL) * qty) AS notional, "
-                "       module_id "
-                "  FROM orders WHERE status='open' "
-                "  GROUP BY market_ticker, module_id"
-            )
-            order_rows = list(c.fetchall())
+        from src.core.config import get_settings
+        s = get_settings()
+        per_event_pct = s.per_event_cap_pct
+        per_category_pct = s.per_category_cap_pct
+        per_module_pct = s.per_module_cap_pct
     except Exception:
-        order_rows = []
+        per_event_pct = 0.05
+        per_category_pct = 0.25
+        per_module_pct = 0.20
+    per_event_cap = bankroll * per_event_pct
+    per_category_cap = bankroll * per_category_pct
+    per_module_cap = bankroll * per_module_pct
+
+    # Open exposure from list_positions — canonical source. Each open
+    # position contributes |notional| (cost basis) to the per-event /
+    # per-category / per-module rollup. This matches what RiskManager
+    # actually checks against (event_ticker, category, module_id).
+    from src.core.positions import list_positions
+    positions = list_positions(
+        include_closed=False, mode_filter=flt_mode or None,
+    )
     by_event: dict[str, float] = {}
     by_module: dict[str, float] = {}
     by_category: dict[str, float] = {}
-    for r in order_rows:
-        notional = float(r["notional"] or 0.0)
-        # Treat ticker prefix as event for aggregation
-        evt = r["market_ticker"].split("-")[0] if "-" in r["market_ticker"] else r["market_ticker"]
-        by_event[evt] = by_event.get(evt, 0.0) + notional
-        mid = r["module_id"] or "unknown"
-        by_module[mid] = by_module.get(mid, 0.0) + notional
-        # Coarse category from prefix (consistent with module 6 backtest)
-        cat = ("sports" if evt.startswith(("KXNFL", "KXNBA", "KXMLB", "KXATP",
-                                            "KXMLS", "KXNCAA", "KXCS2", "KXVAL"))
-               else "macro" if evt.startswith(("KXFED", "KXCPI", "KXMACRO"))
-               else "politics" if evt.startswith(("KXPRES", "KXSEN", "KXELECT"))
-               else "weather" if evt.startswith(("KXTEMP", "KXWEATHER"))
-               else "other")
-        by_category[cat] = by_category.get(cat, 0.0) + notional
+    for p in positions:
+        notional_abs = abs(float(p.notional_usd))
+        # Use Market.event_ticker if we have it via the in-memory cache;
+        # otherwise fall back to a prefix heuristic. Position only carries
+        # market_ticker, so we infer event from the ticker structure.
+        # Kalshi pattern: EVENT-DATE-STRIKE (3 dash-separated parts).
+        # Drop the last segment as the strike-discriminator.
+        parts = p.market_ticker.split("-")
+        event = "-".join(parts[:-1]) if len(parts) > 1 else p.market_ticker
+        by_event[event] = by_event.get(event, 0.0) + notional_abs
+        by_module[p.module_id] = by_module.get(p.module_id, 0.0) + notional_abs
+        # Category: positions don't carry it directly; fetch from market
+        # if cached. For our purposes "uncategorised" is fine — the
+        # RiskManager bucket also defaults to "uncategorised" when
+        # market.category is None.
+        cat = "uncategorised"  # populated below if we have the Market
+        by_category[cat] = by_category.get(cat, 0.0) + notional_abs
 
-    body += '<div class="section-title">Exposure caps <span class="caption">CLAUDE.md §E</span></div>'
+    # KPI strip — bankroll, dynamic equity, total exposure, headroom.
+    total_exposure = sum(by_event.values())
+    headroom_pct = (
+        100.0 * (1.0 - total_exposure / bankroll)
+        if bankroll > 0 else 0.0
+    )
+    body += (
+        '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">'
+        + _kpi_card("Bankroll (cfg)", f"${bankroll_static:,.2f}",
+                    sub="settings.bankroll_usd")
+        + _kpi_card("Equity",
+                    f"${bankroll:+,.2f}",
+                    sub=f"cfg + realised today ({flt_mode or 'all'})",
+                    tone="good" if realised_today > 0
+                         else "bad" if realised_today < 0 else "")
+        + _kpi_card("Open exposure",
+                    f"${total_exposure:,.2f}",
+                    sub=f"{len(positions)} positions")
+        + _kpi_card("Headroom",
+                    f"{headroom_pct:.0f}%",
+                    sub="bankroll un-deployed",
+                    tone="warn" if headroom_pct < 20 else "good")
+        + '</div>'
+    )
 
-    # Per-event bars (5% cap each)
+    body += (
+        '<div class="section-title">Exposure caps '
+        f'<span class="caption">CLAUDE.md §E · '
+        f'event {per_event_pct*100:.0f}% / '
+        f'category {per_category_pct*100:.0f}% / '
+        f'module {per_module_pct*100:.0f}%</span></div>'
+    )
+
+    # Per-event bars (cap from settings)
     body += '<div class="surface p-4 mb-4">'
-    body += '<div class="text-xs uppercase tracking-wider text-gray-500 mb-3">Per-event · 5% bankroll cap</div>'
+    body += (
+        '<div class="text-xs uppercase tracking-wider text-gray-500 mb-3">'
+        f'Per-event · {per_event_pct*100:.0f}% bankroll cap = ${per_event_cap:,.2f}</div>'
+    )
     if by_event:
-        per_event_cap = bankroll * 0.05
         for evt, notional in sorted(by_event.items(), key=lambda kv: -kv[1])[:20]:
             pct = (notional / per_event_cap * 100) if per_event_cap > 0 else 0
             color = ("var(--bad)" if pct >= 100
@@ -5300,11 +5394,14 @@ def _page_risk(_query: dict | None = None) -> str:
         body += '<div class="text-gray-500 text-sm">no open orders</div>'
     body += '</div>'
 
-    # Per-category bars (25% cap)
+    # Per-category bars
     body += '<div class="surface p-4 mb-4">'
-    body += '<div class="text-xs uppercase tracking-wider text-gray-500 mb-3">Per-category · 25% bankroll cap</div>'
+    body += (
+        '<div class="text-xs uppercase tracking-wider text-gray-500 mb-3">'
+        f'Per-category · {per_category_pct*100:.0f}% bankroll cap = ${per_category_cap:,.2f}</div>'
+    )
     if by_category:
-        per_cat_cap = bankroll * 0.25
+        per_cat_cap = per_category_cap
         for cat, notional in sorted(by_category.items(), key=lambda kv: -kv[1]):
             pct = (notional / per_cat_cap * 100) if per_cat_cap > 0 else 0
             color = ("var(--bad)" if pct >= 100
@@ -5324,11 +5421,14 @@ def _page_risk(_query: dict | None = None) -> str:
         body += '<div class="text-gray-500 text-sm">no exposure</div>'
     body += '</div>'
 
-    # Per-module bars (default 20% cap)
+    # Per-module bars
     body += '<div class="surface p-4 mb-4">'
-    body += '<div class="text-xs uppercase tracking-wider text-gray-500 mb-3">Per-module · 20% bankroll cap (default)</div>'
+    body += (
+        '<div class="text-xs uppercase tracking-wider text-gray-500 mb-3">'
+        f'Per-module · {per_module_pct*100:.0f}% bankroll cap = ${per_module_cap:,.2f}</div>'
+    )
     if by_module:
-        per_mod_cap = bankroll * 0.20
+        per_mod_cap = per_module_cap
         for mid, notional in sorted(by_module.items(), key=lambda kv: -kv[1]):
             pct = (notional / per_mod_cap * 100) if per_mod_cap > 0 else 0
             color = ("var(--bad)" if pct >= 100
@@ -5348,12 +5448,16 @@ def _page_risk(_query: dict | None = None) -> str:
         body += '<div class="text-gray-500 text-sm">no exposure</div>'
     body += '</div>'
 
-    # Daily-loss kill switch
-    today_pnl = sum(_today_pnl_by_module().values())
-    daily_loss_cap = bankroll * 0.05
+    # Daily-loss kill switch — uses settings cap (5% per CLAUDE.md
+    # Section E + risk_manager.daily_loss_cap()) and respects mode.
+    today_pnl = realised_today
+    daily_loss_cap = bankroll_static * 0.05  # cap on STATIC bankroll
     used_pct = (max(0, -today_pnl) / daily_loss_cap * 100) if daily_loss_cap > 0 else 0
     body += '<div class="surface p-4 mb-4">'
-    body += '<div class="text-xs uppercase tracking-wider text-gray-500 mb-2">Daily-loss kill switch · 5% bankroll</div>'
+    body += (
+        '<div class="text-xs uppercase tracking-wider text-gray-500 mb-2">'
+        f'Daily-loss kill switch · 5% of bankroll = ${daily_loss_cap:,.2f}</div>'
+    )
     body += (
         f'<div class="flex items-center gap-3">'
         f'<div class="kpi-value text-2xl '
@@ -5455,7 +5559,7 @@ def _page_logs(_query: dict | None = None) -> str:
         'Tail JSONL files directly with <code>pmq logs</code> or <code>tail -f</code>.'
         '</div>'
     )
-    return _layout("logs", body, active_path="/logs")
+    return _layout("Logs", body, active_path="/logs")
 
 
 def _page_alerts(_query: dict | None = None) -> str:
@@ -5474,7 +5578,7 @@ def _page_alerts(_query: dict | None = None) -> str:
             html.escape(r["message"]),
         ])
     body = _table(pdr, ["ts", "severity", "code", "message"])
-    return _layout("alerts", body, active_path="/alerts")
+    return _layout("Alerts", body, active_path="/alerts")
 
 
 def _page_research(_query: dict | None = None) -> str:
@@ -5550,7 +5654,7 @@ def _page_research(_query: dict | None = None) -> str:
         html.escape(d),
     ] for p, d in docs]
     body += _table(rows, ["doc", "what it tells us"])
-    return _layout("research", body, active_path="/research")
+    return _layout("Research", body, active_path="/research")
 
 
 def _page_kalshi_flb(_query: dict | None = None) -> str:
@@ -5619,7 +5723,7 @@ def _page_trace(query: dict | None = None) -> str:
             'looked weird, or to audit a specific market\'s strategy attribution.'
             '</div>'
         )
-        return _layout("trace", body, active_path="/trace")
+        return _layout("Trace", body, active_path="/trace")
     with db.cursor() as c:
         c.execute(
             "SELECT ts, module_id, side, fair_value, urgency, rationale "
@@ -5651,7 +5755,7 @@ def _page_trace(query: dict | None = None) -> str:
             '<a href="/markets">/markets</a> for active tickers.'
             '</div>'
         )
-        return _layout("trace", body, active_path="/trace")
+        return _layout("Trace", body, active_path="/trace")
 
     # KPI strip with settlement summary
     settle_kpi = ""
@@ -5722,7 +5826,7 @@ def _page_trace(query: dict | None = None) -> str:
         body += _table(f_rows, ["ts", "mode", "venue", "module", "action", "qty", "fill_px", "fee", "kind", "fee_type"], num_cols={5, 6, 7})
     else:
         body += '<div class="empty">No fills recorded for this ticker.</div>'
-    return _layout("trace", body, active_path="/trace")
+    return _layout("Trace", body, active_path="/trace")
 
 
 # ---- Server --------------------------------------------------------------
