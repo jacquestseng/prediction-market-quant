@@ -339,11 +339,16 @@ def list_positions(
         except (TypeError, ValueError):
             pass
 
-        # Annualized return on locked capital — closed positions only,
-        # only meaningful when notional > 0 and days_held > 0. Formula:
-        # (realised_pnl / |notional|) × (365 / max(days_held, 1.0)).
-        # The 1-day floor is the annualization-stability fix; the FLB
-        # kill-criterion floor is 1% per CLAUDE.md §I.
+        # Per-position metrics (closed positions). Audit-2.2:
+        # ``annualized_return_pct`` is only computed when
+        # days_held >= 7 — annualising a sub-week return inflates
+        # the figure by 50× or more (a winning Kalshi binary held
+        # 1 day reads as 36,500% ann). The kill-criterion check
+        # now uses the portfolio-level integrated dollar-days
+        # number from positions_summary instead of averaging these.
+        # We still expose ``realised_return_pct`` (the raw return
+        # on cost basis) so the operator sees per-position outcome.
+        SHORT_WINDOW_DAYS = 7.0
         annualized_return_pct: Optional[float] = None
         realised_return_pct: Optional[float] = None
         if (
@@ -354,9 +359,8 @@ def list_positions(
                 base = abs(float(notional))
                 rate = float(realised_pnl) / base
                 realised_return_pct = rate * 100.0
-                if days_held is not None:
-                    days_for_ann = max(1.0, days_held)
-                    annualized_return_pct = rate * (365.0 / days_for_ann) * 100.0
+                if days_held is not None and days_held >= SHORT_WINDOW_DAYS:
+                    annualized_return_pct = rate * (365.0 / days_held) * 100.0
             except (ArithmeticError, TypeError, ValueError):
                 annualized_return_pct = None
                 realised_return_pct = None
@@ -408,18 +412,18 @@ def list_positions(
     rebuilt_manual: list[Position] = []
     for p in manual_pos:
         manual_realised = (-p.notional_usd - p.fees_paid).quantize(Decimal("0.01"))
-        # Realised + annualized for manual close. Annualization uses
-        # max(1.0, days_held) to cap the multiplier at 365× and avoid
-        # the +100,000% display artifacts on sub-day flips.
+        # Realised + annualised for manual close. Audit-2.2:
+        # annualisation only computed for windows >= 7 days; otherwise
+        # annualising a same-day flip produces meaningless 36,500%
+        # display. Raw realised return % is always shown.
         manual_ann: Optional[float] = None
         manual_realised_ret: Optional[float] = None
         if abs(p.notional_usd) > Decimal("0.01"):
             try:
                 rate = float(manual_realised) / abs(float(p.notional_usd))
                 manual_realised_ret = rate * 100.0
-                if p.days_held:
-                    days_for_ann = max(1.0, p.days_held)
-                    manual_ann = rate * (365.0 / days_for_ann) * 100.0
+                if p.days_held and p.days_held >= 7.0:
+                    manual_ann = rate * (365.0 / p.days_held) * 100.0
             except (ArithmeticError, TypeError, ValueError):
                 pass
         rebuilt_manual.append(Position(
@@ -484,23 +488,69 @@ def positions_summary(positions: list[Position]) -> dict:
             bucket["open"] += 1
         else:
             bucket["closed"] += 1
-    # Notional-weighted avg annualized return on CLOSED positions.
-    # Captures portfolio-level capital efficiency for the section-I
-    # FLB kill-criterion floor (1% ann return on locked cap).
-    weighted_ann_num = 0.0
-    weighted_ann_den = 0.0
+    # Portfolio-level annualised return on locked capital — the
+    # honest version of the section-I kill-criterion floor (1% ann
+    # return per CLAUDE.md). Uses INTEGRATED dollar-days (audit-2.1):
+    #
+    #   capital_dollar_days = sum_i (|notional_i| × days_held_i)
+    #   window_days         = max(close_ts) - min(open_ts), in days
+    #   avg_capital_locked  = capital_dollar_days / window_days
+    #   ann_pnl             = total_realised × (365 / window_days)
+    #   weighted_ann_pct    = (ann_pnl / avg_capital_locked) × 100
+    #
+    # Pre-fix this was a notional-weighted average of per-position
+    # annualised returns; per-position ann% is `(realised/cost) ×
+    # 365/days_held` which exploded to 36,500% for any winning Kalshi
+    # binary held <1 day. The integrated form is dimensionally
+    # sound: total dollars earned per dollar-day at risk, then
+    # annualised.
+    realised_total = 0.0
+    capital_dollar_days = 0.0
+    closed_open_ts: list[str] = []
+    closed_close_ts: list[str] = []
+    n_closed_with_ann = 0
     for p in positions:
-        if p.market_result is None or p.annualized_return_pct is None:
+        if p.market_result is None or p.realised_pnl_usd is None:
             continue
+        days_h = p.days_held or 0.0
+        if days_h <= 0:
+            continue
+        notional_abs = abs(float(p.notional_usd))
+        if notional_abs <= 0:
+            continue
+        realised_total += float(p.realised_pnl_usd)
+        capital_dollar_days += notional_abs * days_h
+        closed_open_ts.append(p.open_ts)
+        closed_close_ts.append(p.settled_ts or p.last_fill_ts)
+        n_closed_with_ann += 1
+    weighted_ann: Optional[float] = None
+    avg_capital_locked: Optional[float] = None
+    if (
+        n_closed_with_ann > 0
+        and capital_dollar_days > 0
+        and closed_open_ts
+        and closed_close_ts
+    ):
         try:
-            w = abs(float(p.notional_usd))
-            weighted_ann_num += p.annualized_return_pct * w
-            weighted_ann_den += w
-        except (ArithmeticError, TypeError, ValueError):
-            continue
-    weighted_ann = (
-        weighted_ann_num / weighted_ann_den if weighted_ann_den > 0 else None
-    )
+            t_open = min(
+                datetime.fromisoformat(s.replace("Z", "+00:00"))
+                for s in closed_open_ts
+            )
+            t_close = max(
+                datetime.fromisoformat(s.replace("Z", "+00:00"))
+                for s in closed_close_ts
+                if s
+            )
+            window_days = max(
+                1.0 / 24.0,
+                (t_close - t_open).total_seconds() / 86400.0,
+            )
+            avg_capital_locked = capital_dollar_days / window_days
+            ann_pnl_dollars = realised_total * (365.0 / window_days)
+            weighted_ann = (ann_pnl_dollars / avg_capital_locked) * 100.0
+        except (TypeError, ValueError, ZeroDivisionError):
+            weighted_ann = None
+            avg_capital_locked = None
     # Total orders intent vs fill counts — surfaces the orders-vs-fills
     # ratio across the portfolio (high ratio = capital sat idle).
     total_orders = sum(p.n_orders for p in positions)
@@ -514,6 +564,15 @@ def positions_summary(positions: list[Position]) -> dict:
         "unrealised_pnl_usd": unrealised.quantize(Decimal("0.01")),
         "by_venue": by_venue,
         "weighted_annualized_return_pct": weighted_ann,
+        # Audit-2.1: explicit avg dollars locked over the closed
+        # window. Kill-criterion check now reads this + ann% to
+        # answer "is this strategy producing 1%+ on the dollars
+        # actually deployed?" — not just averaging per-position
+        # short-window inflated annualisations.
+        "avg_capital_locked_usd": (
+            round(avg_capital_locked, 2) if avg_capital_locked is not None else None
+        ),
+        "n_closed_with_ann": n_closed_with_ann,
         "n_orders_total": total_orders,
         "n_fills_total": total_fill_events,
     }

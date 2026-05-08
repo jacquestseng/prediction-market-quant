@@ -156,6 +156,112 @@ def test_capital_efficiency_punishes_long_holds():
     assert r_short.ann_return_on_locked_capital_pct > r_long.ann_return_on_locked_capital_pct
 
 
+# ---- audit-2.1 / audit-2.2 — integrated $-days regression tests --------
+
+
+def test_ann_return_uses_integrated_dollar_days_not_mean_cost():
+    """Audit-2.1: three sequential 10-contract bets at 0.50 each
+    settling 30 days apart should produce ann return on the
+    INTEGRATED capital-time, not on mean-cost-per-fill.
+
+    Sequential non-overlapping pattern:
+      • Fill 1: cost $5, won, holds 30 days then settles.
+      • Fill 2: cost $5, won, holds 30 days then settles.
+      • Fill 3: cost $5, won, holds 30 days then settles.
+
+    Total window: ~90 days. Total $-days locked: 3 × $5 × 30 = $450.
+    Window days: 90. Avg locked: $450/90 = $5 (one position at a
+    time, $5 average). Total P&L: 3 × $5 = $15. Ann pnl: $15 ×
+    365/90 ≈ $60.83. Ann return: $60.83 / $5 ≈ 1217%.
+
+    Pre-fix the formula divided $15 / mean_cost($5) × 365/mean_days(30)
+    = 3 × 365/30 × 100 = 3650% — wrong.
+
+    The integrated form (~1217%) is the right answer for capital
+    that recycles serially.
+    """
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    fills = [
+        _fill(t0, "buy", 10, 0.50, 0, 1.00, t0 + timedelta(days=30)),
+        _fill(t0 + timedelta(days=30), "buy", 10, 0.50, 0, 1.00,
+              t0 + timedelta(days=60)),
+        _fill(t0 + timedelta(days=60), "buy", 10, 0.50, 0, 1.00,
+              t0 + timedelta(days=90)),
+    ]
+    df = pd.DataFrame(fills)
+    r = compute_metrics(df, module_id="x", bankroll_usd=1000)
+    # Avg capital locked should be ~$5 (one position at a time).
+    assert r.mean_capital_deployed_dollars is not None
+    assert abs(r.mean_capital_deployed_dollars - 5.0) < 0.01
+    # Ann return ~1217% (within rounding). Pre-fix it was 3650%.
+    assert r.ann_return_on_locked_capital_pct is not None
+    assert 1100.0 < r.ann_return_on_locked_capital_pct < 1300.0
+
+
+def test_ann_return_concurrent_positions_inflates_capital():
+    """Audit-2.1: 3 concurrent positions opened the same day,
+    settling the same day 30 days later — capital actually
+    deployed is 3× because all overlap. Avg locked = $15."""
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    t1 = t0 + timedelta(days=30)
+    df = pd.DataFrame([
+        _fill(t0, "buy", 10, 0.50, 0, 1.00, t1),
+        _fill(t0, "buy", 10, 0.50, 0, 1.00, t1),
+        _fill(t0, "buy", 10, 0.50, 0, 1.00, t1),
+    ])
+    r = compute_metrics(df, module_id="x", bankroll_usd=1000)
+    # 3 concurrent positions × $5 each = $15 average capital locked
+    # over the 30-day window.
+    assert abs(r.mean_capital_deployed_dollars - 15.0) < 0.01
+    # P&L = $15 over 30 days on $15 locked = 100% in 30d ≈ 1216% ann.
+    assert 1100.0 < r.ann_return_on_locked_capital_pct < 1300.0
+
+
+def test_ann_return_subday_doesnt_explode():
+    """Audit-2.1 + audit-2.2: a fill held for 1 hour that doubles
+    in price should NOT produce a 36,000% annualised number.
+
+    Pre-fix formula floored holding_days at 1.0 and computed
+    `pnl / mean_cost × 365 / mean_days × 100`. With pnl=$5,
+    mean_cost=$5, mean_days=1.0: 5/5 × 365/1 × 100 = 36,500%.
+
+    Post-fix the integrated form is `pnl × 365 / window_days /
+    avg_locked_capital × 100`. With window_days = 1 hour
+    (= 1/24 day), pnl = $5, capital_dollar_days = $5 × 1/24 =
+    $0.208, avg_locked = $0.208 / (1/24) = $5, ann_pnl = $5 ×
+    365 × 24 = $43,800 → ann_pct ≈ 876,000%. Still huge for a
+    sub-hour fill, but mathematically honest — a position
+    earning 100% in an hour IS that productive when annualised.
+    The portfolio-level summary should be sample-size-guarded
+    (audit-2.5) so this single-fill pathology doesn't get
+    surfaced to the operator.
+    """
+    t0 = datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc)
+    t1 = t0 + timedelta(hours=1)
+    df = pd.DataFrame([
+        _fill(t0, "buy", 10, 0.50, 0, 1.00, t1),
+    ])
+    r = compute_metrics(df, module_id="x", bankroll_usd=1000)
+    # The annualised number is ENORMOUS but finite + non-None.
+    # Display layer must suppress when n_fills < threshold.
+    assert r.ann_return_on_locked_capital_pct is not None
+    assert r.ann_return_on_locked_capital_pct > 100_000.0  # confirm it's large
+    # The mean_capital should be sensible ($5, the cost basis).
+    assert abs(r.mean_capital_deployed_dollars - 5.0) < 0.01
+
+
+def test_ann_return_no_settled_returns_none():
+    """Open positions only — no settlement_ts on any fill — yields
+    None, not 0% (which would imply 'measured zero return')."""
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    df = pd.DataFrame([
+        _fill(t0, "buy", 10, 0.50, 0, None, None),
+    ])
+    r = compute_metrics(df, module_id="x", bankroll_usd=1000)
+    assert r.ann_return_on_locked_capital_pct is None
+    assert r.mean_capital_deployed_dollars is None
+
+
 # ---- metrics_io JOIN tests (session-4 plan A.7) -----------------------
 
 

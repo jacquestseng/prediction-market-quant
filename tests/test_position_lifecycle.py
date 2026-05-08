@@ -349,3 +349,63 @@ def test_summary_includes_weighted_ann_return():
     summary = positions_summary(positions)
     assert summary["weighted_annualized_return_pct"] is not None
     assert summary["weighted_annualized_return_pct"] > 0
+
+
+def test_subweek_position_suppresses_per_position_ann():
+    """Audit-2.2: a position held < 7 days has annualized_return_pct=None
+    so the dashboard column shows raw % + days held instead of an
+    inflated 36,500% annualisation."""
+    _wipe_test_data()
+    open_ts = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+    _seed_fill(
+        ticker="POS-SHORT", action="buy", qty=100, price="0.50",
+        fee="0.50", ts=open_ts,
+    )
+    db.upsert_market_resolution(
+        market_ticker="POS-SHORT", market_result="yes",
+        settled_ts=datetime.now(timezone.utc).isoformat(),
+        source="rest_settlements", settlement_value_cents=100,
+    )
+    pos = [p for p in list_positions() if p.market_ticker == "POS-SHORT"]
+    assert len(pos) == 1
+    p = pos[0]
+    # 2-day position: ann% suppressed; raw% still shown.
+    assert p.annualized_return_pct is None
+    assert p.realised_return_pct is not None
+    assert p.realised_return_pct > 90.0  # ~99%
+
+
+def test_summary_avg_capital_locked_uses_dollar_days():
+    """Audit-2.1: positions_summary returns the AVG dollars locked
+    over the closed window using integrated dollar-days. Sequential
+    non-overlapping positions should yield avg_locked = single
+    position cost; concurrent positions yield sum of costs."""
+    from src.core.positions import positions_summary
+    _wipe_test_data()
+    # Two concurrent 100×$0.50 = $50 positions opened 14 days ago
+    # and settling now. Should give avg_locked ≈ $100.
+    open_ts = (datetime.now(timezone.utc) - timedelta(days=14)).isoformat()
+    settle_ts = datetime.now(timezone.utc).isoformat()
+    _seed_fill(ticker="POS-DD-A", action="buy", qty=100, price="0.50",
+               fee="0.50", ts=open_ts)
+    _seed_fill(ticker="POS-DD-B", action="buy", qty=100, price="0.50",
+               fee="0.50", ts=open_ts)
+    db.upsert_market_resolution(
+        market_ticker="POS-DD-A", market_result="yes",
+        settled_ts=settle_ts, source="rest_settlements",
+        settlement_value_cents=100,
+    )
+    db.upsert_market_resolution(
+        market_ticker="POS-DD-B", market_result="yes",
+        settled_ts=settle_ts, source="rest_settlements",
+        settlement_value_cents=100,
+    )
+    positions = [
+        p for p in list_positions() if p.market_ticker.startswith("POS-DD-")
+    ]
+    summary = positions_summary(positions)
+    assert summary["n_closed_with_ann"] == 2
+    # Concurrent: $50 × 2 = $100 average locked over the 14-day window.
+    avg = summary["avg_capital_locked_usd"]
+    assert avg is not None
+    assert 95.0 < avg < 105.0  # tolerance for clock skew

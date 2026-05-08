@@ -220,9 +220,33 @@ def _per_fill_pnl(fills: pd.DataFrame) -> pd.Series:
 def _ann_return_on_locked_capital(
     fills: pd.DataFrame, *, bankroll_usd: float
 ) -> tuple[Optional[float], Optional[float], Optional[float]]:
-    """Return (ann_return_pct, mean_holding_days, mean_capital).
+    """Return (ann_return_pct, mean_holding_days, avg_capital_locked).
 
-    ann_return_pct = (total_pnl / mean_capital) · (365 / mean_holding_days) · 100
+    Audit-2.1 fix — integrated dollar-days formula:
+
+      capital_dollar_days = sum_i (cost_i × holding_days_i)
+      window_days         = max(settlement_ts) − min(fill_ts), in days
+      avg_capital_locked  = capital_dollar_days / window_days
+      ann_pnl             = total_pnl × (365 / window_days)
+      ann_return_pct      = (ann_pnl / avg_capital_locked) × 100
+
+    Why this is right and the old formula was wrong:
+    The previous code divided by ``mean(cost_per_fill)`` which is the
+    average size of one fill, NOT the average dollars sitting locked
+    over the window. With 3 fills of $30 each that hold for 10 days
+    inside a 30-day window, the old denominator was $30 (mean cost)
+    even though true average locked capital was $30 (one position
+    held at any moment). For overlapping concurrent positions the
+    discrepancy explodes.
+
+    The integrated form is what 'capital efficiency' means — how
+    productive is each dollar-day of risk capital deployed — and it
+    matches the FLB kill-criterion floor (1% ann_return_on_locked_cap)
+    in CLAUDE.md §I.
+
+    Returns ``mean_holding_days`` for the legacy display (we keep it
+    so existing call sites that read tuple position 1 don't break)
+    and ``avg_capital_locked`` for the dashboard's $-weighted KPI.
     """
     if "settlement_ts" not in fills.columns or fills.empty:
         return None, None, None
@@ -238,17 +262,33 @@ def _ann_return_on_locked_capital(
     settled["holding_days"] = (
         (settled["settlement_ts"] - settled["ts"]).dt.total_seconds() / 86400.0
     )
-    settled["holding_days"] = settled["holding_days"].clip(lower=1.0)
+    # Floor at 1 hour (1/24) so a sub-day fill still contributes
+    # SOME dollar-days. Pre-fix this was floored at 1 full day which
+    # over-stated capital-time on fast-settle markets.
+    settled["holding_days"] = settled["holding_days"].clip(lower=1.0 / 24.0)
     settled["cost_dollars"] = (
         settled["qty"].astype(float) * settled["fill_price"].astype(float)
     )
-    pnl = _per_fill_pnl(settled).sum()
-    mean_cap = float(settled["cost_dollars"].mean())
+    pnl = float(_per_fill_pnl(settled).sum())
+    capital_dollar_days = float(
+        (settled["cost_dollars"] * settled["holding_days"]).sum()
+    )
+    window_days = max(
+        1.0 / 24.0,
+        float(
+            (settled["settlement_ts"].max() - settled["ts"].min()).total_seconds()
+            / 86400.0
+        ),
+    )
+    if capital_dollar_days <= 0 or window_days <= 0:
+        return None, None, None
+    avg_capital_locked = capital_dollar_days / window_days
+    if avg_capital_locked <= 0:
+        return None, None, avg_capital_locked
+    ann_pnl = pnl * (365.0 / window_days)
+    ann_pct = (ann_pnl / avg_capital_locked) * 100.0
     mean_days = float(settled["holding_days"].mean())
-    if mean_cap <= 0 or mean_days <= 0:
-        return None, mean_days, mean_cap
-    ann = float(pnl / mean_cap) * (365.0 / mean_days) * 100.0
-    return ann, mean_days, mean_cap
+    return ann_pct, mean_days, avg_capital_locked
 
 
 def compute_metrics(

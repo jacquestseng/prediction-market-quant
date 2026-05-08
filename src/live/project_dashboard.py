@@ -2558,37 +2558,210 @@ def _flb_drilldown_html() -> str:
 
 
 def _lip_drilldown_html() -> str:
-    """LIP MM: cumulative LIP rebate $ over time."""
-    out = '<h3 class="text-sm font-semibold text-gray-300 mt-3 mb-2">LIP rebate accumulation</h3>'
+    """LIP MM market-maker diagnostics (audit-2.4 reframe).
+
+    A market maker is NOT evaluated like a directional strategy. The
+    KPIs that matter for LIP MM:
+
+      1. **Net inventory** by ticker (signed YES qty currently held).
+         A healthy MM oscillates near zero; large persistent inventory
+         means the Avellaneda-Stoikov skew isn't doing its job.
+      2. **Spread captured** per fill: distance from mid at fill time,
+         signed correctly (buys below mid + sells above mid both
+         positive). This is the maker's edge.
+      3. **Adverse selection** rolling avg from
+         RiskManager.AdverseSelectionTracker: (fill - mid_t+5min).
+         Negative for buys + positive for sells = good. We display
+         the venue-filtered Kalshi-only window because that's what
+         widen_spread() actually consumes.
+      4. **LIP rebate** estimate over time (still a proxy until
+         pnl_breakdown is populated).
+      5. **Realised P&L** lifetime — directional component, expected
+         to oscillate near zero for a flat MM.
+
+    Audit-2.4: previously this drill-down ONLY showed cumulative
+    realised P&L which is the wrong shape for an MM and led the
+    operator to mis-read 'why does my market-maker show a +$8
+    directional gain?'.
+    """
+    out = ('<h3 class="text-sm font-semibold text-gray-300 mt-3 mb-2">'
+           'LIP MM diagnostics</h3>')
+
+    # 1. Net inventory by ticker — top 10 by absolute qty
+    inventory_rows: list[list[str]] = []
+    try:
+        with db.cursor() as c:
+            c.execute(
+                "SELECT market_ticker,"
+                "  SUM(CASE WHEN action='buy' THEN qty ELSE -qty END) AS net_yes,"
+                "  COUNT(*) AS n"
+                " FROM fills"
+                " WHERE module_id='lip_mm'"
+                " GROUP BY market_ticker"
+                " HAVING net_yes != 0"
+                " ORDER BY ABS(net_yes) DESC"
+                " LIMIT 10"
+            )
+            for r in c.fetchall():
+                net = int(r["net_yes"] or 0)
+                tone = "good" if abs(net) <= 5 else "warn" if abs(net) <= 20 else "bad"
+                inventory_rows.append([
+                    f'<a class="mono text-xs" href="/trace?ticker='
+                    f'{html.escape(r["market_ticker"])}">'
+                    f'{html.escape(r["market_ticker"])}</a>',
+                    f'<span class="mono {tone}">{net:+d}</span>',
+                    str(r["n"] or 0),
+                ])
+    except Exception:
+        pass
+
+    if inventory_rows:
+        out += ('<div class="text-xs text-gray-500 mt-2 mb-1">'
+                'Net inventory (signed YES qty held). MM should '
+                'oscillate near 0; large +/- = A-S skew is not '
+                'flattening fast enough.</div>')
+        out += _table(
+            inventory_rows,
+            ["ticker", "net_yes", "fills"],
+            num_cols={1, 2},
+        )
+    else:
+        out += ('<div class="surface p-3 text-gray-500 text-sm">'
+                'No open LIP MM inventory.</div>')
+
+    # 2. Spread captured per recent fill (last 50). Need
+    # mid_at_fill — currently only logged in the runner heartbeat,
+    # not in the fills table; we approximate with the closest
+    # market_mids row at fill time.
+    captured_total = 0.0
+    captured_n = 0
+    try:
+        with db.cursor() as c:
+            c.execute(
+                "SELECT f.ts, f.action, f.fill_price, f.qty, f.market_ticker"
+                " FROM fills f"
+                " WHERE f.module_id='lip_mm'"
+                "   AND f.ts >= datetime('now', '-7 days')"
+                " ORDER BY f.ts DESC"
+                " LIMIT 200"
+            )
+            fill_rows = c.fetchall()
+            for fr in fill_rows:
+                # closest market_mids snapshot within ±60s
+                c.execute(
+                    "SELECT yes_mid FROM market_mids"
+                    " WHERE market_ticker = ?"
+                    "   AND ABS(strftime('%s', ts) - strftime('%s', ?)) < 60"
+                    " ORDER BY ABS(strftime('%s', ts) - strftime('%s', ?)) ASC"
+                    " LIMIT 1",
+                    (fr["market_ticker"], fr["ts"], fr["ts"]),
+                )
+                mr = c.fetchone()
+                if not mr or mr["yes_mid"] is None:
+                    continue
+                mid = float(mr["yes_mid"])
+                p = float(fr["fill_price"])
+                qty = int(fr["qty"])
+                # Maker edge: (mid - p) for buys, (p - mid) for sells.
+                edge = (mid - p) if fr["action"] == "buy" else (p - mid)
+                captured_total += edge * qty
+                captured_n += 1
+    except Exception:
+        pass
+
+    out += ('<h3 class="text-sm font-semibold text-gray-300 mt-4 mb-2">'
+            'Maker performance (last 7d)</h3>')
+    if captured_n > 0:
+        avg_per_fill = captured_total / captured_n
+        tone = "good" if avg_per_fill > 0 else "bad"
+        out += (
+            '<div class="surface p-3 text-sm">'
+            '<div class="grid grid-cols-3 gap-3">'
+            f'<div><div class="text-xs text-gray-500">Spread captured ($ total)</div>'
+            f'<div class="mono {tone}">${captured_total:+.2f}</div></div>'
+            f'<div><div class="text-xs text-gray-500">Per-fill avg</div>'
+            f'<div class="mono {tone}">${avg_per_fill:+.4f}</div></div>'
+            f'<div><div class="text-xs text-gray-500">N fills with mid</div>'
+            f'<div class="mono">{captured_n}</div></div>'
+            '</div></div>'
+        )
+    else:
+        out += ('<div class="surface p-3 text-gray-500 text-sm">'
+                'No LIP fills with matching mid snapshot in the last 7d. '
+                'Spread-captured needs mid_at_fill from market_mids — '
+                'that table is populated every 60s.</div>')
+
+    # 3. Adverse selection rolling avg
+    try:
+        from src.core.risk_manager import RiskManager
+        rm = RiskManager()
+        avg_adverse = float(rm.adverse.average_realised(venue="kalshi"))
+        adverse_n = sum(
+            1 for r in rm.adverse.history
+            if r.realised is not None and getattr(r, "venue", "kalshi") == "kalshi"
+        )
+    except Exception:
+        avg_adverse = None
+        adverse_n = 0
+    if avg_adverse is not None and adverse_n > 0:
+        # Sign convention: avg of (fill_price - mid+5min). For an MM
+        # net, this oscillates around 0. Rule of thumb: |avg| > 0.005
+        # ($0.005 per contract) means widen the spread.
+        bad = abs(avg_adverse) > 0.005
+        tone = "warn" if bad else "good"
+        verdict = (
+            "widen spread (informed flow detected)" if bad
+            else "within safe band (no widen)"
+        )
+        out += ('<h3 class="text-sm font-semibold text-gray-300 mt-4 mb-2">'
+                'Adverse selection (rolling 50-fill window, Kalshi)'
+                '</h3>')
+        out += (
+            f'<div class="surface p-3 text-sm">'
+            f'<div class="grid grid-cols-3 gap-3">'
+            f'<div><div class="text-xs text-gray-500">avg(fill - mid+5m)</div>'
+            f'<div class="mono {tone}">{avg_adverse:+.4f}</div></div>'
+            f'<div><div class="text-xs text-gray-500">N records</div>'
+            f'<div class="mono">{adverse_n}</div></div>'
+            f'<div><div class="text-xs text-gray-500">verdict</div>'
+            f'<div class="pill {tone}">{html.escape(verdict)}</div></div>'
+            f'</div></div>'
+        )
+
+    # 4. LIP rebate accumulation (legacy daily_pnl proxy — bundles
+    # rebate + maker savings + edge until pnl_breakdown lands).
+    out += ('<h3 class="text-sm font-semibold text-gray-300 mt-4 mb-2">'
+            'LIP rebate accumulation '
+            '<span class="text-xs text-gray-500">(daily_pnl proxy — '
+            'bundles rebate + maker savings + edge)</span></h3>')
     try:
         with db.cursor() as c:
             c.execute(
                 "SELECT date, realized_pnl_dollars, n_fills "
                 "  FROM daily_pnl WHERE module_id='lip_mm' "
-                "  ORDER BY date DESC LIMIT 30"
+                "  ORDER BY date DESC LIMIT 14"
             )
             rows = list(c.fetchall())
     except Exception:
         rows = []
     if not rows:
-        return out + '<div class="surface p-3 text-gray-500 text-sm">no LIP fills yet</div>'
-    rows = list(reversed(rows))
-    cum = 0.0
-    series_rows = []
-    for r in rows:
-        cum += float(r["realized_pnl_dollars"] or 0.0)
-        series_rows.append([
-            f'<span class="mono text-xs">{html.escape(r["date"])}</span>',
-            f'${float(r["realized_pnl_dollars"] or 0):+,.2f}',
-            f'${cum:+,.2f}',
-            str(r["n_fills"] or 0),
-        ])
-    out += _table(series_rows, ["date", "daily $", "cum $", "fills"],
-                  num_cols={1, 2, 3})
-    out += ('<div class="text-xs text-gray-500 mt-2">'
-            'NOTE: realized_pnl_dollars currently bundles the LIP rebate '
-            'with maker discount + edge. Once `pnl_breakdown` is populated '
-            'this drill-down will split rebate/discount/edge separately.</div>')
+        out += '<div class="surface p-3 text-gray-500 text-sm">no LIP fills yet</div>'
+    else:
+        rows = list(reversed(rows))
+        cum = 0.0
+        series_rows = []
+        for r in rows:
+            cum += float(r["realized_pnl_dollars"] or 0.0)
+            series_rows.append([
+                f'<span class="mono text-xs">{html.escape(r["date"])}</span>',
+                f'${float(r["realized_pnl_dollars"] or 0):+,.2f}',
+                f'${cum:+,.2f}',
+                str(r["n_fills"] or 0),
+            ])
+        out += _table(
+            series_rows, ["date", "daily $", "cum $", "fills"],
+            num_cols={1, 2, 3},
+        )
     return out
 
 
@@ -3762,13 +3935,24 @@ def _time_to_resolve_html(p) -> str:
 
 
 def _ord_fill_html(p) -> str:
-    """Orders submitted / fills produced. Slash (not arrow) per
-    operator request — a ratio, not a transformation."""
-    if p.n_orders > 0:
-        ratio = p.n_fills / p.n_orders
-        tone = "good" if ratio >= 0.5 else "warn" if ratio >= 0.1 else "bad"
-        return f'<span class="mono {tone}">{p.n_orders}/{p.n_fills}</span>'
-    return f'<span class="mono">—/{p.n_fills}</span>'
+    """Quote refreshes / fills. Audit-2.3: explicitly NOT a fill-rate.
+    The orders table records every quote refresh on a maker market
+    (LIP MM at 30s cadence; FLB on every book update), so the
+    refresh:fill ratio is naturally 100s-to-1 without indicating
+    anything wrong. Tone is now neutral — we show fills count
+    coloured by presence (green if any, dim if zero).
+    """
+    if p.n_fills > 0:
+        return (
+            f'<span class="mono good" title="quote refreshes / fills">'
+            f'{p.n_orders:,}<span style="color:var(--fg-2); font-size:10px;">'
+            f'/{p.n_fills}</span></span>'
+        )
+    return (
+        f'<span class="mono" style="color:var(--fg-2);" '
+        f'title="quote refreshes / fills (no fill yet)">'
+        f'{p.n_orders:,}/0</span>'
+    )
 
 
 def _ann_ev_html(p) -> str:
@@ -3786,10 +3970,11 @@ def _ann_ev_html(p) -> str:
     Falls back to days_held if no expiration data is available.
     """
     if p.market_result is None:
-        # Open position. Show BOTH the raw return-on-notional and the
-        # annualized projection. Annualization uses max(1d, horizon)
-        # to cap the multiplier at 365×; display is further bounded
-        # at ±999% so a sub-day position doesn't dominate the column.
+        # Open position. Audit-2.2: only annualise when the
+        # projection horizon is at least 7 days. For shorter
+        # horizons we show raw % + the horizon directly so the
+        # operator can do the mental math without seeing nonsense
+        # numbers like "+999%+ ann" on a 1-day market.
         if (
             p.unrealised_pnl_usd is None
             or abs(p.notional_usd) < Decimal("0.01")
@@ -3798,40 +3983,50 @@ def _ann_ev_html(p) -> str:
         try:
             rate = float(p.unrealised_pnl_usd) / abs(float(p.notional_usd))
             raw_pct = rate * 100.0
-            # Annualization horizon: prefer days_to_expiry (forward-
-            # looking projection to settlement); fall back to days_held;
-            # always floor at 1 day.
             horizon_days = (
                 p.days_to_expiry
                 if p.days_to_expiry is not None and p.days_to_expiry > 0
                 else (p.days_held if p.days_held and p.days_held > 0 else None)
             )
+            tone = "good" if raw_pct >= 0 else "bad"
             if horizon_days is None:
-                ann_str = "—"
+                hint = "—"
+            elif horizon_days < 7.0:
+                hint = f"{horizon_days:.1f}d horizon"
             else:
-                days_for_ann = max(1.0, horizon_days)
-                ann = rate * (365.0 / days_for_ann) * 100.0
+                ann = rate * (365.0 / horizon_days) * 100.0
                 ann_capped = max(-999.0, min(999.0, ann))
                 suffix = "" if ann_capped == ann else "+"
-                ann_str = f"{ann_capped:+.0f}%{suffix} ann"
-            tone = "good" if raw_pct >= 0 else "bad"
+                hint = f"{ann_capped:+.0f}%{suffix} ann"
             return (
-                f'<span class="mono {tone}" title="raw MTM / annualized">'
+                f'<span class="mono {tone}" title="raw MTM / horizon">'
                 f'{raw_pct:+.1f}%'
-                f'<span style="color:var(--fg-2); font-size:10px;"> / {ann_str}</span>'
+                f'<span style="color:var(--fg-2); font-size:10px;"> / {hint}</span>'
                 f'</span>'
             )
         except (ArithmeticError, TypeError, ValueError):
             return '<span style="color:var(--fg-2);">—</span>'
-    # Closed: show realised return % + annualized (capped) so the
-    # operator sees the actual outcome alongside the annualization.
+    # Closed: show realised return % and (when the holding window
+    # is long enough — audit-2.2: 7d) the per-position annualised.
+    # For sub-week windows we show holding days alongside the raw
+    # return so the operator sees the outcome without the misleading
+    # 36,500% annualisations Kalshi binaries can produce.
     raw = getattr(p, "realised_return_pct", None)
     ann = p.annualized_return_pct
     if raw is None and ann is None:
         return '<span style="color:var(--fg-2);">—</span>'
     if ann is None:
+        # Either days_held < 7 OR computation failed. Show raw + days_held.
         tone = "good" if (raw or 0) >= 0 else "bad"
-        return f'<span class="mono {tone}">{raw:+.1f}%</span>'
+        days_str = (
+            f"{p.days_held:.1f}d held" if p.days_held else "—"
+        )
+        return (
+            f'<span class="mono {tone}" title="realised / days held">'
+            f'{raw:+.1f}%'
+            f'<span style="color:var(--fg-2); font-size:10px;"> / {days_str}</span>'
+            f'</span>'
+        )
     ann_capped = max(-999.0, min(999.0, ann))
     suffix = "" if ann_capped == ann else "+"
     tone = "good" if ann >= 1.0 else "warn" if ann >= 0 else "bad"
@@ -4015,18 +4210,51 @@ def _page_positions(query: dict | None = None) -> str:
     realised_total = float(summary["realised_pnl_usd"])
     unrealised_total = float(summary["unrealised_pnl_usd"])
     weighted_ann = summary.get("weighted_annualized_return_pct")
-    weighted_ann_str = (
-        f"{weighted_ann:+.1f}%" if weighted_ann is not None else "—"
-    )
-    weighted_ann_tone = (
-        "good" if (weighted_ann or 0) >= 1.0
-        else "warn" if (weighted_ann or 0) >= 0
-        else "bad"
-    )
+    n_closed_with_ann = summary.get("n_closed_with_ann", 0)
+    # Audit-2.5: suppress the ann% display when the closed-position
+    # sample is below MIN_FILLS_FOR_STATS (matches the STATE.md
+    # convention so the dashboard and STATE.md never disagree).
+    MIN_CLOSED_FOR_ANN = 10
+    if weighted_ann is None or n_closed_with_ann < MIN_CLOSED_FOR_ANN:
+        weighted_ann_str = "—"
+        weighted_ann_tone = "muted"
+    else:
+        weighted_ann_str = f"{weighted_ann:+.1f}%"
+        weighted_ann_tone = (
+            "good" if (weighted_ann or 0) >= 1.0
+            else "warn" if (weighted_ann or 0) >= 0
+            else "bad"
+        )
     n_orders = summary.get("n_orders_total", 0)
     n_fills = summary.get("n_fills_total", 0)
-    fill_rate = (n_fills / max(1, n_orders)) * 100
+    # Audit-2.3: do NOT compute "fill rate" as fills/orders. The
+    # `orders` table records every quote refresh as a row (LIP MM
+    # re-quotes every 30s; FLB emits on every book update), so a
+    # 0.03% "fill rate" is just "the maker re-quoted 3,000 times
+    # to land 1 fill" — that's literally how a maker on Kalshi
+    # behaves. The number is dimensionally meaningless. Show
+    # fills/hour over the closed-position window plus a separate
+    # display of quote-refresh count.
     bankroll = _bankroll_usd()
+    # Fill cadence over the closed-position window (or last 24h if
+    # no closed positions yet).
+    avg_cap = summary.get("avg_capital_locked_usd")
+    fills_per_hour: Optional[float] = None
+    fill_window_hours: Optional[float] = None
+    try:
+        with db.cursor() as c:
+            c.execute(
+                "SELECT COUNT(*) AS n,"
+                " (julianday(MAX(ts)) - julianday(MIN(ts))) * 24.0 AS hours"
+                " FROM fills"
+                " WHERE ts >= datetime('now', '-7 days')"
+            )
+            row = c.fetchone()
+            if row and row["n"] and row["hours"] and row["hours"] > 0:
+                fills_per_hour = float(row["n"]) / float(row["hours"])
+                fill_window_hours = float(row["hours"])
+    except Exception:
+        pass
     notional_pct = (
         float(summary['total_notional_usd']) / float(bankroll) * 100
         if bankroll > 0 else 0
@@ -4053,10 +4281,21 @@ def _page_positions(query: dict | None = None) -> str:
         + _kpi_card("Ann return",
                     weighted_ann_str,
                     tone=weighted_ann_tone,
-                    sub="$-weighted on closed · floor 1%")
-        + _kpi_card("Order/Fill",
-                    f"{fill_rate:.1f}%",
-                    sub=f"{n_fills:,} fills / {n_orders:,} orders")
+                    sub=(
+                        f"need {MIN_CLOSED_FOR_ANN} closed (have {n_closed_with_ann})"
+                        if n_closed_with_ann < MIN_CLOSED_FOR_ANN
+                        else f"$-days locked: ${avg_cap:,.0f} · floor 1%"
+                        if avg_cap is not None
+                        else "$-weighted on closed · floor 1%"
+                    ))
+        + _kpi_card("Fills / hour",
+                    f"{fills_per_hour:.2f}" if fills_per_hour is not None else "—",
+                    sub=(
+                        f"{n_fills:,} fills (window: last {fill_window_hours:.0f}h) · "
+                        f"{n_orders:,} quote refreshes"
+                        if fills_per_hour is not None
+                        else f"{n_fills:,} fills / {n_orders:,} quote refreshes"
+                    ))
         + '</div>'
     )
 
