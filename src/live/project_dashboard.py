@@ -1026,38 +1026,39 @@ def _last_heartbeat() -> Optional[dict]:
 
 
 def _daily_pnl_rows_filtered(mode: Optional[str] = None) -> list[dict]:
-    """Like ``db.daily_pnl_rows()`` but applies the mode filter.
+    """Settlement-aware per-(day, module) P&L.
 
-    The ``daily_pnl`` table is rolled up across modes (no mode column),
-    so when ``mode`` is set we compute P&L on-the-fly from the fills
-    table. This is slower than the rollup but is the correct path for
-    the paper/live toggle (session-16: "completely orderly and
-    separate"). When ``mode`` is None, we fall back to the precomputed
-    rollup.
+    Audit-9.9: ALWAYS compute on-the-fly from fills + market_resolutions,
+    even when mode is unset. Pre-fix the unset-mode path read the
+    precomputed daily_pnl rollup which is only re-materialised once
+    per day by the supervisor — between materializations the
+    dashboard showed stale numbers (e.g. "Today P&L $7.40" when the
+    real number was already $12.04 because more positions had
+    settled). The on-the-fly query is cheap (~5-10ms even with 60k
+    market_resolutions) and removes an entire class of staleness
+    bug. The daily_pnl table remains for ``db_rollup.materialize()``
+    consumers (notebooks, weekly reports).
 
-    Returns a list of dicts with: date, module_id, realized_pnl_dollars,
-    n_fills, n_signals, hit_rate.
+    Returns rows with: date, module_id, realized_pnl_dollars,
+    n_fills, n_signals (always 0 in this path), hit_rate (always None).
     """
-    if not mode:
-        try:
-            return [dict(r) for r in db.daily_pnl_rows()]
-        except Exception:
-            return []
-    # Mode-filtered: compute from fills + market_resolutions.
-    # Audit-3.1: settlement-aware. Skip unsettled fills, attribute
-    # to settlement date, mirror src/core/db_rollup._realised_pnl.
+    where_clause = ""
+    params: tuple = ()
+    if mode:
+        where_clause = " WHERE f.mode = ?"
+        params = (mode,)
     try:
         with db.cursor() as c:
             c.execute(
-                """SELECT COALESCE(r.settled_ts, f.ts) AS settle_ts,
-                          f.module_id,
-                          f.fill_price, f.qty, f.fee, f.action, f.side,
-                          r.market_result, r.settlement_value_cents
-                     FROM fills f
-                     LEFT JOIN market_resolutions r
-                            ON r.market_ticker = f.market_ticker
-                    WHERE f.mode = ?""",
-                (mode,),
+                "SELECT COALESCE(r.settled_ts, f.ts) AS settle_ts,"
+                "       f.module_id,"
+                "       f.fill_price, f.qty, f.fee, f.action, f.side,"
+                "       r.market_result, r.settlement_value_cents"
+                "  FROM fills f"
+                "  LEFT JOIN market_resolutions r"
+                "         ON r.market_ticker = f.market_ticker"
+                + where_clause,
+                params,
             )
             fill_rows = list(c.fetchall())
     except Exception:
@@ -1376,8 +1377,16 @@ def _per_module_metrics(
         if df is None or len(df) == 0:
             return None
         m = compute_metrics(df, module_id=module_id, bankroll_usd=1000.0)
+        # Audit-9.9: include n_settled + mean_holding_days so the
+        # sample-size + window-days guards at _page_performance_drill
+        # actually work. Pre-fix the guard read m.get("n_settled")
+        # which was always missing, defaulted to 0, and ALWAYS
+        # triggered the "—" suppression even when the strategy had
+        # hundreds of settled fills.
         return {
             "n_fills": m.n_fills,
+            "n_settled": m.n_settled,
+            "mean_holding_days": m.mean_holding_days,
             "sortino": m.sortino_annualized,
             "sharpe": m.sharpe_annualized,
             "hit_rate": m.hit_rate,
@@ -1864,43 +1873,59 @@ def _fmt_age(seconds: Optional[float]) -> str:
 
 
 def _page_now(query: dict | None = None) -> str:
-    """Operator landing — the **Overview**. 'I just sat down at the
-    desk' meta dashboard.
+    """Operator landing — the **Overview**.
 
-    Session-17 design: the mode toggle in the header does NOT filter
-    this page. Overview is by-design "show me the full picture" —
-    if the operator wants paper-only or live-only data they navigate
-    to a specific tab (Positions / Performance / Fills) where the
-    toggle DOES filter. Keeping Overview unfiltered prevents the
-    confusing "I selected paper but the Overview still looks the
-    same" situation when there's no live data yet.
+    Audit-9.9: now respects the global mode toggle (paper / live /
+    all) like every other tab. Pre-fix this page deliberately ignored
+    the toggle — a deliberate decision in session 17 that the operator
+    has since pushed back on. Now the behavior is:
+
+      • mode=paper → show ONLY paper-mode KPIs.
+      • mode=live  → show ONLY live-mode KPIs.
+      • mode=all (or unset) → show the paper/live SPLIT so the operator
+        sees both at once. This is the audit-9.7 split rebuilt to be
+        toggle-aware.
+
+    Per-module status grid + equity chart respect the toggle too; if
+    mode=paper, modules with no paper fills show "no fills yet"
+    (rather than rolling-up paper+live).
     """
     query = query or {}
-    # NOTE: deliberately ignoring query.get("mode") — see docstring.
+    flt_mode = _normalise_mode(query.get("mode"))  # '' = all
     hb = _last_heartbeat()
     now = datetime.now(timezone.utc)
 
-    # KPI strip — Audit-9.7: paper / live SPLIT. Pre-fix the
-    # Overview deliberately conflated paper and live "to give the
-    # operator the full picture", but P6 mode discipline is the
-    # whole project — paper and live MUST be visually separated
-    # so a glance at the dashboard never confuses simulated
-    # earnings with real-money P&L.
-    # Per-module dict needed for the per-module status grid below;
-    # build it from BOTH paper and live so the strategies row shows
-    # the union (the per-module display is mode-agnostic, the
-    # headline P&L cards are split).
-    today_pnl_by_mod_paper = _today_pnl_by_module(mode="paper")
-    today_pnl_by_mod_live = _today_pnl_by_module(mode="live")
-    today_pnl_by_mod = {
-        mid: today_pnl_by_mod_paper.get(mid, 0.0) + today_pnl_by_mod_live.get(mid, 0.0)
-        for mid in set(today_pnl_by_mod_paper) | set(today_pnl_by_mod_live)
-    }
-    today_pnl_paper = sum(today_pnl_by_mod_paper.values())
-    today_pnl_live = sum(today_pnl_by_mod_live.values())
-    wtd_paper, mtd_paper = _wtd_mtd_pnl(mode="paper")
-    wtd_live, mtd_live = _wtd_mtd_pnl(mode="live")
-    today_total = today_pnl_paper + today_pnl_live  # legacy display var
+    # Per-module dict: under "all" we sum paper+live; under a single
+    # mode we read just that mode. Used by the per-module status grid.
+    if flt_mode == "":
+        today_pnl_by_mod_paper = _today_pnl_by_module(mode="paper")
+        today_pnl_by_mod_live = _today_pnl_by_module(mode="live")
+        today_pnl_by_mod = {
+            mid: (today_pnl_by_mod_paper.get(mid, 0.0)
+                  + today_pnl_by_mod_live.get(mid, 0.0))
+            for mid in (set(today_pnl_by_mod_paper) | set(today_pnl_by_mod_live))
+        }
+        today_pnl_paper = sum(today_pnl_by_mod_paper.values())
+        today_pnl_live = sum(today_pnl_by_mod_live.values())
+    else:
+        single_dict = _today_pnl_by_module(mode=flt_mode)
+        today_pnl_by_mod = single_dict
+        if flt_mode == "paper":
+            today_pnl_paper = sum(single_dict.values())
+            today_pnl_live = 0.0
+        else:
+            today_pnl_paper = 0.0
+            today_pnl_live = sum(single_dict.values())
+    if flt_mode == "":
+        wtd_paper, mtd_paper = _wtd_mtd_pnl(mode="paper")
+        wtd_live, mtd_live = _wtd_mtd_pnl(mode="live")
+    elif flt_mode == "paper":
+        wtd_paper, mtd_paper = _wtd_mtd_pnl(mode="paper")
+        wtd_live, mtd_live = (0.0, 0.0)
+    else:
+        wtd_paper, mtd_paper = (0.0, 0.0)
+        wtd_live, mtd_live = _wtd_mtd_pnl(mode=flt_mode)
+    today_total = today_pnl_paper + today_pnl_live
     wtd = wtd_paper + wtd_live
     mtd = mtd_paper + mtd_live
     open_exposure, n_open = _open_exposure_dollars()
@@ -1975,20 +2000,39 @@ def _page_now(query: dict | None = None) -> str:
                                     and 13 <= now.hour <= 23) else "",
                     sub="goes red after 4h US-business-hours")
     )
-    kpi_grid = (
-        '<div class="text-xs text-gray-500 uppercase tracking-wider mb-1 mt-2">'
-        'Paper mode</div>'
-        '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-3">'
-        + paper_pnl_row + '</div>'
-        '<div class="text-xs text-gray-500 uppercase tracking-wider mb-1 mt-2">'
-        'Live mode</div>'
-        '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-3">'
-        + live_pnl_row + '</div>'
-        '<div class="text-xs text-gray-500 uppercase tracking-wider mb-1 mt-2">'
-        'Venue + activity</div>'
-        '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">'
-        + venue_row + "</div>"
-    )
+    # Audit-9.9: render conditional on flt_mode so the page respects
+    # the global mode toggle.
+    #   flt_mode='' (= "all"): show BOTH rows (the audit-9.7 split).
+    #   flt_mode='paper':       show ONLY the paper row.
+    #   flt_mode='live'/'demo': show ONLY the live row.
+    if flt_mode == "":
+        kpi_grid = (
+            '<div class="text-xs text-gray-500 uppercase tracking-wider mb-1 mt-2">'
+            'Paper mode</div>'
+            '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-3">'
+            + paper_pnl_row + '</div>'
+            '<div class="text-xs text-gray-500 uppercase tracking-wider mb-1 mt-2">'
+            'Live mode</div>'
+            '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-3">'
+            + live_pnl_row + '</div>'
+            '<div class="text-xs text-gray-500 uppercase tracking-wider mb-1 mt-2">'
+            'Venue + activity</div>'
+            '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">'
+            + venue_row + "</div>"
+        )
+    else:
+        active_row = paper_pnl_row if flt_mode == "paper" else live_pnl_row
+        label = flt_mode.upper() + " MODE"
+        kpi_grid = (
+            f'<div class="text-xs text-gray-500 uppercase tracking-wider mb-1 mt-2">'
+            f'{label} (toggle "all" at top to compare with the other mode)</div>'
+            '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-3">'
+            + active_row + '</div>'
+            '<div class="text-xs text-gray-500 uppercase tracking-wider mb-1 mt-2">'
+            'Venue + activity</div>'
+            '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">'
+            + venue_row + "</div>"
+        )
 
     # Pipeline pulse strip — distinguish quiet market from broken pipe
     def _pulse_pill(label: str, val: int, healthy_min: int = 1) -> str:
@@ -2019,9 +2063,11 @@ def _page_now(query: dict | None = None) -> str:
         "cme_macro", "cross_venue_retail_fade",
     ):
         mtoday = today_pnl_by_mod.get(mid, 0.0)
-        # Overview always shows all-modes (see page docstring)
-        m = _per_module_metrics(mid, days=14, mode=None)
-        spark = _spark_html(_module_pnl_series(mid, mode=None))
+        # Audit-9.9: per-module metrics + sparkline now respect the
+        # mode toggle. flt_mode='' falls through as None to the
+        # underlying readers which means "all modes" — same as before.
+        m = _per_module_metrics(mid, days=14, mode=flt_mode or None)
+        spark = _spark_html(_module_pnl_series(mid, mode=flt_mode or None))
         if m is None:
             metric_line = '<div class="text-xs text-gray-500">no fills yet</div>'
         else:
@@ -2095,15 +2141,18 @@ def _page_now(query: dict | None = None) -> str:
         '</div>'
     )
 
-    # Mini equity curve chart for at-a-glance trend — Overview always
-    # shows all-modes per page docstring
+    # Audit-9.9: equity chart respects flt_mode. flt_mode='' → all modes.
     labels, total_series, per_module = _equity_curve_data(
-        days=14, mode=None,
+        days=14, mode=flt_mode or None,
     )
     if labels and total_series:
+        chart_title = (
+            f"Cumulative P&L · last 14d · "
+            f"{flt_mode or 'all modes'}"
+        )
         equity_chart_html = _chart_block(
             chart_id="now-equity",
-            title="Cumulative P&L · last 14d · all modes",
+            title=chart_title,
             height=180, chart_kind="line",
             labels=labels,
             datasets=[{
@@ -2443,37 +2492,55 @@ def _page_performance_drill(
         return _layout(f"performance · {module_id}", body,
                        active_path="/performance", refresh_seconds=60)
 
-    # Audit-9.7: sample-size guard on the per-module performance
-    # cards. Below MIN_FILLS_FOR_STATS the integrated-$-days ann
-    # return formula produces meaningless 5-figure numbers (e.g.,
-    # 93,194% from 8 settled fills) that mislead the operator
-    # about LIP MM's actual P&L. This matches the STATE.md
-    # convention so STATE and dashboard never disagree.
+    # Audit-9.9: TWO-fold sample-size guard.
+    #   (a) ≥ MIN_FILLS_FOR_STATS settled fills → suppresses noise
+    #       artifacts on tiny samples.
+    #   (b) mean_holding_days ≥ MIN_HOLDING_DAYS → ann_return on a
+    #       2-day sample annualises 5.4% to 985%, which is
+    #       mathematically right but operationally meaningless. The
+    #       window-days requirement says "annualisation only makes
+    #       sense when the average position was held long enough that
+    #       the 365× extrapolation isn't wild."
+    # Sortino / Sharpe / Hit rate / Profit factor only need (a).
+    # Ann return on locked cap needs BOTH.
     MIN_FILLS_FOR_STATS = 10
+    MIN_HOLDING_DAYS_FOR_ANN = 7.0
     n_fills_settled = int(m.get("n_settled") or 0)
-    enough = n_fills_settled >= MIN_FILLS_FOR_STATS
+    mean_days = m.get("mean_holding_days") or 0.0
+    enough_n = n_fills_settled >= MIN_FILLS_FOR_STATS
+    enough_window = mean_days >= MIN_HOLDING_DAYS_FOR_ANN
     cards = ""
-    for label, val, fmt, gates in [
-        ("Sortino (ann)", m.get("sortino"), "{:+.2f}", True),
-        ("Sharpe (ann)", m.get("sharpe"), "{:+.2f}", True),
-        ("Hit rate", m.get("hit_rate"), "{:.1%}", True),
-        ("Profit factor", m.get("profit_factor"), "{:.2f}", True),
-        ("Ann return on locked cap", m.get("ann_return_on_locked_capital_pct"), "{:.2f}%", True),
-        ("Max drawdown", m.get("max_drawdown_dollars"), "${:,.2f}", False),
-        ("N fills (settled)", n_fills_settled, "{}", False),
+    for label, val, fmt, gate in [
+        ("Sortino (ann)", m.get("sortino"), "{:+.2f}", "n"),
+        ("Sharpe (ann)", m.get("sharpe"), "{:+.2f}", "n"),
+        ("Hit rate", m.get("hit_rate"), "{:.1%}", "n"),
+        ("Profit factor", m.get("profit_factor"), "{:.2f}", "n"),
+        ("Ann return on locked cap", m.get("ann_return_on_locked_capital_pct"), "{:.2f}%", "n+window"),
+        ("Max drawdown", m.get("max_drawdown_dollars"), "${:,.2f}", "none"),
+        ("N fills (settled)", n_fills_settled, "{}", "none"),
     ]:
+        sub_msg = ""
         try:
-            if gates and not enough:
+            if gate == "n" and not enough_n:
                 v_str = "—"
+                sub_msg = f"need {MIN_FILLS_FOR_STATS} settled (have {n_fills_settled})"
+            elif gate == "n+window":
+                if not enough_n:
+                    v_str = "—"
+                    sub_msg = f"need {MIN_FILLS_FOR_STATS} settled (have {n_fills_settled})"
+                elif not enough_window:
+                    v_str = "—"
+                    sub_msg = (
+                        f"need ≥{int(MIN_HOLDING_DAYS_FOR_ANN)}d mean holding "
+                        f"({mean_days:.1f}d now — short-window ann would mislead)"
+                    )
+                else:
+                    v_str = fmt.format(val) if val is not None else "—"
             else:
                 v_str = fmt.format(val) if val is not None else "—"
         except Exception:
             v_str = "—"
-        cards += _kpi_card(
-            label, v_str,
-            sub=(f"need {MIN_FILLS_FOR_STATS} settled (have {n_fills_settled})"
-                 if gates and not enough else ""),
-        )
+        cards += _kpi_card(label, v_str, sub=sub_msg)
     body += '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-5">' + cards + '</div>'
 
     # Equity curve (interactive)
