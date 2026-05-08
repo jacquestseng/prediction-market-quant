@@ -175,6 +175,13 @@ class LIPMarketMaker(Strategy):
         self.bankroll_usd = bankroll_usd
         self.per_market_inventory_cap = per_market_inventory_cap
         self.gamma = gamma
+        # Audit-9.6 universe contribution band — see preferred_markets_kalshi.
+        # The mid-band is where the LIP scoring formula has the largest
+        # target_size (target ~ mid×(1−mid), peaks at $0.50, ≥36% of peak
+        # inside [0.10, 0.90]).
+        self._lip_min_mid = Decimal("0.10")
+        self._lip_max_mid = Decimal("0.90")
+        self._lip_max_spread_cents = 3  # tight maker quote — see _build_watchlist
         self.target_pool_size = target_pool_size_dollars
         self.target_qualifying = target_qualifying_size
         self.adverse_estimate_fn = adverse_estimate_fn
@@ -196,6 +203,51 @@ class LIPMarketMaker(Strategy):
         # Per-bucket counters for observability (read by /performance/lip).
         self.n_quotes_emitted = 0
         self.n_quotes_rejected_low_ev = 0
+
+    # ---- Universe contribution (audit-9.6) ----
+
+    def preferred_markets_kalshi(
+        self, *, all_markets: list[Market], lip_tickers: set[str],
+    ) -> Optional[list[Market]]:
+        """LIP MM wants:
+          1. Currently LIP-eligible (in /v2/incentive_programs).
+          2. Mid in [0.10, 0.90] — peak LIP target_size band.
+          3. Spread <= 3¢ — maker quote can land between bid and ask.
+          4. Active + open + has both bid AND ask.
+        Cross-checked at quote time anyway; this filter just keeps the
+        WS subscription set focused on rebate-dense markets.
+        """
+        from src.core.domain import derive_yes_ask
+        out: list[Market] = []
+        for m in all_markets:
+            if m.ticker not in lip_tickers:
+                continue
+            if m.status not in ("active", "open"):
+                continue
+            if m.yes_bid is None or m.no_bid is None:
+                continue
+            yes_ask = derive_yes_ask(m.no_bid)
+            if yes_ask is None or yes_ask <= m.yes_bid:
+                continue
+            spread_cents = int(((yes_ask - m.yes_bid) * Decimal(100)).quantize(Decimal("1")))
+            if spread_cents > self._lip_max_spread_cents:
+                continue
+            mid = ((m.yes_bid + yes_ask) / Decimal(2)).quantize(Decimal("0.0001"))
+            if mid < self._lip_min_mid or mid > self._lip_max_mid:
+                continue
+            out.append(m)
+        return out
+
+    def preferred_markets_polymarket(
+        self, *, all_markets: list[Market],
+    ) -> Optional[list[Market]]:
+        """LIP MM is Kalshi-only — Polymarket.US has no equivalent
+        active LIP-style incentive program (the gateway endpoint
+        /v1/incentives/liquidity 404s as of audit-9.6). Returning
+        an empty list explicitly signals "no PM markets, please" so
+        the runner doesn't fold this strategy into the generic PM
+        watchlist."""
+        return []
 
     # ---- Strategy hooks ----
 

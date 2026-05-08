@@ -702,6 +702,29 @@ class Runner:
             except (TypeError, ValueError):
                 return None
 
+        # Audit-9.6: LIP MID-BAND. The Kalshi LIP scoring formula
+        # (research/kalshi_docs/incentive_programs/kalshi_lip_scoring_formula.md)
+        # awards rebate proportional to target_size × time_at_top_of_book.
+        # target_size on a binary contract scales with `mid × (1−mid)`,
+        # which peaks at $0.50 and decays to ~0 at the extremes.
+        # A market with mid=$0.05 has 1/100th the rebate per fill of a
+        # mid=$0.50 market. So we prefer LIP markets with mid in
+        # [0.10, 0.90] — those carry ≥36% of the maximum rebate.
+        # Markets at the extremes get filtered out so the LIP MM
+        # universe is dollar-rebate-dense, not pure quantity.
+        LIP_MIN_MID = Decimal("0.10")
+        LIP_MAX_MID = Decimal("0.90")
+
+        def _mid_dollars(m: Market) -> Optional[Decimal]:
+            """yes_mid = (yes_bid + yes_ask) / 2 with derived ask."""
+            if m.yes_bid is None or m.no_bid is None:
+                return None
+            from src.core.domain import derive_yes_ask
+            yes_ask = derive_yes_ask(m.no_bid)
+            if yes_ask is None:
+                return None
+            return ((m.yes_bid + yes_ask) / Decimal(2)).quantize(Decimal("0.0001"))
+
         def _is_lip_live(m: Market) -> bool:
             if m.status not in ("active", "open"):
                 return False
@@ -721,6 +744,12 @@ class Runner:
             # avoid false rejections on schema variation.
             age = _market_age_hours(m)
             if age is not None and age < LIP_MIN_AGE_HOURS:
+                return False
+            # Audit-9.6 LIP mid-band: prefer markets where the LIP
+            # rebate-per-fill is meaningful. Outside [0.10, 0.90] the
+            # LIP target_size shrinks to <36% of peak.
+            mid = _mid_dollars(m)
+            if mid is not None and (mid < LIP_MIN_MID or mid > LIP_MAX_MID):
                 return False
             return True
 
@@ -757,9 +786,22 @@ class Runner:
                 if not cursor:
                     break
 
-            flb_min_price = Decimal("0.78")  # match TUNED_FAVORITE_MIN_PRICE
-            flb_max_lng = Decimal("0.18")    # match TUNED_LONGSHOT_MAX_PRICE
-            flb_max_horizon = timedelta(days=180)
+            # Audit-9.6: pull FLB scan bands from flb_config.py so the
+            # universe scanner is ALWAYS in sync with the strategy's
+            # actual entry filter. Pre-fix the runner hardcoded
+            # 0.78/0.18 while the strategy was using TUNED 0.70/0.30
+            # from the symmetric paramsearch — markets in [0.70, 0.78]
+            # and [0.18, 0.30] never got subscribed and the strategy
+            # silently produced fewer signals than it could.
+            from src.strategies.flb_config import (
+                TUNED_FAVORITE_MIN_PRICE, TUNED_FAVORITE_MAX_PRICE,
+                TUNED_LONGSHOT_MAX_PRICE, TUNED_MAX_TTR_DAYS,
+            )
+            flb_min_fav = TUNED_FAVORITE_MIN_PRICE
+            flb_max_fav = TUNED_FAVORITE_MAX_PRICE
+            flb_max_lng = TUNED_LONGSHOT_MAX_PRICE
+            flb_min_lng = Decimal("0.01")  # legal-range floor
+            flb_max_horizon = timedelta(days=TUNED_MAX_TTR_DAYS)
 
             def _is_flb_eligible(m: Market) -> bool:
                 if m.status not in ("active", "open"):
@@ -770,9 +812,9 @@ class Runner:
                         return False
                 # Price extreme: YES-ask near 1 (favorite buy) OR
                 # YES-bid near 0 (longshot sell).
-                if m.yes_ask is not None and flb_min_price <= m.yes_ask <= Decimal("0.99"):
+                if m.yes_ask is not None and flb_min_fav <= m.yes_ask <= flb_max_fav:
                     return True
-                if m.yes_bid is not None and Decimal("0.01") <= m.yes_bid <= flb_max_lng:
+                if m.yes_bid is not None and flb_min_lng <= m.yes_bid <= flb_max_lng:
                     return True
                 return False
 
@@ -1276,8 +1318,43 @@ class Runner:
             except (TypeError, ArithmeticError):
                 return 999
 
-        # Sort: tighter spread first (more maker-friendly), then by
-        # close-time proximity (near-term events see more flow).
+        # Audit-9.6: TWO-TIER PM scan optimised for the strategies
+        # that actually trade on PM today.
+        #
+        # TIER A — FLB-eligible (extreme price).
+        # Bürgi favorite-longshot residual works on yes_ask in
+        # [TUNED_FAVORITE_MIN_PRICE, 0.99] OR yes_bid in
+        # [0.01, TUNED_LONGSHOT_MAX_PRICE]. These are the markets
+        # where FLB has actual edge per the paper. We always include
+        # ALL FLB-eligible markets in the watchlist (up to half the
+        # cap) — they're the highest-EV per WS subscription.
+        #
+        # TIER B — general tight-spread (cross-venue / future
+        # strategies). Diversified across categories to give the
+        # cross-venue retail-fade module + future strategies a
+        # representative cross-section of PM's liquid book.
+        from src.strategies.flb_config import (
+            TUNED_FAVORITE_MIN_PRICE, TUNED_FAVORITE_MAX_PRICE,
+            TUNED_LONGSHOT_MAX_PRICE,
+        )
+        flb_lng_min = Decimal("0.01")
+
+        def _is_flb_extreme(m: Market) -> bool:
+            if m.yes_ask is not None and (
+                TUNED_FAVORITE_MIN_PRICE <= m.yes_ask <= TUNED_FAVORITE_MAX_PRICE
+            ):
+                return True
+            if m.yes_bid is not None and (
+                flb_lng_min <= m.yes_bid <= TUNED_LONGSHOT_MAX_PRICE
+            ):
+                return True
+            return False
+
+        flb_pool = [m for m in liquid if _is_flb_extreme(m)]
+        general_pool = [m for m in liquid if not _is_flb_extreme(m)]
+
+        # Within each pool, sort by tighter spread first, then by
+        # close-time proximity (near-term events get more flow).
         def _sort_key(m: Market) -> tuple:
             close_secs = (
                 int((m.close_time - now).total_seconds())
@@ -1285,37 +1362,50 @@ class Runner:
             )
             return (_spread_cents(m), close_secs)
 
-        liquid.sort(key=_sort_key)
+        flb_pool.sort(key=_sort_key)
+        general_pool.sort(key=_sort_key)
 
-        # Audit-9.5: diversify across categories rather than letting one
-        # category (almost always 'sports') dominate. Round-robin pick
-        # from each category until DEFAULT_PM_WATCHLIST_SIZE is filled.
-        # Also caps any single category to ~50% so even when sports has
-        # 50× more markets than politics, we still subscribe to the
-        # politics ones.
+        # Allocate up to PM_FLB_TIER_SHARE of the watchlist to FLB
+        # candidates (rounded up). The rest goes to the general
+        # diversified pool.
+        flb_target = max(1, int(self.DEFAULT_PM_WATCHLIST_SIZE * 0.6))
+        flb_chosen = flb_pool[:flb_target]
+        remaining = self.DEFAULT_PM_WATCHLIST_SIZE - len(flb_chosen)
+
+        # General pool: round-robin across categories with cap.
         from collections import defaultdict
         per_cat: dict[str, list[Market]] = defaultdict(list)
-        for m in liquid:
+        for m in general_pool:
             per_cat[m.category or "?"].append(m)
-        max_per_cat = max(2, self.DEFAULT_PM_WATCHLIST_SIZE // 2)
-        chosen: list[Market] = []
+        max_per_cat = max(2, remaining // 2 if remaining else 1)
+        general_chosen: list[Market] = []
         cat_used: dict[str, int] = defaultdict(int)
-        # Round-robin until the pool is exhausted or watchlist is full.
-        while len(chosen) < self.DEFAULT_PM_WATCHLIST_SIZE:
+        while len(general_chosen) < remaining:
             advanced = False
             for cat, lst in per_cat.items():
                 if cat_used[cat] >= max_per_cat:
                     continue
                 if cat_used[cat] >= len(lst):
                     continue
-                chosen.append(lst[cat_used[cat]])
+                general_chosen.append(lst[cat_used[cat]])
                 cat_used[cat] += 1
                 advanced = True
-                if len(chosen) >= self.DEFAULT_PM_WATCHLIST_SIZE:
+                if len(general_chosen) >= remaining:
                     break
             if not advanced:
                 break
-        # Diagnostic: how many from each category bubbled up?
+
+        chosen = flb_chosen + general_chosen
+        # De-dup by ticker in case a market was somehow in both pools.
+        seen_t: set[str] = set()
+        deduped: list[Market] = []
+        for m in chosen:
+            if m.ticker in seen_t:
+                continue
+            seen_t.add(m.ticker)
+            deduped.append(m)
+        chosen = deduped
+        # Diagnostic: how many from each tier and category bubbled up?
         by_cat: dict[str, int] = {}
         for m in chosen:
             by_cat[m.category or "?"] = by_cat.get(m.category or "?", 0) + 1
@@ -1324,6 +1414,9 @@ class Runner:
             extra={
                 "total_pulled": len(mkts),
                 "liquid": len(liquid),
+                "flb_eligible": len(flb_pool),
+                "flb_chosen": len(flb_chosen),
+                "general_chosen": len(general_chosen),
                 "chosen": len(chosen),
                 "by_category": by_cat,
             },

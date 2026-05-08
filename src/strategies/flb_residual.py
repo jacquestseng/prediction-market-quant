@@ -137,6 +137,52 @@ class FLBResidualStrategy(Strategy):
         # Skip Le 2026 opposite-bias categories for FLB-flavored signals.
         return not is_le_opposite_direction_bias_category(market.category)
 
+    # ---- Universe contribution (audit-9.6) ----
+    # FLB wants markets in [TUNED_FAVORITE_MIN_PRICE, FAVORITE_MAX_PRICE]
+    # OR [0.01, TUNED_LONGSHOT_MAX_PRICE], excluded from weather /
+    # entertainment, with TTR <= MAX_TIME_TO_RESOLUTION_DAYS.
+    def _is_flb_eligible(self, m: Market) -> bool:
+        if not self.domain_filter(m):
+            return False
+        if m.status not in ("active", "open"):
+            return False
+        if m.close_time is not None:
+            from datetime import datetime, timezone, timedelta
+            now = datetime.now(timezone.utc)
+            dt = m.close_time - now
+            if dt.total_seconds() <= 0:
+                return False
+            if dt > timedelta(days=self.MAX_TIME_TO_RESOLUTION_DAYS):
+                return False
+        # Favorite band
+        if m.yes_ask is not None and (
+            self.FAVORITE_MIN_PRICE <= m.yes_ask <= self.FAVORITE_MAX_PRICE
+        ):
+            return True
+        # Longshot band (yes_bid low → NO favorite high)
+        if m.yes_bid is not None and (
+            Decimal("0.01") <= m.yes_bid <= self.LONGSHOT_MAX_PRICE
+        ):
+            return True
+        return False
+
+    def preferred_markets_kalshi(
+        self, *, all_markets: list[Market], lip_tickers: set[str],
+    ) -> Optional[list[Market]]:
+        """FLB wants extreme-price markets, weather/entertainment excluded,
+        within MAX_TIME_TO_RESOLUTION_DAYS."""
+        return [m for m in all_markets if self._is_flb_eligible(m)]
+
+    def preferred_markets_polymarket(
+        self, *, all_markets: list[Market],
+    ) -> Optional[list[Market]]:
+        """FLB on PM uses the same Bürgi-band filter. Note: the
+        calibrator was trained on Kalshi 2024 data; the bayesian_calibration
+        module emits a one-time warning when called with venue='polymarket'
+        so the operator knows it's an approximation pending PM
+        recalibration (≥30 days of pm_trades data)."""
+        return [m for m in all_markets if self._is_flb_eligible(m)]
+
     async def on_orderbook(
         self, snap: OrderBookSnapshot, market: Market
     ) -> Iterable[Signal]:
