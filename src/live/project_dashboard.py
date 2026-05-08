@@ -53,6 +53,29 @@ _BIND_HOST = "127.0.0.1"
 _BIND_PORT = 8765
 
 
+def _build_version() -> str:
+    """Short git hash + start-time tag computed at import — appears in
+    the footer so the operator can verify which build the running
+    dashboard process is serving. Pre-audit-10.3 the user had no way
+    to tell whether their dashboard process had been restarted to
+    pick up code changes; multiple sessions of "I changed X but the
+    behaviour didn't change" turned out to be the dashboard running
+    stale code from before the change."""
+    import subprocess
+    try:
+        h = subprocess.check_output(
+            ["git", "-C", str(PROJECT_ROOT), "rev-parse", "--short", "HEAD"],
+            stderr=subprocess.DEVNULL, timeout=2,
+        ).decode("ascii").strip()
+    except Exception:
+        h = "unknown"
+    return h
+
+
+_BUILD_VERSION = _build_version()
+_BUILD_LOADED_AT = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
 # ---- HTML scaffolding -----------------------------------------------------
 
 # Minimal CSS layered on top of Tailwind for the things Tailwind doesn't
@@ -817,9 +840,12 @@ def _layout(title: str, body_html: str, *, active_path: str = "/now",
       {body_html}
     </main>
     <footer class="mt-12 pt-5 border-t text-xs mono" style="color:var(--fg-2); border-color:var(--border);">
-      pmq · CLAUDE.md P1–P6 · all writes gated through src/core/execution.py
+      pmq · build <code>{_BUILD_VERSION}</code> loaded {_BUILD_LOADED_AT}
       <span class="ml-3">·</span> keyboard: g+(n,o,u,p,r,m,k,f,s,h)
       <span class="ml-3">·</span> next refresh in {refresh_seconds}s
+      <br><span class="text-xs" style="color:var(--fg-2); opacity:0.6;">
+      CLAUDE.md P1–P6 · all writes gated through src/core/execution.py
+      </span>
     </footer>
   </div>
   <div class="refresh-indicator" style="--rs: {refresh_seconds}s;">
