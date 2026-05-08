@@ -456,8 +456,36 @@ class LIPMarketMaker(Strategy):
         # snapshot entirely. We post both or neither.
         both_pass = (score_bid > score_floor) and (score_ask > score_floor)
 
+        # Audit-9.7: HARD inventory cap. The original
+        # ``per_market_inventory_cap=50`` was a SOFT signal — it only
+        # normalised q for the Avellaneda-Stoikov skew computation
+        # but did not refuse fills that would push position past it.
+        # In paper-mode session 9, LIP MM accumulated -167 YES on a
+        # single market (3.3× the documented cap) by getting filled
+        # on sells repeatedly without compensating buys. The skew
+        # widened the ASK by 2¢ at full load but didn't disable it.
+        # Now we hard-skip the side that would worsen inventory.
+        # The two-sided LIP rebate forfeits when only one side is
+        # quoted (per docs above), but that's the correct cost of
+        # safety — we don't accumulate directional risk just to
+        # collect a rebate.
+        cap = max(1, self.per_market_inventory_cap)
+        emit_buy = both_pass
+        emit_sell = both_pass
+        if abs(q_signed) >= cap:
+            if q_signed >= cap:
+                # Already long YES at cap — can't buy more; sell-only
+                # to flatten. But sell alone forfeits the LIP rebate
+                # (one-sided), so we still need a guard against
+                # adverse-selection burning capital while one-sided.
+                emit_buy = False
+            else:
+                # Already short YES (= long NO) at cap — can't sell
+                # more. Buy-only to flatten.
+                emit_sell = False
+
         out: list[Signal] = []
-        if both_pass:
+        if emit_buy:
             out.append(
                 Signal(
                     module_id=self.module_id,
@@ -475,6 +503,7 @@ class LIPMarketMaker(Strategy):
                     source_paper="research/kalshi_docs/incentive_programs/kalshi_lip_scoring_formula.md",
                 )
             )
+        if emit_sell:
             out.append(
                 Signal(
                     module_id=self.module_id,

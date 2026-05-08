@@ -189,6 +189,25 @@ class BayesianCalibrator:
             n_obs=self.posterior.n_obs + n_added,
         )
 
+    def _pm_se_multiplier(self) -> float:
+        """Posterior SE inflator for PM markets (audit-9.7).
+
+        Starts at 1.5x when no PM data has been observed. Decays
+        toward 1.0x as PM observations accumulate, reaching 1.0x at
+        ≥1000 observed PM resolutions (= ~30+ days of meaningful
+        pm_trades volume). The decay is `1.0 + 0.5 × exp(-n/300)`
+        so the inflator drops below 1.1x around n=300, below 1.05x
+        around n=900.
+
+        Counts PM-specific observations from the underlying corpus.
+        For now the calibrator is single-corpus (Kalshi-trained) so
+        n_pm_obs starts at 0. Future enhancement: track PM-specific
+        observations and decay automatically as ``update_from_observations``
+        records them with venue='polymarket'.
+        """
+        n_pm_obs = getattr(self.posterior, "n_pm_obs", 0)
+        return 1.0 + 0.5 * math.exp(-n_pm_obs / 300.0)
+
     def estimate(
         self,
         *,
@@ -214,11 +233,12 @@ class BayesianCalibrator:
             _logging.getLogger(__name__).warning(
                 "bayesian_calibration_pm_caveat",
                 extra={
-                    "msg": (
+                    "explainer": (
                         "Bürgi prior is calibrated on Kalshi + Becker .com "
                         "data; .US-specific recalibration pending ≥30 days "
-                        "of pm_trades ingest. Estimates are a proxy, not "
-                        "calibrated for Polymarket.US specifically."
+                        "of pm_trades ingest. Posterior SE inflated by "
+                        f"{self._pm_se_multiplier()}x for PM markets so "
+                        "the CI-lower edge is more conservative."
                     ),
                     "venue": "polymarket",
                 },
@@ -239,6 +259,20 @@ class BayesianCalibrator:
             + (P_cents * self.posterior.psi_se) ** 2
         )
         y_se = math.sqrt(y_var)
+        # Audit-9.7: PM uncertainty widener. The Bürgi posterior was
+        # fit on Kalshi 2024 + Becker .com data — Polymarket.US has
+        # different retail composition (13% retail vs Kalshi's 85%+),
+        # different platform incentive structure, and different
+        # tick rounding. Until ≥30 days of pm_trades data lets us
+        # refit, we INFLATE the posterior SE for PM markets so:
+        #   1. The CI-lower edge gate (used by FLB) is more conservative
+        #      → fewer false-positive PM signals.
+        #   2. The Kelly sizer (which uses CI-lower as the edge) takes
+        #      smaller positions on PM until calibration improves.
+        # The multiplier is a soft prior — explicit factor avoids the
+        # "we're trading PM blind on Kalshi numbers" failure mode.
+        if venue == "polymarket":
+            y_se = y_se * self._pm_se_multiplier()
         # Convert cents -> dollars probability
         wr_mean = y_mean / 100.0
         wr_se = y_se / 100.0

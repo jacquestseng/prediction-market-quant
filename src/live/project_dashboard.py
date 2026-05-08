@@ -1880,10 +1880,29 @@ def _page_now(query: dict | None = None) -> str:
     hb = _last_heartbeat()
     now = datetime.now(timezone.utc)
 
-    # KPI strip — always all-modes on Overview
-    today_pnl_by_mod = _today_pnl_by_module(mode=None)
-    today_total = sum(today_pnl_by_mod.values())
-    wtd, mtd = _wtd_mtd_pnl(mode=None)
+    # KPI strip — Audit-9.7: paper / live SPLIT. Pre-fix the
+    # Overview deliberately conflated paper and live "to give the
+    # operator the full picture", but P6 mode discipline is the
+    # whole project — paper and live MUST be visually separated
+    # so a glance at the dashboard never confuses simulated
+    # earnings with real-money P&L.
+    # Per-module dict needed for the per-module status grid below;
+    # build it from BOTH paper and live so the strategies row shows
+    # the union (the per-module display is mode-agnostic, the
+    # headline P&L cards are split).
+    today_pnl_by_mod_paper = _today_pnl_by_module(mode="paper")
+    today_pnl_by_mod_live = _today_pnl_by_module(mode="live")
+    today_pnl_by_mod = {
+        mid: today_pnl_by_mod_paper.get(mid, 0.0) + today_pnl_by_mod_live.get(mid, 0.0)
+        for mid in set(today_pnl_by_mod_paper) | set(today_pnl_by_mod_live)
+    }
+    today_pnl_paper = sum(today_pnl_by_mod_paper.values())
+    today_pnl_live = sum(today_pnl_by_mod_live.values())
+    wtd_paper, mtd_paper = _wtd_mtd_pnl(mode="paper")
+    wtd_live, mtd_live = _wtd_mtd_pnl(mode="live")
+    today_total = today_pnl_paper + today_pnl_live  # legacy display var
+    wtd = wtd_paper + wtd_live
+    mtd = mtd_paper + mtd_live
     open_exposure, n_open = _open_exposure_dollars()
     counters = _pipeline_counters()
 
@@ -1922,12 +1941,29 @@ def _page_now(query: dict | None = None) -> str:
     fills_60s = counters.get("fills_60s", 0)
     bal_k = venue_balances.get("kalshi")
     bal_p = venue_balances.get("polymarket")
-    pnl_cards = (
-        _pnl_card("Today P&L", today_total, sub="all modules · all venues")
-        + _pnl_card("WTD", wtd, sub="week-to-date")
-        + _pnl_card("MTD", mtd, sub="month-to-date")
-        + _kpi_card("Kalshi $", f"${bal_k:,.2f}" if bal_k is not None else "—",
-                    sub=f"hb {_fmt_age(hb_age_s)}")
+    # Audit-9.7: Two split rows — paper P&L row, live P&L row.
+    # The operator sees at a glance "paper today: +$0.22 / live
+    # today: $0.00" and never confuses simulated returns with
+    # real-money returns.
+    paper_pnl_row = (
+        _pnl_card("Paper · Today", today_pnl_paper, sub="settled fills only")
+        + _pnl_card("Paper · WTD", wtd_paper, sub="week-to-date")
+        + _pnl_card("Paper · MTD", mtd_paper, sub="month-to-date")
+        + _kpi_card("Paper K/30", f"{paper_days_k}",
+                    tone="good" if paper_days_k >= 30 else "warn",
+                    sub="Kalshi paper-clock")
+    )
+    live_pnl_row = (
+        _pnl_card("Live · Today", today_pnl_live, sub="real-money")
+        + _pnl_card("Live · WTD", wtd_live, sub="week-to-date")
+        + _pnl_card("Live · MTD", mtd_live, sub="month-to-date")
+        + _kpi_card("Paper P/30", f"{paper_days_p}",
+                    tone="good" if paper_days_p >= 30 else "warn",
+                    sub="Polymarket paper-clock")
+    )
+    venue_row = (
+        _kpi_card("Kalshi $", f"${bal_k:,.2f}" if bal_k is not None else "—",
+                  sub=f"hb {_fmt_age(hb_age_s)}")
         + _kpi_card("Polymarket $",
                     f"${bal_p:,.2f}" if bal_p is not None else "—",
                     sub="PM API key required")
@@ -1938,16 +1974,20 @@ def _page_now(query: dict | None = None) -> str:
                                     and last_fill_age_s > 4 * 3600
                                     and 13 <= now.hour <= 23) else "",
                     sub="goes red after 4h US-business-hours")
-        + _kpi_card("Paper K/30", f"{paper_days_k}",
-                    tone="good" if paper_days_k >= 30 else "warn",
-                    sub="Kalshi paper-clock")
-        + _kpi_card("Paper P/30", f"{paper_days_p}",
-                    tone="good" if paper_days_p >= 30 else "warn",
-                    sub="Polymarket paper-clock")
     )
     kpi_grid = (
+        '<div class="text-xs text-gray-500 uppercase tracking-wider mb-1 mt-2">'
+        'Paper mode</div>'
+        '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-3">'
+        + paper_pnl_row + '</div>'
+        '<div class="text-xs text-gray-500 uppercase tracking-wider mb-1 mt-2">'
+        'Live mode</div>'
+        '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-3">'
+        + live_pnl_row + '</div>'
+        '<div class="text-xs text-gray-500 uppercase tracking-wider mb-1 mt-2">'
+        'Venue + activity</div>'
         '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">'
-        + pnl_cards + "</div>"
+        + venue_row + "</div>"
     )
 
     # Pipeline pulse strip — distinguish quiet market from broken pipe
@@ -2403,21 +2443,37 @@ def _page_performance_drill(
         return _layout(f"performance · {module_id}", body,
                        active_path="/performance", refresh_seconds=60)
 
+    # Audit-9.7: sample-size guard on the per-module performance
+    # cards. Below MIN_FILLS_FOR_STATS the integrated-$-days ann
+    # return formula produces meaningless 5-figure numbers (e.g.,
+    # 93,194% from 8 settled fills) that mislead the operator
+    # about LIP MM's actual P&L. This matches the STATE.md
+    # convention so STATE and dashboard never disagree.
+    MIN_FILLS_FOR_STATS = 10
+    n_fills_settled = int(m.get("n_settled") or 0)
+    enough = n_fills_settled >= MIN_FILLS_FOR_STATS
     cards = ""
-    for label, val, fmt in [
-        ("Sortino (ann)", m.get("sortino"), "{:+.2f}"),
-        ("Sharpe (ann)", m.get("sharpe"), "{:+.2f}"),
-        ("Hit rate", m.get("hit_rate"), "{:.1%}"),
-        ("Profit factor", m.get("profit_factor"), "{:.2f}"),
-        ("Ann return on locked cap", m.get("ann_return_on_locked_capital_pct"), "{:.2f}%"),
-        ("Max drawdown", m.get("max_drawdown_dollars"), "${:,.2f}"),
-        ("N fills", m.get("n_fills"), "{}"),
+    for label, val, fmt, gates in [
+        ("Sortino (ann)", m.get("sortino"), "{:+.2f}", True),
+        ("Sharpe (ann)", m.get("sharpe"), "{:+.2f}", True),
+        ("Hit rate", m.get("hit_rate"), "{:.1%}", True),
+        ("Profit factor", m.get("profit_factor"), "{:.2f}", True),
+        ("Ann return on locked cap", m.get("ann_return_on_locked_capital_pct"), "{:.2f}%", True),
+        ("Max drawdown", m.get("max_drawdown_dollars"), "${:,.2f}", False),
+        ("N fills (settled)", n_fills_settled, "{}", False),
     ]:
         try:
-            v_str = fmt.format(val) if val is not None else "—"
+            if gates and not enough:
+                v_str = "—"
+            else:
+                v_str = fmt.format(val) if val is not None else "—"
         except Exception:
             v_str = "—"
-        cards += _kpi_card(label, v_str)
+        cards += _kpi_card(
+            label, v_str,
+            sub=(f"need {MIN_FILLS_FOR_STATS} settled (have {n_fills_settled})"
+                 if gates and not enough else ""),
+        )
     body += '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-5">' + cards + '</div>'
 
     # Equity curve (interactive)
@@ -2614,6 +2670,24 @@ def _lip_drilldown_html() -> str:
     """
     out = ('<h3 class="text-sm font-semibold text-gray-300 mt-3 mb-2">'
            'LIP MM diagnostics</h3>')
+    # Audit-9.7: paper-mode disclaimer. Displayed settlement P&L is
+    # the right NUMBER but a misleading STORY for an MM strategy:
+    out += (
+        '<div class="surface p-3 text-xs mb-3" '
+        'style="border-left: 3px solid var(--warn);">'
+        '<strong style="color:var(--warn);">Read this before judging '
+        'LIP MM lucrativity.</strong> The "P&L" below is settlement '
+        'P&L only — it does NOT include the LIP rebate (paid '
+        'separately by Kalshi; not visible in paper mode), and it '
+        'does NOT include real-Kalshi adverse selection that the '
+        'paper sim under-models. A paper-mode LIP MM session can '
+        'show high settlement P&L when the strategy accidentally '
+        'absorbed correlated directional flow across same-event '
+        'strikes (audit-9.7 — see net-inventory column). Real LIP '
+        'income comes from <em>spread captured + rebate − adverse '
+        'selection</em>, not net YES P&L.'
+        '</div>'
+    )
 
     # 1. Net inventory by ticker — top 10 by absolute qty
     inventory_rows: list[list[str]] = []

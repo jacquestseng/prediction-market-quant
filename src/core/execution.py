@@ -332,7 +332,19 @@ class PaperSimulator:
                     r.queue_size_remaining -= size
                     survivors.append(r)
                     continue
-                fill_qty = min(order.quantity, int(size - r.queue_size_remaining))
+                # Audit-9.7: cap our fill share at MAKER_FILL_SHARE of
+                # the trade size. Pre-fix the simulator gave us 100%
+                # of every public-trade print, but real Kalshi
+                # PRORATES the trade among all makers at the same
+                # price. Without knowing other makers' depth, a
+                # defensive 50% cap matches typical maker share on
+                # liquid two-sided books — and avoids the
+                # paper-mode session-9 pathology where LIP MM
+                # appeared "lucrative" because it absorbed entire
+                # public trades alone.
+                MAKER_FILL_SHARE = Decimal("0.5")
+                effective_trade = (size - r.queue_size_remaining) * MAKER_FILL_SHARE
+                fill_qty = min(order.quantity, max(1, int(effective_trade)))
                 r.queue_size_remaining = Decimal("0")
                 if fill_qty > 0:
                     fee = fee_for_fill(
