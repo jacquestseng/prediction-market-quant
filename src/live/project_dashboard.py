@@ -756,6 +756,25 @@ def _layout(title: str, body_html: str, *, active_path: str = "/now",
             f'<span class="nav-group" data-group="{gname}">{items}</span>'
         )
     nav_html = "".join(nav_html_parts)
+    # Audit-3.2: suppress the in-page <h1> when its text duplicates
+    # the active nav label. Pages with extra context in their title
+    # ("performance · KXTEST", "kill criteria · legacy") still render
+    # the heading because the suffix carries information beyond the
+    # nav. Browser tab title is unaffected.
+    nav_label_for_path = {p: l for p, l, _ in _NAV_ITEMS}
+    nav_label = nav_label_for_path.get(active_path)
+    suppress_h1 = (
+        not title  # explicit empty
+        or (nav_label is not None and title.strip().lower() == nav_label.lower())
+    )
+    h1_block = (
+        ""
+        if suppress_h1
+        else (
+            f'<h1 class="text-2xl font-bold mb-4" '
+            f'style="letter-spacing:-0.02em;">{html.escape(title)}</h1>'
+        )
+    )
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -799,7 +818,7 @@ def _layout(title: str, body_html: str, *, active_path: str = "/now",
     {_mode_banner_html()}
     {_global_filter_bar_html(active_path)}
     <main>
-      <h1 class="text-2xl font-bold mb-4" style="letter-spacing:-0.02em;">{html.escape(title)}</h1>
+      {h1_block}
       {body_html}
     </main>
     <footer class="mt-12 pt-5 border-t text-xs mono" style="color:var(--fg-2); border-color:var(--border);">
@@ -1024,16 +1043,19 @@ def _daily_pnl_rows_filtered(mode: Optional[str] = None) -> list[dict]:
             return [dict(r) for r in db.daily_pnl_rows()]
         except Exception:
             return []
-    # Mode-filtered: compute from fills + market_resolutions
+    # Mode-filtered: compute from fills + market_resolutions.
+    # Audit-3.1: settlement-aware. Skip unsettled fills, attribute
+    # to settlement date, mirror src/core/db_rollup._realised_pnl.
     try:
         with db.cursor() as c:
             c.execute(
-                """SELECT substr(f.ts, 1, 10) AS date,
+                """SELECT COALESCE(r.settled_ts, f.ts) AS settle_ts,
                           f.module_id,
                           f.fill_price, f.qty, f.fee, f.action, f.side,
                           r.market_result, r.settlement_value_cents
                      FROM fills f
-                     LEFT JOIN market_resolutions r ON r.market_ticker = f.market_ticker
+                     LEFT JOIN market_resolutions r
+                            ON r.market_ticker = f.market_ticker
                     WHERE f.mode = ?""",
                 (mode,),
             )
@@ -1042,29 +1064,35 @@ def _daily_pnl_rows_filtered(mode: Optional[str] = None) -> list[dict]:
         return []
     by_date_module: dict[tuple[str, str], dict] = {}
     for f in fill_rows:
-        key = (f["date"], f["module_id"] or "unknown")
+        # Skip unsettled — no realised P&L until the market resolves.
+        if f["settlement_value_cents"] is None or f["market_result"] is None:
+            continue
+        try:
+            settle_day = (f["settle_ts"] or "")[:10]
+            if not settle_day:
+                continue
+            qty = int(f["qty"])
+            px = float(f["fill_price"])
+            fee = float(f["fee"] or 0)
+            settle_yes = float(f["settlement_value_cents"]) / 100.0
+            leg_payout = (
+                settle_yes if f["side"] == "yes" else (1.0 - settle_yes)
+            )
+            sign = -1.0 if f["action"] == "buy" else 1.0
+            cost = sign * qty * px
+            payout = -sign * qty * leg_payout
+            pnl = cost + payout - fee
+        except (TypeError, ValueError):
+            continue
+        key = (settle_day, f["module_id"] or "unknown")
         bucket = by_date_module.setdefault(
             key,
             {"date": key[0], "module_id": key[1],
              "realized_pnl_dollars": 0.0,
              "n_fills": 0, "n_signals": 0, "hit_rate": None},
         )
-        # Realized P&L: settlement-value − cost − fee, summed
-        # (only counts settled fills; open positions are unrealised).
-        try:
-            qty = int(f["qty"])
-            px = float(f["fill_price"])
-            fee = float(f["fee"] or 0)
-            sign = 1 if f["action"] == "buy" else -1
-            side_sign = 1 if f["side"] == "yes" else -1
-            net_signed_qty = sign * side_sign * qty
-            if f["settlement_value_cents"] is not None:
-                payout = float(f["settlement_value_cents"]) / 100.0
-                pnl = net_signed_qty * payout - sign * (qty * px) - fee
-                bucket["realized_pnl_dollars"] += pnl
-            bucket["n_fills"] += 1
-        except (TypeError, ValueError):
-            continue
+        bucket["realized_pnl_dollars"] += pnl
+        bucket["n_fills"] += 1
     return list(by_date_module.values())
 
 
@@ -2080,7 +2108,7 @@ def _page_now(query: dict | None = None) -> str:
         kpi_grid + pulse_html + equity_chart_html + fills_chart_html
         + modules_html + alerts_html + bottom_rail
     )
-    return _layout("now", body, active_path="/now", refresh_seconds=10)
+    return _layout("Overview", body, active_path="/now", refresh_seconds=10)
 
 
 # ---- /promotion ----------------------------------------------------------
@@ -2193,7 +2221,7 @@ def _page_promotion(_query: dict | None = None) -> str:
         '</div>'
     )
 
-    return _layout("promotion gating", body, active_path="/promotion",
+    return _layout("Gates", body, active_path="/promotion",
                    refresh_seconds=60)
 
 
@@ -2335,7 +2363,7 @@ def _page_performance(query: dict | None = None) -> str:
         '</div>'
     )
 
-    return _layout("performance", body, active_path="/performance",
+    return _layout("Performance", body, active_path="/performance",
                    refresh_seconds=30)
 
 
@@ -2841,7 +2869,7 @@ def _page_markets(query: dict | None = None) -> str:
     else:
         body += _markets_watchlist_html()
 
-    return _layout("markets", body, active_path="/markets", refresh_seconds=30)
+    return _layout("Markets", body, active_path="/markets", refresh_seconds=30)
 
 
 def _markets_watchlist_html() -> str:
@@ -3108,7 +3136,7 @@ def _page_fills(query: dict | None = None) -> str:
             'pipeline is actually empty — see <a href="/system">/system</a>.'
             '</div>'
         )
-        return _layout("fills", body, active_path="/fills", refresh_seconds=30)
+        return _layout("Fills", body, active_path="/fills", refresh_seconds=30)
 
     # KPIs
     n_real = sum(1 for r in rows if not r["simulated"])
@@ -3239,7 +3267,7 @@ def _page_fills(query: dict | None = None) -> str:
         fr, ["ts", "mode", "venue", "module", "ticker", "side+action", "qty", "px", "fee", "kind"],
         num_cols={6, 7, 8},
     )
-    return _layout("fills", body, active_path="/fills", refresh_seconds=30)
+    return _layout("Fills", body, active_path="/fills", refresh_seconds=30)
 
 
 def _pnl_attribution_stacked_html(labels: list, per_module: dict) -> str:
@@ -3745,7 +3773,7 @@ def _page_funnel(query: dict | None = None) -> str:
             '<a href="/system">/system</a> and <a href="/markets">/markets</a>.'
             '</div>'
         )
-        return _layout("funnel", body, active_path="/funnel", refresh_seconds=30)
+        return _layout("Funnel", body, active_path="/funnel", refresh_seconds=30)
 
     # KPI strip
     total_sig = sum(e.get("signals", 0) for e in funnel.values())
@@ -3848,7 +3876,7 @@ def _page_funnel(query: dict | None = None) -> str:
         '</div>'
     )
 
-    return _layout("funnel", body, active_path="/funnel", refresh_seconds=20)
+    return _layout("Funnel", body, active_path="/funnel", refresh_seconds=20)
 
 
 # ---- /positions ----------------------------------------------------------
@@ -4326,7 +4354,7 @@ def _page_positions(query: dict | None = None) -> str:
         body += _positions_open_section(open_pos)
         body += _positions_closed_section(closed_pos)
 
-    return _layout("positions", body, active_path="/positions",
+    return _layout("Positions", body, active_path="/positions",
                    refresh_seconds=20)
 
 
@@ -4654,7 +4682,7 @@ def _page_system(_query: dict | None = None) -> str:
     ] for f in files[:15]]
     body += _table(log_rows, ["file", "mtime UTC", "size"], num_cols={2})
 
-    return _layout("system", body, active_path="/system", refresh_seconds=15)
+    return _layout("System", body, active_path="/system", refresh_seconds=15)
 
 
 
@@ -4890,7 +4918,7 @@ def _page_strategies(_query: dict | None = None) -> str:
         pdr, ["date", "module_id", "pnl", "fills", "signals", "hit_rate", "sharpe_30d"],
         num_cols={2, 3, 4, 5, 6},
     )
-    return _layout("strategies", body, active_path="/strategies")
+    return _layout("Strategies", body, active_path="/strategies")
 
 
 def _kill_criteria_table_html() -> str:
@@ -5061,7 +5089,7 @@ def _page_backtests(_query: dict | None = None) -> str:
         '(must be ≥ 1% per week).'
         '</div>'
     )
-    return _layout("backtests", body, active_path="/backtests")
+    return _layout("Backtests", body, active_path="/backtests")
 
 
 def _page_risk(_query: dict | None = None) -> str:
@@ -5264,7 +5292,7 @@ def _page_risk(_query: dict | None = None) -> str:
         f'</div>'
     )
 
-    return _layout("risk", body, active_path="/risk", refresh_seconds=15)
+    return _layout("Risk", body, active_path="/risk", refresh_seconds=15)
 
 
 def _page_logs(_query: dict | None = None) -> str:
@@ -5405,7 +5433,7 @@ def _page_params(_query: dict | None = None) -> str:
         row = c.fetchone()
     if not row:
         body += '<div class="text-gray-500 text-sm">no config snapshots yet</div>'
-        return _layout("params", body, active_path="/params")
+        return _layout("Config", body, active_path="/params")
     body += f'<div class="text-xs text-gray-500 mb-3">As of <code>{html.escape(row["ts"])}</code></div>'
     try:
         data = json.loads(row["raw_json"])
@@ -5424,7 +5452,7 @@ def _page_params(_query: dict | None = None) -> str:
         for r in prior:
             body += f'<li><code class="text-xs">{html.escape(r["ts"])}</code></li>'
         body += "</ul>"
-    return _layout("params", body, active_path="/params")
+    return _layout("Config", body, active_path="/params")
 
 
 def _page_trace(query: dict | None = None) -> str:
