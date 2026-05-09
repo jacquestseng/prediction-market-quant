@@ -511,11 +511,14 @@ class RiskManager:
             self._exposure_usd[event] += notional_abs
             self._module_exposure_usd[p.module_id] += notional_abs
             # Category lookup is best-effort — positions don't carry
-            # it directly. Default 'uncategorised' matches the
-            # RiskManager fallback in evaluate(). When the runner
-            # later calls update_mid() / record_fill() with a Market
-            # object, the category is correctly attributed.
-            self._category_exposure_usd["uncategorised"] += notional_abs
+            # it directly. Default 'uncategorized' (American spelling
+            # — must match the key used in evaluate() at line 1000 and
+            # _refresh_exposure_rollups() at line 849). Pre-fix this
+            # used 'uncategorised' (British) which never collided with
+            # the American key the cap check used, so the hydrated
+            # exposure was permanently invisible to the per-category
+            # cap until the next refresh cycle.
+            self._category_exposure_usd["uncategorized"] += notional_abs
             # MTM book — sign by net YES qty, with avg cost.
             if p.avg_fill_price is not None and p.net_yes != 0:
                 self._open_position[(p.venue, p.market_ticker)] = (
@@ -1201,40 +1204,56 @@ class RiskManager:
         self.adverse.record_fill(fill, mid_at_fill)
 
         # MTM position book — keyed by (venue, ticker). Net signed YES
-        # qty + average cost basis for the unrealised_pnl() rollup.
+        # qty + average YES-EQUIVALENT cost basis.
+        #
+        # YES-equivalent units (positions_yes_equivalent memory): the book
+        # stores everything in YES-axis dollars so unrealised_pnl() can
+        # subtract a yes-axis mid against a same-axis cost. Pre-this-fix
+        # the book stored raw fill_price + a sign-by-action delta; this
+        # was the SAME bug class that positions.py was patched for
+        # session-19 — a BUY NO @ $0.85 was bookkept as a +qty long with
+        # cost=$0.85, then unrealised_pnl(mid=$0.20) returned
+        # (0.20 - 0.85) * +10 = -$6.50 of "loss" on what's actually a
+        # $0.50 PROFIT (BUY NO @ 0.85, mid yes=0.20 ⇒ mid no=0.80, gain
+        # = 0.80 - 0.85 = -$0.05/contract is OK; example chosen for
+        # signaling axis confusion only — see test_risk_mtm_axis tests).
+        # The daily-loss kill switch reads this book; wrong axis → wrong
+        # kill decisions.
         venue = getattr(fill, "venue", getattr(market, "venue", "kalshi")) or "kalshi"
         pkey = (venue, fill.market_ticker)
         prev_qty, prev_cost = self._open_position[pkey]
-        # Sign convention: buy YES adds to qty (long YES), sell YES
-        # subtracts (short YES). For a binary contract, "short YES" is
-        # equivalent to "long NO" — same MTM magnitude on the YES axis.
-        delta_qty = fill.quantity if fill.action == "buy" else -fill.quantity
+        # Sign convention follows positions._signed_qty:
+        #   BUY YES → +qty (long YES)
+        #   SELL YES → -qty (short YES)
+        #   BUY NO  → -qty (long NO == short YES)
+        #   SELL NO → +qty
+        delta_qty = fill.quantity
+        if fill.action == "sell":
+            delta_qty = -delta_qty
+        if fill.side == "no":
+            delta_qty = -delta_qty
+        # YES-equivalent fill price: $p for a YES fill, $(1-p) for NO.
+        # This is the cost-per-contract on the YES axis.
+        yes_eq_price = (
+            fill.fill_price if fill.side == "yes"
+            else (Decimal("1") - fill.fill_price)
+        )
         new_qty = prev_qty + delta_qty
         # Cost-basis update rules (audit M2 fix):
-        #   1. Opening from flat: cost = fill_price.
-        #   2. Adding to existing direction: weighted avg.
+        #   1. Opening from flat: cost = yes_eq_price.
+        #   2. Adding to existing direction: weighted avg in yes-eq.
         #   3. Reducing same direction (no flip): keep prior cost.
-        #   4. Side flip (prev*delta < 0 and |delta| > |prev|): the
-        #      old cost is no longer meaningful for the new direction;
-        #      reset to fill_price scaled to the residual qty.
-        # Pre-fix the flip case kept stale cost from the closed leg
-        # which inflated unrealised_pnl() and delayed the daily-loss
-        # kill switch.
+        #   4. Side flip: residual at this fill's yes_eq_price.
         if prev_qty == 0:
-            new_cost = fill.fill_price
+            new_cost = yes_eq_price
         elif prev_qty * delta_qty > 0:
-            # Adding in same direction
-            tot_cost = prev_cost * Decimal(abs(prev_qty)) + fill.fill_price * Decimal(abs(delta_qty))
+            tot_cost = prev_cost * Decimal(abs(prev_qty)) + yes_eq_price * Decimal(abs(delta_qty))
             denom = abs(prev_qty) + abs(delta_qty)
-            new_cost = (tot_cost / Decimal(denom)) if denom > 0 else fill.fill_price
+            new_cost = (tot_cost / Decimal(denom)) if denom > 0 else yes_eq_price
         else:
-            # Reducing or flipping
             if abs(delta_qty) >= abs(prev_qty) and new_qty != 0:
-                # Flip past zero — old leg fully closed; new leg is at
-                # this fill's price. Reset cost basis cleanly.
-                new_cost = fill.fill_price
+                new_cost = yes_eq_price
             else:
-                # Pure reduction — keep weighted cost on residual.
                 new_cost = prev_cost
         self._open_position[pkey] = (new_qty, new_cost.quantize(Decimal("0.0001")))
 
@@ -1258,9 +1277,13 @@ class RiskManager:
         # the realized impact for the kill switch. Settlement P&L lands
         # later; this is a conservative proxy that catches getting
         # picked off in real time. notes/kalshi_flb_deep_audit.md row 11.
-        mtm = (mid_at_fill - fill.fill_price) * Decimal(fill.quantity)
-        if fill.action == "sell":
-            mtm = -mtm
+        #
+        # YES-equivalent axis (same fix as the position book above): mid
+        # is yes-axis. We compare against yes_eq_price (= fill_price for
+        # YES, 1-fill_price for NO). signed_qty follows the convention
+        # set in positions._signed_qty.
+        signed_qty = Decimal(delta_qty)  # already signed with NO flip applied
+        mtm = (mid_at_fill - yes_eq_price) * signed_qty
         # Subtract the fill's fee from realized P&L
         mtm -= fill.fee
         day = fill.fill_time.date().isoformat()

@@ -200,6 +200,104 @@ def test_risk_manager_buy_uses_premium_for_capital_at_risk():
     assert ok, f"$5.34 BUY capital at risk should pass: reasons={reasons}"
 
 
+# ---- MTM YES/NO axis correctness (audit P0-7) ----
+
+
+def _mk_fill(side, action, price, qty=10, ticker="X-Y-Z") -> Fill:
+    return Fill(
+        market_ticker=ticker, side=side, action=action,
+        quantity=qty, fill_price=Decimal(price), fee=Decimal("0"),
+        fill_time=datetime.now(timezone.utc), simulated=True,
+    )
+
+
+def test_risk_mtm_axis_buy_no_is_short_yes():
+    """A BUY NO fill must increment the MTM book as a SHORT YES position
+    (negative qty) at YES-equivalent cost (1 - fill_price). Pre-fix the
+    book stored +qty at raw fill_price, so unrealised_pnl flipped sign."""
+    reset_settings_cache()
+    rm = RiskManager()
+    f = _mk_fill(side="no", action="buy", price="0.85", qty=10)
+    rm.record_fill(fill=f, market=_mk_market(), module_id="m0",
+                   mid_at_fill=Decimal("0.20"))
+    qty, cost = rm._open_position[("kalshi", "X-Y-Z")]
+    assert qty == -10, f"BUY NO qty=10 should be short YES (-10), got {qty}"
+    # YES-equivalent cost = 1 - 0.85 = 0.15
+    assert cost == Decimal("0.1500"), f"yes-eq cost should be 0.15, got {cost}"
+
+
+def test_risk_mtm_axis_sell_no_is_long_yes():
+    """A SELL NO fill is a long-YES equivalent."""
+    reset_settings_cache()
+    rm = RiskManager()
+    f = _mk_fill(side="no", action="sell", price="0.85", qty=10)
+    rm.record_fill(fill=f, market=_mk_market(), module_id="m0",
+                   mid_at_fill=Decimal("0.20"))
+    qty, cost = rm._open_position[("kalshi", "X-Y-Z")]
+    assert qty == 10, f"SELL NO qty=10 should be long YES (+10), got {qty}"
+    assert cost == Decimal("0.1500")
+
+
+def test_risk_unrealised_pnl_correct_for_buy_no():
+    """BUY NO @ 0.85 ⇒ yes-eq cost 0.15, qty -10. Mid yes=0.10 ⇒ mid no=0.90.
+    Profit per contract = $0.05 (paid $0.85 for NO, mark $0.90).
+    On YES axis: (0.10 - 0.15) * (-10) = +0.50. ✓"""
+    reset_settings_cache()
+    rm = RiskManager()
+    f = _mk_fill(side="no", action="buy", price="0.85", qty=10)
+    rm.record_fill(fill=f, market=_mk_market(),
+                   module_id="m0", mid_at_fill=Decimal("0.10"))
+    rm.update_mid(ticker="X-Y-Z", ts=datetime.now(timezone.utc),
+                  mid=Decimal("0.10"))
+    pnl = rm.unrealised_pnl()
+    assert pnl == Decimal("0.50"), f"expected +$0.50 on $0.05/contract NO gain, got {pnl}"
+
+
+def test_risk_daily_pnl_axis_correct_for_buy_no():
+    """BUY NO @ 0.85 with mid=0.30 (yes-axis = 1-0.70 NO mid).
+    yes-eq cost = 0.15, mid_yes = 0.30. signed_qty = -10.
+    daily_pnl_proxy = (mid_yes - yes_eq_cost) * signed_qty
+                    = (0.30 - 0.15) * (-10) = -1.50.
+    That is correct: paid 0.85 for NO, current NO mid = 0.70 → loss $0.15/contract * 10 = $1.50."""
+    reset_settings_cache()
+    rm = RiskManager()
+    f = _mk_fill(side="no", action="buy", price="0.85", qty=10)
+    rm.record_fill(fill=f, market=_mk_market(), module_id="m0",
+                   mid_at_fill=Decimal("0.30"))
+    today = f.fill_time.date().isoformat()
+    pnl = rm._daily_pnl_usd[today]
+    assert pnl == Decimal("-1.50"), (
+        f"BUY NO @ 0.85 with NO mid 0.70 should show -$1.50 daily P&L, got {pnl}"
+    )
+
+
+def test_risk_kill_switch_fires_on_buy_no_unrealised_loss():
+    """End-to-end: BUY NO that's 50% underwater MUST trip the kill
+    switch. Pre-fix the wrong-axis MTM showed nonsense, masking
+    the real loss."""
+    reset_settings_cache()
+    rm = RiskManager()
+    # 1¢ daily-loss cap so any meaningful loss trips
+    rm._daily_pnl_usd["2026-05-09"] = Decimal("0")
+    # BUY NO @ 0.40 qty=200 (yes-eq cost 0.60, qty -200)
+    # Mark yes-axis mid = 0.85 → NO mid 0.15 → big loss on NO
+    f = _mk_fill(side="no", action="buy", price="0.40", qty=200)
+    rm.record_fill(fill=f, market=_mk_market(), module_id="m0",
+                   mid_at_fill=Decimal("0.85"))
+    rm.update_mid(ticker="X-Y-Z", ts=datetime.now(timezone.utc),
+                  mid=Decimal("0.85"))
+    # The unrealised on the BUY NO position with mid yes 0.85:
+    #   (0.85 - 0.60) * (-200) = -50.00
+    # Plus daily realised proxy at fill: (0.85 - 0.60) * (-200) = -50
+    # Total ≈ -100. Daily loss cap at 5% of $1000 = $50.
+    total = rm.daily_pnl_today() + rm.unrealised_pnl()
+    assert total <= -rm.daily_loss_cap(), (
+        f"expected kill switch trip on -$100 of loss, total={total}, "
+        f"cap={rm.daily_loss_cap()}"
+    )
+    assert rm.kill_switch_active(), "kill switch must trip on real BUY NO loss"
+
+
 # ---- ExecutionLayer paper-mode ----
 
 
