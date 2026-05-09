@@ -172,10 +172,14 @@ class CrossVenueLeadLagStrategy(Strategy):
         delta = p_mid - k_mid
         if abs(delta) < self.MIN_PM_MOVE_DOLLARS:
             return ()
-        # Direction: PM higher than K → expect K to rise → BUY YES
-        # PM lower than K → expect K to fall → SELL YES (we use BUY NO
-        # as the implementation; the runner only knows YES leg, so we
-        # surface a side-flip via fair_value being below current YES bid).
+        # Direction (CLAUDE.md P1 + signal_action_gotcha memory):
+        #   delta > 0 (PM higher than K) → expect K to rise → BUY YES
+        #   delta < 0 (PM lower than K)  → expect K to fall → SELL YES
+        # Pre-fix this defaulted to action="buy" on both branches; the
+        # SELL case was silently inverted. The runner reads qr.action
+        # directly, so encoding direction via fair_value alone (the
+        # prior pattern) does not work.
+        action = "buy" if delta > 0 else "sell"
         # Calibration: target fair_value = midpoint of K and P
         target_fv = ((k_mid + p_mid) / Decimal(2)).quantize(Decimal("0.0001"))
         edge_lo = abs(delta) - self.EDGE_FLOOR_DOLLARS  # rough
@@ -185,13 +189,14 @@ class CrossVenueLeadLagStrategy(Strategy):
             module_id=self.module_id,
             market_ticker=market.ticker,
             side="yes",
+            action=action,
             fair_value=target_fv,
             confidence=min(0.85, 0.4 + 2 * float(abs(delta))),
             urgency="normal" if abs(delta) > Decimal("0.04") else "maker_only",
             horizon_seconds=self.LOOKBACK_SECONDS,
             rationale=(
                 f"lead_lag: PM={p_mid} K={k_mid} delta={delta:+.4f} "
-                f"age={age_s:.1f}s target={target_fv}"
+                f"age={age_s:.1f}s target={target_fv} → {action.upper()} YES"
             ),
             source_paper="research/papers/ng_peng_tao_zhou_2025_price_discovery.pdf",
             venue="kalshi",
@@ -389,17 +394,21 @@ class CrossVenueRetailFadeStrategy(Strategy):
         confidence = 0.5 + 0.4 * (combined_strength - RETAIL_PRESSURE_THRESHOLD) / rng
         confidence = max(0.0, min(0.95, confidence))
 
+        # Direction (signal_action_gotcha memory + IFF parity):
+        # push_dir="yes" → fade by SELL YES; push_dir="no" → BUY YES on dip.
+        action = "sell" if push_dir == "yes" else "buy"
         rationale = (
             f"cross_venue_fade {push_dir}: K_pressure={k_yes if push_dir=='yes' else k_no:.2f} "
             f"PM_pressure={p_yes if push_dir=='yes' else p_no:.2f} "
             f"combined={combined_strength:.2f} chosen={target_venue} "
-            f"moved={moved:+.4f} target={reversion_target}"
+            f"moved={moved:+.4f} target={reversion_target} → {action.upper()} YES"
         )
 
         return [Signal(
             module_id=self.module_id,
             market_ticker=market.ticker,
             side="yes",
+            action=action,
             fair_value=reversion_target,
             confidence=confidence,
             urgency="maker_only",
@@ -498,10 +507,16 @@ class CrossVenueCalibrationResidualStrategy(Strategy):
         edge = consensus_fv - this_mid  # positive — this is the cheaper side
         if edge < self.EDGE_FLOOR_DOLLARS:
             return ()
+        # Direction: by construction, the chosen venue is the cheaper
+        # side (this_mid < consensus_fv). We always BUY YES on the
+        # cheaper venue per CLAUDE.md P5 case (a) — never both sides;
+        # never short the more-expensive venue. Make action="buy"
+        # explicit per signal_action_gotcha memory.
         return [Signal(
             module_id=self.module_id,
             market_ticker=market.ticker,
             side="yes",
+            action="buy",
             fair_value=consensus_fv,
             confidence=0.5,  # conservative; tighten after backtest
             urgency="maker_only",

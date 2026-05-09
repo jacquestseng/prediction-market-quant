@@ -119,8 +119,32 @@ async def test_lead_lag_emits_kalshi_signal_when_pm_diverges():
     assert sig.module_id == "cross_venue_lead_lag"
     # Fair value is mid of K and P → 0.43
     assert sig.fair_value == Decimal("0.4300")
+    # PM > K → BUY YES on Kalshi (Kalshi underpricing) — direction
+    # explicitly set per signal_action_gotcha memory.
+    assert sig.action == "buy"
     # Citation renamed session 7 to canonical filename per D7-6.
     assert "ng_peng_tao_zhou_2025" in sig.source_paper.lower()
+
+
+@pytest.mark.asyncio
+async def test_lead_lag_action_is_sell_when_pm_below_kalshi():
+    """delta < 0 (PM lower than K) → expect K to fall → SELL YES.
+    Pre-fix this defaulted to action='buy', silently inverting the
+    bearish branch."""
+    s = CrossVenueLeadLagStrategy(enabled=True, capital_allocation=0.10)
+    now = datetime.now(timezone.utc)
+    # Seed PM lower than K — PM at 0.34, K at 0.40
+    await s.on_orderbook(
+        _book("pm-fomc", Decimal("0.34"), now),
+        _market(ticker="pm-fomc", venue="polymarket"),
+    )
+    sigs = list(await s.on_orderbook(
+        _book("KX-FED", Decimal("0.40"), now),
+        _market(ticker="KX-FED", venue="kalshi"),
+    ))
+    assert len(sigs) == 1
+    assert sigs[0].action == "sell"
+    assert "SELL YES" in sigs[0].rationale
 
 
 @pytest.mark.asyncio

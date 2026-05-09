@@ -75,20 +75,29 @@ class CMEMacroStrategy(Strategy):
         if abs(gap) < self.threshold:
             return ()
         urgency = self._urgency_for(market)
-        # If CME is higher, BUY YES; if CME is lower, SELL YES
+        # Direction (CLAUDE.md P1 + signal_action_gotcha memory): action
+        # MUST be set explicitly. gap > 0 means CME-implied probability
+        # is HIGHER than Kalshi's price → Kalshi is underpricing YES →
+        # BUY YES. gap < 0 means CME is LOWER → Kalshi is overpricing
+        # YES → SELL YES. Pre-session-19 this defaulted to action="buy"
+        # for both branches — same bug class as the FLB longshot
+        # default-buy. A bearish CME signal silently went long.
         side = "yes"
-        # encode action via fair_value vs current price; aggregator will
-        # decide quoting strategy based on side+price comparison
+        action = "buy" if gap > 0 else "sell"
         out = [
             Signal(
                 module_id=self.module_id,
                 market_ticker=market.ticker,
                 side=side,
+                action=action,
                 fair_value=cme.quantize(Decimal("0.0001")),
                 confidence=min(0.95, 0.6 + abs(float(gap)) * 2),
                 urgency=urgency,
                 horizon_seconds=self._horizon(market),
-                rationale=f"CME-Kalshi gap {gap:+.4f} (CME {cme}, Kalshi {kalshi})",
+                rationale=(
+                    f"CME-Kalshi gap {gap:+.4f} (CME {cme}, Kalshi {kalshi}) "
+                    f"→ {action.upper()} YES"
+                ),
                 source_paper="research/papers/diercks_katz_wright_2026_kalshi_macro_markets.pdf",
             )
         ]

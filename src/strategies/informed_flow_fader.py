@@ -237,22 +237,28 @@ class InformedFlowFader(Strategy):
             f"edge={edge:.4f} sybil_clear=true"
         )
 
-        # Always emit on the YES leg (signal_aggregator + runner only
-        # know YES). For a YES-fade (push_dir='yes'), our reversion
-        # target is BELOW current mid; the runner's BUY-YES order will
-        # rest at reversion_target and fill if a NO taker sweeps down
-        # to us. For a NO-fade, our reversion target is ABOVE current
-        # mid and we want to BUY YES at the higher price — also expressed
-        # as fair_value=reversion_target.
+        # Direction (CLAUDE.md P1 + signal_action_gotcha memory): the
+        # natural fade direction is to take the OPPOSITE side of retail
+        # pressure. push_dir="yes" (yes was over-bought) → SELL YES into
+        # the pressure. push_dir="no" (yes was over-sold) → BUY YES on
+        # the dip. Pre-session-19 the strategy defaulted to action="buy"
+        # for both — silently inverting the yes-fade leg into another
+        # buy-the-pump trade.
+        #
+        # fair_value is set to reversion_target; the runner's
+        # _handle_quote_request decides whether the rest is a maker or
+        # taker quote based on action + reversion_target vs current mid.
+        action = "sell" if push_dir == "yes" else "buy"
         return [Signal(
             module_id=self.module_id,
             market_ticker=ticker,
             side="yes",
+            action=action,
             fair_value=reversion_target,
             confidence=confidence,
             urgency="maker_only",
             horizon_seconds=RETAIL_WINDOW_SECONDS,
-            rationale=rationale,
+            rationale=rationale + f" → {action.upper()} YES",
             source_paper="research/papers/akey_gregoire_harvie_martineau_2026_who_wins.pdf",
         )]
 

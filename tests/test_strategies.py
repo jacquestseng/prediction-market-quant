@@ -93,6 +93,37 @@ async def test_cme_macro_emits_signal_when_gap_exceeds_threshold():
     assert "CME-Kalshi gap" in sigs[0].rationale
 
 
+@pytest.mark.asyncio
+async def test_cme_macro_action_is_buy_when_cme_higher():
+    """gap > 0 (CME higher than Kalshi) → action='buy' (BUY YES).
+    Pre-session-19 fix this defaulted to action='buy' which happened
+    to be correct for this branch."""
+    s = CMEMacroStrategy()
+    market = _market(ticker="KXFED-26JAN-T425.450")
+    snap = _snap("KXFED-26JAN-T425.450", yes_bid="0.40", no_bid="0.55")  # mid ~0.425
+    s._fedwatch[market.ticker] = Decimal("0.70")  # CME > Kalshi
+    sigs = list(await s.on_orderbook(snap, market))
+    assert len(sigs) == 1
+    assert sigs[0].action == "buy"
+    assert "BUY YES" in sigs[0].rationale
+
+
+@pytest.mark.asyncio
+async def test_cme_macro_action_is_sell_when_cme_lower():
+    """gap < 0 (CME lower than Kalshi) → action='sell' (SELL YES).
+    THIS is the bug class fixed: pre-fix, a bearish CME signal
+    silently went LONG. Default-to-buy is now caught."""
+    s = CMEMacroStrategy()
+    market = _market(ticker="KXFED-26JAN-T400.425")
+    # Kalshi is high (0.65), CME is low (0.10) — gap is strongly negative
+    snap = _snap("KXFED-26JAN-T400.425", yes_bid="0.65", no_bid="0.30")  # mid ~0.675
+    s._fedwatch[market.ticker] = Decimal("0.10")
+    sigs = list(await s.on_orderbook(snap, market))
+    assert len(sigs) == 1
+    assert sigs[0].action == "sell"
+    assert "SELL YES" in sigs[0].rationale
+
+
 def test_mz_regression():
     # At 90¢, win rate = (-1.736 + 1.034 * 90) / 100 = 91.324/100 = 0.91324
     wr = mz_implied_win_rate(Decimal("0.90"))
