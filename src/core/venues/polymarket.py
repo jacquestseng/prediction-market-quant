@@ -652,16 +652,62 @@ class PolymarketClient(VenueClient):
         raw = await self._post(API_BASE, "/v1/orders", body=body)
         return raw.get("id")
 
-    async def cancel_order(self, order_id: str) -> bool:
-        """Cancel a resting order. Returns True on success."""
-        self._assert_writable(self.mode, self.venue)  # type: ignore[arg-type]
+    async def _delete(
+        self, base: str, path: str, *, signed: bool = True,
+    ) -> bool:
+        """Signed DELETE with retry. Audit P1-13: pre-fix cancel_order
+        was a single httpx.delete call with no retry — a transient 5xx
+        during volatile periods would silently leave the order alive.
+        cancel_all_open_orders went through _post and DID retry; this
+        was the asymmetric path. Returns True on 2xx, False on 4xx
+        (auth/permission denials surface immediately, don't keep
+        retrying into them).
+        """
         if self._client is None:
             await self.aopen()
         assert self._client is not None
+        url = f"{base}{path}"
+        last_exc: Optional[Exception] = None
+        for attempt in range(3):
+            try:
+                headers = self._signed_headers("DELETE", path) if signed else {}
+                r = await self._client.delete(url, headers=headers)
+                if r.status_code in (200, 204):
+                    return True
+                if 400 <= r.status_code < 500 and r.status_code != 429:
+                    # Client error (e.g., order already cancelled / not found)
+                    # — surface immediately, don't retry.
+                    logger.warning(
+                        "polymarket_cancel_4xx",
+                        extra={"path": path, "status": r.status_code,
+                               "body": (r.text or "")[:200]},
+                    )
+                    return False
+                # 429 / 5xx — retry
+                last_exc = httpx.HTTPStatusError(
+                    f"DELETE {path} returned {r.status_code}",
+                    request=r.request, response=r,
+                )
+            except httpx.HTTPError as exc:
+                last_exc = exc
+            base_delay = 1.0 if (
+                isinstance(last_exc, httpx.HTTPStatusError)
+                and getattr(last_exc.response, "status_code", 0) == 429
+            ) else 0.2
+            await asyncio.sleep(base_delay * (2 ** attempt) + random.random() * 0.1)
+        # Fell through all retries
+        if last_exc is not None:
+            logger.warning(
+                "polymarket_cancel_retry_exhausted",
+                extra={"path": path, "error": str(last_exc)},
+            )
+        return False
+
+    async def cancel_order(self, order_id: str) -> bool:
+        """Cancel a resting order. Returns True on success."""
+        self._assert_writable(self.mode, self.venue)  # type: ignore[arg-type]
         path = f"/v1/orders/{order_id}"
-        headers = self._signed_headers("DELETE", path)
-        r = await self._client.delete(f"{API_BASE}{path}", headers=headers)
-        return r.status_code in (200, 204)
+        return await self._delete(API_BASE, path, signed=True)
 
     async def list_open_orders(self, *, slugs: Optional[list[str]] = None) -> list[dict]:
         """Get all open orders for the authenticated user.

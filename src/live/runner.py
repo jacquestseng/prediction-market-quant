@@ -390,6 +390,19 @@ class Runner:
         # (informed_flow_fader) and the cross-venue skeletons. Modules
         # 7-9 default to 0% allocation (observe-only); they earn capital
         # only after backtest + paper validation.
+        # Audit P0-16: maker-pair watchdog for cross-venue strategies.
+        # Tracks pairs of (Kalshi order, PM order) for the same outcome
+        # and cancels the opposing leg on first fill. Forward-looking:
+        # cross-venue strategies are enabled=False today, so this
+        # watchdog is dormant until they activate. CLAUDE.md P5.d
+        # requires it to be in place before any cross-venue maker-pair
+        # pattern goes live.
+        from src.core.maker_pair_tracker import MakerPairTracker
+        self._maker_pairs = MakerPairTracker(
+            kalshi_cancel_fn=self.client.cancel_order,
+            pm_cancel_fn=(self.pm_client.cancel_order if self.pm_client else None),
+        )
+
         # Audit P0-4: kill-criteria evaluator now persists disabled
         # modules at logs/disabled_modules.json. Read it at cold-start
         # and skip instantiation. Operator re-enables manually via
@@ -1434,6 +1447,17 @@ class Runner:
                     "is_taker": msg.get("is_taker"),
                 },
             )
+            # Audit P0-16: notify maker-pair watchdog so opposing PM leg
+            # gets cancelled if this fill was part of a cross-venue pair.
+            outcome_id = (m.outcome_id if m is not None else None)
+            try:
+                await self._maker_pairs.handle_fill(
+                    venue="kalshi",
+                    order_id=str(order_id) if order_id else "",
+                    outcome_id=outcome_id, module_id=module_id,
+                )
+            except Exception:
+                logger.exception("maker_pair_kalshi_handle_failed")
         except Exception:
             logger.exception("user_fill_handler_failed", extra=msg)
 
@@ -2559,8 +2583,15 @@ class Runner:
     async def _shutdown(self) -> None:
         """Graceful shutdown (CLAUDE.md G10).
 
-        live/demo: cancel all open orders before exiting.
+        live/demo (Kalshi): cancel all open orders before exiting.
+        live (Polymarket): cancel all PM resting orders before exiting.
         paper/backtest: flush ledger and close DB.
+
+        Audit P0-15: pre-fix this was Kalshi-only. PM resting orders
+        were abandoned on `pmq stop` (graceful shutdown). Combined
+        with PM having no server-side circuit breaker, this was a
+        known live-exposure path. Now: PM cancel-all is invoked
+        symmetrically when polymarket_mode == 'live'.
         """
         self._stop.set()
         if self.settings.mode in ("live", "demo"):
@@ -2568,6 +2599,23 @@ class Runner:
                 await self._cancel_all_open_orders()
             except Exception as exc:
                 logger.error("graceful_cancel_failed", extra={"error": str(exc)})
+        # PM independent — own mode (P5+P6 revised). Cancel all PM
+        # resting orders if PM is in live mode and the client is
+        # available. Best-effort; do NOT block the rest of shutdown.
+        pm_mode = getattr(self.settings, "polymarket_mode", "paper")
+        if pm_mode == "live" and self.pm_client is not None:
+            try:
+                logger.info("pm_graceful_cancel_start")
+                n_cancelled = await self.pm_client.cancel_all_open_orders()
+                logger.info(
+                    "pm_graceful_cancel_complete",
+                    extra={"n_cancelled": n_cancelled},
+                )
+            except Exception as exc:
+                logger.error(
+                    "pm_graceful_cancel_failed",
+                    extra={"error": f"{type(exc).__name__}: {exc}"},
+                )
         try:
             await self.ws.close()
         except Exception:
