@@ -352,12 +352,20 @@ class KalshiClient:
         if self._client is None:
             await self.aopen()
         assert self._client is not None
-        headers = self._sign_for(method, path).to_dict()
 
+        # Audit P0-17: refresh signed headers on EACH attempt (PM-style
+        # fix from session-8). Pre-fix headers were built once before
+        # the retry loop; on a retry after a 429 / 5xx / network blip
+        # the same stale timestamp was reused. Kalshi enforces a recent-
+        # timestamp window on auth — slow networks could produce an
+        # auth-fail loop that the retry layer never escaped. Symmetric
+        # with the audit-H1 PM client fix.
         async def _do() -> httpx.Response:
             assert self._client is not None
+            fresh_headers = self._sign_for(method, path).to_dict()
             return await self._client.request(
-                method, path, params=params, json=json_body, headers=headers
+                method, path,
+                params=params, json=json_body, headers=fresh_headers,
             )
 
         logger.debug(

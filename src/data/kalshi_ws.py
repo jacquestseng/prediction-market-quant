@@ -142,9 +142,16 @@ class OrderbookMirror:
 
     # ---- mutation -----------------------------------------------------
 
-    def apply_snapshot(self, msg: dict) -> Optional[str]:
+    def apply_snapshot(self, msg: dict, *, sid: Optional[int] = None) -> Optional[str]:
         """Apply an `orderbook_snapshot` payload. Returns the ticker, or
-        None if the message couldn't be parsed."""
+        None if the message couldn't be parsed.
+
+        Audit P0-14: populate ``_ticker_sid`` so _notify's resync-
+        suppression guard at line 193 can actually find the sid for
+        this ticker. Pre-fix the map was declared but never written;
+        the suppression check returned None for every ticker and
+        strategies happily quoted off stale books during the ~50-300ms
+        snapshot-resync RTT."""
         ticker = msg.get("market_ticker")
         if not ticker:
             return None
@@ -152,10 +159,16 @@ class OrderbookMirror:
         no = msg.get("no_dollars_fp") or msg.get("no") or []
         self._yes[ticker].apply_snapshot(yes)
         self._no[ticker].apply_snapshot(no)
+        if sid is not None:
+            self._ticker_sid[ticker] = int(sid)
         return ticker
 
-    def apply_delta(self, msg: dict) -> Optional[str]:
-        """Apply an `orderbook_delta` payload. Returns the ticker."""
+    def apply_delta(self, msg: dict, *, sid: Optional[int] = None) -> Optional[str]:
+        """Apply an `orderbook_delta` payload. Returns the ticker.
+
+        Audit P0-14: also populate _ticker_sid here. The first delta
+        for a ticker may arrive before the snapshot in some race cases
+        (rare but possible on reconnect)."""
         ticker = msg.get("market_ticker")
         side = msg.get("side")
         price = msg.get("price_dollars")
@@ -164,6 +177,8 @@ class OrderbookMirror:
             return None
         book = self._yes[ticker] if side == "yes" else self._no[ticker]
         book.apply_delta(str(price), str(delta))
+        if sid is not None and ticker not in self._ticker_sid:
+            self._ticker_sid[ticker] = int(sid)
         return ticker
 
     def get(self, ticker: str) -> OrderBookSnapshot:
@@ -180,7 +195,15 @@ class OrderbookMirror:
         ticker: str,
         callback: Callable[[OrderBookSnapshot], Awaitable[None] | None],
     ) -> None:
-        self._callbacks[ticker].append(callback)
+        """Register a callback for ticker book updates. Idempotent on
+        (ticker, callback) — does NOT double-register if the same
+        callback is added twice. Audit P0-20: the runner's watchlist
+        refresh loops mutate ws.tickers but historically forgot to
+        re-subscribe new tickers; making this idempotent lets callers
+        safely re-subscribe without bookkeeping."""
+        existing = self._callbacks[ticker]
+        if callback not in existing:
+            existing.append(callback)
 
     async def _notify(self, ticker: str) -> None:
         # Audit M5: while a sequence gap is open for this ticker's sid,
@@ -607,7 +630,11 @@ class KalshiWS:
             if sid is not None and seq is not None:
                 self.mirror._last_seq[int(sid)] = int(seq)
                 self.mirror._gap_detected.discard(int(sid))
-            ticker = self.mirror.apply_snapshot(body)
+            # Audit P0-14: pass sid so the ticker→sid map gets populated
+            # and _notify's resync-suppression actually fires.
+            ticker = self.mirror.apply_snapshot(
+                body, sid=int(sid) if sid is not None else None,
+            )
             if ticker:
                 await self.mirror._notify(ticker)
             return
@@ -623,7 +650,9 @@ class KalshiWS:
                         asyncio.create_task(
                             self.request_snapshot_resync([ticker])
                         )
-            ticker = self.mirror.apply_delta(body)
+            ticker = self.mirror.apply_delta(
+                body, sid=int(sid) if sid is not None else None,
+            )
             if ticker:
                 await self.mirror._notify(ticker)
             return

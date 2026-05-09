@@ -1109,6 +1109,18 @@ class Runner:
         # Final subscribe set = watchlist + position-held tickers
         all_tickers = sorted(watch_tickers | position_tickers)
         self.ws.add_tickers(all_tickers)
+        # Audit P0-20: refresh loops call _build_watchlist which mutates
+        # ws.tickers. New tickers must get _on_book callbacks registered
+        # too — pre-fix only the boot-time subscribe loop registered
+        # callbacks. Newly added markets arrived in the mirror but
+        # _callbacks[ticker] was empty so strategies never saw them.
+        # subscribe() is idempotent on (ticker, callback) so it's safe
+        # to call here on every refresh.
+        for t in all_tickers:
+            try:
+                self.ws.mirror.subscribe(t, self._on_book)
+            except Exception:
+                logger.debug("mirror_subscribe_failed", extra={"ticker": t})
         logger.info(
             "watchlist_built",
             extra={
