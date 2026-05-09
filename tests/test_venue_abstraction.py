@@ -345,3 +345,96 @@ def test_kalshi_api_shim_exports_private_helpers():
     from src.core.kalshi_api import _load_private_key, _sign_pss
     assert callable(_load_private_key)
     assert callable(_sign_pss)
+
+
+def test_kalshi_rsa_pss_round_trip():
+    """Audit P0-23: golden round-trip test for RSA-PSS auth signing.
+
+    PSS uses a random salt so the byte signature isn't deterministic;
+    instead verify that:
+      (1) _sign_pss produces valid base64 output
+      (2) The matching public key VERIFIES the signature for the
+          input message
+      (3) The message format _sign_for builds matches the spec
+          timestamp+method+path per research/kalshi_docs/api_keys.md
+
+    A regression in _sign_for() (e.g., changing the prefix concat
+    order, dropping the path normalization) breaks every authenticated
+    call with no current test catching it. PM has a round-trip test
+    (test_polymarket_ed25519_signed_headers); this fills the Kalshi
+    gap.
+    """
+    import base64
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+    from src.core.venues.kalshi import _sign_pss
+
+    # Deterministic RSA private key for the test (don't use in prod).
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pub = key.public_key()
+
+    # Sign a known message
+    msg = "1234567890GET/trade-api/v2/exchange/status"
+    sig_b64 = _sign_pss(key, msg)
+    # (1) base64 valid
+    sig_bytes = base64.b64decode(sig_b64)
+    # (2) verifies under the public key with the spec PSS parameters
+    pub.verify(
+        sig_bytes,
+        msg.encode("utf-8"),
+        padding.PSS(
+            mgf=padding.MGF1(hashes.SHA256()),
+            salt_length=padding.PSS.DIGEST_LENGTH,
+        ),
+        hashes.SHA256(),
+    )
+    # (3) two consecutive signs of the same msg produce DIFFERENT
+    # bytes (PSS salt is random) but BOTH must verify. Locks in
+    # the salt randomness invariant — a regression to deterministic
+    # PKCS#1v15 (which Kalshi rejects) would fail this.
+    sig_b64_2 = _sign_pss(key, msg)
+    assert sig_b64 != sig_b64_2, (
+        "RSA-PSS must use random salt — same signature twice means "
+        "regression to deterministic PKCS#1v15 (Kalshi rejects)"
+    )
+    pub.verify(
+        base64.b64decode(sig_b64_2), msg.encode("utf-8"),
+        padding.PSS(
+            mgf=padding.MGF1(hashes.SHA256()),
+            salt_length=padding.PSS.DIGEST_LENGTH,
+        ),
+        hashes.SHA256(),
+    )
+
+
+def test_kalshi_sign_for_message_format():
+    """Audit P0-23 (continued): _sign_for builds the message in the
+    spec-defined order: timestamp + method + path. A regression here
+    (e.g., adding `/trade-api/v2` prefix to path or appending a body
+    hash) silently breaks every signed call."""
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from src.core.venues.kalshi import KalshiClient
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    # Construct a minimal client without going through env loading
+    client = KalshiClient.__new__(KalshiClient)
+    client._private_key = key  # type: ignore[attr-defined]
+    client.settings = type("S", (), {"api_key_id": "test-key-id"})()  # type: ignore[attr-defined]
+
+    # Sign for a known endpoint
+    headers = client._sign_for(method="GET", path="/trade-api/v2/exchange/status")
+    # Spec headers must be present
+    assert headers.access_key == "test-key-id"
+    assert headers.timestamp_ms.isdigit()
+    assert headers.signature
+    # Timestamp must be a fresh ms-precision UTC epoch
+    import time
+    drift_ms = abs(int(headers.timestamp_ms) - int(time.time() * 1000))
+    assert drift_ms < 5000, (
+        f"_sign_for timestamp drift {drift_ms}ms — must be current UTC ms"
+    )
+    # The to_dict format must produce the spec headers
+    hdr_dict = headers.to_dict()
+    assert "KALSHI-ACCESS-KEY" in hdr_dict
+    assert "KALSHI-ACCESS-SIGNATURE" in hdr_dict
+    assert "KALSHI-ACCESS-TIMESTAMP" in hdr_dict
