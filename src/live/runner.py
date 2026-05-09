@@ -1960,11 +1960,40 @@ class Runner:
 
     async def _heartbeat_loop(self) -> None:
         last = time.monotonic()
+        last_bankroll_check = 0.0
         while not self._stop.is_set():
             await asyncio.sleep(60)
             now = time.monotonic()
             elapsed = now - last
             last = now
+            # Audit P1-11: bankroll-vs-actual ratio check moved into
+            # heartbeat loop (was startup-only). Hourly cadence so the
+            # operator sees it within 60 min if they withdraw funds
+            # mid-session. Live/demo only — paper mode runs against
+            # arbitrary configured leverage.
+            if (
+                self.settings.mode in ("live", "demo")
+                and (now - last_bankroll_check) > 3600
+            ):
+                try:
+                    actual = await self.client.get_balance()
+                    cfg = self.settings.bankroll_for(self.settings.mode)
+                    ratio = float(cfg / actual) if actual > 0 else float("inf")
+                    if ratio >= 5.0:
+                        logger.warning(
+                            "bankroll_vs_actual_balance_mismatch_periodic",
+                            extra={
+                                "configured": str(cfg),
+                                "actual": str(actual),
+                                "ratio": round(ratio, 2),
+                            },
+                        )
+                except Exception as exc:
+                    logger.debug(
+                        "bankroll_check_failed",
+                        extra={"error": str(exc)},
+                    )
+                last_bankroll_check = now
             n_orders = self._n_open_orders
             n_fills = self._n_fills_last_60s
             n_books = self._n_book_updates_last_60s
