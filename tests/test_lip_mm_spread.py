@@ -453,3 +453,54 @@ def test_score_edge_signed_correctly():
         price=Decimal("0.49"), side="sell", size=10, fv=fv, market=market
     )
     assert (score_good_sell - score_bad_sell) == Decimal("0.200000")
+
+
+def test_lip_mm_near_expiry_flatten_emits_valid_urgency():
+    """Audit P0-6 (strategy correctness): the near-expiry flatten path
+    constructed a Signal with urgency='immediate', which is NOT in the
+    Urgency Literal (maker_only/normal/high). The signal_aggregator's
+    _URGENCY_RANK[s.urgency] would KeyError on lookup, end-to-end
+    breaking the session-19 flatten path. Test asserts the emitted
+    urgency is a valid Literal value AND survives an aggregator pass.
+    """
+    from src.core.signal_aggregator import SignalAggregator
+    from src.core.domain import Urgency
+    from typing import get_args
+
+    mm = LIPMarketMaker(
+        bankroll_usd=Decimal("1000"),
+        position_fn=lambda ticker: 5,  # holding +5 long YES
+    )
+    # Market expiring in 30 minutes (well within 60-min flatten window)
+    expiry = datetime.now(timezone.utc) + timedelta(minutes=30)
+    market = Market(
+        ticker="KX-EXPIRING-1", event_ticker="EVT-1", series_ticker="SER-1",
+        status="open",
+        yes_bid=Decimal("0.34"), yes_ask=Decimal("0.36"),
+        no_bid=Decimal("0.64"), no_ask=Decimal("0.66"),
+        last_price=Decimal("0.35"),
+        volume=1000, open_interest=500, fee_type="standard",
+        category="politics", expiration_time=expiry, lip_eligible=True,
+    )
+    snap = _mk_snap(Decimal("0.35"))
+
+    async def go():
+        return await mm.on_orderbook(snap, market)
+
+    sigs = list(asyncio.run(go()))
+    # Must have emitted a flatten signal (we hold 5, threshold is 3)
+    assert len(sigs) == 1, f"expected one flatten signal, got {len(sigs)}"
+    sig = sigs[0]
+    # Urgency MUST be a valid Urgency Literal
+    valid_urgencies = set(get_args(Urgency))
+    assert sig.urgency in valid_urgencies, (
+        f"flatten signal urgency={sig.urgency!r} not in valid Urgency "
+        f"Literal {valid_urgencies}"
+    )
+    # Aggregator must accept it without KeyError
+    agg = SignalAggregator(module_capital={"lip_mm": 1.0})
+    agg.add(sig)
+    qrs = agg.aggregate(markets_by_ticker={"KX-EXPIRING-1": market})
+    assert len(qrs) >= 1, "aggregator must yield at least one QR for flatten"
+    # The flatten direction is SELL YES (we hold long)
+    assert sig.action == "sell"

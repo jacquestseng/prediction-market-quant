@@ -886,7 +886,15 @@ class LIPMarketMaker(Strategy):
                 action=action,  # type: ignore[arg-type]
                 fair_value=limit_price,
                 confidence=1.0,  # high — settlement is imminent
-                urgency="immediate",  # taker mode — cross the spread
+                # Urgency must be one of the Urgency Literal values
+                # (maker_only / normal / high). Pre-fix this was
+                # "immediate" — not a valid Literal. The signal
+                # aggregator's _URGENCY_RANK[s.urgency] would KeyError
+                # on every flatten signal, end-to-end breaking the
+                # session-19 near-expiry flatten path. "high" lets the
+                # execution layer escalate to taker mode per CLAUDE.md
+                # P1+P2 (estimated_edge - spread - AS > margin).
+                urgency="high",
                 horizon_seconds=int(ttc_seconds),
                 rationale=rationale,
                 source_paper="research/papers/yang_2026_skilled_liquidity_provision.pdf",
