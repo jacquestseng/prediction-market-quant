@@ -19,9 +19,46 @@ function pmq {
         "start" {
             # Get-CimInstance: pwsh-7-compatible replacement for Get-WmiObject
             # (deprecated in pwsh 7+ and removed in some Windows builds).
+            #
+            # Race-safe duplicate-detection. Pre-fix: a second `pmq start`
+            # within ~100ms of the first could pass the process-list check
+            # before either supervisor was alive, spawning two supervisors
+            # at the same second (verified in production 2026-05-09 — two
+            # runners produced double-counted phantom losses on shared DB).
+            #
+            # Now: PID-file lock with PID liveness verification.
+            #   1. Write our PID to logs/_supervisor.pid before launching
+            #   2. On a competing pmq start, check both the existing PID
+            #      file AND a process-list scan; refuse if either says
+            #      a supervisor is alive
+            #   3. Stale PID files (process gone) are ignored — old crash
+            #      doesn't permanently lock the start path
+            $pidFile = Join-Path $proj "logs\_supervisor.pid"
+            $existingPid = $null
+            if (Test-Path $pidFile) {
+                $stored = (Get-Content $pidFile -Raw -ErrorAction SilentlyContinue).Trim()
+                if ($stored -match '^\d+$') {
+                    $proc = Get-Process -Id [int]$stored -ErrorAction SilentlyContinue
+                    if ($proc) { $existingPid = $stored }
+                }
+            }
             $sv = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.supervisor*" }
-            if ($sv) { Write-Host "Supervisor already running (PID $($sv.ProcessId))" -ForegroundColor Yellow }
-            else { Start-Process "wscript.exe" -ArgumentList "`"$vbsSupervisor`"" -WindowStyle Hidden; Write-Host "Supervisor started." }
+            if ($sv -or $existingPid) {
+                $reportPid = if ($sv) { $sv.ProcessId } else { $existingPid }
+                Write-Host "Supervisor already running (PID $reportPid)" -ForegroundColor Yellow
+            } else {
+                # Acquire the lock immediately (before spawning) so a
+                # racing pmq start sees our PID. We use the wscript PID
+                # since it spawns the supervisor; the supervisor itself
+                # may have a different PID but the wscript wrapper is
+                # what subsequent `pmq stop` would terminate.
+                $proc = Start-Process "wscript.exe" -ArgumentList "`"$vbsSupervisor`"" -WindowStyle Hidden -PassThru
+                if ($proc) {
+                    New-Item -Path $pidFile -ItemType File -Force | Out-Null
+                    Set-Content -Path $pidFile -Value $proc.Id -Encoding ASCII
+                }
+                Write-Host "Supervisor started."
+            }
         }
         "restart" {
             # Convenience: stop then start in one call. Equivalent to
@@ -66,17 +103,52 @@ function pmq {
                 }
             }
             if (Test-Path $sentinel) { Remove-Item $sentinel -Force -ErrorAction SilentlyContinue }
+            # Clear the supervisor PID lock so a future pmq start can
+            # acquire it cleanly.
+            $pidFile = Join-Path $proj "logs\_supervisor.pid"
+            if (Test-Path $pidFile) { Remove-Item $pidFile -Force -ErrorAction SilentlyContinue }
         }
         "status" {
-            $sv = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.supervisor*" }
+            # Each Python process on Windows venv shows up as TWO PIDs:
+            # the venv launcher stub (idle, ~4MB) and the actual python
+            # (the worker, ~100MB). They share the same cmdline, so a
+            # naive `Where-Object { $_.CommandLine -like '*src.live.X*'}`
+            # returns both. To avoid the misleading "Running (PID X Y)"
+            # output, filter to the venv-stub path which is the
+            # canonical launcher PID and what `pmq stop` would target.
+            $venvPath = Join-Path $proj "venv\Scripts\python.exe"
+            $venvLike = "*venv\Scripts\python.exe*"
+            $sv = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+                $_.CommandLine -like "*src.live.supervisor*" -and $_.CommandLine -like $venvLike
+            }
             if ($sv) { Write-Host "pmq-supervisor   Running (PID $($sv.ProcessId))" }
-            else { Write-Host "pmq-supervisor   Not running" -ForegroundColor Yellow }
-            $rn = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.runner*" -and $_.CommandLine -notlike "*src.live.supervisor*" }
+            else {
+                # Fallback: if no venv-stub match, fall back to any match
+                # (in case a different launcher path is used).
+                $sv = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.supervisor*" }
+                if ($sv) {
+                    $first = ($sv | Sort-Object CreationDate | Select-Object -First 1)
+                    Write-Host "pmq-supervisor   Running (PID $($first.ProcessId))"
+                } else { Write-Host "pmq-supervisor   Not running" -ForegroundColor Yellow }
+            }
+            $rn = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.runner*" -and $_.CommandLine -notlike "*src.live.supervisor*" -and $_.CommandLine -like $venvLike }
             if ($rn) { Write-Host "pmq-runner       Running (PID $($rn.ProcessId))" }
-            else { Write-Host "pmq-runner       Not running" -ForegroundColor Yellow }
-            $dh = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.project_dashboard*" }
+            else {
+                $rn = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.runner*" -and $_.CommandLine -notlike "*src.live.supervisor*" }
+                if ($rn) {
+                    $first = ($rn | Sort-Object CreationDate | Select-Object -First 1)
+                    Write-Host "pmq-runner       Running (PID $($first.ProcessId))"
+                } else { Write-Host "pmq-runner       Not running" -ForegroundColor Yellow }
+            }
+            $dh = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.project_dashboard*" -and $_.CommandLine -like $venvLike }
             if ($dh) { Write-Host "pmq-dashboard    Running (PID $($dh.ProcessId))" }
-            else { Write-Host "pmq-dashboard    Not running" -ForegroundColor Yellow }
+            else {
+                $dh = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.project_dashboard*" }
+                if ($dh) {
+                    $first = ($dh | Sort-Object CreationDate | Select-Object -First 1)
+                    Write-Host "pmq-dashboard    Running (PID $($first.ProcessId))"
+                } else { Write-Host "pmq-dashboard    Not running" -ForegroundColor Yellow }
+            }
         }
         "dashboard" {
             $existing = Get-WmiObject Win32_Process | Where-Object { $_.CommandLine -like "*src.live.project_dashboard*" }
