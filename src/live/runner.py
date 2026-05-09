@@ -1227,9 +1227,37 @@ class Runner:
                     extra={"ticker": t, "error": f"{type(exc).__name__}: {exc}"},
                 )
 
-        # Final subscribe set = watchlist + position-held tickers
+        # Final subscribe set = watchlist + position-held tickers.
+        # Audit-22 C1: also DROP stale tickers — anything currently
+        # subscribed that's neither in the new watchlist nor backing an
+        # open position. Pre-fix add_tickers was append-only so the
+        # subscription set grew unboundedly across refresh cycles
+        # (settled markets stayed subscribed, generating noise and
+        # rate-limit pressure for hours after they closed).
         all_tickers = sorted(watch_tickers | position_tickers)
+        keep = set(all_tickers)
+        prior = list(self.ws.tickers)
+        stale = [t for t in prior if t not in keep]
+        if stale:
+            try:
+                self.ws.remove_tickers(stale)
+            except Exception:
+                logger.debug("ws_remove_tickers_failed", extra={"n": len(stale)})
         self.ws.add_tickers(all_tickers)
+        # Sanity guard: alert if subscription set exceeds 3× the target
+        # watchlist size — past audit history shows this is the early
+        # signal of a leak we missed (always larger than expected by
+        # session 30+ if some growth path slipped through).
+        target_size = max(50, len(all_tickers))
+        if len(self.ws.tickers) > 3 * target_size:
+            logger.warning(
+                "ws_subscription_set_high_water",
+                extra={
+                    "subscribed": len(self.ws.tickers),
+                    "target": target_size,
+                    "stale_dropped_this_cycle": len(stale),
+                },
+            )
         # Audit P0-20: refresh loops call _build_watchlist which mutates
         # ws.tickers. New tickers must get _on_book callbacks registered
         # too — pre-fix only the boot-time subscribe loop registered

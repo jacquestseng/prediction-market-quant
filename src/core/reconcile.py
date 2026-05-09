@@ -25,6 +25,12 @@ logger = get_logger(__name__)
 DRIFT_THRESHOLD_DOLLARS = Decimal("0.50")
 RECONCILE_INTERVAL_SECONDS = 6 * 3600
 
+# Audit-22 C4: per-process persistent-drift counters. Tracked here so
+# the alert escalation can distinguish "one-cycle race" (likely benign)
+# from "consecutive missing fills" (probably a real bug in WS
+# ingestion). Counter resets on supervisor restart.
+_PERSIST_STATE: dict[str, int] = {}
+
 
 async def reconcile_balance(client: KalshiClient, *, internal_balance: Optional[Decimal]) -> None:
     """Compare Kalshi-reported balance vs our internal expectation."""
@@ -90,6 +96,30 @@ async def reconcile_fills(client: KalshiClient) -> None:
             f"fill count drift: Kalshi={n_kalshi} vs internal={n_internal} (last 6h)",
             kalshi_n=n_kalshi, internal_n=n_internal,
         )
+        # Audit-22 C4: track persistent drift. If two consecutive
+        # reconcile cycles report a non-zero diff, escalate to CRITICAL
+        # — this signals our fill ingestion is missing real fills, not
+        # just a one-cycle race. Persistence state is per-process; the
+        # supervisor reset on restart is intentional (each new process
+        # gets a fresh observation budget).
+        try:
+            n_strikes = _PERSIST_STATE.get("fill_drift_strikes", 0) + 1
+            _PERSIST_STATE["fill_drift_strikes"] = n_strikes
+            if n_strikes >= 2:
+                alerts.critical(
+                    "reconciliation_fill_drift_persistent",
+                    f"fill drift persistent ({n_strikes} cycles): "
+                    f"Kalshi={n_kalshi} vs internal={n_internal}. "
+                    f"Likely missing fills — check WS user_fills handler "
+                    f"and consider a manual re-ingest from REST.",
+                    kalshi_n=n_kalshi, internal_n=n_internal,
+                    n_strikes=n_strikes,
+                )
+        except Exception:
+            pass
+    else:
+        # Reset persistence streak on a clean cycle.
+        _PERSIST_STATE["fill_drift_strikes"] = 0
 
 
 async def reconcile_positions(

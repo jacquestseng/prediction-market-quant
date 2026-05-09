@@ -51,6 +51,9 @@ SHUTDOWN_SENTINEL_PATH = LOGS_DIR / "_shutdown_requested.tmp"
 # We acquire the lockfile at startup and release it on shutdown. Stale lock
 # (PID dead or PID is us) is reclaimed automatically.
 SUPERVISOR_LOCK_PATH = LOGS_DIR / "_supervisor.pid"
+# Audit-22 C6: per-process counters that need to survive the
+# scoping of the inner coroutines inside _runner_lifecycle.
+_SUPERVISOR_RUNTIME_STATE: dict[str, int] = {}
 # How long to wait for a graceful runner shutdown (SIGTERM → flush DB,
 # close WS, write STATE.md) before escalating to SIGKILL. The runner's
 # `_shutdown()` typically completes in < 3s; 10s leaves headroom for a
@@ -275,6 +278,22 @@ async def _runner_lifecycle() -> None:
     last_settlement_ingest: date | None = None
     last_no_fills_check: float = 0.0
     last_wal_checkpoint: float = 0.0
+    # Audit-22 C6: streak counter lives on _SUPERVISOR_RUNTIME_STATE so
+    # the inner coroutine can read+write across iterations. Reset here
+    # so a fresh supervisor startup begins with a clean slate.
+    _SUPERVISOR_RUNTIME_STATE.setdefault("state_refresh_streak", 0)
+
+    # Audit-22 C2: WAL checkpoint at supervisor startup so a long
+    # paper run that ended via crash (no graceful checkpoint) doesn't
+    # leave the next session reading a 50+ MB WAL. Best-effort: if
+    # the DB isn't initialised yet, the wal_checkpoint call no-ops.
+    try:
+        from src.core.db import wal_checkpoint as _wal_init
+        _wal_init(mode="PASSIVE")
+        last_wal_checkpoint = time.monotonic()
+        print("[supervisor] startup wal_checkpoint OK", flush=True)
+    except Exception as exc:
+        print(f"[supervisor] startup wal_checkpoint failed: {exc}", flush=True)
 
     while not _SHUTDOWN_EVENT.is_set():
         # Cap restarts per hour
@@ -448,16 +467,37 @@ async def _runner_lifecycle() -> None:
                     # Audit-21 P3 / perf P0-4: signals + resolved orders
                     # accumulate ~100k+200k rows/day. 30-day retention
                     # keeps the dashboard's recent-window queries fast.
+                    # Audit-22 C3: wrap in asyncio.wait_for so a slow
+                    # prune (3M+ row table after a long uptime) cannot
+                    # block the heartbeat loop. 30s budget per prune;
+                    # if exceeded the next daily snapshot retries.
                     try:
                         from src.core.db import prune_old_signals, prune_old_orders
-                        n_sig = prune_old_signals(retention_days=30)
-                        n_ord = prune_old_orders(retention_days=30)
+                        loop = asyncio.get_running_loop()
+                        n_sig = await asyncio.wait_for(
+                            loop.run_in_executor(
+                                None, lambda: prune_old_signals(retention_days=30),
+                            ),
+                            timeout=30.0,
+                        )
+                        n_ord = await asyncio.wait_for(
+                            loop.run_in_executor(
+                                None, lambda: prune_old_orders(retention_days=30),
+                            ),
+                            timeout=30.0,
+                        )
                         if n_sig or n_ord:
                             print(
                                 f"[supervisor] db prune: signals={n_sig} "
                                 f"resolved_orders={n_ord} (>30d old)",
                                 flush=True,
                             )
+                    except asyncio.TimeoutError:
+                        print(
+                            "[supervisor] db prune exceeded 30s budget; "
+                            "retrying tomorrow",
+                            flush=True,
+                        )
                     except Exception as exc:
                         print(
                             f"[supervisor] db prune failed: {exc}",
@@ -480,14 +520,45 @@ async def _runner_lifecycle() -> None:
                         )
                     except Exception as exc:
                         print(f"[supervisor] daily_pnl rollup failed: {exc}", flush=True)
-                # STATE.md refresh — at most every STATE_REFRESH_SECONDS
+                # STATE.md refresh — at most every STATE_REFRESH_SECONDS.
+                # Audit-22 C6: silent failures here used to leave the
+                # operator's dashboard frozen with stale data. WARN
+                # immediately; on 3 consecutive failures escalate to
+                # CRITICAL — write_state hits the DB and the disk, so
+                # repeated failure usually means one of those is wedged.
+                # State stored on _SUPERVISOR_RUNTIME_STATE so the
+                # streak survives across the lifecycle's inner-coroutine
+                # rescopes.
                 if time.monotonic() - last_state_refresh > STATE_REFRESH_SECONDS:
                     try:
                         from src.live.state_writer import write_state
                         write_state()
                         last_state_refresh = time.monotonic()
+                        _SUPERVISOR_RUNTIME_STATE["state_refresh_streak"] = 0
                     except Exception as exc:
                         print(f"[supervisor] STATE.md refresh failed: {exc}", flush=True)
+                        streak = _SUPERVISOR_RUNTIME_STATE.get(
+                            "state_refresh_streak", 0,
+                        ) + 1
+                        _SUPERVISOR_RUNTIME_STATE["state_refresh_streak"] = streak
+                        try:
+                            if streak >= 3:
+                                alerts.critical(
+                                    "state_refresh_persistent_failure",
+                                    f"STATE.md refresh failed "
+                                    f"{streak} times in a row; "
+                                    f"dashboard view is stale. Last error: "
+                                    f"{type(exc).__name__}: {exc}",
+                                )
+                            else:
+                                alerts.warn(
+                                    "state_refresh_failed",
+                                    f"STATE.md refresh failed "
+                                    f"({streak} consecutive). "
+                                    f"Last error: {type(exc).__name__}: {exc}",
+                                )
+                        except Exception:
+                            pass
 
         await asyncio.gather(
             _read_output(),

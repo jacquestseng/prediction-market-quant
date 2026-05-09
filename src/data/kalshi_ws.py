@@ -332,6 +332,22 @@ class KalshiWS:
             if t not in self.tickers:
                 self.tickers.append(t)
 
+    def remove_tickers(self, tickers: list[str]) -> list[str]:
+        """Audit-22 C1: drop tickers from the local subscription list
+        WITHOUT sending an unsubscribe to Kalshi. The next reconnect's
+        subscribe_orderbooks call will only resubscribe what's still
+        in self.tickers, so closed/settled markets stop generating
+        traffic on the next reconnect cycle.
+
+        Returns the list of tickers actually removed (may be < input
+        if some were not subscribed to begin with).
+        """
+        to_drop = set(tickers)
+        kept = [t for t in self.tickers if t not in to_drop]
+        removed = [t for t in self.tickers if t in to_drop]
+        self.tickers = kept
+        return removed
+
     def on_trade(self, cb: TradeCallback) -> None:
         self._trade_callbacks.append(cb)
 

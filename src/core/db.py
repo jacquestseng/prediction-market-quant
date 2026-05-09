@@ -460,13 +460,37 @@ def _ensure_schema_columns(conn: sqlite3.Connection) -> None:
         # real "time to resolve" for open positions.
         ("market_mids", "expires_ts", "TEXT"),
     ]
+    import logging as _logging
+    _migration_logger = _logging.getLogger(__name__)
     for table, col, typ in additions:
         try:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
-        except sqlite3.OperationalError:
-            # column already exists or table missing; the schema script
-            # will have created the table fresh, so this is harmless
-            pass
+        except sqlite3.OperationalError as exc:
+            # Audit-22 C7: distinguish "column already exists" (silent
+            # no-op, the expected idempotent path) from other failures
+            # (locked DB, malformed table, permissions). Pre-fix all
+            # OperationalErrors were swallowed, hiding genuine schema
+            # drift behind silently broken migrations.
+            msg = str(exc).lower()
+            if "duplicate column" in msg or "already exists" in msg:
+                continue
+            if "no such table" in msg:
+                # Schema script will have created the table fresh on a
+                # clean install; this branch only fires if the table
+                # add was reordered relative to the schema. Log so we
+                # notice in dev.
+                _migration_logger.warning(
+                    "schema_migration_no_such_table",
+                    extra={"table": table, "col": col},
+                )
+                continue
+            # Anything else is a real problem the operator should know
+            # about. Don't crash the runner — but emit a WARNING so
+            # the supervisor's log scan picks it up.
+            _migration_logger.warning(
+                "schema_migration_failed",
+                extra={"table": table, "col": col, "error": str(exc)},
+            )
     # Backfill: copy any existing kalshi_value rows into venue_value the
     # first time the new column appears. Idempotent — if venue_value
     # has already been populated, the WHERE clause skips rows.

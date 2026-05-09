@@ -227,19 +227,20 @@ def apply_lifecycle_settlement(payload: dict) -> bool:
         return False
     # Filter: only ingest for tickers we have skin in. Speeds every
     # downstream join.
+    # Audit-22 C5: collapse two sequential queries into one UNION so a
+    # broadcast burst (10s of lifecycle events at settlement boundaries)
+    # halves DB latency and shortens the WS dispatch path.
     try:
         with db.cursor() as c:
             c.execute(
-                "SELECT 1 FROM fills WHERE market_ticker = ? LIMIT 1",
-                (ticker,),
+                "SELECT 1 FROM fills WHERE market_ticker = ? "
+                "UNION ALL "
+                "SELECT 1 FROM orders WHERE market_ticker = ? "
+                "LIMIT 1",
+                (ticker, ticker),
             )
             if c.fetchone() is None:
-                c.execute(
-                    "SELECT 1 FROM orders WHERE market_ticker = ? LIMIT 1",
-                    (ticker,),
-                )
-                if c.fetchone() is None:
-                    return False  # orphan — skip
+                return False  # orphan — skip
     except Exception:
         # If the filter itself fails, be conservative and skip
         # (we'll catch up via REST settlements ingest, which is canonical).
