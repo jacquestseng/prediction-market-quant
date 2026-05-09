@@ -92,3 +92,6 @@ kalshi-flb/venv/
 # becker dataset is upstream — keep its directory, ignore its data cache
 research/datasets/becker/data/
 research/datasets/becker/.venv/.claude/scheduled_tasks.lock
+
+# Claude Code harness state (per-machine)
+.claude/scheduled_tasks.lock
