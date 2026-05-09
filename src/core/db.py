@@ -390,14 +390,15 @@ def get_conn() -> sqlite3.Connection:
             _conn.row_factory = sqlite3.Row
             _conn.execute("PRAGMA journal_mode=WAL;")
             _conn.execute("PRAGMA synchronous=NORMAL;")
-            # Audit-21 P4 / edge P0-1: under contention (dashboard
-            # read while runner writes; or two operators against
-            # same DB), SQLite returns SQLITE_BUSY immediately
-            # without busy_timeout. record_fill or settlement
-            # ingest can crash mid-flight. 5s timeout is the
-            # sweet spot — long enough for any contended write to
-            # clear, short enough that a deadlock surfaces.
-            _conn.execute("PRAGMA busy_timeout=5000;")
+            # Audit-21 P4 / Audit-22: under contention (dashboard
+            # read while runner writes; supervisor settlement ingest;
+            # PM reconcile loop), SQLite returns SQLITE_BUSY
+            # immediately without busy_timeout. Bumped from 5s →
+            # 10s in Audit-22 because dashboard load tests showed
+            # 5s could drop a query during a multi-table heartbeat
+            # write. 10s leaves room for any reasonable contended
+            # write to clear; a true deadlock still surfaces.
+            _conn.execute("PRAGMA busy_timeout=10000;")
             # Audit C4: SQLite defaults FK enforcement OFF. Without
             # this pragma, ON DELETE / ON UPDATE clauses are inert and
             # orphaned rows can accumulate (e.g., a fill row pointing

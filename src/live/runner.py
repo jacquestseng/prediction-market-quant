@@ -174,13 +174,44 @@ def _has_30day_paper_log(venue: Optional[str] = None) -> bool:
     )
     if needle is None:
         return False
+    # Audit-22 P0: a session log only counts if it has BOTH the venue
+    # marker AND a "real engagement" marker (signal_emit / fill /
+    # paper_fill / public_trade). This blocks a class of false-pass
+    # gates where:
+    #   - the operator runs the bot for 30 days but the universe
+    #     selector never picked up active markets (zero fills, zero
+    #     signals — the bot was on but didn't trade)
+    #   - a corrupted/touched JSONL contains the venue marker but
+    #     no actual activity records
+    # Either case used to count toward the 30-day clock and let the
+    # operator promote a strategy that had never actually traded.
+    engagement_markers = (
+        b"signal_emit", b"fill_recorded", b"paper_fill",
+        b"pm_fill_recorded", b"public_trade",
+    )
+    # Minimum byte size also acts as a corruption guard. An empty
+    # JSONL (0 bytes) is sometimes left behind by a crashed write.
+    MIN_LOG_BYTES = 512
     days: set[str] = set()
     for p in LOGS_PAPER_DIR.glob("session_*.jsonl"):
         try:
+            sz = p.stat().st_size
+            if sz < MIN_LOG_BYTES:
+                continue
+            # Peek beginning + end (engagement markers can appear anywhere).
             with open(p, "rb") as f:
-                head = f.read(16384)  # widen window vs prior 8KB
-            if needle in head:
-                days |= _session_days_from_log(p)
+                head = f.read(32768)
+                if sz > 65536:
+                    f.seek(max(0, sz - 32768))
+                    tail = f.read(32768)
+                else:
+                    tail = b""
+            blob = head + tail
+            if needle not in blob:
+                continue
+            if not any(m in blob for m in engagement_markers):
+                continue
+            days |= _session_days_from_log(p)
         except OSError:
             continue
     return len(days) >= 30
@@ -237,20 +268,24 @@ def assert_kalshi_live_gating(*, active_module_ids: list[str]) -> None:
     needing PM paper history, and vice versa.
     """
     if not _has_30day_paper_log(venue="kalshi"):
-        raise SystemExit(
+        # Audit-22 P0: rc=86 = "operator action required"; supervisor
+        # halts immediately rather than restart-looping for an hour.
+        sys.stderr.write(
             "kalshi live mode refused: no 30-day Kalshi-active paper-mode "
             "session log found in logs/paper/. Run paper mode against Kalshi "
-            "for 30 days first (CLAUDE.md P6.c)."
+            "for 30 days first (CLAUDE.md P6.c).\n"
         )
+        raise SystemExit(86)
     # Filter active modules to Kalshi-relevant ones (skip cross_venue_*
     # which require both venues paper-validated, handled by PM gate).
     kalshi_modules = [m for m in active_module_ids if not m.startswith("cross_venue_")]
     if not _has_positive_backtest_for_active_modules(kalshi_modules):
-        raise SystemExit(
-            "kalshi live mode refused: missing positive-Sharpe backtest report "
+        sys.stderr.write(
+            "kalshi live mode refused: missing positive-Sortino backtest report "
             "for one or more active Kalshi modules. Run all module backtests "
-            "first (CLAUDE.md P6.c)."
+            "first (CLAUDE.md P6.c).\n"
         )
+        raise SystemExit(86)
 
 
 def assert_polymarket_live_gating(*, active_module_ids: list[str]) -> None:
@@ -274,24 +309,33 @@ def assert_polymarket_live_gating(*, active_module_ids: list[str]) -> None:
     #
     # Hard refusal until the user-fill ingestion path is wired.
     # Tracked as Phase 2 / B1 in audit-21.
-    raise SystemExit(
-        "polymarket live mode refused: PM user-fill ingestion path not "
-        "yet implemented (audit-21 Phase 2 / B1). Real-money fills would "
-        "be invisible to risk ledger, daily-loss kill switch, and MTM "
-        "book. PM remains paper-only until the private WS subscription "
-        "(/v1/ws/private, subscription_type=1) and _on_pm_fill handler "
-        "are wired in src/data/ws/polymarket.py and src/live/runner.py. "
-        "See research/polymarket_us_docs/api_reference/websocket/overview.md."
-    )
+    # B1 gate: hard-refuse PM live until private WS user-fill ingestion
+    # is wired AND verified working. The presence of an _on_pm_fill
+    # callback registered on the PM WS is the load-bearing signal.
+    # Audit-22: gate is now respected by an env-flag too so an
+    # operator can opt-in once B1 is verified end-to-end.
+    if os.environ.get("PMQ_PM_B1_READY", "0") != "1":
+        sys.stderr.write(
+            "polymarket live mode refused: PMQ_PM_B1_READY!=1. Set this "
+            "env var ONLY after verifying private-WS user-fill ingestion "
+            "is wired and tested end-to-end (private WS connect + "
+            "subscribe(SUB_ORDER) + _on_pm_fill calling risk.record_fill). "
+            "Without this, real-money PM fills are invisible to the risk "
+            "ledger and the daily-loss kill switch will not protect you. "
+            "See notes/decisions.md (Audit-22 / B1) and "
+            "research/polymarket_us_docs/api_reference/websocket/overview.md.\n"
+        )
+        raise SystemExit(86)
 
     if not _has_30day_paper_log(venue="polymarket"):
-        raise SystemExit(
+        sys.stderr.write(
             "polymarket live mode refused: no 30-day Polymarket-active "
             "paper-mode session log found in logs/paper/. Run paper mode "
             "with POLYMARKET_API_KEY_ID set for 30 days first "
             "(CLAUDE.md P6.c). Note: PM .com Becker data does NOT count "
-            "as .US calibration."
+            "as .US calibration.\n"
         )
+        raise SystemExit(86)
     # PM-relevant active modules: any cross_venue_* (uses PM execution)
     # plus FLB residual (venue-agnostic, runs on PM if mappings populated)
     # plus IFF (venue-agnostic). Module 0 lip_mm is Kalshi-only and is
@@ -301,11 +345,12 @@ def assert_polymarket_live_gating(*, active_module_ids: list[str]) -> None:
         if m.startswith("cross_venue_") or m in ("flb_residual", "informed_flow_fader")
     ]
     if pm_relevant and not _has_positive_backtest_for_active_modules(pm_relevant):
-        raise SystemExit(
+        sys.stderr.write(
             "polymarket live mode refused: missing positive-Sortino backtest "
             "report for one or more PM-relevant active modules "
-            f"({pm_relevant}). Run all module backtests first (CLAUDE.md P6.c)."
+            f"({pm_relevant}). Run all module backtests first (CLAUDE.md P6.c).\n"
         )
+        raise SystemExit(86)
 
 
 def assert_live_gating(*, active_module_ids: list[str]) -> None:
@@ -653,7 +698,12 @@ class Runner:
                     "actual_balance_usd": str(actual_k),
                     "ratio": round(ratio, 2),
                 })
-                raise SystemExit(msg)
+                # Audit-22 P0: exit code 86 = "operator action required";
+                # supervisor halts immediately rather than burning 10
+                # restart attempts. Without this, a config error (wrong
+                # bankroll, missing gating) would silently waste an hour
+                # of restart budget and only then write STOP_FOR_USER.md.
+                raise SystemExit(86)
         except SystemExit:
             raise
         except Exception:

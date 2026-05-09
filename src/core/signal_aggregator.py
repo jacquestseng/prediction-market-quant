@@ -52,9 +52,17 @@ def politics_compression_window(*, price: Decimal, horizon_seconds: int) -> bool
 
 
 def is_le_opposite_direction_bias_category(category: Optional[str]) -> bool:
+    """Per Le 2026 §3: weather/climate and entertainment markets exhibit
+    OPPOSITE-direction crowd bias (favorites are *under*-priced, not over-).
+    FLB-style residual fade SKIPS these domains.
+
+    Audit-22: Kalshi sends 'Climate' (Title Case) — substring matching so
+    pre-fix exact-set membership ('climate' not in {'weather',...}) no
+    longer leaks weather signals through the FLB filter."""
     if not category:
         return False
-    return category.lower() in {"weather", "entertainment", "weather_climate"}
+    cat = category.lower()
+    return ("weather" in cat) or ("climate" in cat) or ("entertainment" in cat)
 
 
 # ---- Aggregator -----------------------------------------------------------

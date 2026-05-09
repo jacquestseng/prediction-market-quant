@@ -45,6 +45,12 @@ STATE_REFRESH_SECONDS = 5 * 60   # STATE.md refresh interval (P3.1)
 # heartbeat loop notices within ~5s. The supervisor deletes the sentinel
 # before exiting so a follow-up `pmq start` doesn't re-trigger shutdown.
 SHUTDOWN_SENTINEL_PATH = LOGS_DIR / "_shutdown_requested.tmp"
+# Audit-22 P0: PID lockfile prevents two supervisors farming the same DB.
+# Pre-fix, an accidental second `pmq start` would launch a second runner;
+# both would post orders on the same Kalshi account → potential double-fill.
+# We acquire the lockfile at startup and release it on shutdown. Stale lock
+# (PID dead or PID is us) is reclaimed automatically.
+SUPERVISOR_LOCK_PATH = LOGS_DIR / "_supervisor.pid"
 # How long to wait for a graceful runner shutdown (SIGTERM → flush DB,
 # close WS, write STATE.md) before escalating to SIGKILL. The runner's
 # `_shutdown()` typically completes in < 3s; 10s leaves headroom for a
@@ -495,6 +501,36 @@ async def _runner_lifecycle() -> None:
         if rc == 0:
             print("[supervisor] clean exit — not restarting", flush=True)
             return
+        # Audit-22 P0: rc=86 means "operator action required"
+        # (bankroll mismatch, missing 30-day paper log, B1 not ready).
+        # Restarting the runner can't fix any of these — write
+        # STOP_FOR_USER.md immediately and halt.
+        if rc == 86:
+            print(
+                "[supervisor] runner exited rc=86 (operator action required); halting",
+                flush=True,
+            )
+            alerts.critical(
+                "operator_action_required",
+                "Runner exited with rc=86 (config / gating / bankroll). "
+                "See STOP_FOR_USER.md and recent runner logs.",
+            )
+            try:
+                (PROJECT_ROOT / "STOP_FOR_USER.md").write_text(
+                    f"# Supervisor halted at {datetime.now(timezone.utc).isoformat()}\n\n"
+                    f"Runner exited with rc=86 — operator action required.\n\n"
+                    f"Common causes:\n"
+                    f"- Bankroll-vs-actual mismatch (configured > 5x actual venue balance)\n"
+                    f"- Missing 30-day paper-mode log for the chosen venue\n"
+                    f"- Missing positive-Sortino backtest for an active module\n"
+                    f"- POLYMARKET_MODE=live without PMQ_PM_B1_READY=1\n\n"
+                    f"See logs/{os.environ.get('KALSHI_MODE','paper')}/ "
+                    f"for the specific refusal message.\n",
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+            return
         # Classify rc != 0: peek the most recent paper session log for
         # `runner_max_seconds_reached` near the end. Python on Windows
         # reports os._exit(-1) as 4294967295 which historically tripped
@@ -560,6 +596,67 @@ async def _pm_emergency_cancel_all() -> None:
         )
 
 
+def _pid_alive(pid: int) -> bool:
+    """Cross-platform check: is the process with `pid` still running?"""
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        # Tasklist returns the PID line if alive; empty/error if dead.
+        try:
+            out = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
+                capture_output=True, text=True, timeout=5,
+            )
+            return str(pid) in (out.stdout or "")
+        except (subprocess.TimeoutExpired, OSError, FileNotFoundError):
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+
+
+def _acquire_supervisor_lock() -> bool:
+    """Try to claim SUPERVISOR_LOCK_PATH. Returns True on success.
+
+    Audit-22 P0: prevents two supervisors → two runners → double-fill on
+    the same Kalshi account. Stale lock (dead PID) is reclaimed.
+    """
+    SUPERVISOR_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    if SUPERVISOR_LOCK_PATH.exists():
+        try:
+            existing_pid = int((SUPERVISOR_LOCK_PATH.read_text() or "0").strip())
+        except (ValueError, OSError):
+            existing_pid = 0
+        if existing_pid and existing_pid != os.getpid() and _pid_alive(existing_pid):
+            print(
+                f"[supervisor] another supervisor is running (pid={existing_pid}). "
+                f"Refusing to start. If this is wrong, delete {SUPERVISOR_LOCK_PATH}.",
+                flush=True,
+            )
+            return False
+    try:
+        SUPERVISOR_LOCK_PATH.write_text(str(os.getpid()), encoding="utf-8")
+        return True
+    except OSError as e:
+        print(f"[supervisor] could not write lockfile: {e}", flush=True)
+        return False
+
+
+def _release_supervisor_lock() -> None:
+    try:
+        if SUPERVISOR_LOCK_PATH.exists():
+            try:
+                pid = int((SUPERVISOR_LOCK_PATH.read_text() or "0").strip())
+            except (ValueError, OSError):
+                pid = 0
+            if pid == os.getpid() or pid == 0:
+                SUPERVISOR_LOCK_PATH.unlink()
+    except OSError:
+        pass
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--once", action="store_true", help="Run runner once; do not restart on crash")
@@ -568,6 +665,10 @@ def main() -> int:
     if args.once:
         proc = subprocess.run(RUNNER_CMD)
         return proc.returncode or 0
+
+    # Audit-22 P0: lockfile guard against double-supervisor.
+    if not _acquire_supervisor_lock():
+        return 2
 
     # Signal handling: SIGINT (Ctrl-C) and SIGTERM (systemd / pkill /
     # Task Scheduler stop) both should cleanly terminate the runner
@@ -634,6 +735,10 @@ def main() -> int:
                 SHUTDOWN_SENTINEL_PATH.unlink()
         except OSError:
             pass
+        # Audit-22 P0: release the supervisor lockfile so the next
+        # `pmq start` can acquire it. _release is best-effort: if our
+        # PID matches the lockfile contents, we delete it.
+        _release_supervisor_lock()
     return 0
 
 
