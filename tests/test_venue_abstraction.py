@@ -119,6 +119,50 @@ def test_parse_polymarket_us_market():
     assert m.fee_type == "pmus_uniform"
 
 
+def test_parse_polymarket_us_market_uses_marketSides_when_available():
+    """Audit P1-10: canonical Polymarket.US market shape has nested
+    marketSides[].price NOT bestBid/bestAsk. Pre-session-9.5 the
+    parser only handled bestBid/bestAsk and returned all yes_bid=None
+    on real PM data. Verify Tier-1 marketSides extraction works."""
+    from src.core.venues.polymarket import parse_market
+    raw = {
+        "slug": "will-x-happen",
+        "name": "Will X happen?",
+        "marketSides": [
+            {"description": "Yes", "price": "0.6800"},
+            {"description": "No",  "price": "0.3100"},
+        ],
+        "endDate": "2026-12-15T00:00:00Z",
+        "closed": False,
+    }
+    m = parse_market(raw)
+    # Tier 1: marketSides should populate yes_bid (or yes-leg price)
+    assert m.yes_bid is not None or m.yes_ask is not None, (
+        "marketSides Tier-1 fallback should populate at least one side"
+    )
+
+
+def test_parse_polymarket_us_market_uses_bestBidQuote_fallback():
+    """Tier-2 fallback: bestBidQuote.value when marketSides absent."""
+    from src.core.venues.polymarket import parse_market
+    raw = {
+        "slug": "will-y-happen",
+        "name": "Will Y happen?",
+        "bestBidQuote": {"value": "0.55", "currency": "USD"},
+        "bestAskQuote": {"value": "0.58", "currency": "USD"},
+        "endDate": "2026-12-15T00:00:00Z",
+        "closed": False,
+    }
+    m = parse_market(raw)
+    # Either Tier-2 bestBidQuote OR Tier-3 bare bestBid — must populate
+    # at least one side
+    has_yes_data = m.yes_bid is not None or m.yes_ask is not None
+    has_no_data = m.no_bid is not None or m.no_ask is not None
+    assert has_yes_data or has_no_data, (
+        "bestBidQuote Tier-2 fallback should populate at least one price"
+    )
+
+
 def test_parse_polymarket_us_orderbook_two_sided():
     """Polymarket.US returns BOTH bids and asks (two-sided), unlike
     Kalshi which returns bids only. Our parser converts to internal

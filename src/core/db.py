@@ -334,8 +334,8 @@ CREATE TABLE IF NOT EXISTS daily_pnl_kill_switch (
 # Source precedence for market_resolutions upsert. Higher number = more
 # authoritative; an upsert with a lower-precedence source is dropped.
 RESOLUTION_SOURCE_PRECEDENCE = {
-    "rest_settlements": 30,
-    "ws_lifecycle": 20,
+    "rest_settlements": 30,    # /portfolio/settlements — Kalshi canonical
+    "ws_lifecycle": 20,        # market_lifecycle_v2 WS — real-time
     # Session-19: paper-mode synthetic ingest. Reads market.result
     # from /v2/markets/{ticker} for finalized markets where the bot
     # has open paper positions but never had real fills (so
@@ -343,7 +343,10 @@ RESOLUTION_SOURCE_PRECEDENCE = {
     # real settlement endpoints — if a real settlement later lands,
     # it overwrites the synthetic.
     "paper_market_finalized": 15,
-    "backtest": 10,
+    "backtest": 10,            # backtest writebacks — least authoritative
+    # Audit P3-8: gaps (10/15/20/30) leave room for future sources to
+    # slot in (e.g., a 25-precedence "manual_correction" if Kalshi
+    # disputes a settlement and the operator hand-records it).
 }
 
 

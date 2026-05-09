@@ -2407,6 +2407,35 @@ class Runner:
                             ),
                         },
                     )
+                    # Audit P1-4: pre-fix this only logged. Multi-day
+                    # PM-dormant stretches were invisible until the
+                    # operator opened the dashboard. Now: alert WARN
+                    # so the operator knows to check whether PM is
+                    # actually dormant or our pipeline is broken.
+                    # Throttled by sentinel file like the no-fills
+                    # drought alert (don't spam every 30 min).
+                    try:
+                        from src.live import alerts as _alerts
+                        from pathlib import Path as _P
+                        sentinel = (
+                            _P(__file__).resolve().parents[2]
+                            / "logs" / "_pm_dormant_alerted.tmp"
+                        )
+                        if not sentinel.exists():
+                            _alerts.warn(
+                                "pm_watchlist_dormant",
+                                "Polymarket.US has zero liquid markets — "
+                                "platform may be in a low-activity window. "
+                                "Verify via gateway.polymarket.us /markets "
+                                "before assuming pipeline is broken.",
+                            )
+                            sentinel.parent.mkdir(parents=True, exist_ok=True)
+                            sentinel.write_text(
+                                datetime.now(timezone.utc).isoformat(),
+                                encoding="utf-8",
+                            )
+                    except Exception:
+                        pass
                 else:
                     logger.info(
                         "pm_watchlist_refreshed",
@@ -2417,6 +2446,18 @@ class Runner:
                             "tickers_sample": list(current)[:5],
                         },
                     )
+                    # Clear PM-dormant sentinel so a future dormant
+                    # stretch alerts again (audit P1-4).
+                    try:
+                        from pathlib import Path as _P
+                        sentinel = (
+                            _P(__file__).resolve().parents[2]
+                            / "logs" / "_pm_dormant_alerted.tmp"
+                        )
+                        if sentinel.exists():
+                            sentinel.unlink()
+                    except OSError:
+                        pass
             except Exception as exc:
                 logger.warning(
                     "pm_watchlist_refresh_failed",

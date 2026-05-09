@@ -309,6 +309,14 @@ class KalshiClient:
         if self._client is not None:
             await self._client.aclose()
             self._client = None
+        # Audit P2-12: drop the private key reference so the next GC
+        # cycle can free the underlying OpenSSL key material. True
+        # zeroization isn't possible from Python (cryptography wraps
+        # an OpenSSL pointer that handles its own clearing on dealloc),
+        # but releasing the reference is the best we can do at the
+        # Python level. Hardware-dump risk is low at our scale, but
+        # this is a no-cost improvement.
+        self._private_key = None  # type: ignore[assignment]
 
     async def __aenter__(self) -> "KalshiClient":
         await self.aopen()

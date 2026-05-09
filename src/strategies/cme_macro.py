@@ -74,6 +74,26 @@ class CMEMacroStrategy(Strategy):
         gap = cme - kalshi
         if abs(gap) < self.threshold:
             return ()
+        # Audit P2-20: subtract estimated taker fee from the edge before
+        # gating. CME-macro fires with urgency='high' inside the 24h
+        # pre-meeting window which the execution layer may escalate to
+        # taker mode. Taker fee at p≈mid is _TAKER_COEFF * p * (1-p) *
+        # multiplier; on KXFED at p=0.50 that's ~$0.0175/contract. A
+        # naked 5pp gap on quadratic_with_maker_fees clears taker fees
+        # by only ~$0.03 — barely worth the round-trip. Filter out
+        # signals where the fee eats most of the gap.
+        from src.core.fees import taker_fee_per_contract
+        taker_fee = float(taker_fee_per_contract(
+            kalshi,
+            fee_type=getattr(market, "fee_type", "quadratic"),
+            fee_multiplier=float(getattr(market, "fee_multiplier", 1.0) or 1.0),
+        ))
+        # Require the gap to clear 2× round-trip taker fee with margin.
+        # 2× because we may need to exit at a similar fee. 1.5× margin
+        # accounts for slippage on the entry.
+        min_edge_after_fee = 2.0 * taker_fee * 1.5
+        if abs(float(gap)) < min_edge_after_fee:
+            return ()
         urgency = self._urgency_for(market)
         # Direction (CLAUDE.md P1 + signal_action_gotcha memory): action
         # MUST be set explicitly. gap > 0 means CME-implied probability
@@ -91,7 +111,10 @@ class CMEMacroStrategy(Strategy):
                 side=side,
                 action=action,
                 fair_value=cme.quantize(Decimal("0.0001")),
-                confidence=min(0.95, 0.6 + abs(float(gap)) * 2),
+                # Audit P1-9: clamp to [0, 0.95]. Lower bound matters
+                # if `gap` somehow goes nan/inf via Decimal corruption;
+                # fail-safe to zero confidence rather than negative.
+                confidence=max(0.0, min(0.95, 0.6 + abs(float(gap)) * 2)),
                 urgency=urgency,
                 horizon_seconds=self._horizon(market),
                 rationale=(

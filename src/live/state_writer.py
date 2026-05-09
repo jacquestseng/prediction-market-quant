@@ -462,8 +462,18 @@ def render() -> str:
 
 
 def write_state() -> Path:
+    """Write STATE.md atomically.
+
+    Audit P1-3: pre-fix used `STATE_PATH.write_text(...)` which can
+    leave a half-written file visible to a reader (the operator's
+    morning routine tails STATE.md). Atomic-write via tmp + rename
+    guarantees the reader sees either the old content or the full
+    new content, never a half-written state.
+    """
     text = render()
-    STATE_PATH.write_text(text, encoding="utf-8")
+    tmp = STATE_PATH.with_suffix(".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(STATE_PATH)
     return STATE_PATH
 
 

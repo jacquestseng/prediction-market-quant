@@ -99,8 +99,16 @@ async def _terminate_runner_gracefully(
 
 
 def _write_health(payload: dict) -> None:
+    """Atomic-write health.json (audit P1-3).
+
+    Pre-fix used Path.write_text directly which could leave a half-
+    written file visible to a reader. tmp+rename means the dashboard
+    JSON load never reads a partial JSON.
+    """
     HEALTH_PATH.parent.mkdir(parents=True, exist_ok=True)
-    HEALTH_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    tmp = HEALTH_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    tmp.replace(HEALTH_PATH)
 
 
 def _daily_snapshot(today: date) -> None:

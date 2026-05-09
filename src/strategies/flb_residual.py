@@ -358,14 +358,14 @@ class FLBResidualStrategy(Strategy):
 
         # Session-19 direction-conflict guard. If we already have a
         # position on this ticker AND the new signal would trade
-        # AGAINST that position, skip emission. The user-flagged
-        # KXITFWMATCH-26MAY09ANSKUB-ANS trade on 2026-05-09 had FLB
-        # buying NO at $0.74-0.79 (short YES exposure), then 18 min
-        # later buying YES at $0.95 because the mid had whipsawed.
-        # Net outcome: 21 short YES + 15 long YES with a $-11 paper
-        # loss. The right behavior is "let the original position ride
-        # to settlement; don't double down by going the opposite
-        # direction on the same market."
+        # AGAINST that position, skip emission. Without this guard a
+        # mid whipsaw can flip the favorite/longshot reading mid-session
+        # — buying NO at the up-move, then buying YES on the snap-back —
+        # producing offsetting positions with two entry costs and no
+        # net thesis. Right behavior: let the original position ride
+        # to settlement; don't double down going the opposite direction
+        # on the same market. (See flb_direction_guard memory for full
+        # context.)
         if self.position_fn is not None:
             try:
                 existing_net_yes = int(self.position_fn(market.ticker))

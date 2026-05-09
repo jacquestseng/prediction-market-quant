@@ -113,7 +113,14 @@ def _append_alerts_md(*, severity: str, code: str, message: str) -> None:
 def _ntfy_publish(*, severity: str, code: str, message: str,
                   topic: Optional[str] = None,
                   topic_override: Optional[str] = None) -> bool:
-    """Send a push via ntfy.sh. Returns True on success, False otherwise."""
+    """Send a push via ntfy.sh. Returns True on success, False otherwise.
+
+    Audit P1-1: critical alerts now retry up to 3× with exponential
+    backoff (0.5s, 1s, 2s). Pre-fix a single-shot 5s timeout meant a
+    transient ntfy.sh blip lost the alert entirely. The DB+ALERTS.md
+    trail is preserved regardless (insert_alert always runs).
+    """
+    import time as _time
     tag = SEVERITY_TAGS.get(severity, "bell")
     headers = {
         "Title": f"[{severity.upper()}] pmq: {code}",
@@ -128,13 +135,24 @@ def _ntfy_publish(*, severity: str, code: str, message: str,
     if not use_topic:
         return False
     url = f"{NTFY_BASE}/{use_topic}"
-    try:
-        r = httpx.post(url, content=message, headers=headers, timeout=5.0)
-        r.raise_for_status()
-        return True
-    except Exception as exc:
-        logger.warning("ntfy_publish_failed", extra={"error": str(exc), "topic": topic})
-        return False
+    # Critical alerts retry; info/warning don't (we don't want flap-style
+    # WARNs queuing up against a flaky ntfy.sh).
+    n_attempts = 3 if severity == "critical" else 1
+    last_exc: Optional[Exception] = None
+    for attempt in range(n_attempts):
+        try:
+            r = httpx.post(url, content=message, headers=headers, timeout=5.0)
+            r.raise_for_status()
+            return True
+        except Exception as exc:
+            last_exc = exc
+            if attempt < n_attempts - 1:
+                _time.sleep(0.5 * (2 ** attempt))
+    logger.warning(
+        "ntfy_publish_failed",
+        extra={"error": str(last_exc), "topic": topic, "attempts": n_attempts},
+    )
+    return False
 
 
 def emit(

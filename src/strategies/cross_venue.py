@@ -119,6 +119,11 @@ class CrossVenueLeadLagStrategy(Strategy):
 
     LOOKBACK_SECONDS = 60
     MIN_PM_MOVE_DOLLARS = Decimal("0.02")  # 2¢ — Ng's effective threshold
+    # Audit P2-12: shared with iff_config.EDGE_FLOOR_DOLLARS and
+    # CrossVenueCalibrationResidualStrategy.EDGE_FLOOR_DOLLARS. Kept
+    # local to each class so per-strategy operator overrides are
+    # straightforward (set in env or override class attr); aligned at
+    # 0.5¢ for now.
     EDGE_FLOOR_DOLLARS = Decimal("0.005")
     EXCLUDED_DOMAINS = frozenset({"weather", "entertainment"})
 
