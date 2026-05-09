@@ -96,14 +96,13 @@ class Settings:
     api_key_id: str
     private_key_path: Path
 
-    # Money — paper and live are SEPARATE BOOKS per audit-10.5. Pre-fix
-    # there was a single `bankroll_usd` shared by both modes; an
-    # operator with $1k paper play-money and $5k of real-money deposit
-    # would have caps computed against $1k for both. That breaks the
-    # whole point of P6 mode discipline (paper and live treated as
-    # totally distinct). `bankroll_usd` is now legacy "default" — when
-    # `bankroll_usd_paper` / `bankroll_usd_live` are unset they fall
-    # back to it. Helper `bankroll_for(mode)` is the canonical reader.
+    # Bankroll. Paper and live are separate books — paper is a notional
+    # configured for the sim; live's source of truth is the venue API
+    # (read at runtime via db.latest_live_balance_usd). The
+    # `bankroll_usd_live` env var only matters as a cold-start fallback
+    # before the first heartbeat lands. `bankroll_usd` is the legacy
+    # single-knob default that both _paper and _live fall back to when
+    # neither is set explicitly.
     bankroll_usd: Decimal
     bankroll_usd_paper: Optional[Decimal] = None
     bankroll_usd_live: Optional[Decimal] = None
@@ -134,23 +133,11 @@ class Settings:
     # ---- derived URLs ----
 
     def bankroll_for(self, mode: Optional[str]) -> Decimal:
-        """Return the configured bankroll for the given mode.
-
-        Audit-10.5.1: paper and live have DIFFERENT primary sources.
-          • Paper / backtest: env config (notional, for the sim).
-          • Live / demo: the venue API balance is the source of
-            truth; this method only returns the env override (used
-            as a cold-start fallback before the first heartbeat
-            lands). Callers wanting the actual live bankroll should
-            go through ``db.latest_live_balance_usd()``.
-
-        The legacy single ``bankroll_usd`` env is the fallback for
-        either when the per-mode env vars are unset.
-        """
-        m = (mode or "").lower()
-        if m in ("live", "demo"):
+        """Configured bankroll for ``mode``. Live / demo callers should
+        prefer ``db.latest_live_balance_usd()`` (the venue API) — this
+        method's live value is just the cold-start fallback."""
+        if (mode or "").lower() in ("live", "demo"):
             return self.bankroll_usd_live or self.bankroll_usd
-        # paper, backtest, or unknown all map to paper bankroll
         return self.bankroll_usd_paper or self.bankroll_usd
 
     @property
@@ -183,9 +170,10 @@ class Settings:
             f"WS URL:          {self.ws_url}",
             f"Key ID:          {self.api_key_id}",
             f"Key path:        {self.private_key_path}",
-            f"Bankroll (paper): ${self.bankroll_for('paper'):,.2f}",
-            f"Bankroll (live):  ${self.bankroll_for('live'):,.2f}",
-            f"Active bankroll: ${self.bankroll_for(self.mode):,.2f} (mode={self.mode})",
+            f"Bankroll (paper):  ${self.bankroll_for('paper'):,.2f} (env config)",
+            f"Bankroll (live):   from venue API at runtime "
+            f"(fallback ${self.bankroll_for('live'):,.2f})",
+            f"Active mode: {self.mode}",
             f"Rate tier:       {self.rate_limit_tier}",
             "=" * 64,
         ]
@@ -275,13 +263,10 @@ def load_settings(*, override_mode: Optional[RunMode] = None) -> Settings:
             f"sizing degenerate at 0; negative bankroll makes caps permissive."
         )
 
-    # Audit-10.5: per-mode bankrolls. paper and live are separate books;
-    # caps + Kelly should size off the right one based on mode.
-    # Env-var resolution:
-    #   KALSHI_BANKROLL_USD_PAPER  → paper-mode static base (default = KALSHI_BANKROLL_USD)
-    #   KALSHI_BANKROLL_USD_LIVE   → live/demo-mode static base (default = KALSHI_BANKROLL_USD)
-    # When the operator doesn't separate them, both fall back to the
-    # legacy single number — single-bankroll setups keep working.
+    # Per-mode bankrolls. Paper is sim notional; live's source of truth
+    # is the venue API at runtime — KALSHI_BANKROLL_USD_LIVE is the
+    # cold-start fallback only. Both fall back to the single legacy
+    # KALSHI_BANKROLL_USD when unset.
     bankroll_paper_env = os.environ.get("KALSHI_BANKROLL_USD_PAPER", "").strip()
     bankroll_live_env = os.environ.get("KALSHI_BANKROLL_USD_LIVE", "").strip()
     bankroll_paper: Optional[Decimal] = None

@@ -513,53 +513,27 @@ class RiskManager:
 
     # ---- caps ---------------------------------------------------------
 
-    # Audit-10.4: dynamic bankroll. Pre-fix every cap was a fixed
-    # percentage of settings.bankroll_usd (the configured INITIAL
-    # deposit). After +$50 of realised gains, the per-event cap
-    # was still $50 instead of $52.50 — the bankroll didn't
-    # compound. Per Kelly criterion, position sizing is a fraction
-    # of CURRENT wealth, not initial wealth. Dynamic bankroll makes
-    # every cap, every Kelly call, every sizing decision compound
-    # correctly.
-    #
-    # dynamic_bankroll = settings.bankroll_usd + cumulative realised
-    # P&L (settlement-aware, mode-filtered). Cached 60s so each
-    # cap-check doesn't re-query the DB.
+    # Bankroll the caps + Kelly sizing compound off. Per Kelly
+    # criterion, sizing is a fraction of CURRENT wealth, not initial
+    # wealth. Cached 60s so each cap check doesn't re-query the DB —
+    # caps fire on every signal and DB latency would dominate
+    # evaluate() on a busy book.
     _BANKROLL_CACHE_TTL_SECONDS = 60.0
 
     def dynamic_bankroll(self) -> Decimal:
-        """Configured bankroll + cumulative realised P&L.
+        """Active bankroll for caps + Kelly. Compounds with realised P&L.
 
-        This is the live value all caps + Kelly sizing should use.
-        Reflects compounding: as gains accumulate, position sizes
-        grow proportionally; as losses accumulate, sizes shrink.
-
-        Mode-filtered to ``settings.mode`` so a paper-mode runner
-        doesn't compound off live P&L (and vice versa).
-
-        Cached for ``_BANKROLL_CACHE_TTL_SECONDS`` to keep the
-        cap-check fast — caps are evaluated on every signal, and
-        re-querying the DB each time would dominate evaluate()
-        latency on a busy book.
-
-        Returns ``settings.bankroll_usd`` if the DB query fails or
-        no settled fills exist (the conservative fallback —
-        operator's stated capital is the floor).
+        Paper / backtest: env config + cum_realised from sim fills.
+        Live / demo: venue API balance from the latest heartbeat row
+        (already reflects every settled fill at the venue, so we DO
+        NOT add cum_realised on top — that would double-count).
+        Floored at $1 so caps never deadlock at zero.
         """
         import time as _time
         now = _time.time()
         cached = getattr(self, "_bankroll_cache", None)
         if cached is not None and (now - cached[0] < self._BANKROLL_CACHE_TTL_SECONDS):
             return cached[1]
-        # Audit-10.5.1: live and paper bankrolls have DIFFERENT SOURCES.
-        #   • Paper / backtest: env config + cum realised P&L from
-        #     simulated fills (the sim has no real account, so we
-        #     synthesise compounding ourselves).
-        #   • Live / demo: the venue API is the source of truth — its
-        #     reported balance already reflects every settled fill.
-        #     Adding cum_realised on top would double-count. We read
-        #     the latest heartbeat row's combined balance (refreshed
-        #     every minute by Runner._heartbeat_loop).
         from src.core import db
         mode = (self.settings.mode or "").lower()
         if mode in ("live", "demo"):
@@ -567,18 +541,15 @@ class RiskManager:
             if live_bal is not None and live_bal > Decimal("0"):
                 v = live_bal.quantize(Decimal("0.01"))
             else:
-                # Cold start: heartbeat not yet written. Use the
-                # configured fallback so caps don't deadlock at $0.
                 v = self.settings.bankroll_for("live").quantize(Decimal("0.01"))
         else:
             try:
                 cum_realised = self._cumulative_realised_pnl()
             except Exception:
                 cum_realised = Decimal("0")
-            static_base = self.settings.bankroll_for("paper")
-            v = (static_base + cum_realised).quantize(Decimal("0.01"))
-        # Floor at $1 — hard prevent caps going to 0 or negative
-        # which would deadlock the runner.
+            v = (self.settings.bankroll_for("paper") + cum_realised).quantize(
+                Decimal("0.01")
+            )
         if v < Decimal("1"):
             v = Decimal("1")
         self._bankroll_cache = (now, v)

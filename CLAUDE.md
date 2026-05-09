@@ -269,6 +269,40 @@ decisions in `notes/decisions.md`.
 
 ## Changelog
 
+2026-05-08 (session 10 — Bankroll separation: paper notional vs live API):
+- **Audit-10.5 + 10.5.1**: paper and live are now separate books with
+  different sources. Paper uses an env-configured notional
+  (`KALSHI_BANKROLL_USD_PAPER`, default `KALSHI_BANKROLL_USD`) plus
+  cum-realised P&L from sim fills. Live reads the actual venue balance
+  from `db.latest_live_balance_usd()` — populated every minute by the
+  runner's heartbeat loop calling `client.get_balance()` on Kalshi and
+  Polymarket. Pre-fix both modes shared a single `bankroll_usd` env so
+  caps for a paper-mode runner could compound off live P&L (and vice
+  versa); promoting to live couldn't risk-up independently.
+- **Audit-10.5.2**: `/now` is strictly mode-scoped. The toggle now
+  switches between separate pages — there is no merged "all" view.
+  `mode=all` (or no query) defaults to `settings.mode` so the
+  unfiltered view always reflects whichever mode the runner is
+  actually in. Pre-fix the "all" branch rendered both paper and live
+  blocks stacked, which was confusing because the JS toggle's All
+  button stripped `?mode=` from the URL — operators kept landing back
+  on the merged view.
+- **Audit-10.5.3**: `/performance` and `/positions` were calling the
+  legacy `_bankroll_usd()` shim (mode-blind) so the toggle never
+  reached the bankroll value — the page would show paper bankroll
+  with a "live" sub-label. Now both pages call
+  `_bankroll_dynamic_usd(mode=flt_mode)`. Sub label rewritten to
+  spell the source ("paper notional + realised P&L" or "venue API
+  balance") instead of `bankroll_for(...)`.
+- **Audit-10.5.4 (cleanup pass)**: deleted the unused
+  `_bankroll_usd()` shim, collapsed the per-mode dynamic-bankroll
+  cache key (now uses resolved effective_mode), trimmed audit-tag
+  comments throughout the dashboard, streamlined `Settings.summary()`
+  startup banner so the live line says "from venue API at runtime"
+  instead of suggesting it's env-driven, updated `.env.example` to
+  mark `KALSHI_BANKROLL_USD_LIVE` as a cold-start fallback only.
+- All 353 tests passing.
+
 2026-05-08 (session 9 — PM operational + volume tunables + structure cleanup):
 - **PM diagnosis**: Polymarket.US is connected, authed ($70 balance,
   Ed25519 working), and the runner subscribes correctly via WS. The

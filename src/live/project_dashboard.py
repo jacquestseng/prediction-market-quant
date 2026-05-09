@@ -1192,23 +1192,14 @@ def _wtd_mtd_pnl(mode: Optional[str] = None) -> tuple[float, float]:
 
 
 def _bankroll_static_usd(mode: Optional[str] = None) -> Decimal:
-    """Static bankroll for the given mode.
+    """Static bankroll source for the given mode.
 
-    Audit-10.5.1: paper and live have DIFFERENT SOURCES.
-      • Paper / backtest: env-configured notional
-        (KALSHI_BANKROLL_USD_PAPER, default KALSHI_BANKROLL_USD).
-        Paper is sim — there's no real account to read.
-      • Live / demo: REAL venue balance from the latest heartbeat
-        (Kalshi + Polymarket combined). The runner refreshes this
-        every minute via the venue APIs. If no heartbeat exists yet
-        (cold start before the runner has fetched balances), falls
-        back to env config so the dashboard can still render.
-      • None / "" / "all": the ACTIVE mode's bankroll
-        (settings.mode). Pre-fix this summed paper+live which
-        produced a >$2k figure for an operator with $1k of paper
-        notional and $20 of real PM funding — completely meaningless
-        as a single number. The runner only operates in one mode at
-        a time, so the unfiltered view should reflect that mode.
+    Paper / backtest: env-configured notional (sim has no real account).
+    Live / demo: latest heartbeat's combined Kalshi + Polymarket API
+    balance; falls back to env on cold start before any heartbeat lands.
+    None / "" / "all": the active runner mode (settings.mode) — the
+    runner only operates in one mode at a time, so the unfiltered view
+    reflects whichever that is. Never a paper+live sum.
     """
     try:
         from src.core.config import get_settings
@@ -1219,49 +1210,34 @@ def _bankroll_static_usd(mode: Optional[str] = None) -> Decimal:
             live = db.latest_live_balance_usd()
             if live is not None:
                 return live
-            # Cold start fallback — heartbeats not yet written.
             return Decimal(str(s.bankroll_for("live")))
-        # Unfiltered → active mode's bankroll, NOT a sum.
-        active = (s.mode or "paper").lower()
-        return _bankroll_static_usd(mode=active)
+        return _bankroll_static_usd(mode=(s.mode or "paper").lower())
     except Exception:
         return Decimal("0")
-# Audit-10.4: dynamic bankroll cache (per-mode). Reflects compounding
-# (settings.bankroll_usd + cumulative realised P&L). 30s TTL so the
-# dashboard updates within seconds of new settlements without
-# hitting the DB on every page load.
+# Per-mode dynamic-bankroll cache. 30s TTL keeps the dashboard
+# responsive to new settlements without re-querying the DB on every
+# page load. Cache key is the resolved effective_mode, not the raw
+# input — so a None/all input that resolves to "paper" shares the
+# cache with an explicit "paper" lookup.
 _DYNAMIC_BANKROLL_CACHE: dict[str, tuple[float, Decimal]] = {}
 _DYNAMIC_BANKROLL_TTL_SECONDS = 30.0
 
 
 def _bankroll_dynamic_usd(mode: Optional[str] = None) -> Decimal:
-    """Dynamic bankroll = static + cumulative realised P&L (mode-aware).
+    """Bankroll the dashboard should display + the runner should size off.
 
-    This is the live value the dashboard should display as "your money
-    right now" and that all caps + Kelly sizing should compound off.
+    Paper / backtest: static notional + cumulative realised P&L from
+    sim fills (there is no real account on the other end, so we
+    synthesise compounding ourselves).
+    Live / demo: the venue API balance from the latest heartbeat —
+    the venue's reported balance already reflects every settled fill,
+    so adding cum_realised on top would double-count.
 
-    Pre-audit-10.4 the dashboard showed only the STATIC configured
-    bankroll, which never changed. Operator's mental model is
-    bankroll = current capital available to deploy; gains should
-    compound it.
-
-    ``mode``:
-      • None / "" / "all" → sum across all modes (paper + live).
-      • "paper" / "live"  → only that mode's realised P&L.
+    ``mode = None`` defaults to the active runner mode (settings.mode)
+    so the unfiltered dashboard view reflects what the bot is actually
+    doing right now.
     """
-    cache_key = mode or "all"
     import time as _time
-    now = _time.time()
-    cached = _DYNAMIC_BANKROLL_CACHE.get(cache_key)
-    if cached is not None and (now - cached[0] < _DYNAMIC_BANKROLL_TTL_SECONDS):
-        return cached[1]
-
-    static = _bankroll_static_usd(mode=mode)
-    # Audit-10.5.1: live/demo bankroll comes straight from the venue
-    # API (which already reflects settled P&L on the venue side).
-    # Adding cum_realised on top would DOUBLE-COUNT every settled fill.
-    # Only paper / backtest synthesises compounded bankroll from sim
-    # fills, because there is no real account on the other end.
     effective_mode = (mode or "").lower()
     if effective_mode in ("", "all"):
         try:
@@ -1269,12 +1245,19 @@ def _bankroll_dynamic_usd(mode: Optional[str] = None) -> Decimal:
             effective_mode = (get_settings().mode or "paper").lower()
         except Exception:
             effective_mode = "paper"
+    if effective_mode not in ("paper", "live", "demo", "backtest"):
+        effective_mode = "paper"
+
+    now = _time.time()
+    cached = _DYNAMIC_BANKROLL_CACHE.get(effective_mode)
+    if cached is not None and (now - cached[0] < _DYNAMIC_BANKROLL_TTL_SECONDS):
+        return cached[1]
+
+    static = _bankroll_static_usd(mode=effective_mode)
     if effective_mode in ("live", "demo"):
         v = static.quantize(Decimal("0.01"))
     else:
-        rows = _daily_pnl_rows_filtered(
-            mode=effective_mode if effective_mode else None
-        )
+        rows = _daily_pnl_rows_filtered(mode=effective_mode)
         cum = Decimal("0")
         for r in rows:
             try:
@@ -1284,16 +1267,8 @@ def _bankroll_dynamic_usd(mode: Optional[str] = None) -> Decimal:
         v = (static + cum).quantize(Decimal("0.01"))
     if v < Decimal("1"):
         v = Decimal("1")
-    _DYNAMIC_BANKROLL_CACHE[cache_key] = (now, v)
+    _DYNAMIC_BANKROLL_CACHE[effective_mode] = (now, v)
     return v
-
-
-# Backwards-compat shim. Existing call sites that read _bankroll_usd()
-# get the dynamic value (mode='all' aggregate). Audit-10.4 migration
-# strategy: leave the old name; gradually update specific call sites
-# to pass mode= when filter context is available.
-def _bankroll_usd() -> Decimal:
-    return _bankroll_dynamic_usd(mode=None)
 
 
 def _open_exposure_dollars() -> tuple[float, int]:
@@ -1979,24 +1954,11 @@ def _fmt_age(seconds: Optional[float]) -> str:
 
 
 def _page_now(query: dict | None = None) -> str:
-    """Operator landing — the **Overview**.
+    """Operator landing — the Overview.
 
-    Audit-10.5.2: the page is now strictly mode-scoped. The toggle
-    switches between SEPARATE PAGES; there is no merged "all" view.
-
-      • mode=paper → ONLY paper-mode KPIs.
-      • mode=live  → ONLY live-mode KPIs.
-      • mode=all (or unset) → defaults to settings.mode (whichever
-        venue the runner is currently operating in). The operator
-        is always running in exactly ONE mode at a time, so the
-        Overview reflects that mode by default.
-
-    Pre-fix the "all" branch rendered the paper+live SPLIT (audit-9.7),
-    showing two stacked blocks. Operators reported the split was
-    confusing — toggling Paper still showed the Live block below
-    because they were on /now with no query (the "all" default),
-    and the JS toggle's All button stripped ?mode= from the URL.
-    The split is gone; one page = one mode.
+    Strictly mode-scoped: one page = one mode. mode=all (or unset)
+    falls through to the active runner mode (settings.mode), so the
+    unfiltered view always reflects what the bot is actually doing.
     """
     query = query or {}
     flt_mode = _normalise_mode(query.get("mode"))  # '' = no query / "all"
@@ -2057,10 +2019,6 @@ def _page_now(query: dict | None = None) -> str:
     bal_k = venue_balances.get("kalshi")
     bal_p = venue_balances.get("polymarket")
 
-    # Audit-10.5.2: one mode, one row — never both. Pre-fix this
-    # rendered both paper and live blocks on the "all" view; operators
-    # reported it was confusing because toggling Paper still showed
-    # the Live block stacked below.
     label_prefix = "Live" if is_live else "Paper"
     today_sub = "real-money" if is_live else "settled fills only"
     active_pnl_row = (
@@ -2105,13 +2063,21 @@ def _page_now(query: dict | None = None) -> str:
     equity = bankroll + unreal_total
     realised_tone = "good" if cum_realised > 0 else "bad" if cum_realised < 0 else ""
     equity_tone = "good" if (equity - bankroll_static) > 0 else "bad" if (equity - bankroll_static) < 0 else ""
+    if is_live:
+        bankroll_sub = "venue API · live balance"
+        equity_sub = f"bankroll + ${unreal_total:+,.2f} unrealised"
+    else:
+        bankroll_sub = (
+            f"start ${bankroll_static:,.0f} · {cum_realised:+,.2f} realised"
+        )
+        equity_sub = f"bankroll + ${unreal_total:+,.2f} unrealised"
     venue_row = (
         _kpi_card("Bankroll", f"${bankroll:,.2f}",
-                  tone=realised_tone,
-                  sub=f"start ${bankroll_static:,.0f} · {cum_realised:+,.2f} realised")
+                  tone=realised_tone if not is_live else "",
+                  sub=bankroll_sub)
         + _kpi_card("Equity (MTM)", f"${equity:,.2f}",
                     tone=equity_tone,
-                    sub=f"bankroll + ${unreal_total:+,.2f} unrealised")
+                    sub=equity_sub)
         + _kpi_card("Kalshi $", f"${bal_k:,.2f}" if bal_k is not None else "—",
                     sub=f"venue · hb {_fmt_age(hb_age_s)}")
         + _kpi_card("Polymarket $",
@@ -2125,10 +2091,6 @@ def _page_now(query: dict | None = None) -> str:
                                     and 13 <= now.hour <= 23) else "",
                     sub="goes red after 4h US-business-hours")
     )
-    # Audit-10.5.2: single-mode render. The toggle now switches
-    # between two strictly-separate Overview pages — there is no
-    # merged view. Operator always knows which mode they're looking
-    # at because the page only ever shows ONE.
     mode_label_full = "LIVE MODE (real money)" if is_live else "PAPER MODE (sim)"
     mode_pill_class = "bad" if is_live else "muted"
     other_mode = "paper" if is_live else "live"
@@ -2176,10 +2138,6 @@ def _page_now(query: dict | None = None) -> str:
         "cme_macro", "cross_venue_retail_fade",
     ):
         mtoday = today_pnl_by_mod.get(mid, 0.0)
-        # Audit-10.5.2: flt_mode is now ALWAYS a concrete mode
-        # (defaults to settings.mode when query is empty), so we
-        # always pass it through. Per-module metrics on /now reflect
-        # the active Overview mode, never a paper+live aggregate.
         m = _per_module_metrics(mid, days=14, mode=flt_mode)
         spark = _spark_html(_module_pnl_series(mid, mode=flt_mode))
         if m is None:
@@ -2255,7 +2213,6 @@ def _page_now(query: dict | None = None) -> str:
         '</div>'
     )
 
-    # Audit-10.5.2: equity chart strictly mode-scoped (always set).
     labels, total_series, per_module = _equity_curve_data(
         days=14, mode=flt_mode,
     )
@@ -2446,10 +2403,6 @@ def _page_performance(query: dict | None = None) -> str:
 
     body = ""
 
-    # Top-of-page KPIs: bankroll + period total + best/worst module
-    # Audit-10.5.3: read mode-scoped bankroll (was using legacy
-    # _bankroll_usd() shim which ignored the toggle — page would
-    # always show paper bankroll regardless of mode toggle).
     bankroll = _bankroll_dynamic_usd(mode=flt_mode or None)
     bankroll_source = (
         "venue API balance" if flt_mode in ("live", "demo")
@@ -4524,10 +4477,6 @@ def _page_positions(query: dict | None = None) -> str:
     # behaves. The number is dimensionally meaningless. Show
     # fills/hour over the closed-position window plus a separate
     # display of quote-refresh count.
-    # Audit-10.5.3: was _bankroll_usd() (legacy shim, mode-blind).
-    # Read mode-scoped bankroll so the toggle actually changes the
-    # number — pre-fix /positions always showed paper bankroll
-    # ($1012) under the "live" toggle.
     bankroll = _bankroll_dynamic_usd(mode=flt_mode or None)
     bankroll_source = (
         "venue API balance" if flt_mode in ("live", "demo")
