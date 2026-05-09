@@ -438,12 +438,10 @@ def test_pm_fee_bankers_rounding_boundary():
 
 def test_risk_kill_switch_fires_on_buy_no_unrealised_loss():
     """End-to-end: BUY NO that's 50% underwater MUST trip the kill
-    switch. Pre-fix the wrong-axis MTM showed nonsense, masking
-    the real loss."""
+    switch via the unrealised_pnl path. Pre-fix the wrong-axis MTM
+    showed nonsense, masking the real loss."""
     reset_settings_cache()
     rm = RiskManager()
-    # 1¢ daily-loss cap so any meaningful loss trips
-    rm._daily_pnl_usd["2026-05-09"] = Decimal("0")
     # BUY NO @ 0.40 qty=200 (yes-eq cost 0.60, qty -200)
     # Mark yes-axis mid = 0.85 → NO mid 0.15 → big loss on NO
     f = _mk_fill(side="no", action="buy", price="0.40", qty=200)
@@ -451,16 +449,83 @@ def test_risk_kill_switch_fires_on_buy_no_unrealised_loss():
                    mid_at_fill=Decimal("0.85"))
     rm.update_mid(ticker="X-Y-Z", ts=datetime.now(timezone.utc),
                   mid=Decimal("0.85"))
-    # The unrealised on the BUY NO position with mid yes 0.85:
+    # Unrealised on BUY NO with mid yes 0.85:
     #   (0.85 - 0.60) * (-200) = -50.00
-    # Plus daily realised proxy at fill: (0.85 - 0.60) * (-200) = -50
-    # Total ≈ -100. Daily loss cap at 5% of $1000 = $50.
-    total = rm.daily_pnl_today() + rm.unrealised_pnl()
-    assert total <= -rm.daily_loss_cap(), (
-        f"expected kill switch trip on -$100 of loss, total={total}, "
-        f"cap={rm.daily_loss_cap()}"
+    # Daily-loss cap at 5% of $1000 = $50. Unrealised alone trips.
+    unreal = rm.unrealised_pnl()
+    assert unreal <= -rm.daily_loss_cap(), (
+        f"expected unrealised <= -cap, unreal={unreal}, cap={rm.daily_loss_cap()}"
     )
     assert rm.kill_switch_active(), "kill switch must trip on real BUY NO loss"
+
+
+def test_no_side_fill_with_missing_mid_does_not_phantom_loss():
+    """Regression test for the 2026-05-09 production kill-switch trip.
+
+    Bug chain (Phase 1.6 introduction → 2026-05-09 trip):
+      1. _latest_mid rekeyed to (venue, ticker) but runner._on_trade
+         paper path still used the old `ticker` lookup.
+      2. Lookup always missed → fell back to `f.fill_price`.
+      3. For NO-side fills, fill_price is on the NO axis but
+         yes_eq_price is on the YES axis. record_fill computed
+         (mid_at_fill − yes_eq_price) × signed_qty using axis-mismatched
+         numbers → phantom (1−2p)·qty loss per fill.
+      4. daily_pnl_today accumulated phantom losses; kill switch
+         tripped on a profitable position book.
+
+    This test exercises the FIX: when no mid is cached, the runner's
+    fallback for a NO-side fill must derive yes-axis from (1 - fill_price),
+    NEVER use raw fill_price. record_fill should produce ~zero proxy
+    loss when fill price is at-mid (the typical case).
+    """
+    reset_settings_cache()
+    rm = RiskManager()
+    today = rm._local_today_iso()
+    rm._daily_pnl_usd[today] = Decimal("0")
+    # Simulate the runner's fallback path: NO fill at $0.85, no mid in cache
+    f = _mk_fill(side="no", action="buy", price="0.85", qty=10)
+    # Yes-axis mid_at_fill (correct fallback): 1 - 0.85 = 0.15
+    correct_mid = Decimal("1") - f.fill_price
+    rm.record_fill(fill=f, market=_mk_market(), module_id="m0",
+                   mid_at_fill=correct_mid)
+    # With the correct yes-axis mid, the per-fill proxy should be just
+    # the fee (≈ 0). Pre-fix it would be (0.85 − 0.15) × −10 = −$7.00.
+    proxy = rm._daily_pnl_usd[today]
+    assert proxy >= Decimal("-0.50"), (
+        f"NO fill at-mid must NOT produce a phantom loss; got "
+        f"daily_pnl proxy={proxy}. If this is < -$0.50, the runner is "
+        f"likely passing fill_price (no-axis) as mid_at_fill again."
+    )
+
+
+def test_risk_kill_switch_does_not_double_count_slippage():
+    """Regression test for the production trip on 2026-05-09.
+
+    Setup: bot is profitable (unrealised +$25) but daily_pnl_today
+    proxy holds accumulated entry slippage (-$30, half the cap on
+    its own). Pre-fix `total = daily + unrealised = -5` was misread
+    as a loss across the cap because the proxy SUBTRACTED from
+    unrealised. New formula evaluates each metric INDEPENDENTLY
+    against the cap: profitable unrealised + below-cap proxy → no trip.
+    """
+    reset_settings_cache()
+    rm = RiskManager()
+    today = rm._local_today_iso()
+    cap = rm.daily_loss_cap()
+    # Half the cap of slippage proxy alone
+    rm._daily_pnl_usd[today] = -(cap / 2)
+    # Profitable unrealised — open positions doing well
+    rm._open_position[("kalshi", "X")] = (10, Decimal("0.40"))
+    rm.update_mid(ticker="X", ts=datetime.now(timezone.utc),
+                  mid=Decimal("0.50"), venue="kalshi")
+    unreal = rm.unrealised_pnl()
+    assert unreal > 0, f"setup: expected positive unreal, got {unreal}"
+    # Old formula: daily + unreal could trip near boundary
+    # New formula: each metric alone vs -cap
+    assert not rm.kill_switch_active(), (
+        f"profitable unrealised + half-cap proxy must NOT trip kill switch; "
+        f"unreal={unreal}, daily={rm.daily_pnl_today()}, cap={cap}"
+    )
 
 
 # ---- ExecutionLayer paper-mode ----

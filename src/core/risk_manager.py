@@ -871,16 +871,44 @@ class RiskManager:
         return total.quantize(Decimal("0.01"))
 
     def kill_switch_active(self) -> bool:
-        """Returns True if today's TOTAL P&L (realised + open MTM) is
-        below -daily_loss_cap. Pre-2026-05-08 this only saw realised
-        P&L and missed open-position bleed. See unrealised_pnl() for
-        the audit context.
+        """Returns True if either the open-MTM book or today's per-fill
+        proxy is below -daily_loss_cap (independently — NOT summed).
 
-        Audit M1: rewritten as ``total <= -cap`` (no negation) to
-        avoid floating-point comparison fragility near zero.
+        Pre-2026-05-09 evening: the formula was
+            total = daily_pnl_today + unrealised_pnl
+        which DOUBLE-COUNTED slippage. A BUY YES @ $0.40 with mid_at_fill
+        $0.39 registered:
+          • daily_pnl_today += (0.39 − 0.40) × +1 = −$0.01  (slippage)
+          • _open_position recorded cost=$0.40
+          • unrealised_pnl computed (0.39 − 0.40) × +1 = −$0.01 (mid-vs-cost)
+        Total impact: −$0.02 for what is actually a 1¢ slippage. With
+        100s of fills/day and a 5%-of-bankroll cap, the kill switch
+        could trip on accumulated double-counted slippage even when
+        the bot was profitable. Combined with the Phase 1.6 paper-fill
+        regression (NO-side fills computing phantom (1−2p)·qty losses
+        because mid_at_fill fell back to fill_price on no-axis), the
+        result was a kill-switch trip on a +$25 unrealised position.
+
+        Fix: evaluate each metric INDEPENDENTLY:
+          1. unrealised_pnl alone — captures both open-position MTM
+             AND slippage on today's fills (via cost basis vs mid).
+             No double-count.
+          2. daily_pnl_today alone — kept as a fast pickoff detector.
+             Original intent: catch real-time fills WAY above mid.
+
+        Either trip independently fires the kill. Both share the same
+        cap so the operator's "5% of bankroll" budget is preserved
+        without being double-charged.
+
+        Audit M1: comparison is ``<= -cap`` (no negation) to avoid
+        floating-point comparison fragility near zero.
         """
-        total = self.daily_pnl_today() + self.unrealised_pnl()
-        return total <= -self.daily_loss_cap()
+        cap = -self.daily_loss_cap()
+        if self.unrealised_pnl() <= cap:
+            return True
+        if self.daily_pnl_today() <= cap:
+            return True
+        return False
 
     def record_zero_fill_attempt(self, module_id: str, ticker: str) -> None:
         """Track a posted maker order that never filled. Increments

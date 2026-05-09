@@ -1296,11 +1296,32 @@ class Runner:
                     # Attribute the paper fill to the originating strategy
                     # (was bookkept under "paper_fill" — masked all
                     # per-module fill counts in STATE.md).
-                    # Pass the ACTUAL latest book mid as mid_at_fill — passing
-                    # f.fill_price was a bug that broke realised AS to 0
-                    # (audit 2026-05-08: average_realised always returned 0,
-                    # LIP MM never widened in trending markets).
-                    mid_for_as = self.risk._latest_mid.get(ticker, f.fill_price)
+                    #
+                    # CRITICAL: mid_at_fill MUST be on the YES axis. Phase 1.6
+                    # rekeyed _latest_mid as (venue, ticker); pre-fix this
+                    # lookup used the OLD `ticker` key which always missed,
+                    # then fell back to f.fill_price. For NO-side fills,
+                    # fill_price is on the NO axis — feeding it to record_fill
+                    # produces a phantom (1-2p)×qty loss per fill in the
+                    # daily-loss kill switch proxy. Verified post-fix: with
+                    # the correct lookup, the kill switch proxy stays bounded
+                    # by actual slippage + fees.
+                    fill_venue = (
+                        getattr(f, "venue", None)
+                        or getattr(m, "venue", "kalshi")
+                        or "kalshi"
+                    )
+                    mid_for_as = self.risk._latest_mid.get(
+                        (fill_venue, ticker)
+                    )
+                    if mid_for_as is None:
+                        # Backward-compat: try yes-axis derivation from the
+                        # NO-side fill (NEVER use raw fill_price as mid for
+                        # NO fills — that's the phantom-loss bug).
+                        if f.side == "no":
+                            mid_for_as = Decimal("1") - f.fill_price
+                        else:
+                            mid_for_as = f.fill_price
                     self.risk.record_fill(
                         fill=f, market=m, module_id=originating_module_id,
                         mid_at_fill=mid_for_as,
@@ -1438,7 +1459,16 @@ class Runner:
             ) * (Decimal(-1) if f.action == "buy" else Decimal(1))
             m = self._markets.get(ticker)
             if m is not None:
-                mid_for_as = self.risk._latest_mid.get(("kalshi", ticker), f.fill_price)
+                # Same yes-axis safety as paper path: NEVER fall back
+                # to raw fill_price for NO-side fills (that's the
+                # phantom-loss bug class). Derive yes-axis from
+                # (1 - fill_price) when no cached mid is available.
+                mid_for_as = self.risk._latest_mid.get(("kalshi", ticker))
+                if mid_for_as is None:
+                    mid_for_as = (
+                        (Decimal("1") - f.fill_price) if f.side == "no"
+                        else f.fill_price
+                    )
                 self.risk.record_fill(
                     fill=f, market=m, module_id=module_id, mid_at_fill=mid_for_as,
                 )
