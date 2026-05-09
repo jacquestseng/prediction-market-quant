@@ -883,13 +883,31 @@ class RiskManager:
         *,
         event_ticker: Optional[str] = None,
         module_id: Optional[str] = None,
+        venue: Optional[str] = None,
     ) -> Decimal:
-        """Sum |limit_price × qty| over RECENT orders (status='submitted'
-        AND ts within the last ``_OUTSTANDING_ORDER_TTL_SECONDS``).
+        """Sum collateral-aware capital-at-risk over RECENT orders
+        (status='submitted' AND ts within the last
+        ``_OUTSTANDING_ORDER_TTL_SECONDS``).
+
+        Audit P0-11 fix: previously summed `limit_price × qty` for ALL
+        orders, which under-counted SELL collateral by ~19× on cheap
+        markets (resting SELL YES @ $0.05 qty=89 has $84.66 collateral
+        but rolled up as $4.45). Now per-row:
+          - BUY  YES: cash         = limit_price × qty
+          - SELL YES: collateral   = (1-limit_price) × qty   ← yes-axis short
+          - BUY  NO : cash         = limit_price × qty       ← cash to buy NO
+          - SELL NO : collateral   = (1-limit_price) × qty
+        Both action='sell' on either side cost (1-p)×qty in capital.
+        Both action='buy' on either side cost p×qty.
+
+        Audit P0-12 fix: PM tickers don't follow Kalshi's EVENT-DATE-STRIKE
+        prefix convention. For PM, market_ticker IS the event slug.
+        We accept a ``venue`` arg and use exact-match on PM, prefix-match
+        on Kalshi. Without this PM in-flight overhang was invisible to
+        the per-event cap check.
 
         Used by ``evaluate()`` so the cap check counts in-flight orders,
-        not just filled ones. Without this, 100 outstanding qty=18
-        orders can collectively fill past the cap.
+        not just filled ones.
         """
         from src.core import db
         from datetime import datetime, timedelta, timezone
@@ -899,37 +917,58 @@ class RiskManager:
         ).isoformat()
         try:
             with db.cursor() as c:
+                base_sql = (
+                    "SELECT side, action, limit_price, qty, venue "
+                    "  FROM orders "
+                    " WHERE status = 'submitted' "
+                    "   AND ts >= ? "
+                )
+                params: list = [cutoff]
                 if event_ticker is not None:
-                    # Match by event-ticker prefix (everything before the
-                    # last "-"). Conservative wildcard — narrows to this
-                    # event family.
-                    pattern = event_ticker + "-%"
-                    c.execute(
-                        "SELECT COALESCE(SUM(CAST(limit_price AS REAL) * qty), 0) "
-                        "  FROM orders "
-                        " WHERE status = 'submitted' "
-                        "   AND ts >= ? "
-                        "   AND market_ticker LIKE ?",
-                        (cutoff, pattern),
-                    )
+                    if venue == "polymarket":
+                        # PM market_ticker == event_ticker (slug) — exact match
+                        base_sql += "   AND market_ticker = ? "
+                        params.append(event_ticker)
+                    else:
+                        # Kalshi: prefix match on EVENT-DATE-STRIKE family
+                        base_sql += "   AND market_ticker LIKE ? "
+                        params.append(event_ticker + "-%")
                 elif module_id is not None:
-                    c.execute(
-                        "SELECT COALESCE(SUM(CAST(limit_price AS REAL) * qty), 0) "
-                        "  FROM orders "
-                        " WHERE status = 'submitted' "
-                        "   AND ts >= ? "
-                        "   AND module_id = ?",
-                        (cutoff, module_id),
-                    )
+                    base_sql += "   AND module_id = ? "
+                    params.append(module_id)
                 else:
                     return Decimal("0")
-                row = c.fetchone()
+                if venue is not None:
+                    # Filter by venue when provided (avoids cross-venue
+                    # bleed in the rollup; same event_ticker on K vs PM
+                    # would otherwise double-count).
+                    base_sql += "   AND (venue = ? OR venue IS NULL) "
+                    params.append(venue)
+                c.execute(base_sql, params)
+                rows = c.fetchall()
         except Exception:
             return Decimal("0")
-        try:
-            return Decimal(str(row[0] or 0)).quantize(Decimal("0.01"))
-        except (TypeError, ArithmeticError):
-            return Decimal("0")
+        total = Decimal("0")
+        for row in rows:
+            try:
+                side, action, lp_str, qty, _v = (
+                    row["side"], row["action"], row["limit_price"],
+                    int(row["qty"]), row["venue"],
+                )
+                lp = Decimal(str(lp_str))
+                # Capital at risk: action=='buy' uses lp; action=='sell'
+                # uses (1-lp). Side (yes/no) doesn't change collateral
+                # because the YES-axis flip cancels with the action flip:
+                #   BUY NO @ p costs p (cash) — same as BUY YES @ p costs p
+                #   SELL NO @ p collateralises (1-p) — same as SELL YES
+                if action == "sell":
+                    cap_at_risk = (Decimal("1") - lp) * Decimal(qty)
+                else:
+                    cap_at_risk = lp * Decimal(qty)
+                total += cap_at_risk
+            except (TypeError, ArithmeticError, KeyError, ValueError):
+                continue
+        return total.quantize(Decimal("0.01"))
 
     def evaluate(
         self, *, order: Order, market: Market, module_id: str
@@ -969,11 +1008,14 @@ class RiskManager:
         # Per-(event, module, category) outstanding-order overhang —
         # add this to the rollups before the cap check so multiple
         # in-flight maker orders can't collectively breach.
+        order_venue = getattr(order, "venue", None) or getattr(market, "venue", "kalshi")
         outstanding_event = self._outstanding_order_notional(
-            event_ticker=market.event_ticker, module_id=None
+            event_ticker=market.event_ticker, module_id=None,
+            venue=order_venue,
         )
         outstanding_module = self._outstanding_order_notional(
-            event_ticker=None, module_id=module_id
+            event_ticker=None, module_id=module_id,
+            venue=order_venue,
         )
         reasons: list[str] = []
 
