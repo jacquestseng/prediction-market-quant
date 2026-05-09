@@ -130,9 +130,22 @@ def _weekly_ann_return_on_locked_capital(
             (module_id, cutoff),
         )
         pnl_rows = c.fetchall()
+        # Audit P1-3: locked-capital denominator must be COLLATERAL,
+        # not cash flow. For SELL @ 0.05 qty=100, cash flow is $5 but
+        # capital locked at venue is $95. Pre-fix the denominator
+        # used cash flow, inflating ann_return_on_locked_capital ~19×
+        # on short-favored strategies — making the FLB kill criterion
+        # (the third AND-condition <1%) effectively never trigger.
+        # Now: per-fill capital_at_risk = action='buy'  → fill_price × qty
+        #                               = action='sell' → (1-fill_price) × qty
         c.execute(
             """SELECT date(ts) AS day,
-                      SUM(CAST(fill_price AS REAL) * qty) AS notional
+                      SUM(
+                        CASE WHEN action = 'sell'
+                             THEN (1.0 - CAST(fill_price AS REAL)) * qty
+                             ELSE CAST(fill_price AS REAL) * qty
+                        END
+                      ) AS capital_at_risk
                  FROM fills
                 WHERE module_id = ? AND date(ts) >= ?
                 GROUP BY day""",
@@ -143,7 +156,7 @@ def _weekly_ann_return_on_locked_capital(
         return []
     pnl_by_day = {r["date"]: float(r["realized_pnl_dollars"] or 0.0)
                   for r in pnl_rows}
-    cap_by_day = {r["day"]: float(r["notional"] or 0.0)
+    cap_by_day = {r["day"]: float(r["capital_at_risk"] or 0.0)
                   for r in notional_rows}
     by_week_pnl: dict[tuple[int, int], float] = {}
     by_week_cap: dict[tuple[int, int], float] = {}

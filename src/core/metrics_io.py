@@ -63,7 +63,16 @@ def _settlement_price_for(
 
 def _enrich_with_settlement(df: pd.DataFrame) -> pd.DataFrame:
     """Compute settlement_price (YES-leg, NO-side flipped) and
-    settlement_ts on the joined DataFrame."""
+    settlement_ts on the joined DataFrame.
+
+    Audit P1-1 fix: VOID resolutions must produce P&L = -fee for
+    every fill. The formula is `cost + payout - fee` where
+    cost = sign × qty × fill_price (axis-as-traded) and
+    payout = -sign × qty × settlement_price (must be same axis as
+    cost). Pre-fix the flip for NO-side made void on a NO fill yield
+    settlement = 1-fill_price → P&L = qty × (1 - 2 × fill_price) - fee
+    instead of the correct -fee. Fix: do not flip when void.
+    """
     if df.empty:
         return df
     sp = df.apply(
@@ -74,9 +83,14 @@ def _enrich_with_settlement(df: pd.DataFrame) -> pd.DataFrame:
         ),
         axis=1,
     )
-    # Flip for NO-side fills so the math layer can stay in one dollar space.
+    # Flip for NO-side fills so the math layer can stay in one dollar
+    # space — EXCEPT for void, where the settlement_price is already
+    # set to the side's fill_price (refund) and flipping would corrupt
+    # the void-refund math.
     is_no_side = df["side"] == "no"
-    flipped = sp.where(~is_no_side, sp.apply(lambda x: None if x is None else 1.0 - x))
+    is_void = df["market_result"].astype(str).str.lower() == "void"
+    needs_flip = is_no_side & ~is_void
+    flipped = sp.where(~needs_flip, sp.apply(lambda x: None if x is None else 1.0 - x))
     df["settlement_price"] = flipped
     df["settlement_ts"] = pd.to_datetime(df["settled_ts"], utc=True, errors="coerce")
     # Drop the working columns so downstream math doesn't see them.

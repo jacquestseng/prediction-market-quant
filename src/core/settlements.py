@@ -238,6 +238,15 @@ def apply_lifecycle_settlement(payload: dict) -> bool:
     # If event_type=='determined' and result is missing, we have a
     # malformed event — skip rather than create a row with an empty result.
     if not result and event_type == "determined":
+        # Audit P2-15: log instead of silently dropping. Malformed
+        # lifecycle events are rare but operator-relevant — a sustained
+        # stream of these means Kalshi emitted a malformed payload or
+        # our parser hit a new field shape.
+        import logging
+        logging.getLogger(__name__).warning(
+            "ws_lifecycle_determined_without_result",
+            extra={"ticker": ticker, "payload_keys": list(payload.keys())},
+        )
         return False
 
     # On 'settled' without result (some markets emit settled separately),
@@ -251,6 +260,21 @@ def apply_lifecycle_settlement(payload: dict) -> bool:
                 "WHERE market_ticker=?", (ticker,))
             existing = c.fetchone()
         if existing is None:
+            # Audit P2-15: 'settled' event with no result and no
+            # existing row to fold into. Log at WARNING since this is
+            # a lost lifecycle event — settlement_ts is dropped.
+            import logging
+            logging.getLogger(__name__).warning(
+                "ws_lifecycle_settled_without_result_no_existing",
+                extra={
+                    "ticker": ticker,
+                    "settled_ts": settled_ts,
+                    "msg": (
+                        "settled event received without result and no "
+                        "prior resolution row exists; settlement ts lost"
+                    ),
+                },
+            )
             return False
         result = existing["market_result"]
 

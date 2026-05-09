@@ -706,7 +706,14 @@ class RiskManager:
             return reasons
 
         order_venue = getattr(order, "venue", "kalshi")
-        notional = order.limit_price * Decimal(order.quantity)
+        # Audit P2-9 / cross-venue cap consistency: use collateral-aware
+        # capital-at-risk to match _outstanding_order_notional and
+        # evaluate(). Pre-fix used raw limit_price × qty (cash flow);
+        # under-counted shorts in the cross-venue prospective_total.
+        if order.action == "sell":
+            notional = (Decimal("1") - order.limit_price) * Decimal(order.quantity)
+        else:
+            notional = order.limit_price * Decimal(order.quantity)
 
         # Inventory by venue/module on this outcome
         same_module_other_venue: list[tuple[str, Decimal]] = []

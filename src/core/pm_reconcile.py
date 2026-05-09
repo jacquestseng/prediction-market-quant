@@ -159,9 +159,21 @@ async def reconcile_pm_positions(
             qty = int(float(p.get("quantity") or p.get("netQuantity") or 0))
         except (TypeError, ValueError):
             continue
-        outcome = (p.get("outcomeSide") or "").upper()
-        if "NO" in outcome:
+        # Audit P2-6: brittle 'NO' substring match would also fire on
+        # outcomeSide='NONE', 'NOMAD', etc. (PM has used various string
+        # values in different doc revisions). Use exact equality and a
+        # small canonical-set; default to YES if unrecognised so we
+        # don't silently flip every position into a short.
+        outcome = (p.get("outcomeSide") or "").strip().upper()
+        if outcome == "NO":
             qty = -qty
+        elif outcome in ("YES", ""):
+            pass  # qty already on the YES leg
+        else:
+            logger.warning(
+                "pm_position_unknown_outcome_side",
+                extra={"slug": slug, "outcomeSide": outcome},
+            )
         pm_view[slug] = qty
 
     if bot_positions is None:

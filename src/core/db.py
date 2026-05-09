@@ -291,6 +291,12 @@ CREATE TABLE IF NOT EXISTS pm_trades (
 );
 CREATE INDEX IF NOT EXISTS idx_pm_trades_ts ON pm_trades(ts);
 CREATE INDEX IF NOT EXISTS idx_pm_trades_slug ON pm_trades(market_slug);
+-- Audit P2-4: pm_trades had no UNIQUE constraint — WS reconnect /
+-- replay would double-count. Bayesian recalibration on PM data would
+-- over-weight reconnect periods. Dedup key = (ts, slug, price, size,
+-- taker_side) which is the natural identifier of a public trade.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_pm_trades_dedupe
+    ON pm_trades(ts, market_slug, price, size, taker_side);
 
 CREATE TABLE IF NOT EXISTS lip_estimates (
     -- Session-19: shadow rebate accumulator. The bot estimates LIP
@@ -631,8 +637,12 @@ def insert_pm_trade(
     This table captures the public firehose so the Bayesian
     calibrator can re-fit .US priors once ≥30 days accumulate."""
     with cursor() as c:
+        # INSERT OR IGNORE so WS reconnect/replay doesn't double-count
+        # against the (ts, slug, price, size, taker_side) UNIQUE index
+        # added in P2 batch C. A real-life duplicate would also be
+        # silently dropped here, but that's the correct behavior.
         c.execute(
-            """INSERT INTO pm_trades
+            """INSERT OR IGNORE INTO pm_trades
             (ts, market_slug, outcome_id, price, size, taker_side, raw_json)
             VALUES (?, ?, ?, ?, ?, ?, ?)""",
             (ts, market_slug, outcome_id, price, size, taker_side, json.dumps(raw)),
@@ -856,13 +866,42 @@ def upsert_market_resolution(
     new_prec = RESOLUTION_SOURCE_PRECEDENCE[source]
     with cursor() as c:
         c.execute(
-            "SELECT source FROM market_resolutions WHERE market_ticker = ?",
+            "SELECT source, market_result, settlement_value_cents "
+            "  FROM market_resolutions WHERE market_ticker = ?",
             (market_ticker,),
         )
         existing = c.fetchone()
         if existing is not None:
             cur_prec = RESOLUTION_SOURCE_PRECEDENCE.get(existing["source"], 0)
             if cur_prec >= new_prec:
+                # Audit P2-5: pre-fix a REST update with a CHANGED
+                # settlement_value (Kalshi has corrected disputed
+                # markets) was silently dropped because cur_prec ==
+                # new_prec — the higher-precedence existing row 'won'.
+                # Now: log when same-source comes in with a different
+                # value so the operator can investigate. We still drop
+                # the row because the existing record is canonical
+                # until evidence to the contrary; logging surfaces the
+                # divergence for manual review.
+                if (
+                    existing["source"] == source
+                    and (
+                        str(existing["market_result"]) != str(market_result)
+                        or existing["settlement_value_cents"] != settlement_value_cents
+                    )
+                ):
+                    import logging as _logging
+                    _logging.getLogger(__name__).warning(
+                        "market_resolution_value_changed_same_source",
+                        extra={
+                            "market_ticker": market_ticker,
+                            "source": source,
+                            "existing_result": existing["market_result"],
+                            "existing_cents": existing["settlement_value_cents"],
+                            "incoming_result": market_result,
+                            "incoming_cents": settlement_value_cents,
+                        },
+                    )
                 return False
             c.execute(
                 """UPDATE market_resolutions SET
