@@ -106,17 +106,37 @@ Per CLAUDE.md P6.c, the same 30-day-paper + positive-backtest gate
 applies to Polymarket.US, separately from Kalshi:
 
 - [ ] 30 days of clean Polymarket.US paper logs in `logs/paper/`
-      with venue=polymarket
+      with venue=polymarket. Each counted day's session log must be
+      ≥512 bytes AND contain at least one engagement record
+      (`signal_emit` / `fill_recorded` / `paper_fill` /
+      `pm_fill_recorded` / `public_trade`). Audit-22 hardened the
+      paper-log gate against empty/touched JSONL files.
 - [ ] Positive-Sortino backtest for every PM-active module
       (FLB-residual, informed-flow-fader)
 - [ ] Manual decision recorded in `notes/decisions.md`
 - [ ] You've reviewed the PM-side risk plumbing: there's NO server-side
       circuit-breaker primitive on Polymarket.US (Kalshi has Order
       Groups; PM does not). Confirm the runner's client-side watchdog
-      is calling `cancel-all-open-orders` on heartbeat loss
-      (Stage 2 work item).
+      is calling `cancel-all-open-orders` on heartbeat loss.
+- [ ] **Audit-22 B1**: PM private-WS user-fill ingestion is wired and
+      tested end-to-end. Verify by running a paper-mode session,
+      stimulating an order-update message via the private WS, and
+      confirming `pm_fill_recorded` appears in logs alongside an
+      updated `risk._open_position` entry. The contract is exercised
+      by `tests/test_pm_private_ws.py` (snapshot suppression, delta
+      emission, idempotency, multi-partial fills).
 
-Only then flip `POLYMARKET_MODE=live` in `.env`.
+Only then:
+
+1. Set `PMQ_PM_B1_READY=1` in `.env` — your operator acknowledgement
+   that the previous bullet was actually done. Without this flag the
+   bot exits with rc=86 ("operator action required") and the
+   supervisor halts immediately.
+2. Set `POLYMARKET_MODE=live` in `.env`.
+3. Run `pmq readiness --mode=live` — every PM-related check should
+   pass.
+4. `pmq stop && pmq start`. The first PM live order will fire its
+   own CRITICAL alert per venue.
 
 ---
 

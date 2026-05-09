@@ -205,6 +205,45 @@ def test_evaluate_and_apply_disables_breached_module(tmp_path, monkeypatch):
         _wipe_daily_pnl("lip_mm")
 
 
+def test_sortino_trend_returns_none_with_insufficient_data():
+    """Audit-22 F4: <3 non-zero observations → not enough data to fit
+    a trend. Returns None rather than a noisy slope."""
+    from src.core.kill_criteria import sortino_trend
+    _wipe_daily_pnl("flb_residual")
+    # Only one week of data — sortino_trend returns None
+    _seed_daily_pnl("flb_residual", weeks_back=1, daily_pnl_per_week=[5.0])
+    try:
+        assert sortino_trend("flb_residual", weeks=4) is None
+    finally:
+        _wipe_daily_pnl("flb_residual")
+
+
+def test_sortino_trend_negative_slope_signals_decay():
+    """Audit-22 F4: a strategy bleeding week-over-week shows negative
+    slope. Operator gets weeks of early warning before the 3-consecutive-
+    negative-week kill criterion fires.
+
+    Seed 4 weeks: +10, +5, -5, -15 → degrading. Slope must be negative.
+    """
+    from src.core.kill_criteria import sortino_trend
+    _wipe_daily_pnl("flb_residual")
+    # Use weekly P&L that produces non-zero Sortino values trending down.
+    # 5 trading days/week with weekly_pnl spread evenly. The Sortino
+    # depends on downside deviation; mixing wins/losses keeps the
+    # denominator non-zero.
+    _seed_daily_pnl(
+        "flb_residual", weeks_back=4,
+        daily_pnl_per_week=[40.0, 25.0, -10.0, -50.0],
+    )
+    try:
+        slope = sortino_trend("flb_residual", weeks=4)
+        # Trend must be defined AND negative (decay)
+        assert slope is not None
+        assert slope < 0, f"expected negative slope, got {slope}"
+    finally:
+        _wipe_daily_pnl("flb_residual")
+
+
 def test_band_targets_imported_from_flb_config():
     """Per session-11 audit: BAND_TARGETS moved from kill_criteria.py
     to flb_config.py for operator override without source edits."""
