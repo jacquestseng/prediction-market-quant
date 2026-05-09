@@ -66,6 +66,12 @@ class _Posterior:
     psi_mean: float
     psi_se: float
     n_obs: int
+    n_pm_obs: int = 0
+    """Audit P0-32: the SE inflator for PM markets reads this field;
+    pre-fix it didn't exist (getattr returned 0 forever, inflator
+    stayed at 1.5x). Now: explicit field, default 0; updated by
+    set_pm_observations() as pm_trades accumulate. Reaches 1.0x at
+    n>=1000 (~30+ days of PM volume)."""
 
 
 def _conjugate_update(
@@ -214,6 +220,16 @@ class BayesianCalibrator:
             psi_mean=p_mean, psi_se=p_se,
             n_obs=self.posterior.n_obs + n_added,
         )
+
+    def set_pm_observations(self, n: int) -> None:
+        """Update the count of PM-specific observations (used by
+        _pm_se_multiplier to decay the inflator). Audit P0-32: pre-fix
+        no caller updated this; the inflator stayed at 1.5x forever.
+        Wired from the runner's _market_mids_persist_loop or a
+        periodic /pm_trades count query.
+        """
+        from dataclasses import replace
+        self.posterior = replace(self.posterior, n_pm_obs=max(0, int(n)))
 
     def _pm_se_multiplier(self) -> float:
         """Posterior SE inflator for PM markets (audit-9.7).

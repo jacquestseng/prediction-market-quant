@@ -880,20 +880,65 @@ class RiskManager:
         A successful fill (record_fill) resets the streak.
 
         Audit C2 fix: timestamps were previously ``time.monotonic()``
-        which resets to ~0 every process restart. The supervisor
-        cycles the runner periodically, so the 120-min suppression
-        window evaporated on every cycle and a starving (module,
-        ticker) pair re-engaged immediately. Now uses absolute
-        wall-clock epoch via ``time.time()`` so the window survives
-        restarts.
+        which resets to ~0 every process restart. Now uses absolute
+        wall-clock epoch via ``time.time()``.
+
+        Audit P2-23 fix: the STREAK COUNT was also process-local —
+        in-memory dict resets to {} on every restart so the streak
+        always restarted at 1. Now persisted to a small JSON sidecar
+        and hydrated lazily on first read.
         """
         import time as _time
         key = (module_id, ticker)
+        if not getattr(self, "_zero_fill_hydrated", False):
+            self._hydrate_zero_fill_streak()
+            self._zero_fill_hydrated = True
         prev = self._zero_fill_streak.get(key, (0, 0.0))
         self._zero_fill_streak[key] = (prev[0] + 1, _time.time())
+        self._persist_zero_fill_streak()
+
+    def _hydrate_zero_fill_streak(self) -> None:
+        """Load persisted streak counts from sidecar JSON. Best-effort."""
+        try:
+            from pathlib import Path as _P
+            import json as _json
+            p = _P(__file__).resolve().parents[2] / "logs" / "zero_fill_streak.json"
+            if not p.exists():
+                return
+            data = _json.loads(p.read_text(encoding="utf-8"))
+            for entry in data.get("streaks", []):
+                key = (entry["module_id"], entry["ticker"])
+                self._zero_fill_streak[key] = (
+                    int(entry["streak"]), float(entry["last_ts"]),
+                )
+        except Exception:
+            pass
+
+    def _persist_zero_fill_streak(self) -> None:
+        """Atomic-write the streak dict to sidecar JSON."""
+        try:
+            from pathlib import Path as _P
+            import json as _json
+            p = _P(__file__).resolve().parents[2] / "logs" / "zero_fill_streak.json"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "streaks": [
+                    {"module_id": mid, "ticker": tk,
+                     "streak": s, "last_ts": ts}
+                    for (mid, tk), (s, ts) in self._zero_fill_streak.items()
+                ],
+            }
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text(_json.dumps(payload), encoding="utf-8")
+            tmp.replace(p)
+        except Exception:
+            pass
 
     def is_persistent_retry_suppressed(self, module_id: str, ticker: str) -> bool:
         import time as _time
+        if not getattr(self, "_zero_fill_hydrated", False):
+            self._hydrate_zero_fill_streak()
+            self._zero_fill_hydrated = True
         key = (module_id, ticker)
         streak, ts = self._zero_fill_streak.get(key, (0, 0.0))
         if streak < self.PERSISTENT_RETRY_THRESHOLD:

@@ -46,12 +46,19 @@ def _snap(ticker="KX", *, yes_bid="0.05", no_bid="0.93") -> OrderBookSnapshot:
 
 
 @pytest.mark.asyncio
-async def test_flb_emits_longshot_sell_signal():
+async def test_flb_emits_longshot_side_buy_signal():
+    """Audit P2-4 rename: post session-19 FLB has no SELL paths — it
+    always BUYS the favorite side. When the LONGSHOT side is YES (yes_bid
+    very low, no_bid very high → favorite=NO), FLB emits BUY NO. The
+    test name is updated from the prior 'longshot_sell' which is no
+    longer accurate."""
     s = FLBResidualStrategy()
-    # YES @ 0.05 (longshot), NO @ 0.93 (favorite at 0.93). Longshot side fires.
+    # YES @ 0.05 (longshot), NO @ 0.93 (favorite at 0.93). FLB BUYS NO (the favorite).
     sigs = list(await s.on_orderbook(_snap(yes_bid="0.05", no_bid="0.93"), _market(category="politics")))
     assert len(sigs) >= 1
     assert sigs[0].source_paper.endswith("makers_takers_kalshi.pdf")
+    # Post-session-19: FLB always BUYS (no SELL paths)
+    assert sigs[0].action == "buy"
 
 
 @pytest.mark.asyncio

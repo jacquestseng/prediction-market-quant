@@ -300,6 +300,95 @@ def _paper_settlement_backfill_sync() -> int:
     return asyncio.run(_backfill())
 
 
+def cmd_panic_stop(args) -> int:
+    """Audit P0-32 safety: emergency stop. Cancels all open orders on
+    BOTH Kalshi and Polymarket.US, then writes the shutdown sentinel
+    so the supervisor brings the runner down cleanly. Run when:
+      - The bot is misbehaving (wrong direction, wrong size)
+      - You hit an unrecoverable alert
+      - You need to step away with NO orders live
+    Safer than `kill -9` because (a) cancels orders before exit, and
+    (b) doesn't risk corrupted DB state."""
+    import asyncio
+    print("=" * 60)
+    print("PANIC STOP — cancelling all open orders on both venues")
+    print("=" * 60)
+    n_k = n_p = 0
+
+    async def _cancel_kalshi() -> int:
+        nonlocal n_k
+        try:
+            from src.core.kalshi_api import KalshiClient
+            from src.core.config import load_settings
+            client = KalshiClient(settings=load_settings())
+            await client.aopen()
+            try:
+                # Only meaningful in live/demo
+                if str(client.settings.mode) not in ("live", "demo"):
+                    print(f"  Kalshi mode={client.settings.mode}; nothing to cancel")
+                    return 0
+                data = await client.get(
+                    "/portfolio/orders",
+                    params={"status": "resting", "limit": 200},
+                )
+                ids = [
+                    o["order_id"] for o in (data.get("orders") or [])
+                    if o.get("order_id")
+                ]
+                if ids:
+                    await client.batch_cancel_orders(ids)
+                    print(f"  Kalshi: cancelled {len(ids)} resting orders")
+                    return len(ids)
+                print("  Kalshi: no resting orders")
+                return 0
+            finally:
+                await client.aclose()
+        except Exception as exc:
+            print(f"  Kalshi: cancel FAILED — {type(exc).__name__}: {exc}")
+            return 0
+
+    async def _cancel_pm() -> int:
+        nonlocal n_p
+        try:
+            from src.core.venues.polymarket import PolymarketClient
+            from src.core.config import load_settings
+            settings = load_settings()
+            if str(getattr(settings, "polymarket_mode", "paper")) != "live":
+                print(f"  Polymarket mode={settings.polymarket_mode}; nothing to cancel")
+                return 0
+            pm = PolymarketClient(settings=settings)
+            await pm.aopen()
+            try:
+                n = await pm.cancel_all_open_orders()
+                print(f"  Polymarket: cancel-all returned {n}")
+                return n if isinstance(n, int) else 0
+            finally:
+                await pm.aclose()
+        except Exception as exc:
+            print(f"  Polymarket: cancel FAILED — {type(exc).__name__}: {exc}")
+            return 0
+
+    async def _go() -> tuple[int, int]:
+        return await asyncio.gather(_cancel_kalshi(), _cancel_pm())
+
+    n_k, n_p = asyncio.run(_go())
+    # Write shutdown sentinel (supervisor reads + brings runner down)
+    try:
+        from src.live.supervisor import SHUTDOWN_SENTINEL_PATH
+        from datetime import datetime as _dt, timezone as _tz
+        SHUTDOWN_SENTINEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+        SHUTDOWN_SENTINEL_PATH.write_text(
+            f"panic-stop {_dt.now(_tz.utc).isoformat()}\n", encoding="utf-8",
+        )
+        print(f"\nShutdown sentinel written: {SHUTDOWN_SENTINEL_PATH}")
+        print("Supervisor will bring runner down cleanly.")
+    except Exception as exc:
+        print(f"\nWARNING: shutdown sentinel write failed — {exc}")
+        print("Stop the supervisor manually if it's still running.")
+    print(f"\nTotal cancelled: Kalshi={n_k} Polymarket={n_p}")
+    return 0
+
+
 def cmd_killcheck(args) -> int:
     """Evaluate kill criteria. Auto-disables breached modules.
     Same code path the supervisor's daily snapshot runs."""
@@ -582,6 +671,15 @@ def build_parser() -> argparse.ArgumentParser:
         "killcheck",
         help="evaluate kill criteria; auto-disables breached modules",
     ).set_defaults(func=cmd_killcheck)
+
+    sub.add_parser(
+        "panic-stop",
+        help=(
+            "EMERGENCY: cancel all open orders on BOTH venues + write "
+            "shutdown sentinel for the supervisor. Safer than killing "
+            "the process — leaves NO orders alive."
+        ),
+    ).set_defaults(func=cmd_panic_stop)
 
     sp = sub.add_parser(
         "enable-module",

@@ -615,8 +615,20 @@ class LIPMarketMaker(Strategy):
         # TargetSize on BOTH yes and no sides at the snapshot instant."
         # If one side fails the score gate, the LIP rebate term in the
         # OTHER side's score is fictitious — Kalshi excludes the
-        # snapshot entirely. We post both or neither.
-        both_pass = (score_bid > score_floor) and (score_ask > score_floor)
+        # snapshot entirely.
+        #
+        # Audit P1-7 / session-9.8 design: the per-side score already
+        # includes the LIP rebate term assuming both sides will be live.
+        # When inventory penalty pushes one side below floor, we
+        # intentionally emit the other (as a flatten quote) AT THE COST
+        # of the rebate for that snapshot — the math is "(rebate +
+        # edge - AS - inv_pen) > 0 on the flatten side alone is still
+        # +EV even without the two-sided rebate." This is the
+        # session-9.8 inventory-penalty design override of the strict
+        # two-sided LIP rule. The two-sided gate is still computed for
+        # observability but no longer the emission guard.
+        # Renamed: both_pass → both_meet_score_floor (observability only)
+        both_meet_score_floor = (score_bid > score_floor) and (score_ask > score_floor)
 
         # Audit-9.8: PROPER EV-based inventory penalty (replaces the
         # session-9.7 hard cap, which was overly conservative).

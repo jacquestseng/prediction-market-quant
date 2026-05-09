@@ -123,7 +123,7 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of session 19 (2026-05-09):
 
 - **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq`. Polymarket added as second venue per revised P5.
-- **~26,500 LOC src + 7,200 LOC tests, 362 tests (all passing).** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (target ~40s end-to-end).
+- **~26,500 LOC src + 8,500 LOC tests, 390 tests (all passing).** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (target ~42s end-to-end). Session-20 pre-live audit: +25 tests covering RSA-PSS round-trip, kill criteria breach scenarios, bankroll validation, _outstanding_order_notional collateral, LIP MM near-expiry flatten, MTM YES/NO axis, cross-venue/CME action direction.
 - **Modules**:
   - Module 0 lip_mm — Kalshi-only market maker (LIP rebate model, post-at-inside with AS-derived ceiling + skew floor; NOT canonical Avellaneda-Stoikov — see `lip_mm_canonical_form` memory)
   - Module 5 flb_residual — favorite-longshot residual; **session-19 unified to "always BUY the favorite side"** (no SELL paths — eliminates the entire wrong-direction bug class). Tier-aware filters per kalshi-flb spec
@@ -153,7 +153,7 @@ Python venv lives at `venv/` (Windows). Install deps:
 pip install -r requirements.txt
 ```
 
-Test command: `venv/Scripts/python.exe -m pytest tests/ -q` (282 tests; ~15s on a typical Windows dev box). pytest is installed in the venv. There is no lint or build step — keep it that way unless ruff catches a real bug class. `conftest.py` redirects `db.DB_PATH` to a per-session tmp file so tests never touch `db/pmq.sqlite`.
+Test command: `venv/Scripts/python.exe -m pytest tests/ -q` (390 tests; ~42s on a typical Windows dev box). pytest is installed in the venv. There is no lint or build step — keep it that way unless ruff catches a real bug class. `conftest.py` redirects `db.DB_PATH` to a per-session tmp file so tests never touch `db/pmq.sqlite`.
 
 `research/datasets/becker/` is a separately-managed third-party project (uv + Make based) with its own `pyproject.toml`, `Makefile`, and `data/` cache. Treat it as a vendored dataset/tool, not part of this project's build. Its commands (`uv sync`, `make setup`, `make index`, `make analyze`) only apply inside that subdirectory.
 
@@ -269,6 +269,118 @@ decisions in `notes/decisions.md`.
 ---
 
 ## Changelog
+
+2026-05-09 (session 20 — Pre-live deployment audit + comprehensive fix pass):
+
+This session ran a 5-agent parallel audit (safety/gating, strategy
+correctness, risk plumbing, operational health, tests/quality) and
+worked through 24 P0s + ~15 P1s + hygiene items. Net result: ~40
+distinct bugs fixed across 9 phases, 365→390 tests, P5/P6 promotion
+gates hardened, all kill switches now actually kill, NewsKillswitch
+wired into runner, live `_on_fill` recording fills, PM parity on
+shutdown/cancel/maker-pair-watchdog, durability (backups + clock drift +
+WAL checkpoint + log rotation).
+
+**Phase 1 — Strategy + risk correctness (capital-loss bugs)**:
+- (P0-5) Default-action='buy' fixed across CME-macro / IFF / cross-venue.
+  CME bearish signals were silently going LONG; same bug class as the
+  pre-session-19 FLB longshot bug. All Signal() calls now set action=
+  explicitly. CME: gap>0→buy, gap<0→sell. Cross-venue lead-lag: PM>K→buy,
+  PM<K→sell. IFF: yes-pushed→sell, no-pushed→buy.
+- (P0-7) RiskManager MTM book in YES-equivalent units. record_fill stored
+  delta_qty by sign-of-action only (wrong for BUY NO) and raw fill_price
+  as cost (no axis flip). unrealised_pnl computed (mid_yes - cost_no)*qty
+  yielding sign-flipped phantom losses on profitable NO positions; daily-
+  loss kill switch fired spuriously OR failed to fire. Same fix already
+  in positions.py — propagated.
+- (P0-6) LIP MM near-expiry flatten urgency='immediate' was NOT in the
+  Urgency Literal; aggregator KeyError'd on every flatten emission.
+  End-to-end broken; now 'high'.
+- (P0-11/12) _outstanding_order_notional now collateral-aware
+  ((1-lp)*qty for sells) AND PM-aware (exact-match for slugs vs Kalshi
+  prefix). Pre-fix sells under-counted ~19×; PM in-flight overhang
+  invisible.
+- (P0-13) cross_venue_per_outcome_cap uses dynamic_bankroll().
+- (P1-4) update_mid keyed by (venue, ticker).
+- (P1-5) _cumulative_realised_pnl accepts venue filter for mixed-mode.
+- (P2-9) _outcome_position_usd uses collateral-aware capital-at-risk.
+- (P1-12) Bankroll cache busted on record_fill.
+
+**Phase 2 — Make kill switches actually kill**:
+- (P0-1) kill_switch_TRIPPED was a log line only. Now: critical alert,
+  cancel ALL open orders on Kalshi+PM, set self._stop. Resting maker
+  quotes can't keep filling past the cap.
+- (P0-2) Live _on_fill was logger.info only. Real fills were INVISIBLE
+  to risk.record_fill, db.insert_fill, counters, kill switch, module
+  attribution. Single biggest live-mode gap. Now full record path.
+- (P0-3) NewsKillswitch never instantiated. Mitts/Ofir 2026 \$143M
+  defense was dead code. Wired as runner task; replaced dead Reuters
+  RSS feed with NPR + AP + BBC.
+- (P0-4) Kill criteria auto-disable wiring. evaluate_and_apply()
+  persists disabled state to logs/disabled_modules.json (atomic);
+  supervisor evaluates daily; runner reads at cold-start. CLI:
+  `pmq killcheck` / `disabled-modules` / `enable-module`.
+- (P0-21/P1-11) Daily-loss kill switch PT-aligned (zoneinfo
+  America/Los_Angeles) + persisted to daily_pnl_kill_switch DB table.
+
+**Phase 3 — Promotion gates (P6.c)**:
+- (P0-8) P6.c gate uses Sortino not Sharpe (canonical per CLAUDE.md §I).
+- (P0-9) 30-day paper-log parses first/last ts inside JSONL, not mtime
+  (touch can no longer fake a 30-day-old file).
+- (P1-2) Sortino unification — single canonical LPM-about-zero formula
+  across metrics.py and kill_criteria.py.
+- (P1-5) Backtest recency requirement (mtime ≤30 days).
+- (P2-2) Settings.is_real_money checks polymarket_mode too.
+
+**Phase 4 — WS resilience**:
+- (P0-14) OrderbookMirror._ticker_sid map populated on
+  apply_snapshot/apply_delta. Pre-fix was declared but never written;
+  resync-suppression guard returned None for every ticker.
+- (P0-20) Refresh loops re-register _on_book callbacks for new
+  tickers. Pre-fix only the boot-time loop registered; refreshes
+  were theatrical.
+- (P0-17) Kalshi RSA-PSS refreshes timestamp on each retry.
+
+**Phase 5 — PM parity**:
+- (P0-15) PM cancel-all on graceful shutdown.
+- (P0-16) MakerPairTracker scaffolding for cross-venue maker-pair
+  post-fill cleanup. Wired into _on_fill (Kalshi). Forward-looking;
+  cross-venue strategies still enabled=False.
+- (P1-13) PM cancel_order uses _delete with retry.
+
+**Phase 6 — Durability**:
+- (P0-19) Automated daily backups via supervisor.
+- (P0-29) Clock-drift check at startup (HTTP Date header vs local UTC;
+  warn >120s, fail >300s in live/demo).
+- (P0-30) Hourly WAL checkpoint via supervisor.
+- (P0-31) Log rotation: prune session_*.jsonl >60 days from supervisor's
+  daily snapshot.
+
+**Phase 7 — Critical safety tests**:
+- (P0-23) Kalshi RSA-PSS round-trip + sign_for format tests.
+- (P0-24) Kill criteria breach scenarios (3-week neg Sortino + AND-of-three).
+- (P0-1) KALSHI_BANKROLL_USD<=0 ConfigError parametrized tests.
+- (P0-26/-27) _outstanding_order_notional + LIP MM near-expiry flatten tests.
+
+**Phase 8 — P1 fixes**:
+- (P1-1) bayesian_calibration._pm_se_multiplier dead path fixed —
+  added n_pm_obs field to _Posterior + set_pm_observations() update API.
+- (P1-7) LIP MM both_pass clarification: design intentionally allows
+  one-sided emission as flatten quote at high inventory (session-9.8
+  override of strict two-sided LIP rule).
+- (P0-2) Kalshi order_group_id missing in live/demo: was log.warning;
+  now raises ValueError so a regression can NEVER ship orders without
+  the server-side circuit breaker covering them.
+- (P2-23) Persistent-retry streak persisted to logs/zero_fill_streak.json.
+
+**Phase 9 — Hygiene**:
+- requirements.txt: yfinance pinned (==1.3.0).
+- conftest.py `_CONN`→`_conn` typo fixed (was no-op).
+- Test rename: longshot_sell → longshot_side_buy + asserts action='buy'.
+- New CLI: `pmq panic-stop` — emergency cancel-all + shutdown sentinel.
+- CLAUDE.md test count + LOC drift updated (362→390).
+
+**Test status**: 390/390 pass (was 365→368→373→374→377→390 across phases).
 
 2026-05-09 (session 19 — Comprehensive correctness + safety audit):
 

@@ -31,13 +31,17 @@ def _isolate_db(tmp_path_factory):
     tmp = tmp_path_factory.mktemp("pmq-tests") / "test.sqlite"
     _db.DB_PATH = tmp
     # Reset the cached connection — must happen before any test imports
-    # that call get_conn().
-    if getattr(_db, "_CONN", None) is not None:
+    # that call get_conn(). Audit P2-5: the actual module global is
+    # `_conn` (lowercase); pre-fix this used `_CONN` (uppercase) which
+    # was a no-op (it created an unused attribute). The tmp DB redirect
+    # via DB_PATH still worked because get_conn opens fresh on first
+    # call — but the explicit close was lost.
+    if getattr(_db, "_conn", None) is not None:
         try:
-            _db._CONN.close()
+            _db._conn.close()
         except Exception:
             pass
-    _db._CONN = None
+    _db._conn = None
     # Eagerly create the schema in the tmp DB.
     _db.get_conn()
     yield

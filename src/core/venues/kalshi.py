@@ -608,20 +608,35 @@ class KalshiClient:
         """
         body = self._order_to_v2_body(order)
 
-        # Audit C3 reinforcement: every Kalshi order in live/demo MUST
-        # belong to an Order Group so the server-side 15s rolling
-        # contract-limit circuit breaker covers us if the runner crashes
-        # mid-quoting (CLAUDE.md Section E + P4). Warn loudly if the
-        # caller forgot to attach one — the runner sets _order_group_id
-        # at startup but a regression could silently disable the breaker.
+        # Audit P0-2 (was P1-2 hardened): every Kalshi order in
+        # live/demo MUST belong to an Order Group so the server-side
+        # 15s rolling contract-limit circuit breaker covers us if the
+        # runner crashes mid-quoting (CLAUDE.md Section E + P4).
+        # Pre-fix this was a logger.warning only; a regression that
+        # dropped order_group_id silently disabled the last-line-of-
+        # defense. Now: hard ValueError so a missing group ID can NEVER
+        # ship to the venue. Caller must set _order_group_id at runner
+        # startup before the first order; if Order Group creation fails
+        # at startup, fail-fast there rather than silently quote
+        # without protection.
         if not order.order_group_id and self.settings.mode in ("live", "demo"):
-            logger.warning(
+            logger.error(
                 "kalshi_order_without_group_id",
                 extra={
                     "ticker": order.market_ticker,
                     "client_order_id": order.client_order_id,
-                    "msg": "server-side circuit breaker is NOT covering this order",
+                    "msg": (
+                        "REFUSED: Kalshi order in live/demo mode missing "
+                        "order_group_id. The 15s server-side circuit "
+                        "breaker would not cover this order. Caller must "
+                        "set _order_group_id at runner startup."
+                    ),
                 },
+            )
+            raise ValueError(
+                "Kalshi live/demo order missing order_group_id — "
+                "circuit breaker would not cover this order. "
+                "See CLAUDE.md Section E + P4."
             )
 
         async def _go() -> Any:
