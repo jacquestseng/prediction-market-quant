@@ -259,27 +259,16 @@ def test_pm_live_mode_refuses_without_backtest(tmp_path, monkeypatch):
         )
 
 
-def test_pm_live_mode_with_only_lip_mm_skips_backtest_check(tmp_path, monkeypatch):
-    """Module lip_mm is Kalshi-only — pm_relevant filter must skip it,
-    so a runner with only lip_mm active passes the PM-side backtest
-    gate (the only PM-relevant active modules are zero, vacuously true).
-    Still requires the paper-log gate to fire correctly."""
+def test_pm_live_mode_refuses_until_user_fill_ingestion_implemented():
+    """Audit-21 P2 / B1: PM live mode is hard-refused until the
+    private-WS user-fill ingestion path is wired. Without that, real
+    fills are invisible to risk ledger and kill switch. The refusal
+    is intentional and overrides the previous 30-day paper + backtest
+    gates."""
+    import pytest as _pytest
     from src.live import runner as runner_mod
-
-    paper_dir = tmp_path / "paper"
-    paper_dir.mkdir()
-    import os as _os
-    import time as _time
-    for i in range(35):
-        f = paper_dir / f"session_{i:02d}.jsonl"
-        f.write_text('{"msg":"pmus_subscribed"}\n')
-        ts = _time.time() - i * 86400
-        _os.utime(f, (ts, ts))
-    monkeypatch.setattr(runner_mod, "LOGS_PAPER_DIR", paper_dir)
-    monkeypatch.setattr(runner_mod, "LOGS_DIR", tmp_path)
-
-    # Should NOT raise — pm_relevant=[] → vacuous backtest pass.
-    runner_mod.assert_polymarket_live_gating(active_module_ids=["lip_mm"])
+    with _pytest.raises(SystemExit, match="user-fill ingestion path not yet implemented"):
+        runner_mod.assert_polymarket_live_gating(active_module_ids=["lip_mm"])
 
 
 def test_invalid_mode_rejected():

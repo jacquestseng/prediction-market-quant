@@ -245,10 +245,13 @@ def test_polymarket_intent_mapping():
 
 
 def test_polymarket_tif_mapping():
+    """Audit P2 / B2: PM uses TIME_IN_FORCE_* enum values, NOT
+    short-form GTC/IOC/FOK. Pre-fix every PM live order would 400
+    on a malformed tif."""
     from src.core.venues.polymarket import _polymarket_tif
-    assert _polymarket_tif("good_till_canceled") == "GTC"
-    assert _polymarket_tif("immediate_or_cancel") == "IOC"
-    assert _polymarket_tif("fill_or_kill") == "FOK"
+    assert _polymarket_tif("good_till_canceled") == "TIME_IN_FORCE_GOOD_TILL_CANCEL"
+    assert _polymarket_tif("immediate_or_cancel") == "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL"
+    assert _polymarket_tif("fill_or_kill") == "TIME_IN_FORCE_FILL_OR_KILL"
 
 
 # ---- Polymarket.US fee model ----------------------------------------------

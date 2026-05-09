@@ -322,15 +322,21 @@ def _polymarket_intent(side: str, action: str) -> str:
 def _polymarket_tif(tif: str) -> str:
     """Our TimeInForce -> Polymarket's `tif` enum.
 
-    Polymarket.US accepts: GTC, IOC, FOK. We don't currently support GTD.
+    Audit P2 / live-deployment B2: per
+    research/polymarket_us_docs/api_reference/orders/create_order.md
+    the wire enum is `TIME_IN_FORCE_GOOD_TILL_CANCEL` /
+    `TIME_IN_FORCE_IMMEDIATE_OR_CANCEL` / `TIME_IN_FORCE_FILL_OR_KILL`.
+    Pre-fix returned short-form 'GTC' / 'IOC' / 'FOK' which PM rejects
+    with 400 (which our _post retry surfaces immediately) — every PM
+    live order would have failed. We don't currently support GTD/DAY.
     """
     if tif == "good_till_canceled":
-        return "GTC"
+        return "TIME_IN_FORCE_GOOD_TILL_CANCEL"
     if tif == "immediate_or_cancel":
-        return "IOC"
+        return "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL"
     if tif == "fill_or_kill":
-        return "FOK"
-    return "GTC"
+        return "TIME_IN_FORCE_FILL_OR_KILL"
+    return "TIME_IN_FORCE_GOOD_TILL_CANCEL"
 
 
 # ---- Client ---------------------------------------------------------------
@@ -663,10 +669,39 @@ class PolymarketClient(VenueClient):
             "quantity": str(order.quantity),
             "tif": _polymarket_tif(order.time_in_force),
             "participateDontInitiate": bool(order.post_only),
-            "clientOrderId": order.client_order_id,
         }
-        raw = await self._post(API_BASE, "/v1/orders", body=body)
+        # Audit P2 / live-deployment B3: PM `CreateOrderRequest` schema
+        # has NO clientOrderId field. Pre-fix we sent it anyway; PM
+        # silently dropped it. The danger is _post's retry loop: a
+        # transient 5xx after the order was actually placed server-side
+        # would retry and create a DUPLICATE order, since PM has no
+        # client-side idempotency key to dedup on.
+        # FIX: do NOT retry create_order. A failure at this layer
+        # surfaces to the runner as an exception; the operator gets
+        # an alert via execution_place_failed and can manually
+        # reconcile. Worse to double-submit than to fail-fast.
+        raw = await self._post_no_retry(API_BASE, "/v1/orders", body=body)
         return raw.get("id")
+
+    async def _post_no_retry(
+        self, base: str, path: str, *, body: dict, signed: bool = True,
+    ) -> Any:
+        """Single-shot signed POST. Audit P2 / B3: used for create_order
+        because PM has no clientOrderId-based idempotency, so retrying a
+        timed-out POST risks creating duplicate orders. Caller (the
+        runner's execution layer) handles retry via human alert + manual
+        reconcile rather than auto-retry.
+        """
+        if self._client is None:
+            await self.aopen()
+        if self._client is None:
+            raise RuntimeError("PolymarketClient: client not opened")
+        url = f"{base}{path}"
+        headers = self._signed_headers("POST", path) if signed else {}
+        headers["Content-Type"] = "application/json"
+        r = await self._client.post(url, json=body, headers=headers)
+        r.raise_for_status()
+        return r.json()
 
     async def _delete(
         self, base: str, path: str, *, signed: bool = True,

@@ -140,8 +140,23 @@ def test_ingest_settlements_idempotent(tmp_path, monkeypatch):
 # ---- WS lifecycle handler ----------------------------------------------
 
 
+def _seed_fill_for_ticker(ticker: str) -> None:
+    """Audit-21 P3 / perf P0-3: apply_lifecycle_settlement now filters
+    out tickers with no fills/orders (orphan filter — drops 99.97% of
+    market_lifecycle_v2 broadcast traffic). Tests must seed a fill
+    for the ticker to exercise the lifecycle handler."""
+    with db.cursor() as c:
+        c.execute(
+            "INSERT INTO fills (ts, mode, module_id, market_ticker, side, "
+            " action, qty, fill_price, fee, simulated, venue) "
+            "VALUES (?, 'paper', 'm0', ?, 'yes', 'buy', 1, '0.50', '0', 1, 'kalshi')",
+            ("2026-05-01T00:00:00+00:00", ticker),
+        )
+
+
 def test_lifecycle_handler_determined_yes(tmp_path, monkeypatch):
     _isolated_db(tmp_path, monkeypatch)
+    _seed_fill_for_ticker("KX-1")
     payload = {
         "event_type": "determined", "market_ticker": "KX-1",
         "result": "yes", "settlement_value": "1.0000",
@@ -159,6 +174,7 @@ def test_lifecycle_handler_determined_yes(tmp_path, monkeypatch):
 
 def test_lifecycle_handler_determined_no(tmp_path, monkeypatch):
     _isolated_db(tmp_path, monkeypatch)
+    _seed_fill_for_ticker("KX-2")
     payload = {
         "event_type": "determined", "market_ticker": "KX-2",
         "result": "no", "settlement_value": "0.0000",
@@ -169,6 +185,7 @@ def test_lifecycle_handler_determined_no(tmp_path, monkeypatch):
 
 def test_lifecycle_handler_scalar(tmp_path, monkeypatch):
     _isolated_db(tmp_path, monkeypatch)
+    _seed_fill_for_ticker("KX-3")
     payload = {
         "event_type": "determined", "market_ticker": "KX-3",
         "result": "scalar", "settlement_value": "0.4250",
@@ -183,12 +200,26 @@ def test_lifecycle_handler_scalar(tmp_path, monkeypatch):
 
 def test_lifecycle_handler_void(tmp_path, monkeypatch):
     _isolated_db(tmp_path, monkeypatch)
+    _seed_fill_for_ticker("KX-4")
     payload = {
         "event_type": "determined", "market_ticker": "KX-4",
         "result": "void", "settlement_value": None,
         "determination_ts": 1717000000,
     }
     assert apply_lifecycle_settlement(payload) is True
+
+
+def test_lifecycle_handler_orphan_ticker_filtered():
+    """Orphan filter: a lifecycle event for a ticker we never fills/
+    orders'd should be dropped to keep market_resolutions table size
+    bounded."""
+    payload = {
+        "event_type": "determined", "market_ticker": "KX-ORPHAN",
+        "result": "yes", "settlement_value": "1.0000",
+        "determination_ts": 1717000000,
+    }
+    # No fill/order seeded — should be filtered.
+    assert apply_lifecycle_settlement(payload) is False
 
 
 def test_lifecycle_handler_unknown_event_type(tmp_path, monkeypatch):

@@ -442,14 +442,40 @@ DISABLED_MODULES_PATH: _Path = (
 
 
 def load_disabled_modules() -> dict[str, dict]:
-    """Returns {module_id: {reason, since_iso}}. Empty if no file or
-    parse-fail (defensive — never fail-closed on this read)."""
+    """Returns {module_id: {reason, since_iso}}.
+
+    Audit-21 P4 / edge P0-12: pre-fix this returned empty dict on
+    corruption (fail-OPEN — re-enabled previously-disabled modules).
+    A truncated/invalid JSON file then re-enabled every breached
+    strategy until the next supervisor daily check (24h), during which
+    the broken strategy could run and lose more capital.
+
+    Now: fail-CLOSED. Raise SystemExit on parse failure so the runner
+    refuses to start until the operator restores from a backup or
+    deletes the corrupt file deliberately. A missing file is fine
+    (first run / fresh install) — that's still empty.
+    """
     if not DISABLED_MODULES_PATH.exists():
         return {}
     try:
-        data = _json.loads(DISABLED_MODULES_PATH.read_text(encoding="utf-8"))
-    except (OSError, _json.JSONDecodeError):
-        return {}
+        text = DISABLED_MODULES_PATH.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise SystemExit(
+            f"disabled_modules.json could not be read ({exc}). "
+            f"Refusing to start — fix file permissions or delete "
+            f"the file (will reset to no-modules-disabled)."
+        )
+    try:
+        data = _json.loads(text)
+    except _json.JSONDecodeError as exc:
+        raise SystemExit(
+            f"disabled_modules.json is corrupt ({exc}) at "
+            f"{DISABLED_MODULES_PATH}. Refusing to start — modules "
+            f"that breached kill criteria might re-enable themselves "
+            f"silently otherwise. Restore from backups/<date>/logs/ or "
+            f"manually rewrite as: '{{\"disabled\":[]}}' "
+            f"if you intend to clear all disabled modules."
+        )
     out: dict[str, dict] = {}
     for entry in (data.get("disabled") or []):
         mid = entry.get("module_id")

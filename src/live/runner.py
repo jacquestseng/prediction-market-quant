@@ -265,6 +265,25 @@ def assert_polymarket_live_gating(*, active_module_ids: list[str]) -> None:
     NO gate whatsoever (audit C1, the single most dangerous bug in the
     project before this PR).
     """
+    # Audit P2 / live-deployment B1: PM live trading requires user-fill
+    # ingestion via the PM private WS (/v1/ws/private), which the bot
+    # does NOT currently implement. Without that, real-money fills are
+    # invisible to risk.record_fill, the daily-loss kill switch, the
+    # MakerPairTracker, and the dashboard. The runner thinks PM trades
+    # never fill — they do, and lose money silently.
+    #
+    # Hard refusal until the user-fill ingestion path is wired.
+    # Tracked as Phase 2 / B1 in audit-21.
+    raise SystemExit(
+        "polymarket live mode refused: PM user-fill ingestion path not "
+        "yet implemented (audit-21 Phase 2 / B1). Real-money fills would "
+        "be invisible to risk ledger, daily-loss kill switch, and MTM "
+        "book. PM remains paper-only until the private WS subscription "
+        "(/v1/ws/private, subscription_type=1) and _on_pm_fill handler "
+        "are wired in src/data/ws/polymarket.py and src/live/runner.py. "
+        "See research/polymarket_us_docs/api_reference/websocket/overview.md."
+    )
+
     if not _has_30day_paper_log(venue="polymarket"):
         raise SystemExit(
             "polymarket live mode refused: no 30-day Polymarket-active "
@@ -1338,6 +1357,19 @@ class Runner:
                 except Exception:
                     logger.warning("paper_fill_persist_failed",
                                    extra={"ticker": ticker})
+                # Audit-21 P3 / perf P0-2: mark the originating order
+                # as 'filled' so _outstanding_order_notional doesn't
+                # see it forever. Without this update, the orders
+                # table grows unboundedly and the cap rollup scan
+                # gets slower every fill.
+                if f.client_order_id:
+                    try:
+                        db.update_order_status(
+                            client_order_id=f.client_order_id,
+                            status="filled",
+                        )
+                    except Exception:
+                        pass
 
         # Dispatch the public-trade event to strategies that react to
         # them (Module 6 informed_flow_fader builds its retail-pressure
@@ -1513,6 +1545,16 @@ class Runner:
                     "user_fill_persist_failed",
                     extra={"ticker": ticker, "client_order_id": client_order_id},
                 )
+            # Audit-21 P3 / perf P0-2: mark filled in orders table.
+            if client_order_id:
+                try:
+                    db.update_order_status(
+                        client_order_id=str(client_order_id),
+                        status="filled",
+                        kalshi_order_id=str(order_id) if order_id else None,
+                    )
+                except Exception:
+                    pass
             logger.info(
                 "user_fill_recorded",
                 extra={
@@ -2041,11 +2083,26 @@ class Runner:
     async def _heartbeat_loop(self) -> None:
         last = time.monotonic()
         last_bankroll_check = 0.0
+        last_clock_drift_check = time.monotonic()  # checked at startup; recheck hourly
         while not self._stop.is_set():
             await asyncio.sleep(60)
             now = time.monotonic()
             elapsed = now - last
             last = now
+            # Audit-21 P4 / live-deployment H2: re-check clock drift
+            # hourly. Pre-fix the check ran ONCE at startup; NTP drift
+            # over a long-running live deployment could silently push
+            # past Kalshi's 5min or PM's 30s window, producing 401-
+            # loops. Re-check ensures we surface drift during the
+            # session, not just at boot.
+            if (now - last_clock_drift_check) > 3600:
+                try:
+                    await self._assert_clock_within_drift()
+                except SystemExit:
+                    raise  # let it propagate; startup-style fail-fast
+                except Exception:
+                    logger.debug("periodic_clock_drift_check_failed")
+                last_clock_drift_check = now
             # Audit P1-11: bankroll-vs-actual ratio check moved into
             # heartbeat loop (was startup-only). Hourly cadence so the
             # operator sees it within 60 min if they withdraw funds
@@ -2303,27 +2360,40 @@ class Runner:
             local_time = datetime.now(timezone.utc)
             drift = (local_time - server_time).total_seconds()
             abs_drift = abs(drift)
-            if abs_drift > 300:
-                # Fail fast — this WILL cause auth loops in live mode.
+            # Audit P2 / live-deployment B4: PM's signing window is
+            # 30 seconds (per research/polymarket_us_docs api docs).
+            # Kalshi's tolerance is wider but using the tighter PM
+            # bound when PM-live is configured catches drift that
+            # would silently 401 every PM signed request. Threshold
+            # stays at 300s for Kalshi-only deployments.
+            pm_live = (
+                getattr(self.settings, "polymarket_mode", "paper") == "live"
+            )
+            fail_threshold = 25 if pm_live else 300
+            warn_threshold = 15 if pm_live else 120
+            if abs_drift > fail_threshold:
                 msg = (
-                    f"Clock drift {drift:+.1f}s exceeds 300s safe window. "
+                    f"Clock drift {drift:+.1f}s exceeds {fail_threshold}s "
+                    f"window ({'PM 30s' if pm_live else 'Kalshi 5min'}). "
                     f"Local: {local_time.isoformat()}, "
                     f"Kalshi server: {server_time.isoformat()}. "
                     f"Sync system time (Windows: w32tm /resync) before "
                     f"starting in live/demo mode — signed requests will "
                     f"401 silently otherwise."
                 )
-                if self.settings.mode in ("live", "demo") or (
-                    getattr(self.settings, "polymarket_mode", "paper") == "live"
-                ):
+                if self.settings.mode in ("live", "demo") or pm_live:
                     raise SystemExit(msg)
                 logger.warning("clock_drift_excessive_paper_mode_continue", extra={"drift_s": drift})
-            elif abs_drift > 120:
+            elif abs_drift > warn_threshold:
                 logger.warning(
                     "clock_drift_warning",
                     extra={
                         "drift_s": drift,
-                        "msg": "Clock drift > 2min — sync NTP soon to avoid auth issues.",
+                        "warn_threshold_s": warn_threshold,
+                        "msg": (
+                            f"Clock drift > {warn_threshold}s — sync NTP "
+                            f"soon to avoid auth issues."
+                        ),
                     },
                 )
             else:

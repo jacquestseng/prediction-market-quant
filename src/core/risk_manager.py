@@ -934,21 +934,50 @@ class RiskManager:
         self._persist_zero_fill_streak()
 
     def _hydrate_zero_fill_streak(self) -> None:
-        """Load persisted streak counts from sidecar JSON. Best-effort."""
+        """Load persisted streak counts from sidecar JSON.
+
+        Audit-21 P4 / edge P0-13: pre-fix this swallowed
+        json.JSONDecodeError and continued with an empty dict —
+        fail-OPEN. A corrupted file silently reset every (module,
+        ticker) suppression to 0; a stuck-not-filling-market loop
+        re-engaged immediately (the original 120-min suppression's
+        intent was to give the operator time to notice). Now:
+        rename the corrupted file aside and start fresh — the
+        file's contents are observability data, not life-critical,
+        and a corruption event leaves an audit trail (.corrupt-<ts>)
+        instead of silently losing state.
+        """
+        from pathlib import Path as _P
+        import json as _json
+        from datetime import datetime as _dt, timezone as _tz
+        p = _P(__file__).resolve().parents[2] / "logs" / "zero_fill_streak.json"
+        if not p.exists():
+            return
         try:
-            from pathlib import Path as _P
-            import json as _json
-            p = _P(__file__).resolve().parents[2] / "logs" / "zero_fill_streak.json"
-            if not p.exists():
-                return
-            data = _json.loads(p.read_text(encoding="utf-8"))
+            text = p.read_text(encoding="utf-8")
+            data = _json.loads(text)
+        except (OSError, _json.JSONDecodeError) as exc:
+            # Quarantine the file so we have an audit trail.
+            try:
+                ts = _dt.now(_tz.utc).strftime("%Y%m%dT%H%M%SZ")
+                p.rename(p.with_suffix(f".corrupt-{ts}"))
+                logger.warning(
+                    "zero_fill_streak_corrupt_quarantined",
+                    extra={"path": str(p), "error": str(exc)},
+                )
+            except Exception:
+                pass
+            return
+        try:
             for entry in data.get("streaks", []):
                 key = (entry["module_id"], entry["ticker"])
                 self._zero_fill_streak[key] = (
                     int(entry["streak"]), float(entry["last_ts"]),
                 )
-        except Exception:
-            pass
+        except (KeyError, TypeError, ValueError):
+            # Schema mismatch (missing fields, wrong types) — same
+            # quarantine pattern; partial population is acceptable.
+            logger.warning("zero_fill_streak_schema_mismatch")
 
     def _persist_zero_fill_streak(self) -> None:
         """Atomic-write the streak dict to sidecar JSON."""

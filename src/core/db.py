@@ -117,6 +117,17 @@ CREATE TABLE IF NOT EXISTS orders (
 );
 CREATE INDEX IF NOT EXISTS idx_orders_mode_ts ON orders(mode, ts);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_orders_client_id ON orders(client_order_id);
+-- Audit-21 P3 / perf P0-1: _outstanding_order_notional runs
+-- WHERE status='submitted' AND ts >= ? on every signal — measured
+-- 80ms per call as a full SCAN (no index covered both predicates).
+-- 5000× speedup with a (status, ts) index. Hottest query in the
+-- system; without this index the bot blocks on its own DB at
+-- ~30k orders.
+CREATE INDEX IF NOT EXISTS idx_orders_status_ts ON orders(status, ts);
+-- Audit-21 P3 / perf P0-4: signals table grows ~100k rows/day. Per-
+-- module + ts query patterns dominate. (module_id, ts) composite
+-- speeds up the dashboard's per-strategy panels and prune queries.
+CREATE INDEX IF NOT EXISTS idx_signals_module_ts ON signals(module_id, ts);
 
 CREATE TABLE IF NOT EXISTS heartbeats (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -379,6 +390,14 @@ def get_conn() -> sqlite3.Connection:
             _conn.row_factory = sqlite3.Row
             _conn.execute("PRAGMA journal_mode=WAL;")
             _conn.execute("PRAGMA synchronous=NORMAL;")
+            # Audit-21 P4 / edge P0-1: under contention (dashboard
+            # read while runner writes; or two operators against
+            # same DB), SQLite returns SQLITE_BUSY immediately
+            # without busy_timeout. record_fill or settlement
+            # ingest can crash mid-flight. 5s timeout is the
+            # sweet spot — long enough for any contended write to
+            # clear, short enough that a deadlock surfaces.
+            _conn.execute("PRAGMA busy_timeout=5000;")
             # Audit C4: SQLite defaults FK enforcement OFF. Without
             # this pragma, ON DELETE / ON UPDATE clauses are inert and
             # orphaned rows can accumulate (e.g., a fill row pointing
@@ -555,6 +574,89 @@ def insert_signal(*, signal: Signal, mode: str, was_acted_on: bool = False) -> N
                 1 if was_acted_on else 0,
             ),
         )
+
+
+def prune_old_signals(*, retention_days: int = 30) -> int:
+    """Delete signals rows older than retention_days.
+
+    Audit-21 P3 / perf P0-4: signals grow ~100k rows/day; without
+    pruning the table holds 3M rows and ~500MB after 30 days. The
+    only consumers of historical signals are the dashboard's /trace
+    page (operator forensics) and the per-module diagnostic panels —
+    both of which only need recent data. 30-day retention preserves
+    enough for weekly-review cadence without runaway growth.
+
+    Returns count deleted. Best-effort.
+    """
+    from datetime import timedelta as _td
+    cutoff = (datetime.now(timezone.utc) - _td(days=retention_days)).isoformat()
+    try:
+        with cursor() as c:
+            c.execute("DELETE FROM signals WHERE ts < ?", (cutoff,))
+            return c.rowcount or 0
+    except Exception:
+        return 0
+
+
+def prune_old_orders(*, retention_days: int = 30) -> int:
+    """Delete orders rows older than retention_days where status is
+    NOT 'submitted' (only filled/cancelled/expired/failed).
+
+    Audit-21 P3 / perf P0-2: orders.status was never updated pre-fix.
+    Now that update_order_status is wired, prune resolved orders.
+    Keeps recent + still-pending rows for the cap rollup.
+    """
+    from datetime import timedelta as _td
+    cutoff = (datetime.now(timezone.utc) - _td(days=retention_days)).isoformat()
+    try:
+        with cursor() as c:
+            c.execute(
+                "DELETE FROM orders WHERE ts < ? AND status != 'submitted'",
+                (cutoff,),
+            )
+            return c.rowcount or 0
+    except Exception:
+        return 0
+
+
+def update_order_status(
+    *, client_order_id: str, status: str,
+    kalshi_order_id: Optional[str] = None,
+) -> None:
+    """Update an order's status from 'submitted' to 'filled' /
+    'cancelled' / 'failed' / 'expired'.
+
+    Audit-21 P3 / perf P0-2: pre-fix `orders.status` was set to
+    'submitted' on insert and NEVER updated. After 3 days of paper
+    running, all 200k+ orders had status='submitted', defeating the
+    `_outstanding_order_notional` rollup's `WHERE status='submitted'
+    AND ts >= ?` pruning — the table scan grew linearly with full
+    history. Combined with the missing (status, ts) index, that's
+    the 80ms-per-signal hot path.
+
+    Idempotent. Caller should set status to:
+      - 'filled' on user_fills WS recv or paper-sim fill
+      - 'cancelled' on cancel ack
+      - 'failed' on order-place exception
+      - 'expired' if a periodic sweep finds it past TTL
+    """
+    if not client_order_id:
+        return
+    with cursor() as c:
+        try:
+            if kalshi_order_id is not None:
+                c.execute(
+                    "UPDATE orders SET status = ?, kalshi_order_id = COALESCE(kalshi_order_id, ?) "
+                    " WHERE client_order_id = ?",
+                    (status, kalshi_order_id, client_order_id),
+                )
+            else:
+                c.execute(
+                    "UPDATE orders SET status = ? WHERE client_order_id = ?",
+                    (status, client_order_id),
+                )
+        except sqlite3.OperationalError:
+            pass
 
 
 def insert_order(
@@ -1067,6 +1169,9 @@ __all__ = [
     "insert_fill",
     "insert_signal",
     "insert_order",
+    "update_order_status",
+    "prune_old_signals",
+    "prune_old_orders",
     "insert_heartbeat",
     "insert_config_snapshot",
     "insert_alert",

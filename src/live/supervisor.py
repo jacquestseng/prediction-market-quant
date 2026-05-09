@@ -439,6 +439,24 @@ async def _runner_lifecycle() -> None:
                             f"[supervisor] log rotation failed: {exc}",
                             flush=True,
                         )
+                    # Audit-21 P3 / perf P0-4: signals + resolved orders
+                    # accumulate ~100k+200k rows/day. 30-day retention
+                    # keeps the dashboard's recent-window queries fast.
+                    try:
+                        from src.core.db import prune_old_signals, prune_old_orders
+                        n_sig = prune_old_signals(retention_days=30)
+                        n_ord = prune_old_orders(retention_days=30)
+                        if n_sig or n_ord:
+                            print(
+                                f"[supervisor] db prune: signals={n_sig} "
+                                f"resolved_orders={n_ord} (>30d old)",
+                                flush=True,
+                            )
+                    except Exception as exc:
+                        print(
+                            f"[supervisor] db prune failed: {exc}",
+                            flush=True,
+                        )
                     # Materialize daily_pnl rollup so the dashboard's
                     # equity curve reads from the rollup table instead
                     # of reconstructing per-fill on every request

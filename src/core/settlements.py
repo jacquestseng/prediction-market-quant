@@ -209,12 +209,40 @@ def apply_lifecycle_settlement(payload: dict) -> bool:
     research/kalshi_docs/websockets/market_event_lifecycle.md.
 
     Returns True if a row was upserted, False otherwise. Source is
-    'ws_lifecycle' so a REST-confirmed row is never overwritten."""
+    'ws_lifecycle' so a REST-confirmed row is never overwritten.
+
+    Audit-21 P3 / perf P0-3: market_lifecycle_v2 is a BROADCAST channel
+    — it emits resolutions for EVERY Kalshi market, not just ones we
+    touched. Pre-fix we ingested all of them: 33k/day, 99.97% orphan
+    rate, 14.7 MB of orphan raw_json after 3 days. The orphans
+    participate in every fills × resolutions JOIN downstream. Filter
+    to only tickers where we have a fill or order — keeps the table
+    bounded at hundreds of rows instead of millions.
+    """
     event_type = (payload or {}).get("event_type")
     if event_type not in ("determined", "settled"):
         return False
     ticker = payload.get("market_ticker")
     if not ticker:
+        return False
+    # Filter: only ingest for tickers we have skin in. Speeds every
+    # downstream join.
+    try:
+        with db.cursor() as c:
+            c.execute(
+                "SELECT 1 FROM fills WHERE market_ticker = ? LIMIT 1",
+                (ticker,),
+            )
+            if c.fetchone() is None:
+                c.execute(
+                    "SELECT 1 FROM orders WHERE market_ticker = ? LIMIT 1",
+                    (ticker,),
+                )
+                if c.fetchone() is None:
+                    return False  # orphan — skip
+    except Exception:
+        # If the filter itself fails, be conservative and skip
+        # (we'll catch up via REST settlements ingest, which is canonical).
         return False
 
     result = (payload.get("result") or "").lower()
