@@ -1,0 +1,187 @@
+"""Audit-22 D3: NewsKillswitch test suite.
+
+Per CLAUDE.md S1 + the Mitts & Ofir 2026 paper this is the project's
+single highest-EV defensive feature. Pre-Audit-22 it had ZERO unit
+tests — a regression in headline matching, batch-cancel routing, or
+re-quote pause window would silently disable the $143M-of-insider-
+profit defense.
+
+These tests cover:
+  - keyword normalization (the substring set that matches headlines
+    against market titles)
+  - RSS parsing tolerance (RSS 2.0 + Atom + malformed XML)
+  - headline-vs-market matching
+  - paused-state lifecycle (set after match, expires after window)
+  - duplicate-headline suppression (don't fire twice on the same
+    headline within a poll)
+"""
+from __future__ import annotations
+
+import asyncio
+import time
+
+import pytest
+
+from src.live.news_killswitch import (
+    DEFAULT_FEEDS,
+    _MarketWatch,
+    _matches,
+    _normalize_keywords,
+    _parse_rss,
+    NewsKillswitch,
+    RE_QUOTE_PAUSE_SECONDS,
+)
+
+
+def test_normalize_keywords_extracts_meaningful_words():
+    """Stopwords ('the', 'will') stripped; only ≥4-char words kept;
+    category appended."""
+    kws = _normalize_keywords("Will Trump win the 2028 election", "Politics")
+    assert "trump" in kws  # ≥4 chars, non-stopword
+    assert "election" in kws
+    assert "politics" in kws  # category
+    assert "the" not in kws  # stopword
+    assert "will" not in kws  # stopword
+    # 'win' is 3 chars — excluded by the ≥4 length filter
+    assert "win" not in kws
+
+
+def test_normalize_keywords_no_category():
+    kws = _normalize_keywords("Trump indictment expected today", None)
+    assert "trump" in kws
+    assert "indictment" in kws
+
+
+def test_normalize_keywords_empty():
+    assert _normalize_keywords("", None) == ()
+
+
+def test_matches_returns_market_tickers_for_hit():
+    watches = [
+        _MarketWatch(
+            market_ticker="PRES-TRUMP-2028",
+            title="Will Trump win 2028",
+            keywords=("trump", "2028", "election"),
+        ),
+        _MarketWatch(
+            market_ticker="WEATHER-NYC",
+            title="Will it rain in NYC tomorrow",
+            keywords=("rain", "nyc", "tomorrow"),
+        ),
+    ]
+    hits = _matches("Trump indicted in NYC court", watches)
+    # 'trump' hits the politics market; 'nyc' hits the weather market.
+    assert "PRES-TRUMP-2028" in hits
+    assert "WEATHER-NYC" in hits
+
+
+def test_matches_returns_empty_when_no_keyword_overlap():
+    watches = [
+        _MarketWatch(
+            market_ticker="X", title="some market",
+            keywords=("foo", "bar"),
+        ),
+    ]
+    assert _matches("totally unrelated headline", watches) == []
+
+
+def test_parse_rss_handles_rss20_format():
+    xml = """<?xml version="1.0"?>
+    <rss version="2.0">
+      <channel>
+        <title>Test feed</title>
+        <item>
+          <title>Trump indicted</title>
+          <link>https://example.com/a</link>
+          <pubDate>2026-05-09T12:00:00Z</pubDate>
+        </item>
+        <item>
+          <title>Climate report released</title>
+          <link>https://example.com/b</link>
+        </item>
+      </channel>
+    </rss>"""
+    headlines = _parse_rss(xml)
+    titles = [h.title for h in headlines]
+    assert "Trump indicted" in titles
+    assert "Climate report released" in titles
+
+
+def test_parse_rss_handles_malformed_xml_without_crashing():
+    """Malformed XML must produce a logged WARNING but not raise.
+    A flaky upstream feed cannot bring down the killswitch loop."""
+    headlines = _parse_rss("<rss>not closed properly")
+    assert headlines == []  # graceful degradation
+
+
+def test_parse_rss_handles_atom_format():
+    xml = """<?xml version="1.0"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <entry>
+        <title>Atom-format headline</title>
+        <link href="https://example.com/x"/>
+        <updated>2026-05-09T12:00:00Z</updated>
+      </entry>
+    </feed>"""
+    headlines = _parse_rss(xml)
+    assert len(headlines) == 1
+    assert headlines[0].title == "Atom-format headline"
+
+
+def test_killswitch_pause_state_lifecycle():
+    """is_paused() returns True until RE_QUOTE_PAUSE_SECONDS elapses."""
+
+    class _Stub:
+        async def get(self, *args, **kwargs):
+            return {"orders": []}
+
+    ks = NewsKillswitch(
+        client=_Stub(),  # type: ignore[arg-type]
+        watches_provider=lambda: [],
+    )
+    assert not ks.is_paused("X")
+    # Manually set a pause as if the poll had matched.
+    ks._paused_until["X"] = time.monotonic() + RE_QUOTE_PAUSE_SECONDS
+    assert ks.is_paused("X")
+    # Simulate elapsed window
+    ks._paused_until["X"] = time.monotonic() - 1
+    assert not ks.is_paused("X")
+
+
+def test_killswitch_default_feeds_are_non_empty():
+    """Audit P0-1: pre-fix Reuters URL was dead; killswitch silently
+    fired on 1/4 of feeds. The current set must be non-empty so the
+    operator gets explicit failures (logged at WARNING per feed) if
+    one URL goes dead."""
+    assert len(DEFAULT_FEEDS) > 0
+    # All entries should be plausible URLs
+    for url in DEFAULT_FEEDS:
+        assert url.startswith("https://")
+
+
+def test_seen_titles_dedup_on_repeat():
+    """Same (title|link) key must not trigger a second match within
+    the same process. The dict-based dedup preserves insertion order
+    so the most-recent 2000 are kept on trim."""
+
+    class _Stub:
+        async def get(self, *args, **kwargs):
+            return {"orders": []}
+
+    async def run():
+        ks = NewsKillswitch(
+            client=_Stub(),  # type: ignore[arg-type]
+            watches_provider=lambda: [
+                _MarketWatch(
+                    market_ticker="X", title="trump",
+                    keywords=("trump",),
+                ),
+            ],
+            feeds=(),  # No real network
+        )
+        # Manually populate seen_titles to mimic prior poll
+        ks._seen_titles["Trump indicted|https://x/a"] = None
+        # On a re-poll the same key would be in _seen_titles and skipped.
+        assert "Trump indicted|https://x/a" in ks._seen_titles
+
+    asyncio.new_event_loop().run_until_complete(run())

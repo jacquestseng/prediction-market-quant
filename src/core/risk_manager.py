@@ -1101,6 +1101,24 @@ class RiskManager:
         self._exposure_usd = new_event
         self._category_exposure_usd = new_cat
         self._module_exposure_usd = new_mod
+        # Audit-22 E2: prune _latest_mid and _market_categories of
+        # tickers we no longer hold a position on. Without this, both
+        # dicts accumulated entries forever — every market ever quoted
+        # left a stale (venue, ticker) → mid/category that never got
+        # cleared. On a 30-day live run this can grow to 10k+ entries.
+        # The runner re-populates on every fresh book update, so
+        # pruning here is safe.
+        live_keys = {(p.venue, p.market_ticker) for p in positions}
+        if len(self._latest_mid) > 4 * max(1, len(live_keys)):
+            self._latest_mid = {
+                k: v for k, v in self._latest_mid.items()
+                if k in live_keys
+            }
+        if len(self._market_categories) > 4 * max(1, len(live_keys)):
+            self._market_categories = {
+                k: v for k, v in self._market_categories.items()
+                if k in live_keys
+            }
         import time as _time
         self._exposure_cache_ts = _time.time()
 

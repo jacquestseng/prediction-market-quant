@@ -128,3 +128,27 @@ def test_le_opposite_direction_categories():
     assert is_le_opposite_direction_bias_category("weather")
     assert is_le_opposite_direction_bias_category("entertainment")
     assert not is_le_opposite_direction_bias_category("politics")
+
+
+def test_le_filter_catches_kalshi_climate_category_audit_22():
+    """Audit-22 P0: Kalshi sends 'Climate' (Title Case) for weather
+    markets. Pre-fix the exact-set membership check
+    (`category.lower() in {"weather", "entertainment", "weather_climate"}`)
+    did NOT contain 'climate' so the filter returned False and FLB
+    emitted on weather markets — the exact behaviour Le 2026 §3 says
+    we should AVOID (opposite-direction bias). Substring matching
+    closes the gap and accepts all of: Climate / Weather /
+    Weather/Climate / Entertainment / Pop Culture & Entertainment.
+    """
+    # Kalshi-style Title Case
+    assert is_le_opposite_direction_bias_category("Climate")
+    assert is_le_opposite_direction_bias_category("Weather/Climate")
+    assert is_le_opposite_direction_bias_category("Pop Culture & Entertainment")
+    # Lowercase still works
+    assert is_le_opposite_direction_bias_category("climate")
+    # Politics / sports unaffected
+    assert not is_le_opposite_direction_bias_category("Politics")
+    assert not is_le_opposite_direction_bias_category("Sports")
+    # None / empty
+    assert not is_le_opposite_direction_bias_category(None)
+    assert not is_le_opposite_direction_bias_category("")

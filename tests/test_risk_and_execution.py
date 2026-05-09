@@ -360,6 +360,82 @@ def test_outstanding_order_notional_pm_uses_exact_match():
             c.execute("DELETE FROM orders")
 
 
+def test_max_contracts_under_caps_collateral_aware_for_sells():
+    """Audit-22 D1: regression test for the session-21 collateral-aware
+    sizing fix.
+
+    SELL YES @ $0.05 with $50 of remaining headroom: per-contract
+    capital at risk = (1 - 0.05) = $0.95. Budget after SAFETY_FACTOR
+    (0.8) = $40. Sized contracts = floor($40 / $0.95) = 42.
+
+    Pre-fix (cash-based): floor($40 / $0.05) = 800 contracts. Then
+    evaluate() rejected the order because real collateral was $760
+    against $50 cap. The bot risk-blocked every quote.
+    """
+    from src.live.runner import Runner
+    # Stub a runner instance with just enough plumbing for the helper.
+    r = Runner.__new__(Runner)
+    r.risk = RiskManager()
+    # Force caps to known values so the math is determinable.
+    r.risk._exposure_usd.clear()
+    r.risk._module_exposure_usd.clear()
+    r.risk._category_exposure_usd.clear()
+    # Stub the cap accessors to return $50 each so headroom is exactly
+    # $50 — drives the sizing math without depending on bankroll env.
+    r.risk.per_event_cap = lambda: Decimal("50")  # type: ignore[method-assign]
+    r.risk.per_module_cap = lambda: Decimal("1000")  # type: ignore[method-assign]
+    r.risk.per_category_cap = lambda: Decimal("1000")  # type: ignore[method-assign]
+    market = _mk_market(category="politics")
+    n = r._max_contracts_under_caps(
+        market=market, module_id="lip_mm",
+        price=Decimal("0.05"), action="sell",
+    )
+    assert n == 42, f"expected 42 contracts (collateral-aware), got {n}"
+
+
+def test_max_contracts_under_caps_collateral_aware_for_buys():
+    """BUY YES @ $0.05 with $50 of remaining headroom: per-contract
+    capital at risk = $0.05. Budget after SAFETY_FACTOR (0.8) = $40.
+    Sized contracts = floor($40 / $0.05) = 800.
+
+    BUYs use cash, not collateral; this is the path that worked
+    before session-21. Test guards the symmetric branch."""
+    from src.live.runner import Runner
+    r = Runner.__new__(Runner)
+    r.risk = RiskManager()
+    r.risk._exposure_usd.clear()
+    r.risk._module_exposure_usd.clear()
+    r.risk._category_exposure_usd.clear()
+    r.risk.per_event_cap = lambda: Decimal("50")  # type: ignore[method-assign]
+    r.risk.per_module_cap = lambda: Decimal("1000")  # type: ignore[method-assign]
+    r.risk.per_category_cap = lambda: Decimal("1000")  # type: ignore[method-assign]
+    market = _mk_market(category="politics")
+    n = r._max_contracts_under_caps(
+        market=market, module_id="flb_residual",
+        price=Decimal("0.05"), action="buy",
+    )
+    assert n == 800, f"expected 800 contracts (cash-based), got {n}"
+
+
+def test_max_contracts_under_caps_returns_zero_at_price_extremes():
+    """Defensive: prices at exactly 0 or 1 produce undefined behaviour.
+    Caller is expected to filter degenerate prices, but this is the
+    last line of defense."""
+    from src.live.runner import Runner
+    r = Runner.__new__(Runner)
+    r.risk = RiskManager()
+    r.risk.per_event_cap = lambda: Decimal("50")  # type: ignore[method-assign]
+    r.risk.per_module_cap = lambda: Decimal("50")  # type: ignore[method-assign]
+    r.risk.per_category_cap = lambda: Decimal("50")  # type: ignore[method-assign]
+    market = _mk_market()
+    assert r._max_contracts_under_caps(
+        market=market, module_id="x", price=Decimal("0"), action="buy",
+    ) == 0
+    assert r._max_contracts_under_caps(
+        market=market, module_id="x", price=Decimal("1"), action="buy",
+    ) == 0
+
+
 def test_daily_loss_kill_switch_boundary():
     """Audit P0-25 + P0-5 (boundary): the comparison is 'total <= -cap'
     so AT cap == True, just under == False, just over == True.

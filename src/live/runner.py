@@ -1800,6 +1800,17 @@ class Runner:
 
         Per CLAUDE.md Section E.
         """
+        # DESIGN CHOICE (not from research): SAFETY_FACTOR=0.8 leaves
+        # 20% headroom in each cap so a quote sized at the boundary
+        # doesn't risk-block on a stale exposure read (the runner's
+        # cap math runs on cached exposure with a 5s TTL; a fill that
+        # lands just before the next cache refresh can push real
+        # exposure ~15-20% above what _max_contracts saw). Picked 0.8
+        # over 0.9 (too tight, frequent risk-blocks under fill bursts)
+        # and over 0.7 (too conservative, leaves visible alpha on the
+        # table at small bankrolls). Audit-22 E2 added this citation;
+        # if a future refactor invalidates the cache-TTL assumption,
+        # 0.9 is the safer relaxation.
         SAFETY_FACTOR = Decimal("0.8")
         if price <= Decimal("0") or price >= Decimal("1"):
             return 0

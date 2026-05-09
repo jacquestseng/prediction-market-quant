@@ -82,16 +82,27 @@ class CMEMacroStrategy(Strategy):
         # naked 5pp gap on quadratic_with_maker_fees clears taker fees
         # by only ~$0.03 — barely worth the round-trip. Filter out
         # signals where the fee eats most of the gap.
-        from src.core.fees import taker_fee_per_contract
-        taker_fee = float(taker_fee_per_contract(
-            kalshi,
-            fee_type=getattr(market, "fee_type", "quadratic"),
-            fee_multiplier=float(getattr(market, "fee_multiplier", 1.0) or 1.0),
+        # Audit-22 E1: distinguish entry vs exit fee by fee_type. On
+        # quadratic series (most Kalshi markets) maker = $0 and the
+        # entry can be maker (post_only). On
+        # quadratic_with_maker_fees series (e.g. KXFED), entry maker
+        # fee is non-zero. Round-trip cost = entry + exit; entry is
+        # maker iff post_only honoured, exit is taker (we cross to
+        # close near settlement). Pre-fix the gate assumed 2× taker
+        # which over-charged the quadratic case and under-charged the
+        # quadratic_with_maker_fees case (entry maker fee not added).
+        from src.core.fees import taker_fee_per_contract, maker_fee_per_contract
+        fee_type = getattr(market, "fee_type", "quadratic")
+        fee_mult = float(getattr(market, "fee_multiplier", 1.0) or 1.0)
+        entry_fee = float(maker_fee_per_contract(
+            kalshi, fee_type=fee_type, fee_multiplier=fee_mult,
         ))
-        # Require the gap to clear 2× round-trip taker fee with margin.
-        # 2× because we may need to exit at a similar fee. 1.5× margin
-        # accounts for slippage on the entry.
-        min_edge_after_fee = 2.0 * taker_fee * 1.5
+        exit_fee = float(taker_fee_per_contract(
+            kalshi, fee_type=fee_type, fee_multiplier=fee_mult,
+        ))
+        # 1.5× margin on the round-trip accounts for slippage on the
+        # entry side and the bid-ask half-spread we'd pay to cross.
+        min_edge_after_fee = (entry_fee + exit_fee) * 1.5
         if abs(float(gap)) < min_edge_after_fee:
             return ()
         urgency = self._urgency_for(market)

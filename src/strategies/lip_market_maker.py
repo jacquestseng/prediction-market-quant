@@ -633,10 +633,10 @@ class LIPMarketMaker(Strategy):
         # edge - AS - inv_pen) > 0 on the flatten side alone is still
         # +EV even without the two-sided rebate." This is the
         # session-9.8 inventory-penalty design override of the strict
-        # two-sided LIP rule. The two-sided gate is still computed for
-        # observability but no longer the emission guard.
-        # Renamed: both_pass → both_meet_score_floor (observability only)
-        both_meet_score_floor = (score_bid > score_floor) and (score_ask > score_floor)
+        # two-sided LIP rule. Audit-22 E2: the dead `both_meet_score_floor`
+        # observability variable was removed — it was computed but never
+        # consumed and its presence implied the two-sided gate was still
+        # in force, which contradicts the design intent.
 
         # Audit-9.8: PROPER EV-based inventory penalty (replaces the
         # session-9.7 hard cap, which was overly conservative).

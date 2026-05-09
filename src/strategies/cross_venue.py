@@ -187,9 +187,16 @@ class CrossVenueLeadLagStrategy(Strategy):
         action = "buy" if delta > 0 else "sell"
         # Calibration: target fair_value = midpoint of K and P
         target_fv = ((k_mid + p_mid) / Decimal(2)).quantize(Decimal("0.0001"))
-        edge_lo = abs(delta) - self.EDGE_FLOOR_DOLLARS  # rough
-        if edge_lo < self.EDGE_FLOOR_DOLLARS:
+        # Audit-22 E1: prior code subtracted the floor, then required
+        # the result to still exceed the floor — equivalent to
+        # `abs(delta) > 2 * EDGE_FLOOR_DOLLARS`, twice as conservative
+        # as intended. The DESIGN intent is "edge above floor" — i.e.
+        # the venue spread itself must clear the floor before we even
+        # consider the signal. Single comparison fixes the over-gating.
+        edge = abs(delta)
+        if edge <= self.EDGE_FLOOR_DOLLARS:
             return ()
+        edge_lo = edge - self.EDGE_FLOOR_DOLLARS
         return [Signal(
             module_id=self.module_id,
             market_ticker=market.ticker,

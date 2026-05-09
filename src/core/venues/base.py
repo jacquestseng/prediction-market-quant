@@ -112,13 +112,29 @@ class VenueClient(ABC):
     @staticmethod
     def _assert_writable(mode: RunMode, venue: Venue) -> None:
         """Per CLAUDE.md P6.b: only 'live' and 'demo' may place real orders.
-        Subclasses call this at the top of every write method."""
+        Subclasses call this at the top of every write method.
+
+        Audit-22 E1: venue-aware. Polymarket.US has NO demo environment
+        (CLAUDE.md P6 — only paper or live). Pre-fix this gate accepted
+        ('polymarket', 'demo') even though no such environment exists;
+        execution.py and PolymarketClient already had separate guards
+        but defense-in-depth means this base check should also reject
+        the impossible combination explicitly.
+        """
         from src.core.config import ModeViolation
-        if mode not in ("live", "demo"):
-            raise ModeViolation(
-                f"venue={venue!r}: write call attempted in mode={mode!r} "
-                f"(only 'live' and 'demo' may place real orders)"
-            )
+        if venue == "polymarket":
+            if mode != "live":
+                raise ModeViolation(
+                    f"venue='polymarket': write call attempted in mode={mode!r} "
+                    f"(only 'live' is valid for Polymarket.US — there is no "
+                    f"demo environment)"
+                )
+        else:  # kalshi (and any future demo-bearing venues)
+            if mode not in ("live", "demo"):
+                raise ModeViolation(
+                    f"venue={venue!r}: write call attempted in mode={mode!r} "
+                    f"(only 'live' and 'demo' may place real orders)"
+                )
 
 
 __all__ = ["VenueClient"]
