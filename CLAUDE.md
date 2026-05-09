@@ -123,7 +123,7 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of session 19 (2026-05-09):
 
 - **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq`. Polymarket added as second venue per revised P5.
-- **~27,000 LOC src + 8,500 LOC tests, 402 tests (all passing).** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (target ~52s end-to-end). Session-21 pre-live integration audit added pruning, lifecycle filter, busy_timeout, fail-closed corruption handling, GO/NO-GO checklist.
+- **~28,000 LOC src + 9,500 LOC tests, 431 tests (all passing).** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (target ~50s end-to-end). Session-22 pre-live audit added PM private-WS user-fill ingestion (B1), supervisor PID lockfile, rc=86 operator-action contract, paper-log integrity guard, alert push throttle, sortino_trend, `pmq readiness` self-test.
 - **Modules**:
   - Module 0 lip_mm — Kalshi-only market maker (LIP rebate model, post-at-inside with AS-derived ceiling + skew floor; NOT canonical Avellaneda-Stoikov — see `lip_mm_canonical_form` memory)
   - Module 5 flb_residual — favorite-longshot residual; **session-19 unified to "always BUY the favorite side"** (no SELL paths — eliminates the entire wrong-direction bug class). Tier-aware filters per kalshi-flb spec
@@ -269,6 +269,137 @@ decisions in `notes/decisions.md`.
 ---
 
 ## Changelog
+
+2026-05-09 (session 22 — Pre-live audit cycle: 6 parallel agents +
+7-phase fix wave + B1 unblock):
+
+6-agent parallel audit caught issues sessions 19-21 missed.
+**~25 distinct fixes across 7 phases. 402 → 431 tests (+29). PM
+live-mode no longer hard-refused; gated on PMQ_PM_B1_READY=1
+operator ack.**
+
+**Phase A — P0 capital + live-blocker fixes (5)**:
+- `signal_aggregator.is_le_opposite_direction_bias_category`:
+  substring matching so Kalshi's "Climate" (Title Case) trips the
+  Le 2026 weather/entertainment skip filter. Pre-fix exact-set
+  membership ('climate' not in {'weather', 'entertainment',
+  'weather_climate'}) silently let FLB emit on weather markets.
+- Supervisor PID lockfile (`logs/_supervisor.pid`): a second
+  `pmq start` now refuses to launch instead of farming the same DB
+  with two runners (double-fill risk eliminated).
+- SQLite busy_timeout 5000→10000ms — covers dashboard reads landing
+  during multi-table heartbeat writes.
+- Operator-action-required exits use rc=86. The supervisor recognizes
+  the code, writes STOP_FOR_USER.md and halts immediately rather
+  than burning all 10 restart attempts on a config error.
+- `_has_30day_paper_log`: a session log only counts if it's ≥512
+  bytes AND contains the venue marker AND ≥1 engagement record
+  (`signal_emit` / `fill_recorded` / `paper_fill` / `public_trade`).
+  Pre-fix an empty/touched JSONL or a heartbeat-only log inflated
+  the 30-day clock.
+
+**Phase B — Polymarket.US private WS user-fill ingestion (B1)**:
+The single largest live-readiness blocker is now resolved.
+- `PolymarketWS.connect_private()` opens `wss://api.polymarket.us/v1/ws/private`
+  with Ed25519 signed handshake.
+- `subscribe_orders()` issues SUB_ORDER subscription for staged tickers.
+- `_handle_order_update` parses `order_subscription_snapshot/_update`,
+  tracks per-order `filledQuantity` high-water marks, emits delta
+  callbacks. Snapshots seed the high-water silently to avoid replaying
+  pre-startup fills through the daily-loss accumulator. Repeats are
+  idempotent.
+- `run_private()` independent consume loop with auto-reconnect
+  (1s→60s exp backoff), heartbeat watchdog (600s), separate timestamp
+  from the markets WS so quiet markets don't trip the private gate.
+- Runner `_on_pm_fill` mirrors `_on_fill`: module attribution via
+  `orders.client_order_id` (falls back to `kalshi_order_id` field),
+  `risk.record_fill`, `db.insert_fill` with `fee_type='pmus'`,
+  `update_order_status` to 'filled'.
+- `_run_pm_ws` in live PM mode also gathers `pm_ws.run_private()`
+  alongside the markets-WS loop. Paper mode runs only the markets
+  loop (private requires auth).
+- `assert_polymarket_live_gating` no longer raises unconditionally;
+  refuses on `PMQ_PM_B1_READY!=1` (operator's explicit acknowledgement
+  that B1 is wired and tested). 30-day paper + Sortino backtest gates
+  still apply behind it.
+
+**Phase C — operational P1/P2 (7)**:
+- `kalshi_ws.remove_tickers()` + runner diff-based set_tickers:
+  watchlist refresh DROPS stale tickers. Pre-fix add_tickers was
+  append-only so the WS subscription set grew unboundedly.
+- Supervisor wal_checkpoint(PASSIVE) at startup (in addition to
+  hourly schedule) — covers restart from a crashed paper run.
+- `prune_old_signals` + `prune_old_orders` wrapped in
+  `asyncio.wait_for(timeout=30s)` so a slow prune can't stall the
+  heartbeat loop.
+- `reconcile_fills` tracks consecutive-drift strikes; 2 cycles of
+  non-zero diff escalates WARN→CRITICAL with explicit "missing
+  fills" guidance.
+- `apply_lifecycle_settlement` orphan filter collapses two
+  sequential SELECTs into UNION ALL — halves DB latency on
+  lifecycle bursts.
+- STATE.md refresh failure escalates to CRITICAL after 3 consecutive
+  failures (was silent print).
+- `_ensure_schema_columns` distinguishes "duplicate column"
+  (silent ok) from "no such table" (warn) and other OperationalError
+  (warn) — pre-fix all errors silently swallowed.
+
+**Phase D — test coverage (29 new regression tests)**:
+- `_max_contracts_under_caps` collateral-aware sizing on SELL/BUY
+  + degenerate-price defense.
+- Climate Title-Case category filter.
+- MakerPairTracker stress (Kalshi→PM, PM→Kalshi, duplicate-fill,
+  simultaneous fills, unknown pair, no-outcome-id, late-PM-id
+  augmentation).
+- NewsKillswitch suite — keyword normalization, RSS 2.0 + Atom +
+  malformed XML, market-vs-headline matching, paused-state
+  lifecycle, default-feeds non-empty, seen-titles dedup.
+- PM private WS — snapshot suppression, delta emission, idempotent
+  repeats, multi-partial fills, missing-id defense, malformed
+  quantity defense.
+- P6.c paper-log corruption guard — empty / heartbeat-only sessions
+  reject; sessions with engagement records accept.
+
+**Phase E — strategy P2 + code quality (5)**:
+- cross_venue.py edge gate stopped subtracting EDGE_FLOOR_DOLLARS
+  twice (was equivalent to `abs(delta) > 2*floor`).
+- cme_macro.py fee gate distinguishes entry (maker) vs exit (taker)
+  by fee_type instead of charging 2× taker on every market.
+- base.py `_assert_writable` venue-aware: rejects ('polymarket',
+  'demo') explicitly (PM has no demo).
+- lip_market_maker dead `both_meet_score_floor` variable removed.
+- SAFETY_FACTOR=0.8 gained DESIGN CHOICE citation per CLAUDE.md §H.
+- `_refresh_exposure_rollups` prunes `_latest_mid` and
+  `_market_categories` of stale (venue, ticker) keys; pre-fix both
+  dicts grew unbounded.
+
+**Phase F — operational features (4)**:
+- `src/live/readiness_check.py` + `pmq readiness --mode=live` runs
+  10 checks in <5s (Kalshi+PM key parse, paper log, +Sortino
+  backtest, no disabled modules, clock drift, DB writable, bankroll
+  vs balance, B1 ack). Returns rc=1 if any FAIL — wire into deploy
+  gates.
+- Runner heartbeat polls `/exchange/status` every 5 min and tracks
+  `_kalshi_trading_active` / `_kalshi_exchange_active`. Plumbing
+  exists for WS reconnect noise suppression during scheduled
+  maintenance windows.
+- alerts._should_push throttles non-CRITICAL pushes to one per code
+  per 5 min. CRITICAL bypasses throttle (kill_switch /
+  bankroll_mismatch / operator_action_required always reach the
+  phone). Notification fatigue protection.
+- Supervisor daily snapshot prints DB size; WARNs above 100 MB.
+- `kill_criteria.sortino_trend(module, weeks=4)` returns weekly
+  least-squares slope of the Sortino series — early warning of
+  alpha decay before the 3-week kill criterion fires.
+
+**Phase G — docs**:
+- OPERATIONS.md adds `pmq readiness` as the single-command first
+  step of the GO/NO-GO checklist, plus a dedicated PM live-promotion
+  sequence (8 steps explaining the PMQ_PM_B1_READY operator ack).
+
+**Test status**: 402 → 431. Run via
+`venv/Scripts/python.exe -m pytest tests/ -q` (~50s on a typical
+Windows dev box).
 
 2026-05-09 (session 21 — Pre-live integration audit + 7-phase fix wave):
 

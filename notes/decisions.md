@@ -9,6 +9,39 @@ weekly report or backtest JSON that motivated the decision.
 
 ---
 
+## 2026-05-09 · audit-22 · 6-agent pre-live audit + 7-phase fix wave + B1 unblock
+
+- **Decision**: Run a comprehensive pre-live audit (6 parallel agents
+  covering money/mode safety, strategy correctness, ops/persistence,
+  PM live readiness, test coverage, forward-looking risk), then fix
+  every P0 + P1 + selected P2 finding the prior session-19/20/21
+  waves missed. Implement B1 (PM private-WS user-fill ingestion),
+  the single biggest live-readiness blocker.
+- **Outcome**: ~25 distinct fixes / 7 phases / 29 new tests
+  (402 → 431 passing). PM live mode no longer hard-refused; gated on
+  PMQ_PM_B1_READY=1 operator ack. New `pmq readiness --mode=live`
+  CLI runs ~80% of the GO/NO-GO checklist in under 5 seconds.
+- **Most material fix**: PM `_handle_order_update` correctly tracks
+  per-order filledQuantity high-water marks and emits delta callbacks
+  to risk.record_fill — the path that was missing for 3 sessions and
+  blocked PM live trading.
+- **Most subtle fix**: `signal_aggregator.is_le_opposite_direction_bias_category`
+  was using exact-set membership on the lowercased category string,
+  so Kalshi's "Climate" → "climate" did NOT match {"weather",
+  "entertainment", "weather_climate"} and FLB silently emitted on
+  weather markets despite Le 2026 §3 saying skip. Fixed via substring
+  match.
+- **Operational hardening**: supervisor PID lockfile prevents double-
+  start; rc=86 ("operator action required") makes config-fatal exits
+  halt the supervisor immediately instead of restart-looping; alert
+  push throttle (5 min per code, CRITICAL bypass) prevents
+  notification fatigue.
+- **Promotion impact**: Kalshi live-mode gate is unchanged in spirit
+  but tightened: a session log only counts toward the 30-day clock
+  if it has ≥1 engagement record (signal/fill/public_trade) AND is
+  ≥512 bytes. Empty/touched/heartbeat-only logs no longer inflate
+  the clock.
+
 ## 2026-05-06 · all modules · paper-mode launch
 
 - **Decision**: Start paper-mode runs for `lip_mm`, `flb_residual`, `cme_macro`.

@@ -135,14 +135,25 @@ immediately without editing the profile.
 Run this checklist before flipping `KALSHI_MODE=live` for the first
 time. Each item is a hard gate. If ANY fails, do not flip.
 
+**Single command first**: `pmq readiness --mode=live` — runs the
+self-test that automates ~80% of this checklist. Returns rc=0 only
+if every check is OK or SKIP. Pair with the manual items below.
+
 **Capital + auth**:
 - [ ] Kalshi RSA private key minted, file mode `0600`, path correct in `.env`.
-- [ ] Polymarket API key NOT yet relevant (PM live is blocked until B1 fix).
+- [ ] Polymarket API key NOT yet relevant for Kalshi promotion.
+      For PM promotion specifically, set `PMQ_PM_B1_READY=1` ONLY
+      after verifying private-WS user-fill ingestion is wired and
+      tested end-to-end (the bot will refuse to start otherwise).
 - [ ] Actual Kalshi balance verified by `pmq health` ≥ 2× `KALSHI_BANKROLL_USD_LIVE`.
 - [ ] `KALSHI_MODE` in `.env` will be set to `live` (DO NOT set yet).
 
 **Validation**:
 - [ ] 30-day paper run completed: `_has_30day_paper_log(venue="kalshi")` returns True.
+      Note (audit-22): each counted day's session log must be ≥512
+      bytes AND contain at least one `signal_emit` / `fill_recorded` /
+      `paper_fill` / `public_trade` record. Empty/touched logs and
+      heartbeat-only logs no longer count.
 - [ ] `pmq killcheck` clean (no breaches).
 - [ ] `pmq violations` empty (all caps respected).
 - [ ] `pmq morning` shows positive WTD P&L on paper for last 7 days.
@@ -159,7 +170,10 @@ time. Each item is a hard gate. If ANY fails, do not flip.
 
 **Operational**:
 - [ ] `pmq stop` then `pmq start` confirmed clean restart.
-- [ ] Single supervisor PID (no duplicate processes; `pmq status` shows ONE PID per process).
+- [ ] Single supervisor PID (no duplicate processes; `pmq status` shows
+      ONE PID per process). Audit-22: a second supervisor instance
+      cannot acquire `logs/_supervisor.pid` and exits immediately —
+      so this should be a one-line check.
 - [ ] Disk has ≥5GB free for backups + session logs.
 - [ ] Backup runs daily (verify `backups/<today>/` populated tomorrow).
 
@@ -174,6 +188,36 @@ time. Each item is a hard gate. If ANY fails, do not flip.
 
 If at any point during the first 60 min something looks wrong:
 **`pmq panic-stop`** immediately. Cancels all orders + halts runner.
+
+### Promoting Polymarket.US to live (separately gated)
+
+Polymarket.US has its own gate independent of Kalshi (CLAUDE.md P6
+revised). Promotion sequence:
+
+1. Mint a PM API key per `notes/polymarket_setup.md`. Save Ed25519
+   secret to `C:\dev\keys\polymarket_us_pmq_secret.txt`. Add path
+   to `.env` as `POLYMARKET_API_SECRET_PATH`. Add Key ID as
+   `POLYMARKET_API_KEY_ID`.
+2. Run paper-mode with `POLYMARKET_API_KEY_ID` set for ≥30 days.
+   The runner subscribes to PM markets, persists trades, but never
+   writes orders.
+3. Run a positive-Sortino backtest for each PM-relevant active
+   module (`flb_residual`, `informed_flow_fader`, any `cross_venue_*`).
+4. Verify private-WS user-fill ingestion end-to-end on paper:
+   place a paper-mode order, simulate a fill via the PM private WS,
+   confirm `pm_fill_recorded` appears in logs and the position book
+   updates. (See `tests/test_pm_private_ws.py` for the contract.)
+5. Set `PMQ_PM_B1_READY=1` in `.env` — this is your operator
+   acknowledgement that step 4 is done.
+6. Set `POLYMARKET_MODE=live` in `.env`.
+7. `pmq readiness --mode=live` — the PM-specific checks should now
+   all pass.
+8. `pmq stop && pmq start`. The first PM live order will fire its
+   own CRITICAL alert.
+
+If `PMQ_PM_B1_READY` is not set, the bot exits with rc=86 ("operator
+action required") and the supervisor halts immediately rather than
+restart-looping for an hour.
 
 ## Emergency procedures
 
