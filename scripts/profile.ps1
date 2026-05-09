@@ -102,7 +102,7 @@ function pmq {
                 Write-Host "Dashboard did not come up on port 8765 within 30s" -ForegroundColor Red
             }
         }
-        "state"   { & $py -m src.cli status }
+        "state"   { Push-Location $proj; & $py -m src.cli status; Pop-Location }
         "logs"    {
             $latest = Get-ChildItem "$proj\logs\paper\session_*.jsonl" -ErrorAction SilentlyContinue |
                       Sort-Object LastWriteTime -Descending | Select-Object -First 1
@@ -115,7 +115,7 @@ function pmq {
         "drift"   { Push-Location $proj; & $py tools/drift_check.py; Pop-Location }
         "report"  {
             $kind = if ($rest -and $rest.Count -gt 0) { $rest[0] } else { "daily" }
-            & $py -m src.cli report $kind
+            Push-Location $proj; & $py -m src.cli report $kind; Pop-Location
         }
         "py"      { Push-Location $proj; & $py; Pop-Location }
         "cd"      { Set-Location $proj }
@@ -130,10 +130,18 @@ function pmq {
             Write-Host "            pmq resolutions --limit 50"
             Write-Host ""
             Write-Host "Live CLI subcommands (auto-discovered):" -ForegroundColor Cyan
+            Push-Location $proj
             & $py -m src.cli --help 2>&1 | Select-Object -Skip 4
+            Pop-Location
         }
         default {
+            # Push-Location so `python -m src.cli` finds the `src` package
+            # regardless of the user's current working directory. Pre-fix
+            # `pmq killcheck` from outside the project root failed with
+            # `ModuleNotFoundError: No module named 'src'`.
+            Push-Location $proj
             & $py -m src.cli $cmd @rest
+            Pop-Location
         }
     }
 }
