@@ -460,7 +460,15 @@ class PolymarketClient(VenueClient):
                     and exc.response.status_code == 429
                 ) else 0.2
                 await asyncio.sleep(base_delay * (2 ** attempt) + random.random() * 0.1)
-        assert last_exc is not None
+        # Audit P3-6: explicit guard instead of `assert` (which `python
+        # -O` strips). The retry loop must terminate via `return` on
+        # success or set last_exc; if neither path ran the loop body
+        # was a no-op which would be a real bug.
+        if last_exc is None:
+            raise RuntimeError(
+                "internal error: retry loop exited without success or "
+                "exception — log and report this to the audit channel"
+            )
         raise last_exc
 
     async def _post(
@@ -498,7 +506,15 @@ class PolymarketClient(VenueClient):
                 else:
                     base_delay = 0.2
                 await asyncio.sleep(base_delay * (2 ** attempt) + random.random() * 0.1)
-        assert last_exc is not None
+        # Audit P3-6: explicit guard instead of `assert` (which `python
+        # -O` strips). The retry loop must terminate via `return` on
+        # success or set last_exc; if neither path ran the loop body
+        # was a no-op which would be a real bug.
+        if last_exc is None:
+            raise RuntimeError(
+                "internal error: retry loop exited without success or "
+                "exception — log and report this to the audit channel"
+            )
         raise last_exc
 
     # ---- read API (no auth required for gateway endpoints) ----

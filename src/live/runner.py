@@ -2801,11 +2801,25 @@ def _install_sigint(runner: Runner) -> None:
     for sig_attr in ("SIGINT", "SIGTERM"):
         sig = getattr(os_signal, sig_attr, None)
         if sig is None:
+            # Windows: SIGTERM doesn't exist. Note for diagnostics.
+            logger.debug(
+                "signal_unavailable",
+                extra={"signal": sig_attr, "platform": sys.platform},
+            )
             continue
         try:
             os_signal.signal(sig, handler)
-        except (AttributeError, ValueError, OSError):
-            pass
+        except (AttributeError, ValueError, OSError) as exc:
+            # Audit P3-10: silent-swallow used to hide root-cause when
+            # a handler couldn't install. Log so post-mortem has data.
+            logger.warning(
+                "signal_handler_install_failed",
+                extra={
+                    "signal": sig_attr,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "platform": sys.platform,
+                },
+            )
 
 
 def main() -> int:

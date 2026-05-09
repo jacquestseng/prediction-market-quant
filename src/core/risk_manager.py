@@ -406,7 +406,8 @@ class RiskManager:
         # scenarios (paper-K + live-PM) are safe because PM fills
         # don't contribute adverse records — record_fill is invoked
         # once per fill regardless of venue, but PM-side fills aren't
-        # filtered out today (TODO).
+        # filtered out today. Future work: tag adverse records with
+        # venue and filter in average_realised(venue=...).
         self.adverse = AdverseSelectionTracker(
             persist_path=ADVERSE_TRACKER_PATH,
             expected_mode=str(self.settings.mode),

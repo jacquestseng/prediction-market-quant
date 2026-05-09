@@ -79,11 +79,17 @@ def main() -> int:
             "is supplied or a CME data subscription is set up."
         )
     else:
-        # TODO once the CSV exists: stream Becker KXFED-* trades, look up
-        # the contemporaneous FedWatch implied prob, compute gap, simulate
-        # a paper fill at the trade price if abs(gap) > 0.05, settle on
-        # market.result.
-        notes.append("CSV present but historical replay not yet implemented.")
+        # Future work (audit P2-21 disposition): historical replay via
+        # Becker KXFED-* trades joined against snapshot FedWatch implied
+        # probabilities. Requires either (a) the JSON-rendered FedWatch
+        # historical archive (not currently exposed by CME) or (b) a
+        # daily snapshot pipeline that captures live Yahoo ZQ data over
+        # 30+ days for replay. The session-8 Yahoo-ZQ live path is the
+        # forward-looking validator; backtest replay is Stage-2 work.
+        notes.append(
+            "CSV present. Historical replay is Stage-2 work (see code comment "
+            "for data-acquisition path)."
+        )
 
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_path = LOGS_DIR / f"backtest_cme_macro_{ts}.json"

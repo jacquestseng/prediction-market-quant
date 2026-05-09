@@ -97,6 +97,10 @@ def taker_fee_per_contract(
     fee_type='no_fee'."""
     if price <= _ZERO or price >= _ONE:
         return _ZERO
+    # The 'no_fee' allowlist is intentionally narrow. Other zero-tags
+    # like 'zero_maker' / 'lip_zero' refer to the MAKER side only —
+    # taker still pays normal fees. Reverted from a P2-7 alignment
+    # attempt that incorrectly zeroed taker on those tags.
     if fee_type == "no_fee":
         return _ZERO
     raw = _TAKER_COEFF * Decimal(str(fee_multiplier)) * price * (_ONE - price)
@@ -180,6 +184,15 @@ def fee_for_fill(
     if venue == "polymarket":
         return polymarket_us_fee_for_fill(
             price=price, quantity=quantity, role=role,
+        )
+    # Audit P1-14: hard-fail on unknown venue. Pre-fix any value that
+    # wasn't 'polymarket' silently used Kalshi math; a typo
+    # (`venue='polymaket'`) on a PM order produced wrong fees with no
+    # signal. Now: explicit allowlist, raise on unknown.
+    if venue != "kalshi":
+        raise ValueError(
+            f"fee_for_fill: unknown venue {venue!r} — "
+            f"expected 'kalshi' or 'polymarket'"
         )
     # Kalshi (default)
     if fee_type is None:

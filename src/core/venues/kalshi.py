@@ -663,6 +663,17 @@ class KalshiClient:
         await self._write(_go, op="cancel_order")
 
     async def batch_create_orders(self, orders: list[Order]) -> list[str]:
+        # Audit P0-2 follow-up: every order in the batch must carry
+        # order_group_id in live/demo (same circuit-breaker rule as
+        # create_order). Pre-fix this was unenforced for batch path.
+        if self.settings.mode in ("live", "demo"):
+            missing = [o for o in orders if not o.order_group_id]
+            if missing:
+                raise ValueError(
+                    f"batch_create_orders: {len(missing)}/{len(orders)} orders "
+                    f"missing order_group_id — server-side circuit breaker "
+                    f"would not cover them. Refusing batch."
+                )
         body = {"orders": [self._order_to_v2_body(o) for o in orders]}
 
         async def _go() -> Any:
