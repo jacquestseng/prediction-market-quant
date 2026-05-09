@@ -380,6 +380,26 @@ def get_conn() -> sqlite3.Connection:
         return _conn
 
 
+def wal_checkpoint(*, mode: str = "TRUNCATE") -> None:
+    """Force a WAL checkpoint to keep the WAL file from growing
+    unbounded. Audit P0-30: WAL mode without periodic checkpoint
+    let the WAL grow if the DB is constantly written; long sessions
+    could grow it to GB. The dashboard's read transactions can pin
+    WAL frames and prevent automatic checkpoints. Periodic explicit
+    checkpoint solves both.
+
+    mode='TRUNCATE' is what we want for the supervisor's hourly call —
+    it shrinks the WAL file back to zero after the checkpoint. PASSIVE
+    is safer mid-write but doesn't shrink the file.
+    """
+    try:
+        conn = get_conn()
+        conn.execute(f"PRAGMA wal_checkpoint({mode});")
+    except Exception:
+        # Best-effort — checkpoint failures shouldn't take the bot down.
+        pass
+
+
 def _ensure_schema_columns(conn: sqlite3.Connection) -> None:
     """Lightweight migrations for column-adds since v1 release.
 

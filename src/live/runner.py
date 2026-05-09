@@ -549,6 +549,21 @@ class Runner:
     # ---- lifecycle -----------------------------------------------------
 
     async def run(self) -> None:
+        # Audit P0-29: clock-drift check. RSA-PSS / Ed25519 both sign
+        # `timestamp + method + path` and the venues enforce a recent-
+        # timestamp window. A Windows clock that drifts >2-3 minutes
+        # 401s every signed request silently. Verify against the venue's
+        # `Date:` HTTP response header at startup; warn at >2min, fail
+        # at >5min — surface the problem with a clear error rather than
+        # an auth-fail loop the supervisor restart-cap will eventually
+        # halt on.
+        try:
+            await self._assert_clock_within_drift()
+        except SystemExit:
+            raise
+        except Exception as exc:
+            logger.warning("clock_drift_check_failed", extra={"error": str(exc)})
+
         # Per CLAUDE.md P6.c — per-venue gating. Each venue's promotion
         # gate is enforced independently. Audit C1: previously only
         # KALSHI_MODE=live triggered any gate; POLYMARKET_MODE=live
@@ -2145,6 +2160,62 @@ class Runner:
                            "error": f"{type(exc).__name__}: {exc}"},
                 )
         return n
+
+    async def _assert_clock_within_drift(self) -> None:
+        """Audit P0-29: ensure local clock isn't drifted past the
+        venue's signing window. Fetch the Kalshi public exchange
+        endpoint, read the HTTP Date header (set by the server), and
+        compare to local UTC.
+
+        Threshold: warn at 120s, fail at 300s (Kalshi's signed-request
+        window is ~5 min based on observed behaviour; PM's
+        threshold is similar). 300s is comfortably within both.
+        """
+        import httpx
+        from email.utils import parsedate_to_datetime
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as c:
+                # /exchange/status is unauthenticated and returns Date
+                r = await c.get(
+                    "https://api.elections.kalshi.com/trade-api/v2/exchange/status"
+                )
+            date_hdr = r.headers.get("Date")
+            if not date_hdr:
+                logger.warning("clock_drift_no_date_header")
+                return
+            server_time = parsedate_to_datetime(date_hdr)
+            local_time = datetime.now(timezone.utc)
+            drift = (local_time - server_time).total_seconds()
+            abs_drift = abs(drift)
+            if abs_drift > 300:
+                # Fail fast — this WILL cause auth loops in live mode.
+                msg = (
+                    f"Clock drift {drift:+.1f}s exceeds 300s safe window. "
+                    f"Local: {local_time.isoformat()}, "
+                    f"Kalshi server: {server_time.isoformat()}. "
+                    f"Sync system time (Windows: w32tm /resync) before "
+                    f"starting in live/demo mode — signed requests will "
+                    f"401 silently otherwise."
+                )
+                if self.settings.mode in ("live", "demo") or (
+                    getattr(self.settings, "polymarket_mode", "paper") == "live"
+                ):
+                    raise SystemExit(msg)
+                logger.warning("clock_drift_excessive_paper_mode_continue", extra={"drift_s": drift})
+            elif abs_drift > 120:
+                logger.warning(
+                    "clock_drift_warning",
+                    extra={
+                        "drift_s": drift,
+                        "msg": "Clock drift > 2min — sync NTP soon to avoid auth issues.",
+                    },
+                )
+            else:
+                logger.info("clock_drift_ok", extra={"drift_s": drift})
+        except SystemExit:
+            raise
+        except Exception:
+            logger.exception("clock_drift_check_error")
 
     async def _news_killswitch_loop(self) -> None:
         """News killswitch loop (CLAUDE.md S1 + Mitts/Ofir 2026).

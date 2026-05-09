@@ -246,6 +246,7 @@ async def _runner_lifecycle() -> None:
     last_daily_snapshot: date | None = None
     last_settlement_ingest: date | None = None
     last_no_fills_check: float = 0.0
+    last_wal_checkpoint: float = 0.0
 
     while not _SHUTDOWN_EVENT.is_set():
         # Cap restarts per hour
@@ -291,7 +292,7 @@ async def _runner_lifecycle() -> None:
                     pass
 
         async def _emit_health() -> None:
-            nonlocal last_health_emit, last_daily_snapshot, last_state_refresh, last_settlement_ingest, last_no_fills_check
+            nonlocal last_health_emit, last_daily_snapshot, last_state_refresh, last_settlement_ingest, last_no_fills_check, last_wal_checkpoint
             global _SHUTDOWN_EVENT
             # Sentinel-file polling cadence — shorter than the main
             # heartbeat so `pmq stop` feels responsive (5s wait instead
@@ -325,6 +326,16 @@ async def _runner_lifecycle() -> None:
                     "n_restarts_last_hour": len(restart_history),
                 })
                 # No-fills drought check — at most every 30 min
+                # Audit P0-30: hourly WAL checkpoint to keep the WAL
+                # file from growing unbounded. Best-effort; failures are
+                # silent within wal_checkpoint().
+                if time.monotonic() - last_wal_checkpoint > 60 * 60:
+                    try:
+                        from src.core.db import wal_checkpoint
+                        wal_checkpoint(mode="TRUNCATE")
+                        last_wal_checkpoint = time.monotonic()
+                    except Exception as exc:
+                        print(f"[supervisor] wal_checkpoint failed: {exc}", flush=True)
                 if time.monotonic() - last_no_fills_check > 30 * 60:
                     try:
                         await _check_no_fills_drought()
@@ -368,6 +379,44 @@ async def _runner_lifecycle() -> None:
                         last_daily_snapshot = today
                     except Exception as exc:
                         print(f"[supervisor] daily snapshot failed: {exc}", flush=True)
+                    # Audit P0-19: automated daily backup. Pre-fix
+                    # backups/backup.py existed but no scheduler called
+                    # it — the 30-day P6.c paper-log gate was 'worthless
+                    # if disk crash zeroes the logs' (the script's own
+                    # docstring). Now: supervisor runs it as part of the
+                    # daily snapshot. Best-effort; failures don't break
+                    # the rest of the snapshot.
+                    try:
+                        from backups.backup import run_backup
+                        target = run_backup(today=today)
+                        print(
+                            f"[supervisor] daily backup: {target}",
+                            flush=True,
+                        )
+                    except Exception as exc:
+                        print(
+                            f"[supervisor] daily backup failed: {exc}",
+                            flush=True,
+                        )
+                    # Audit P0-31: prune session logs older than the
+                    # 60-day retention window. The 30-day P6.c paper-
+                    # log gate uses content/mtime within a 30-day
+                    # window; 60 days gives a margin without filling
+                    # disk on long running bots.
+                    try:
+                        from src.core.logging import prune_old_logs
+                        n_pruned = prune_old_logs(retention_days=60)
+                        if n_pruned > 0:
+                            print(
+                                f"[supervisor] log rotation: pruned "
+                                f"{n_pruned} session logs older than 60d",
+                                flush=True,
+                            )
+                    except Exception as exc:
+                        print(
+                            f"[supervisor] log rotation failed: {exc}",
+                            flush=True,
+                        )
                     # Materialize daily_pnl rollup so the dashboard's
                     # equity curve reads from the rollup table instead
                     # of reconstructing per-fill on every request

@@ -106,6 +106,37 @@ def get_logger(name: str) -> logging.Logger:
     return logging.getLogger(name)
 
 
+def prune_old_logs(*, retention_days: int = 60) -> int:
+    """Delete session_*.jsonl files older than retention_days.
+
+    Audit P0-31: pre-fix there was no log rotation OR cleanup; logs
+    accumulated indefinitely. The 30-day P6.c paper-log gate needs at
+    least 30 days of history; 60 days gives margin while preventing
+    disk-fill on a 256GB SSD over months of running. Each
+    session_*.jsonl is typically <50MB; at 60 days we cap at ~3GB
+    of session logs even on a steady-state-busy bot.
+
+    Returns count of files deleted. Best-effort — failures don't
+    prevent the bot from running.
+    """
+    import time
+    deleted = 0
+    cutoff = time.time() - (retention_days * 86400)
+    if not LOGS_DIR.exists():
+        return 0
+    for mode_dir in LOGS_DIR.iterdir():
+        if not mode_dir.is_dir():
+            continue
+        for f in mode_dir.glob("session_*.jsonl"):
+            try:
+                if f.stat().st_mtime < cutoff:
+                    f.unlink()
+                    deleted += 1
+            except OSError:
+                continue
+    return deleted
+
+
 def log_event(logger: logging.Logger, level: int, msg: str, **fields: Any) -> None:
     """Convenience wrapper: logger.log(level, msg, extra=fields).
 
