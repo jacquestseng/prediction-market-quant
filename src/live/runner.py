@@ -1077,7 +1077,14 @@ class Runner:
         # Audit 2026-05-08: without this, the AS budget was effectively
         # disabled and open-position bleed went unseen.
         if snap.mid is not None:
-            self.risk.update_mid(ticker=snap.ticker, ts=snap.ts, mid=snap.mid)
+            market_for_venue = self._markets.get(snap.ticker)
+            venue = (
+                getattr(market_for_venue, "venue", None) or "kalshi"
+                if market_for_venue is not None else "kalshi"
+            )
+            self.risk.update_mid(
+                ticker=snap.ticker, ts=snap.ts, mid=snap.mid, venue=venue,
+            )
         market = self._markets.get(snap.ticker)
         if market is None:
             return

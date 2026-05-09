@@ -456,8 +456,11 @@ class RiskManager:
         self._open_position: dict[tuple[str, str], tuple[int, Decimal]] = defaultdict(
             lambda: (0, Decimal("0"))
         )
-        # Latest per-ticker mid for MTM. Updated by update_mid().
-        self._latest_mid: dict[str, Decimal] = {}
+        # Latest mid for MTM, keyed by (venue, ticker). Audit P1-4:
+        # previously keyed by ticker only, so the same ticker on K and
+        # PM would collide; the second update wins and one venue's MTM
+        # was wrong. The runner passes venue= explicitly now.
+        self._latest_mid: dict[tuple[str, str], Decimal] = {}
         # Per-(venue, ticker) market category cache so the exposure
         # rebuilder can attribute per-category exposure correctly. Filled
         # on every record_fill from the Market object passed in.
@@ -579,23 +582,36 @@ class RiskManager:
         self._bankroll_cache = (now, v)
         return v
 
-    def _cumulative_realised_pnl(self) -> Decimal:
-        """Sum of realised P&L across all settled fills in the
-        active mode. Settlement-aware; matches db_rollup._realised_pnl.
+    def _cumulative_realised_pnl(
+        self, *, venue: Optional[str] = None,
+    ) -> Decimal:
+        """Sum of realised P&L across all settled fills in the active
+        mode. Settlement-aware; matches db_rollup._realised_pnl.
+
+        Audit P1-5: an optional ``venue`` filter avoids cross-venue
+        bleed in mixed-mode runs (Kalshi-paper + PM-live). Without it,
+        a paper Kalshi fill and a paper PM fill both have mode='paper'
+        and would sum together — fine when both venues share the same
+        bankroll envelope, but if a future refactor splits per-venue
+        bankrolls this filter is the hook.
         """
         from src.core import db
         total = Decimal("0")
+        sql = (
+            "SELECT f.fill_price, f.qty, f.fee, f.action, f.side, f.venue, "
+            "       r.settlement_value_cents "
+            "  FROM fills f "
+            "  JOIN market_resolutions r "
+            "         ON r.market_ticker = f.market_ticker "
+            " WHERE f.mode = ? "
+            "   AND r.settlement_value_cents IS NOT NULL "
+        )
+        params: list = [str(self.settings.mode)]
+        if venue is not None:
+            sql += "   AND (f.venue = ? OR f.venue IS NULL) "
+            params.append(venue)
         with db.cursor() as c:
-            c.execute(
-                "SELECT f.fill_price, f.qty, f.fee, f.action, f.side,"
-                "       r.settlement_value_cents"
-                "  FROM fills f"
-                "  JOIN market_resolutions r"
-                "         ON r.market_ticker = f.market_ticker"
-                " WHERE f.mode = ?"
-                "   AND r.settlement_value_cents IS NOT NULL",
-                (str(self.settings.mode),),
-            )
+            c.execute(sql, params)
             for row in c.fetchall():
                 try:
                     settle_yes = Decimal(row["settlement_value_cents"]) / Decimal(100)
@@ -640,9 +656,16 @@ class RiskManager:
         """Per CLAUDE.md P5 (revised): combined cross-venue notional
         cap on the same outcome from different modules. 7% of bankroll
         — an uplift over the 5% single-venue per-event cap that rewards
-        genuine multi-strategy independence."""
+        genuine multi-strategy independence.
+
+        Audit P0-13: this used static settings.bankroll_usd while every
+        other cap (per_event, per_module, per_category, daily_loss) uses
+        dynamic_bankroll(). Result: cross-venue cap diverged from reality
+        after a few weeks of live as realised P&L compounded into the
+        other caps but not this one. Fixed.
+        """
         return (
-            self.settings.bankroll_usd
+            self.dynamic_bankroll()
             * Decimal(str(self.CROSS_VENUE_PER_OUTCOME_CAP_PCT))
         ).quantize(Decimal("0.01"))
 
@@ -754,9 +777,17 @@ class RiskManager:
         for (venue, ticker), (qty, avg_cost) in self._open_position.items():
             if qty == 0:
                 continue
-            mid = self._latest_mid.get(ticker)
+            # Look up latest mid by (venue, ticker) — same key shape as
+            # _open_position. Audit P1-4: pre-fix keyed by ticker only
+            # so a PM market with same ticker as Kalshi would mask one
+            # venue's mid.
+            mid = self._latest_mid.get((venue, ticker))
             if mid is None:
-                continue
+                # Backward-compat fallback: try plain ticker (legacy
+                # caller paths that haven't been updated yet).
+                mid = self._latest_mid.get(("kalshi", ticker))
+                if mid is None:
+                    continue
             # Long YES: gain = (mid - cost) * qty;  short YES: gain = (cost - mid) * |qty|
             total += (mid - avg_cost) * Decimal(qty)
         return total.quantize(Decimal("0.01"))
@@ -1147,12 +1178,22 @@ class RiskManager:
 
     # ---- ledger updates ----------------------------------------------
 
-    def update_mid(self, *, ticker: str, ts: datetime, mid: Decimal) -> None:
-        """Record a per-ticker mid sample. Cheap (deque append). Fuels
-        settle_adverse_realised() and unrealised_pnl(). Wired from the
-        runner's book-update handler."""
+    def update_mid(
+        self, *, ticker: str, ts: datetime, mid: Decimal,
+        venue: str = "kalshi",
+    ) -> None:
+        """Record a per-(venue, ticker) mid sample. Cheap (deque append).
+        Fuels settle_adverse_realised() and unrealised_pnl(). Wired from
+        the runner's book-update handler.
+
+        Audit P1-4: ``venue`` defaults to 'kalshi' for backward compat,
+        but the runner passes the actual venue explicitly. The same
+        ticker name on K vs PM no longer collides in the latest-mid map.
+        """
+        # Mid history is per-ticker only (used for AS ±5min lookup which
+        # is still per-ticker — adverse selection is venue-internal).
         self._mid_history[ticker].append((ts, mid))
-        self._latest_mid[ticker] = mid
+        self._latest_mid[(venue, ticker)] = mid
 
     def mid_at(
         self, *, ticker: str, ts: datetime, tolerance_seconds: float = 90.0
@@ -1239,6 +1280,13 @@ class RiskManager:
         # on shorts, masking per-event cap breaches. Refreshing from
         # positions.py guarantees the cap sees actual capital at risk.
         self._exposure_cache_ts = 0.0
+        # Audit P1-12: also bust the bankroll cache on every fill so
+        # the daily-loss cap (5% of bankroll) reflects the latest
+        # realised P&L immediately. Pre-fix the 60s TTL meant a $-50
+        # realised hit could be invisible to caps for up to 60s, and
+        # an extra 5% × ($50/bankroll) of loss could slip through the
+        # daily-loss kill switch in that window.
+        self._bankroll_cache = None  # type: ignore[assignment]
         # Tag the AS record with ticker so settle_adverse_realised() can
         # look up mid_5min_later. Backwards-compat: older record_fill
         # path didn't tag, those records are skipped on settle (logged
@@ -1300,18 +1348,34 @@ class RiskManager:
         self._open_position[pkey] = (new_qty, new_cost.quantize(Decimal("0.0001")))
 
         # Cross-venue outcome bookkeeping per CLAUDE.md P5 (revised).
-        # We track the absolute notional held on (outcome_id, venue,
-        # module_id) — direction-agnostic, because under P5 case (a)
-        # ANY same-outcome cross-venue position from the same module
-        # locks capital, regardless of whether it's hedge or pyramid.
+        # We track the absolute capital-at-risk held on (outcome_id,
+        # venue, module_id) — direction-agnostic, because under P5
+        # case (a) ANY same-outcome cross-venue position from the same
+        # module locks capital, regardless of whether it's hedge or
+        # pyramid.
+        #
+        # Audit P2-9: the prior implementation used raw fill_price × qty
+        # (cash flow) regardless of side+action. For shorts that's the
+        # premium received, NOT the collateral locked — under-counting
+        # the cap. Two same-outcome positions on opposite venues, one
+        # BUY YES (yes-axis) and one BUY NO (no-axis), would also sum
+        # apples-and-oranges. Fix: use yes-equivalent capital-at-risk:
+        #   action='buy'  → cost   = lp × qty       (cash spent)
+        #   action='sell' → coll   = (1-lp) × qty   (collateral locked)
+        # This is the same formula as evaluate()'s notional calc and
+        # _outstanding_order_notional rollup — single source of truth
+        # for "capital at risk per fill".
         outcome_id = getattr(market, "outcome_id", None)
         fill_venue = getattr(fill, "venue", getattr(market, "venue", "kalshi"))
         if outcome_id is not None:
             key = (outcome_id, fill_venue, module_id)
-            notional = fill.fill_price * Decimal(fill.quantity)
-            # Buys add notional; sells reduce. Floor at 0 so a sell-to-close
-            # doesn't go negative (we treat zero as "position cleared").
-            delta = notional if fill.action == "buy" else -notional
+            if fill.action == "buy":
+                cap_at_risk = fill.fill_price * Decimal(fill.quantity)
+            else:
+                cap_at_risk = (Decimal("1") - fill.fill_price) * Decimal(fill.quantity)
+            # Buys add; sells (close-outs) reduce. Floor at 0 so a
+            # sell-to-close doesn't go negative.
+            delta = cap_at_risk if fill.action == "buy" else -cap_at_risk
             new_held = self._outcome_position_usd[key] + delta
             self._outcome_position_usd[key] = max(Decimal("0"), new_held)
 
