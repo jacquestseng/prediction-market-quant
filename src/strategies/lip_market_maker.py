@@ -315,6 +315,12 @@ class LIPMarketMaker(Strategy):
         self.incentive_fn = incentive_fn
         self.min_score_margin_dollars = min_score_margin_dollars
         self._state: dict[str, _MarketState] = {}
+        # Audit-21 P8 / strategy P1-8: prune state for tickers no
+        # longer in the active universe. Without this, a long-running
+        # paper session accumulates per-ticker state forever as
+        # markets cycle through the watchlist. Periodic external prune
+        # via prune_state_for(active_tickers).
+        self._last_prune_ts: float = 0.0
         # Per-bucket counters for observability (read by /performance/lip).
         self.n_quotes_emitted = 0
         self.n_quotes_rejected_low_ev = 0
@@ -823,6 +829,20 @@ class LIPMarketMaker(Strategy):
         ms.last_quoted_bid = bid_price
         ms.last_quoted_ask = ask_price
         return out
+
+    def prune_state_for(self, active_tickers: set[str]) -> int:
+        """Drop per-ticker state for tickers no longer in the active
+        universe. Audit-21 P8 / strategy P1-8: prevents unbounded
+        growth of self._state. Called by the runner's watchlist
+        refresh after computing the new active set.
+
+        Returns count of entries pruned.
+        """
+        before = len(self._state)
+        self._state = {
+            t: s for t, s in self._state.items() if t in active_tickers
+        }
+        return before - len(self._state)
 
     async def on_trade(self, msg: dict, market: Market) -> Iterable[Signal]:
         return ()

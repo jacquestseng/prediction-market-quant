@@ -702,13 +702,40 @@ class KalshiClient:
         data = await self._write(_go, op="batch_create_orders")
         return [o["order_id"] for o in data.get("orders", [])]
 
-    async def batch_cancel_orders(self, order_ids: list[str]) -> None:
+    async def batch_cancel_orders(self, order_ids: list[str]) -> dict:
+        """Submit a batch cancel. Returns the venue's response so the
+        caller can verify which order_ids actually cancelled.
+
+        Audit-21 P8 / edge P0-3: pre-fix this returned None. A partial
+        cancellation (Kalshi's batch endpoint can return per-order
+        success/fail) looked identical to a full cancel — kill switch
+        and shutdown both believed they were done while resting orders
+        persisted. Caller must inspect the response.
+        """
         body = {"order_ids": order_ids}
 
         async def _go() -> Any:
             return await self.post("/portfolio/orders/batch_cancel", json_body=body)
 
-        await self._write(_go, op="batch_cancel_orders")
+        result = await self._write(_go, op="batch_cancel_orders")
+        # Defensive: log if Kalshi returns fewer cancellations than
+        # requested. Operator forensics — no auto-retry to avoid
+        # cascading.
+        if isinstance(result, dict):
+            cancelled_ids = result.get("cancelled_order_ids") or result.get("orders") or []
+            if cancelled_ids and len(cancelled_ids) < len(order_ids):
+                logger.warning(
+                    "batch_cancel_partial",
+                    extra={
+                        "requested": len(order_ids),
+                        "cancelled": len(cancelled_ids),
+                        "missing": list(set(order_ids) - set(
+                            o if isinstance(o, str) else o.get("order_id", "")
+                            for o in cancelled_ids
+                        )),
+                    },
+                )
+        return result if isinstance(result, dict) else {}
 
     async def create_order_group(
         self, *, contracts_limit: int, subaccount: int = 0

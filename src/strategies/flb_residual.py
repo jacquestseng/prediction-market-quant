@@ -420,6 +420,17 @@ class FLBResidualStrategy(Strategy):
             )
         ]
 
+    def prune_state_for(self, active_tickers: set[str]) -> int:
+        """Drop _last_quote dedup memo for tickers no longer in the
+        active universe. Audit-21 P8 / strategy P1-7: prevents unbounded
+        growth.
+        """
+        before = len(self._last_quote)
+        self._last_quote = {
+            t: q for t, q in self._last_quote.items() if t in active_tickers
+        }
+        return before - len(self._last_quote)
+
     async def on_trade(self, msg: dict, market: Market) -> Iterable[Signal]:
         # FLB doesn't react to public trades; book updates carry everything.
         return ()

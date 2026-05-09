@@ -2593,9 +2593,23 @@ class Runner:
             await asyncio.sleep(self.FLB_REFRESH_SECONDS)
             try:
                 await self._build_watchlist()
+                # Audit-21 P8: prune per-strategy state for tickers
+                # no longer in the active universe. Without this,
+                # _state dicts grow unbounded over weeks of running.
+                active_tickers = set(self._markets.keys())
+                total_pruned = 0
+                for s in self.strategies:
+                    if hasattr(s, "prune_state_for"):
+                        try:
+                            total_pruned += s.prune_state_for(active_tickers)
+                        except Exception:
+                            pass
                 logger.info(
                     "flb_watchlist_refreshed",
-                    extra={"watchlist_size": len(self._markets)},
+                    extra={
+                        "watchlist_size": len(self._markets),
+                        "pruned_strategy_state": total_pruned,
+                    },
                 )
             except Exception as exc:
                 logger.warning(

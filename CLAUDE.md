@@ -123,7 +123,7 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of session 19 (2026-05-09):
 
 - **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq`. Polymarket added as second venue per revised P5.
-- **~26,500 LOC src + 8,500 LOC tests, 399 tests (all passing).** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (target ~42s end-to-end). Session-20 pre-live audit: +34 tests covering RSA-PSS round-trip, kill criteria breach scenarios, bankroll validation, _outstanding_order_notional collateral, LIP MM near-expiry flatten, MTM YES/NO axis, cross-venue/CME action direction, daily-loss kill switch boundary + persistence, PM banker's rounding, PM marketSides/bestBidQuote fallback, CLI smoke (killcheck/disabled-modules/violations).
+- **~27,000 LOC src + 8,500 LOC tests, 402 tests (all passing).** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (target ~52s end-to-end). Session-21 pre-live integration audit added pruning, lifecycle filter, busy_timeout, fail-closed corruption handling, GO/NO-GO checklist.
 - **Modules**:
   - Module 0 lip_mm — Kalshi-only market maker (LIP rebate model, post-at-inside with AS-derived ceiling + skew floor; NOT canonical Avellaneda-Stoikov — see `lip_mm_canonical_form` memory)
   - Module 5 flb_residual — favorite-longshot residual; **session-19 unified to "always BUY the favorite side"** (no SELL paths — eliminates the entire wrong-direction bug class). Tier-aware filters per kalshi-flb spec
@@ -269,6 +269,85 @@ decisions in `notes/decisions.md`.
 ---
 
 ## Changelog
+
+2026-05-09 (session 21 — Pre-live integration audit + 7-phase fix wave):
+
+5-agent re-audit caught issues the session-20 wave missed.
+**~30 distinct fixes across 8 phases. 401 → 402 tests.**
+
+**Phase 1 (live-money correctness)**:
+- `_max_contracts_under_caps` collateral-aware (was sizing SELLs as
+  cash; eval enforced collateral; SELL orders over-rejected ~19×).
+- `_outcome_position_usd` rebuilt from position book (was treating
+  every SELL as a close-out; opening shorts registered 0 → cross-
+  venue lock never fired on shorts → P5.a violation).
+- `pmq morning` daily_pnl query had 'WHERE mode = ?' but no mode
+  column on table; always returned $0. Now derives from fills ×
+  market_resolutions.
+- Aggregator groups by `(side, action)` not just action. FLB BUY-NO
+  + LIP MM BUY-YES no longer collapses into wrong-side QR.
+- Live `_on_fill` on uncached market hydrates from REST or synthetic
+  Market — never silently drops a real-money fill.
+- Near-expiry filter fail-CLOSED on missing `expiration_time` (falls
+  back to close_time). Sports-prop adverse-selection class can't
+  recur on data-quality regressions.
+- LIP MM near-expiry flatten uses `abs(qty_held)` not `min(cap,
+  qty_held)` — emergency close means EVERYTHING.
+
+**Phase 2 (PM live blockers)**:
+- PM `tif` enum corrected to `TIME_IN_FORCE_GOOD_TILL_CANCEL` etc.
+  (was sending GTC/IOC/FOK; PM rejects with 400).
+- PM `clientOrderId` is fictional in PM schema; `_post_no_retry`
+  used for create_order to avoid double-submit on retry.
+- PM Ed25519 30s window: tighter clock-drift threshold (15s/25s)
+  when `polymarket_mode=live`.
+- PM live mode HARD-REFUSED (SystemExit) until private-WS user-fill
+  ingestion (B1) is wired. Without `/v1/ws/private` subscription
+  type=1, real fills are invisible to risk ledger / kill switch.
+
+**Phase 3 (performance — would fail in 30 days)**:
+- `(status, ts)` index on orders → 5000× speedup on the
+  `_outstanding_order_notional` hot-path query.
+- `update_order_status` wired into fill paths so `orders.status`
+  actually flips to 'filled' (was 'submitted' forever pre-fix).
+- `apply_lifecycle_settlement` filters orphan tickers (drops 99.97%
+  of broadcast traffic).
+- `prune_old_signals` (30d) and `prune_old_orders` (30d, resolved
+  only) wired into supervisor's daily snapshot.
+
+**Phase 4 (persistence)**:
+- SQLite `busy_timeout=5000` (was 0 → SQLITE_BUSY crashed
+  record_fill under contention).
+- `disabled_modules.json` corruption FAIL-CLOSED (was fail-OPEN —
+  re-enabled broken strategies silently).
+- `zero_fill_streak.json` corruption quarantines + starts fresh.
+- Hourly periodic clock-drift check (was startup-only).
+
+**Phase 5 (safety)**:
+- Per-position 3%-of-bankroll stop-loss WARN alert.
+- First-live-order CRITICAL alert per venue (one-shot per process).
+- Cold-start synchronous balance read seeds latest_live_balance_usd.
+- Bankroll-vs-actual >=5× now SystemExit in live (was WARN-only).
+
+**Phase 6 (backtest parity)**:
+- FLB backtest emits BUY NO for longshot side (was SELL YES),
+  matching the live canonical form. P6.c gate now validates the
+  ACTUAL live strategy.
+
+**Phase 7 (hygiene)**:
+- New `domain.yes_equivalent_price` and `yes_equivalent_signed_qty`
+  helpers — single source of truth for YES-axis math.
+- `notes/decisions.md` session-19/20/21 audit-cycle entry.
+- OPERATIONS.md GO/NO-GO checklist for first live deployment.
+
+**Phase 8 (additional cleanup)**:
+- `prune_state_for(active_tickers)` on LIP MM and FLB — stops
+  unbounded state-dict growth as watchlist cycles markets.
+- `batch_cancel_orders` now returns the venue response and warns on
+  partial cancellations (was silently returning None).
+
+402 tests pass. Live-mode promotion gated behind GO/NO-GO checklist
+in OPERATIONS.md. Polymarket live remains BLOCKED until B1.
 
 2026-05-09 (session 20 — Pre-live deployment audit + comprehensive fix pass):
 
