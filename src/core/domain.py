@@ -120,6 +120,13 @@ class Signal:
     rationale: str
     source_paper: str  # path under research/ that motivates this signal
     venue: Venue = "kalshi"  # P5 (revised): venue routing; default Kalshi
+    action: Action = "buy"
+    """Buy-or-sell intent. Default 'buy' for backward compat with
+    existing strategies. LIP MM uses both 'buy' (bid-side maker
+    quote) and 'sell' (ask-side maker quote) to emit a two-sided
+    quote pair; without this field, the aggregator collapsed both
+    into a single mid-priced order and half the LIP intent never
+    became real orders (session-17 fix)."""
 
     def __post_init__(self) -> None:
         if not (0.0 <= self.confidence <= 1.0):
@@ -227,7 +234,11 @@ class Market:
     last_price: Optional[Decimal]
     volume: int
     open_interest: int
-    fee_type: str  # 'standard' | 'zero_maker' | etc.
+    fee_type: str  # Kalshi: 'quadratic'|'quadratic_with_maker_fees'|'flat'
+    # Session-19: fee_type lives on the SERIES per Kalshi OpenAPI spec —
+    # not the market. KalshiClient hydrates it from /v2/series/{ticker}
+    # via _series_fee_cache, alongside fee_multiplier (default 1.0).
+    fee_multiplier: float = 1.0
     fee_overrides: dict[str, str] = field(default_factory=dict)
     lip_eligible: bool = False
     vip_eligible: bool = False
@@ -359,6 +370,12 @@ class QuoteRequest:
     contributing_module_ids: tuple[str, ...]
     rationale: str
     horizon_seconds: int
+    side: Side = "yes"
+    action: Action = "buy"
+    """Per session-17: aggregator emits one QR per (ticker, side, action)
+    cohort so a two-sided maker (LIP MM bid + ask) becomes two QRs
+    instead of one collapsed mid-priced order. Defaults preserve
+    backward-compat with existing single-direction strategies."""
 
 
 __all__ = [

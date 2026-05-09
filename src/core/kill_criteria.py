@@ -45,9 +45,21 @@ class KillCheck:
 # ---- Helpers --------------------------------------------------------------
 
 
-def _weekly_sharpes(module_id: str, *, weeks: int = 8) -> list[float]:
-    """Pull the most recent N weekly Sharpe values from daily_pnl rolled
-    up by ISO week."""
+def _weekly_sortinos(module_id: str, *, weeks: int = 8) -> list[float]:
+    """Pull the most recent N weekly Sortino values from daily_pnl
+    rolled up by ISO week.
+
+    Per CLAUDE.md §I, the primary risk-adjusted metric is Sortino
+    (downside-only deviation), not Sharpe — prediction-market returns
+    are heavy-left-tailed so penalising upside variance is wrong.
+
+    Computed as:
+        sortino_week = mean(daily_pnls) / downside_std × sqrt(252)
+    where downside_std = stdev of negative-only daily returns. Days
+    with positive P&L contribute zero to the downside term. If a week
+    has no losing days, downside_std is set to a tiny epsilon (the
+    Sortino is then capped at a large positive value, not infinity).
+    """
     cutoff = (datetime.now(timezone.utc).date() - timedelta(weeks=weeks)).isoformat()
     with cursor() as c:
         c.execute(
@@ -60,7 +72,6 @@ def _weekly_sharpes(module_id: str, *, weeks: int = 8) -> list[float]:
         rows = c.fetchall()
     if not rows:
         return []
-    # Group by ISO week
     import math
     by_week: dict[tuple[int, int], list[float]] = {}
     for r in rows:
@@ -68,16 +79,89 @@ def _weekly_sharpes(module_id: str, *, weeks: int = 8) -> list[float]:
         wk = d.isocalendar()[:2]  # (year, week)
         by_week.setdefault(wk, []).append(float(r["realized_pnl_dollars"]))
     weekly = sorted(by_week.items())
-    sharpes: list[float] = []
+    sortinos: list[float] = []
     for _, vals in weekly:
         if len(vals) < 2:
-            sharpes.append(0.0)
+            sortinos.append(0.0)
             continue
         m = sum(vals) / len(vals)
-        var = sum((v - m) ** 2 for v in vals) / (len(vals) - 1)
-        std = math.sqrt(var) or 1e-9
-        sharpes.append((m / std) * math.sqrt(7))  # weekly Sharpe annualized to ~7
-    return sharpes
+        downside = [v for v in vals if v < 0]
+        if not downside:
+            # No losing days in this week: cap at a large positive
+            # number rather than infinity. Sign matches mean.
+            sortinos.append(10.0 if m > 0 else 0.0 if m == 0 else -10.0)
+            continue
+        # Lower-partial-moment denominator: stdev of negative-only days
+        # vs zero (not vs the mean) per the standard Sortino formula.
+        dvar = sum(v * v for v in downside) / len(downside)
+        dstd = math.sqrt(dvar) or 1e-9
+        sortinos.append((m / dstd) * math.sqrt(252))
+    return sortinos
+
+
+# Backwards-compat shim — older imports still call _weekly_sharpes.
+# Returns the Sortino series since that is what the kill checks
+# actually require (CLAUDE.md §I).
+_weekly_sharpes = _weekly_sortinos
+
+
+def _weekly_ann_return_on_locked_capital(
+    module_id: str, *, weeks: int = 8,
+) -> list[float]:
+    """Per-week annualised return on locked capital (%).
+
+    Uses the same metric the FLB entry-gate enforces — per
+    notes/metrics_decision.md, capital lockup is the dominant cost
+    on prediction markets and per-week ROIC is what kills
+    deterministic-arb strategies.
+
+    The daily_pnl rollup writes realized_pnl_dollars per day. We
+    approximate locked capital from the same window's signal+fill
+    table by summing |fill_price × qty| per day (cost basis ≈ amount
+    locked). Annualised by × 52.
+    """
+    cutoff = (datetime.now(timezone.utc).date() - timedelta(weeks=weeks)).isoformat()
+    with cursor() as c:
+        c.execute(
+            """SELECT date, realized_pnl_dollars
+                  FROM daily_pnl
+                 WHERE module_id = ? AND date >= ?
+                 ORDER BY date""",
+            (module_id, cutoff),
+        )
+        pnl_rows = c.fetchall()
+        c.execute(
+            """SELECT date(ts) AS day,
+                      SUM(CAST(fill_price AS REAL) * qty) AS notional
+                 FROM fills
+                WHERE module_id = ? AND date(ts) >= ?
+                GROUP BY day""",
+            (module_id, cutoff),
+        )
+        notional_rows = c.fetchall()
+    if not pnl_rows or not notional_rows:
+        return []
+    pnl_by_day = {r["date"]: float(r["realized_pnl_dollars"] or 0.0)
+                  for r in pnl_rows}
+    cap_by_day = {r["day"]: float(r["notional"] or 0.0)
+                  for r in notional_rows}
+    by_week_pnl: dict[tuple[int, int], float] = {}
+    by_week_cap: dict[tuple[int, int], float] = {}
+    for day, pnl in pnl_by_day.items():
+        try:
+            d = date.fromisoformat(day)
+        except (TypeError, ValueError):
+            continue
+        wk = d.isocalendar()[:2]
+        by_week_pnl[wk] = by_week_pnl.get(wk, 0.0) + pnl
+        by_week_cap[wk] = by_week_cap.get(wk, 0.0) + cap_by_day.get(day, 0.0)
+    weekly = sorted(by_week_pnl.keys())
+    out: list[float] = []
+    for wk in weekly:
+        cap = by_week_cap.get(wk, 0.0) or 1e-9
+        weekly_ret = by_week_pnl[wk] / cap
+        out.append(weekly_ret * 52.0 * 100.0)  # → annualised pct
+    return out
 
 
 def _weekly_hit_rates(module_id: str, *, weeks: int = 8) -> list[float]:
@@ -116,40 +200,135 @@ def _weekly_hit_rates(module_id: str, *, weeks: int = 8) -> list[float]:
 
 
 def check_lip_mm() -> KillCheck:
-    """3 consecutive weeks of negative weekly Sharpe in paper."""
-    sharpes = _weekly_sharpes("lip_mm")
-    if len(sharpes) < 3:
-        return KillCheck("lip_mm", False, 3, "insufficient data", {"sharpes": sharpes})
-    last3 = sharpes[-3:]
+    """3 consecutive weeks of negative weekly Sortino in paper.
+    Per CLAUDE.md §I — prior version used Sharpe which over-penalises
+    upside variance."""
+    sortinos = _weekly_sortinos("lip_mm")
+    if len(sortinos) < 3:
+        return KillCheck("lip_mm", False, 3, "insufficient data",
+                         {"sortinos": sortinos})
+    last3 = sortinos[-3:]
     n_neg = sum(1 for s in last3 if s < 0)
     breached = n_neg == 3
     return KillCheck(
         "lip_mm",
         breached=breached,
         distance=3 - n_neg,
-        reason=("3 consecutive weeks of negative Sharpe" if breached
+        reason=("3 consecutive weeks of negative Sortino" if breached
                 else f"{n_neg}/3 negative weeks"),
-        snapshot={"last3_sharpes": last3, "all": sharpes},
+        snapshot={"last3_sortinos": last3, "all": sortinos},
     )
 
 
 def check_flb_residual() -> KillCheck:
-    """3 consecutive weeks of weekly hit rate < band-specific threshold."""
+    """3 consecutive weeks where the per-band weighted hit rate falls
+    below the Bürgi/Deng/Whelan (2026) Table 4 expected hit rate.
+
+    Per-band targets (paper_win_rate, from src/strategies/flb_residual.py
+    `_FAVORITE_BANDS`):
+      [0.70, 0.80) → 0.78
+      [0.80, 0.90) → 0.88
+      [0.90, 0.95) → 0.95
+      [0.95, 0.99) → 0.98
+
+    Uniform 85% (the previous threshold) penalised healthy 70-80¢ band
+    activity even when realized hit rate sat at the Bürgi target. The
+    weighted floor is computed as the n-weighted average of the per-
+    band targets given the current week's per-band fill counts. If we
+    don't have per-band data (legacy fills pre-2026-05-06), we fall
+    back to a uniform 85% conservative floor.
+    """
     rates = _weekly_hit_rates("flb_residual")
     if len(rates) < 3:
         return KillCheck("flb_residual", False, 3, "insufficient data", {"rates": rates})
+
+    # Compute the per-week target floor from actual per-band fill counts.
+    cutoff = (datetime.now(timezone.utc).date() - timedelta(weeks=8)).isoformat()
+    # Single source of truth for per-band targets — see flb_config.BAND_TARGETS
+    from src.strategies.flb_config import BAND_TARGETS
+    weekly_targets: dict[tuple[int, int], float] = {}
+    try:
+        with cursor() as c:
+            c.execute(
+                """SELECT f.ts, f.fill_price
+                     FROM fills f
+                    WHERE f.module_id = 'flb_residual' AND f.ts >= ?
+                    ORDER BY f.ts""",
+                (cutoff,),
+            )
+            rows = c.fetchall()
+        # Bin by ISO week and compute the n-weighted target per week.
+        per_week_bands: dict[tuple[int, int], list[float]] = {}
+        for r in rows:
+            try:
+                d = datetime.fromisoformat(r["ts"].replace("Z", "+00:00")).date()
+                price = float(r["fill_price"])
+            except (TypeError, ValueError):
+                continue
+            wk = d.isocalendar()[:2]
+            for lo, hi, tgt in BAND_TARGETS:
+                if lo <= price < hi:
+                    per_week_bands.setdefault(wk, []).append(tgt)
+                    break
+        for wk, targets in per_week_bands.items():
+            if targets:
+                weekly_targets[wk] = sum(targets) / len(targets)
+    except Exception:
+        pass
+
     last3 = rates[-3:]
-    # Use 0.85 as a uniform floor; per-band check requires per-band stats
-    # which v1 doesn't yet split out.
-    n_low = sum(1 for r in last3 if r < 0.85)
-    breached = n_low == 3
+    # Pull the matching weekly targets in order
+    weekly = sorted(weekly_targets.items())
+    last3_targets = [t for _, t in weekly[-3:]] if weekly else []
+    if len(last3_targets) < 3:
+        # Fallback: uniform 85% (legacy behaviour)
+        last3_targets = [0.85] * 3
+        target_label = "uniform 85%"
+    else:
+        target_label = (
+            f"per-band weighted [{', '.join(f'{t:.2%}' for t in last3_targets)}]"
+        )
+    threshold_used = sum(last3_targets) / len(last3_targets)
+
+    # Per CLAUDE.md §I, the FLB kill criterion requires ALL THREE
+    # conditions to be true for 3 consecutive weeks — hit-rate alone
+    # is too sensitive to small-N weeks. Pull weekly Sortino and
+    # weekly ann-return-on-locked-capital from the same daily_pnl
+    # rollup; fall back to "insufficient" if either series is short.
+    sortinos = _weekly_sortinos("flb_residual")
+    ann_returns = _weekly_ann_return_on_locked_capital("flb_residual")
+    if len(sortinos) < 3 or len(ann_returns) < 3:
+        return KillCheck(
+            "flb_residual", False, 3,
+            "insufficient data for sortino/ann-return condition",
+            {"rates": rates, "sortinos": sortinos, "ann_returns": ann_returns},
+        )
+    last3_s = sortinos[-3:]
+    last3_a = ann_returns[-3:]
+
+    n_breach = sum(
+        1 for rate, tgt, sor, ann in zip(last3, last3_targets, last3_s, last3_a)
+        if (rate < tgt and sor < 0 and ann < 1.0)
+    )
+    breached = n_breach == 3
     return KillCheck(
         "flb_residual",
         breached=breached,
-        distance=3 - n_low,
-        reason=(f"3 consecutive weeks <85% hit rate" if breached
-                else f"{n_low}/3 low weeks"),
-        snapshot={"last3_rates": last3, "all": rates},
+        distance=3 - n_breach,
+        reason=(
+            f"3 consecutive weeks: hit_rate < {target_label} AND "
+            "Sortino < 0 AND ann_ret < 1%"
+            if breached
+            else f"{n_breach}/3 triple-breach weeks"
+        ),
+        snapshot={
+            "last3_rates": last3,
+            "last3_targets": last3_targets,
+            "last3_sortinos": last3_s,
+            "last3_ann_returns": last3_a,
+            "threshold_used": threshold_used,
+            "all_rates": rates,
+        },
     )
 
 
@@ -189,14 +368,14 @@ def check_informed_flow_fader() -> KillCheck:
     masking a genuinely-broken strategy.
     """
     rates = _weekly_hit_rates("informed_flow_fader")
-    sharpes = _weekly_sharpes("informed_flow_fader")
-    if len(rates) < 3 or len(sharpes) < 3:
+    sortinos = _weekly_sortinos("informed_flow_fader")
+    if len(rates) < 3 or len(sortinos) < 3:
         return KillCheck(
             "informed_flow_fader", False, 3, "insufficient data",
-            {"rates": rates, "sharpes": sharpes},
+            {"rates": rates, "sortinos": sortinos},
         )
     last3_r = rates[-3:]
-    last3_s = sharpes[-3:]
+    last3_s = sortinos[-3:]
     n_breach = sum(
         1 for r, s in zip(last3_r, last3_s)
         if r < 0.75 and s < 0
@@ -208,7 +387,7 @@ def check_informed_flow_fader() -> KillCheck:
         distance=3 - n_breach,
         reason=("3 consecutive weeks: hit<75% AND Sortino<0" if breached
                 else f"{n_breach}/3 dual-breach weeks"),
-        snapshot={"last3_rates": last3_r, "last3_sharpes": last3_s},
+        snapshot={"last3_rates": last3_r, "last3_sortinos": last3_s},
     )
 
 

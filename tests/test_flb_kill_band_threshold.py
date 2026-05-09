@@ -11,6 +11,13 @@ average could either:
 
 We exercise the through-line by seeding fills + daily_pnl rows that
 match a known band, then assert the breach distance.
+
+Audit (2026-05-08): the FLB kill criterion was upgraded from
+hit-rate-only to the full triple condition documented in
+CLAUDE.md §I — hit_rate AND Sortino AND ann_return must all
+breach for 3 consecutive weeks. The seeders below now write
+NEGATIVE realized_pnl_dollars (so Sortino < 0 and ann_return < 1%)
+on the breach-path tests, and POSITIVE on the no-breach paths.
 """
 from __future__ import annotations
 
@@ -38,11 +45,17 @@ def _wipe_flb() -> None:
 def _seed_week_with_band(
     *, weeks_back: int, week_index: int,
     hit_rate: float, n_fills_per_day: int, fill_price: str,
+    daily_pnl: float = 1.0,
 ) -> None:
     """Insert daily_pnl + per-band fills for a single ISO week.
 
-    Schema-minimal — kill_criteria.check_flb_residual only reads
-    ts + fill_price + module_id from the fills table."""
+    `daily_pnl` is the per-day realized P&L; pass a negative number
+    to drive the Sortino + ann_return parts of the kill criterion
+    below their thresholds.
+
+    Schema-minimal — kill_criteria.check_flb_residual reads
+    ts + fill_price + module_id from the fills table and
+    realized_pnl_dollars from daily_pnl."""
     base = date.today() - timedelta(days=(weeks_back - week_index - 1) * 7)
     with db.cursor() as c:
         for day_offset in range(5):
@@ -52,7 +65,8 @@ def _seed_week_with_band(
                    (date, module_id, realized_pnl_dollars,
                     n_fills, n_signals, hit_rate)
                    VALUES (?, 'flb_residual', ?, ?, ?, ?)""",
-                (d.isoformat(), 1.0, n_fills_per_day, n_fills_per_day, hit_rate),
+                (d.isoformat(), daily_pnl, n_fills_per_day,
+                 n_fills_per_day, hit_rate),
             )
             for k in range(n_fills_per_day):
                 ts = datetime.combine(d, datetime.min.time(), tzinfo=timezone.utc)
@@ -72,13 +86,17 @@ def _seed_week_with_band(
 
 def test_breach_when_three_weeks_below_band_target():
     """Three weeks of 0.70 hit rate against the 0.78 band target should
-    breach (3/3 below)."""
+    breach (3/3 below) — provided Sortino and ann_return are also
+    bad. Per CLAUDE.md §I, FLB requires the full triple condition.
+    """
     _wipe_flb()
     # All fills in the [0.70, 0.80) band → target 0.78. Hit rate 0.65 < 0.78.
+    # Negative daily_pnl drives Sortino<0 and ann_return<1% per week.
     for w in range(3):
         _seed_week_with_band(
             weeks_back=3, week_index=w,
             hit_rate=0.65, n_fills_per_day=4, fill_price="0.75",
+            daily_pnl=-1.0,
         )
     result = check_flb_residual()
     assert result.breached is True
@@ -116,12 +134,14 @@ def test_band_specific_target_used_for_top_band():
     """Top band [0.95, 1.00) target is 0.98. Hit rate 0.85 should
     breach the top band (0.85 < 0.98) but would NOT breach the bottom
     band (0.85 > 0.78). Verify the per-band logic actually selects the
-    right target."""
+    right target. Negative daily_pnl ensures Sortino + ann_return
+    also fail so the triple-condition gate trips."""
     _wipe_flb()
     for w in range(3):
         _seed_week_with_band(
             weeks_back=3, week_index=w,
             hit_rate=0.85, n_fills_per_day=4, fill_price="0.97",  # top band
+            daily_pnl=-1.0,
         )
     result = check_flb_residual()
     # 0.85 < 0.98 → all 3 weeks low → breached

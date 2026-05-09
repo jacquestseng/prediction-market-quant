@@ -53,10 +53,28 @@ def test_taker_fee_matches_kalshi_formula(price, expected_taker, expected_maker)
 
 @pytest.mark.parametrize("price, expected_taker, expected_maker", WORKED_EXAMPLES)
 def test_maker_fee_matches_kalshi_formula(price, expected_taker, expected_maker):
-    """Maker per-contract fee = ceil(0.25 * 0.07 * P * (1-P), $0.0001)."""
-    assert maker_fee_per_contract(price) == expected_maker, (
-        f"price={price}: got {maker_fee_per_contract(price)}, expected {expected_maker}"
+    """Maker per-contract fee = ceil(0.25 * 0.07 * P * (1-P), $0.0001)
+    on `quadratic_with_maker_fees` series. (`quadratic` series — most
+    Kalshi markets — have ZERO maker fees per the OpenAPI spec at
+    research/kalshi_docs/api_reference/get_series.md.)"""
+    m = maker_fee_per_contract(price, fee_type="quadratic_with_maker_fees")
+    assert m == expected_maker, (
+        f"price={price}: got {m}, expected {expected_maker}"
     )
+
+
+def test_maker_fee_zero_on_default_quadratic_series():
+    """Session-19: default fee_type='quadratic' returns ZERO maker fee.
+    This is the correct Kalshi default per the OpenAPI spec — most
+    series are quadratic. Pre-fix pmq charged 25%-of-taker even on
+    these markets, over-counting fees in every EV calculation."""
+    for cents in (5, 10, 20, 50, 80, 95):
+        p = Decimal(cents) / Decimal(100)
+        assert maker_fee_per_contract(p) == Decimal("0"), (
+            f"quadratic series should have zero maker fee at P={p}"
+        )
+        assert maker_fee_per_contract(p, fee_type="quadratic") == Decimal("0")
+        assert maker_fee_per_contract(p, fee_type="flat") == Decimal("0")
 
 
 # ---- Symmetry / extremes ---------------------------------------------------
@@ -134,14 +152,14 @@ def test_zero_quantity_returns_zero():
 # ---- 25%-of-taker invariant ------------------------------------------------
 
 
-def test_maker_is_quarter_of_taker_in_centicent_units():
-    """Per kalshi_fee_formula.md: maker ≈ 25% of taker (with centicent rounding)."""
+def test_maker_is_quarter_of_taker_on_quadratic_with_maker_fees():
+    """Per kalshi_fee_formula.md: maker ≈ 25% of taker (with centicent
+    rounding) on `quadratic_with_maker_fees` series ONLY. Default
+    `quadratic` and `flat` series have ZERO maker fees."""
     for cents in (5, 10, 20, 30, 50, 70, 80, 90, 95):
         p = Decimal(cents) / Decimal(100)
         t = taker_fee_per_contract(p)
-        m = maker_fee_per_contract(p)
-        # Maker should be at most ceil(taker/4 + 1 centicent), at least
-        # taker/4 - 1 centicent.
+        m = maker_fee_per_contract(p, fee_type="quadratic_with_maker_fees")
         from decimal import ROUND_CEILING
         expected_maker = (t * Decimal("0.25")).quantize(
             Decimal("0.0001"), rounding=ROUND_CEILING

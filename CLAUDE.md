@@ -120,28 +120,29 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 
 ## Section B — Project state
 
-The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of session 8 (2026-05-08):
+The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of session 19 (2026-05-09):
 
 - **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq`. Polymarket added as second venue per revised P5.
-- **~25,500 LOC src + 6,500 LOC tests, 303 tests (all passing) across 35 test files.** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (target ~17s end-to-end).
+- **~26,500 LOC src + 7,200 LOC tests, 362 tests (all passing).** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (target ~40s end-to-end).
 - **Modules**:
-  - Module 0 lip_mm — Kalshi-only market maker (LIP is a Kalshi-specific incentive program)
-  - Module 5 flb_residual — favorite-longshot residual; venue-agnostic (Bürgi calibration applies to both K and P)
-  - Module 3 cme_macro — Kalshi-only. UNBLOCKED in session 8 via Yahoo-Finance ZQ futures + two-bucket interpolation (audit C5 / PR-5). No paid CME, no manual CSV.
+  - Module 0 lip_mm — Kalshi-only market maker (LIP rebate model, post-at-inside with AS-derived ceiling + skew floor; NOT canonical Avellaneda-Stoikov — see `lip_mm_canonical_form` memory)
+  - Module 5 flb_residual — favorite-longshot residual; **session-19 unified to "always BUY the favorite side"** (no SELL paths — eliminates the entire wrong-direction bug class). Tier-aware filters per kalshi-flb spec
+  - Module 3 cme_macro — Kalshi-only. UNBLOCKED in session 8 via Yahoo-Finance ZQ futures + two-bucket interpolation. No paid CME, no manual CSV
   - Module 6 informed_flow_fader — venue-agnostic retail-flow fader (Akey 2026 + Liu 2026)
   - Modules 7/8/9 — cross-venue lead-lag / retail-fade / calibration-residual; enabled=False pending outcome_mappings.yaml population (Stage 2 deferred)
   - Modules 1, 2, 4 are infra/defensive (signal_aggregator, news_killswitch, risk_manager)
-- **Venues** at `src/core/venues/` — common `VenueClient` ABC; concrete `kalshi.py` (RSA-PSS REST + WS at `api.elections.kalshi.com`); `polymarket.py` targets **Polymarket.US** specifically (CFTC DCM #49571, QCX LLC) — Ed25519 signed REST + WS at `api.polymarket.us`, USD fiat, no crypto/wallet. **Not polymarket.com.** Read API works without credentials; writes need API key minted at `polymarket.us/developer` (see `notes/polymarket_setup.md`).
-- **Runner** at `src/live/runner.py` wires WS + REST + strategies + RiskManager + ExecutionLayer + heartbeats. Cap-aware sizing (clamps Kelly contracts to remaining per-event/module/category headroom). Universe selector diversifies by `event_ticker`. Startup guard fails fast on impossibly tight caps.
+- **Venues** at `src/core/venues/` — common `VenueClient` ABC; concrete `kalshi.py` (RSA-PSS REST + WS at `api.elections.kalshi.com`); `polymarket.py` targets **Polymarket.US** specifically (CFTC DCM #49571, QCX LLC) — Ed25519 signed REST + WS at `api.polymarket.us`, USD fiat, no crypto/wallet. **Not polymarket.com.** Session-19 PM watchlist raised 15 → 50 (PM has ~277 liquid markets out of 500 open). KalshiClient hydrates per-event category and per-series fee_type from the parent endpoints (Kalshi's market.category and market.fee_type are always None).
+- **Runner** at `src/live/runner.py` wires WS + REST + strategies + RiskManager + ExecutionLayer + heartbeats. Cap-aware sizing (clamps Kelly contracts to remaining per-event/module/category headroom). Universe selector diversifies by `event_ticker`. Startup guard fails fast on impossibly tight caps. Session-19: position-held tickers stay subscribed across watchlist refreshes; FLB ranker tiebreak prefers low-fee tiers.
 - **Supervisor** at `src/live/supervisor.py` runs the runner with restart-on-failure and refreshes `STATE.md` every 5 minutes.
-- **Persistence**: SQLite at `db/pmq.sqlite` (legacy file `db/kalshi_quant.sqlite` is auto-migrated on first import) with 9 tables (fills, signals, orders, heartbeats, alerts, reconciliation, config_snapshots, daily_pnl, market_resolutions, backtest_fills).
+- **Persistence**: SQLite at `db/pmq.sqlite` with 12 tables (fills, signals, orders, heartbeats, alerts, reconciliation, config_snapshots, daily_pnl, market_resolutions, backtest_fills, pm_trades, **lip_estimates** [session-19 shadow rebate]).
 - **Settlements pipeline**: REST `/portfolio/settlements` daily ingest + WS `market_lifecycle_v2` real-time. REST is canonical.
 - **Backtests**: `src/backtest/run_flb.py` (with `--queue-priority` for realistic θ=0.60 fill rates per Bürgi 2026 p.36), `run_lip_mm.py`, `run_cme_macro.py`. FLB output reports `ann_return_on_locked_capital_pct` (the actual kill-criterion metric per Section I).
 - **Bayesian calibrator** at `src/core/bayesian_calibration.py` — Bürgi/Deng/Whelan 2026 prior + Le 2026 domain α intercepts. Powers FLB sizing via CI-lower edge.
-- **Tuned FLB params** in `src/strategies/flb_config.py` are now actually wired into the strategy class.
-- **Dashboard** at `src/live/project_dashboard.py` — dark institutional theme, Tailwind + Chart.js via CDN, KPI grid, live equity curve, 12 routes at `127.0.0.1:8765`.
-- **CLI** at `src/cli.py` — `status`, `trace`, `universe`, `promote`, `alert-test`, `report`, `backtest`, `drift`, `health`, `metrics`, `state`.
-- **Fees** at `src/core/fees.py` — Kalshi uses centicent-ceiled 0.07×P×(1−P) per-market; Polymarket.US uses uniform Θ×C×p×(1−p) banker's-rounded to $0.01 (Θ=+0.05 taker, −0.0125 maker rebate). The `fee_for_fill(..., venue=...)` API routes to the right model.
+- **Strategy configs**: `flb_config.py` (tier-aware filters, per-tier age/volume/spread/TTC), `lip_mm_config.py` (centralized LIP MM constants with research citations).
+- **Dashboard** at `src/live/project_dashboard.py` — dark institutional theme, Tailwind + Chart.js via CDN. Session-19 adds: 4-bucket nav (Trade / Diagnose / Configure / Ops), CLV chart on /performance, LIP shadow rebate section, ticker/event/sort/fee_tier filters on /positions, PT-formatted timestamps everywhere, MTM display with per-contract $ alongside %.
+- **CLI** at `src/cli.py` — `status`, `trace`, `universe`, `promote`, `alert-test`, `report`, `backtest`, `drift`, `health`, `metrics`, `state`, plus session-19: `morning` (one-screen briefing), `violations` (cap-breach report).
+- **Fees** at `src/core/fees.py` — **Session-19 rewrite**: Kalshi `fee_type` (one of 'quadratic'|'quadratic_with_maker_fees'|'flat') lives on the SERIES not the market; `quadratic` (most series) has ZERO maker fee. Pre-session-19 pmq incorrectly charged 25%-of-taker on every market, inflating fee subtractions and underreporting EV. Polymarket.US uses uniform Θ×C×p×(1−p) banker's-rounded to $0.01 (Θ=+0.05 taker, −0.0125 maker rebate).
+- **Risk** at `src/core/risk_manager.py` — Session-19 collateral-aware caps: shorts use (1−p)·qty for capital-at-risk (was incorrectly using p·qty). Exposure rollups refresh from `positions.list_positions()` (was buggy sign-by-action delta that allowed unlimited shorts). Cap check includes outstanding-order overhang within the order TTL.
 - **Operator UX**: `STATE.md` (auto-refreshed), `OPERATIONS.md` (runbook), `notes/decisions.md` (promotion/suspension log), `notes/polymarket_setup.md` (Polymarket.US API-key minting checklist — NO wallet/USDC), `scripts/profile.ps1` (PowerShell `pmq` dispatcher), `scripts/install-autostart.ps1` (Windows Task Scheduler).
 
 ## Section C — Setup and commands
@@ -268,6 +269,166 @@ decisions in `notes/decisions.md`.
 ---
 
 ## Changelog
+
+2026-05-09 (session 19 — Comprehensive correctness + safety audit):
+
+This session worked through a multi-day audit cycle catching bugs in
+fee math, P&L attribution, risk caps, position display, and strategy
+direction. Net result: ~10 real bugs fixed, 12+ memory entries added,
+360→362 tests, 0→6 new dashboard sections.
+
+**Strategy correctness (FLB)**:
+- **FLB unified to "always BUY favorite side"** matching kalshi-flb's
+  canonical pattern (`scanner.py:135` + `trader.py:271`). Previously
+  emitted both favorite-buy YES + longshot-sell YES branches; the
+  longshot branch had a Signal.action default-to-buy bug (the bot was
+  BUYING longshots instead of selling them). Unification eliminates
+  the bug class entirely. See `flb_canonical_form` memory.
+- **Tier-aware filters** ported from kalshi-flb: short_term (≤24h) /
+  medium_term (24-168h) / long_term (>168h). Per-tier minimums for
+  market age, lifetime volume, 24h volume, max spread, min TTC. Plus
+  excluded series prefixes (KXBTC/KXETH/KXSPX intraday).
+- **Near-expiry filter** (`MIN_TIME_TO_RESOLUTION_MINUTES = 60`) —
+  refuses entries on markets resolving within 60 min. Caught the
+  user-flagged 2026-05-09T03:43 SELL YES @ $0.05 MLB HR shorts
+  that lost -490% MTM (entered with informed flow).
+- **Trade-count proxy gate** (`TIER_MIN_VOLUME_24H_CONTRACTS`) using
+  `volume_24h_fp` as proxy for trade-count (avoids per-candidate
+  /trades API call kalshi-flb makes).
+- **FLB dedup memo** (`_last_quote: dict`) — skip emission when
+  (side, action, quote_price) unchanged. Prevents 25k+ accumulating
+  orders observed pre-fix.
+- **Fee-tier ranker tiebreak** in FLB universe: low-fee
+  (`quadratic`/`flat`) markets win over `quadratic_with_maker_fees`
+  within an OI bucket (matches kalshi-flb scanner.py:702).
+
+**Strategy correctness (LIP MM)**:
+- **σ methodology fix** in `_MidWindow.sigma()`: was `pstdev(price_levels)`,
+  now `pstdev(increments) / sqrt(median_dt)` rescaled to $/sqrt(day).
+  Pre-fix the AS half-spread was always sub-tick (effectively dead);
+  post-fix it correctly widens during volatile periods.
+- **Signed edge in `_score`**: was `abs(fv - price) * size` (always
+  positive), now signed by side. BUY ABOVE mid correctly produces
+  negative edge.
+- **Honest module docstring rewrite**: pmq's LIP MM is "post-at-inside
+  with AS-derived ceiling and skew floor" — NOT canonical Avellaneda-
+  Stoikov. The file headers now say so explicitly.
+- **Constants centralised** in `src/strategies/lip_mm_config.py` with
+  research citations or explicit "DESIGN CHOICE" tags per CLAUDE.md
+  §H. Mirrors `flb_config.py` pattern.
+- **Near-expiry inventory flatten**: when market is within 60 min of
+  expiry AND |inventory| ≥ 3 contracts, switch from maker mode to
+  TAKER close-out. See `lip_mm_exit_policy` memory.
+- **Conservative safety defaults** for $1k bankroll:
+  - `PER_MARKET_INVENTORY_CAP`: 50 → 20
+  - `NEAR_EXPIRY_FLATTEN_SECONDS`: 30 → 60 min
+  - `NEAR_EXPIRY_FLATTEN_MIN_CONTRACTS`: 5 → 3
+  - `LIP_EXCLUDED_SERIES_PREFIXES`: skip high-gamma series (sports
+    player props + intraday crypto/index)
+- **Shadow rebate accumulator** (`lip_estimates` table + 
+  `upsert_lip_estimate`): persists per-quote rebate estimates so
+  paper-mode operators see "we WOULD have earned $X today." Real
+  Kalshi pays rebates as end-of-period batch settlements; paper sim
+  doesn't credit them. See `lip_shadow_rebate` memory.
+
+**Fee model fix (affects all strategies + P&L)**:
+- Per official Kalshi OpenAPI spec at
+  `research/kalshi_docs/api_reference/get_series.md`: `fee_type` is
+  `'quadratic'`|`'quadratic_with_maker_fees'`|`'flat'`. **`quadratic`
+  has ZERO maker fee** (most series). Pre-session-19 pmq treated
+  every market as if it had maker = 25% × taker, inflating fee
+  subtractions in EV calculations everywhere.
+- `KalshiClient._fee_type_for_series()` caches series fee_type +
+  fee_multiplier. `Market.fee_type` and `Market.fee_multiplier`
+  populated automatically by `get_market` and `get_markets`.
+- `taker_fee_per_contract` and `maker_fee_per_contract` accept
+  `fee_type` + `fee_multiplier`. Maker returns 0 for `quadratic` /
+  `flat`; only `quadratic_with_maker_fees` charges. Backward-compat
+  aliases preserved.
+
+**Category hydration**:
+- Verified live: `Market.category` is `None` for all 10k+ Kalshi
+  markets. Real category lives at `Event.category`.
+- `KalshiClient._category_for_event()` caches it.
+- `_domain_of` in bayesian_calibration.py extended to handle
+  'Economics' (was falling to 'other'), more sport variants, PM-
+  style 'Pop Culture' / 'World Affairs'.
+- See `category_hydration_kalshi` memory.
+
+**Risk plumbing (the cap breaches)**:
+- `_exposure_usd` was tracking `sign × notional` with sign=-1 on
+  sells — shorts SUBTRACTED from running exposure, masking
+  per-event cap breaches. Verified breach: cap $52, real exposure
+  $94 (181%).
+- Now: rollups refresh from `positions.list_positions()` on every
+  cap check (5s cache TTL, cache-busted on each `record_fill`).
+  Single source of truth with the dashboard.
+- Cap check now includes `_outstanding_order_notional()` (orders
+  with `status='submitted'` within the last 90s = order TTL).
+  Without this, 100 in-flight maker orders can collectively fill
+  past cap.
+- `notional` in `evaluate()` is `(1 - p) × qty` for sells, `p × qty`
+  for buys. SELL YES @ $0.06 qty=89 has $83.66 collateral at risk,
+  not $5.34 cash flow. Pre-fix this was the third compounding
+  bug behind cap breaches.
+- See `risk_caps_collateral_aware` memory.
+
+**Position bookkeeping**:
+- `Position.avg_fill_price` and `Position.notional_usd` now in
+  YES-equivalent units. For NO fills: yes_eq_price = 1 − fill_price.
+  Pre-fix the dashboard showed BUY NO @ $0.79 as "SELL YES @ $0.79"
+  with "+72.78% MTM" but "$-0.08 unrealized" — three contradictory
+  numbers. Post-fix: "SHORT YES @ $0.21" with "-2.4% MTM" and
+  "$-0.08" — coherent. See `positions_yes_equivalent` memory.
+- Position-held tickers stay subscribed across watchlist refresh
+  (was losing subscription → mid froze → "stale" pill on positions
+  the bot still held).
+- `kelly_size_dollars` docstring spells out the `price` arg contract
+  (cash cost per contract on trading side, NOT yes-equivalent — a
+  caller passing yes-eq for BUY NO would over-size 5-6×).
+
+**Display + UX**:
+- Dashboard nav reorganized into 4 buckets: Trade / Diagnose /
+  Configure / Ops. Tab labelled "Overview" (URL stays /now). Deleted
+  /params + /killcriteria standalone pages (folded into other
+  pages).
+- New `/positions` filters: ticker substring, event prefix, fee_tier,
+  sort (recent/expiring_soon/biggest/worst_mtm/best_mtm). Sort
+  dropdowns auto-submit on change.
+- New `/performance` sections: CLV chart promoted from /fills, LIP
+  shadow rebate KPI strip + per-market breakdown.
+- New `/now` cards: open positions count + CLV pill.
+- `/strategies?module=flb_residual` got a new "FLB quote efficiency"
+  panel showing per-market quotes vs fills with Bürgi θ=0.60
+  context.
+- All timestamps now PT-formatted (`zoneinfo.ZoneInfo("America/Los_Angeles")`).
+  Tooltips preserve UTC for debugging.
+- MTM display now shows BOTH % move AND per-contract $ change so
+  cheap-side shorts (entry $0.05 with 5¢ moves) read sensibly.
+- "Ord/Fill" column renamed to "Re-quotes → Fills" with explanatory
+  tooltip about why the ratio is 100-1000:1 for makers.
+- `/system` heartbeat balance label: "balance" → "venue cash (K+P)"
+  with explicit "real money on accounts NOT paper trading capital"
+  caption.
+- LIP MM tab is "Strategies" / FLB drilldown is "/performance?module="
+  the operator's daily landing is now `/now` (Overview).
+
+**CLI additions**:
+- `pmq morning` — one-screen daily briefing (P&L / open positions /
+  CLV / alerts / kill-criteria distance / pipeline state).
+- `pmq violations` — list open positions that breach the new
+  collateral-aware caps with flatten plan.
+
+**Memory bootstrap (~13 memories)** documenting the audit trail at
+`~/.claude/projects/.../memory/`:
+- bankroll_facts, dashboard_naming, signal_action_gotcha,
+  flb_canonical_form, lip_mm_canonical_form, lip_mm_exit_policy,
+  lip_mm_safeties, lip_shadow_rebate, kalshi_fee_model,
+  category_hydration_kalshi, positions_yes_equivalent,
+  risk_caps_collateral_aware
+
+**Test status**: 362/362 pass (was 353 → 357 → 359 → 361 → 362 across
+session-19 increments). 0 dashboard route failures across 21 routes.
 
 2026-05-08 (session 10 — Bankroll separation: paper notional vs live API):
 - **Audit-10.5 + 10.5.1**: paper and live are now separate books with

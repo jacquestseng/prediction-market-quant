@@ -119,7 +119,8 @@ async def test_lead_lag_emits_kalshi_signal_when_pm_diverges():
     assert sig.module_id == "cross_venue_lead_lag"
     # Fair value is mid of K and P → 0.43
     assert sig.fair_value == Decimal("0.4300")
-    assert "ng_et_al" in sig.source_paper.lower()
+    # Citation renamed session 7 to canonical filename per D7-6.
+    assert "ng_peng_tao_zhou_2025" in sig.source_paper.lower()
 
 
 @pytest.mark.asyncio

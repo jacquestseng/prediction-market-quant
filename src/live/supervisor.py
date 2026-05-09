@@ -315,6 +315,25 @@ async def _runner_lifecycle() -> None:
                         n = ingest_settlements_once_sync()
                         last_settlement_ingest = today
                         print(f"[supervisor] settlement ingest: {n} rows changed", flush=True)
+                        # Session-19: paper-mode bots never have real
+                        # /portfolio/settlements rows because they never
+                        # placed real orders. Backfill from
+                        # /v2/markets.result for any open positions
+                        # whose markets are already finalized on Kalshi.
+                        try:
+                            from src.cli import _paper_settlement_backfill_sync
+                            n2 = _paper_settlement_backfill_sync()
+                            if n2 > 0:
+                                print(
+                                    f"[supervisor] paper settlement backfill: "
+                                    f"{n2} rows added",
+                                    flush=True,
+                                )
+                        except Exception as exc:
+                            print(
+                                f"[supervisor] paper backfill failed: {exc}",
+                                flush=True,
+                            )
                     except Exception as exc:
                         print(f"[supervisor] settlement ingest failed: {exc}", flush=True)
                 if last_daily_snapshot != today:

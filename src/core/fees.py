@@ -6,13 +6,32 @@ the fee math has one obvious home, but the call sites must pass the
 right venue. Use `fee_for_fill(..., venue=market.venue)` from the
 execution layer.
 
-Kalshi rules (per research/kalshi_docs/kalshi_fee_formula.md +
-fee_rounding.md, Feb 2026 onwards):
-- Taker per-contract: ceil(0.07 * P * (1 - P), to $0.0001)
-- Maker per-contract: 25% of taker, ceil to $0.0001 — but per-market
-  override applies (LIP-flagged markets often carry zero maker fees).
-- Maker fees are PER-MARKET — caller must consult Market.fee_type and
-  Market.fee_overrides.
+Kalshi rules (per research/kalshi_docs/kalshi_fee_formula.md,
+fee_rounding.md, and the official OpenAPI spec at
+api_reference/get_series.md, Feb 2026 onwards):
+
+- `fee_type` lives on the SERIES, not the market (verified session-19
+  against live API — market.fee_type is None for all markets). Three
+  enum values:
+    * 'quadratic' — taker only, MAKER FEE IS ZERO. Most series.
+    * 'quadratic_with_maker_fees' — taker + maker (25% of taker).
+      Some specialty series (ATP tennis, FED rate decisions, …).
+    * 'flat' — index series (KXSPX); follows specific trading fees
+      table (we approximate via fee_multiplier).
+- Series also carries `fee_multiplier` (default 1.0) — typically 1.0
+  for everything; index series may use 0.5 etc.
+- Taker per-contract:  ceil(0.07 × multiplier × P × (1 - P), to $0.0001)
+- Maker per-contract:  0 if 'quadratic'
+                       0.25 × taker if 'quadratic_with_maker_fees'
+                       0 if 'flat' (per kalshi-flb spec — index markets)
+
+Pre-session-19 pmq treated EVERY market as if it had maker = 25% × taker
+(equivalent to assuming `quadratic_with_maker_fees` everywhere). This
+inflated fee subtractions on all `quadratic` markets — strategies
+underestimated EV and skipped marginal opportunities. Verified against
+kalshi-flb's `fees.py:148-184` + the Kalshi OpenAPI spec.
+
+Per-market `fee_overrides` (rarely populated) still take precedence.
 
 Polymarket.US rules (per research/polymarket_us_docs/fees.md, effective
 April 3 2026; the 50%-rebate bonus expired April 30 2026):
@@ -58,38 +77,76 @@ def _ceil_to_centicent(x: Decimal) -> Decimal:
     return x.quantize(_CENTICENT, rounding=ROUND_CEILING)
 
 
-def taker_fee_per_contract(price: Decimal) -> Decimal:
-    """Standard Kalshi taker fee per contract, in dollars.
+def taker_fee_per_contract(
+    price: Decimal,
+    *,
+    fee_type: Optional[str] = "quadratic",
+    fee_multiplier: float = 1.0,
+) -> Decimal:
+    """Kalshi taker fee per contract, in dollars.
 
-    fee = ceil(0.07 * P * (1 - P), $0.0001)
+    fee = ceil(0.07 × multiplier × P × (1 - P), $0.0001)
 
-    Symmetric around P=0.50, max at P=0.50 ($0.0175). Returns 0 outside the
-    legal price range (0 < P < 1)."""
+    fee_type is one of {'quadratic', 'quadratic_with_maker_fees', 'flat'}.
+    Taker formula is the same across `quadratic` and
+    `quadratic_with_maker_fees`. For `flat`, fee_multiplier is the
+    primary lever; this helper still returns the quadratic computation
+    scaled by fee_multiplier (default 1.0).
+
+    Returns 0 outside the legal price range (0 < P < 1) or when
+    fee_type='no_fee'."""
     if price <= _ZERO or price >= _ONE:
         return _ZERO
-    raw = _TAKER_COEFF * price * (_ONE - price)
+    if fee_type == "no_fee":
+        return _ZERO
+    raw = _TAKER_COEFF * Decimal(str(fee_multiplier)) * price * (_ONE - price)
     return _ceil_to_centicent(raw)
 
 
 def maker_fee_per_contract(
-    price: Decimal, *, fee_type: Optional[str] = "standard"
+    price: Decimal,
+    *,
+    fee_type: Optional[str] = "quadratic",
+    fee_multiplier: float = 1.0,
 ) -> Decimal:
-    """Maker fee per contract, in dollars.
+    """Kalshi maker fee per contract, in dollars.
 
-    Per research/kalshi_docs/kalshi_fee_formula.md: typically ~25% of the
-    taker fee, ceiled to centicent. Some LIP-flagged markets carry zero
-    maker fees — the caller must pass Market.fee_type so we return 0 in
-    those cases.
+    Session-19 audit fix: previously this defaulted to 25% of taker on
+    every market, which is wrong. Per the official Kalshi OpenAPI
+    spec at api_reference/get_series.md, fee_type is one of:
+    - 'quadratic'                    → maker = 0       (most markets)
+    - 'quadratic_with_maker_fees'    → maker = 25% × taker
+    - 'flat'                         → maker = 0       (index series)
 
-    Audit H4: fee_type=None now defaults to 'standard' rather than
-    silently failing the zero-maker check (which previously charged
-    25% of taker on a zero-maker market with a malformed REST payload).
+    Pre-fix pmq charged 25%-of-taker maker fees on every market,
+    over-counting fees by typically $0.001-$0.004 per contract. This
+    inflated fee subtractions in EV calculations everywhere
+    (lip_market_maker._score, flb_residual.edge, positions.realised_pnl)
+    making the bot skip marginal opportunities it should have taken
+    and underreporting actual P&L.
+
+    Backward compat: legacy `'standard'` and `'zero_maker'` aliases
+    map to `'quadratic_with_maker_fees'` and `'no_fee'` respectively
+    so existing callers don't break.
     """
+    if price <= _ZERO or price >= _ONE:
+        return _ZERO
     if fee_type is None:
-        fee_type = "standard"
+        fee_type = "quadratic"
+    # Backward-compat aliases (old pmq used 'standard' to mean 25% of taker;
+    # 'zero_maker'/'lip_zero'/'no_fee'/'zero' to mean zero).
+    if fee_type == "standard":
+        fee_type = "quadratic_with_maker_fees"
     if fee_type in ("zero_maker", "zero", "lip_zero", "no_fee"):
         return _ZERO
-    raw = _TAKER_COEFF * _QUARTER * price * (_ONE - price)
+    if fee_type in ("quadratic", "flat"):
+        return _ZERO
+    if fee_type == "quadratic_with_maker_fees":
+        raw = _TAKER_COEFF * _QUARTER * Decimal(str(fee_multiplier)) * price * (_ONE - price)
+        return _ceil_to_centicent(raw)
+    # Unknown fee_type: be conservative and apply the maker formula
+    # (matches old behavior — better safe than free-money).
+    raw = _TAKER_COEFF * _QUARTER * Decimal(str(fee_multiplier)) * price * (_ONE - price)
     return _ceil_to_centicent(raw)
 
 
@@ -98,7 +155,8 @@ def fee_for_fill(
     price: Decimal,
     quantity: int | Decimal,
     role: str,
-    fee_type: Optional[str] = "standard",
+    fee_type: Optional[str] = "quadratic",
+    fee_multiplier: float = 1.0,
     fee_overrides: Optional[dict[str, str]] = None,
     venue: str = "kalshi",
 ) -> Decimal:
@@ -106,8 +164,11 @@ def fee_for_fill(
 
     role in {'maker','taker'}. venue in {'kalshi','polymarket'}.
 
-    For Kalshi: per-contract centicent-ceil rounding; per-market
-    overrides may apply via fee_type / fee_overrides.
+    For Kalshi (session-19): pass `fee_type` (one of 'quadratic',
+    'quadratic_with_maker_fees', 'flat') and `fee_multiplier` from the
+    SERIES (not the market). The Market dataclass carries both fields
+    populated by KalshiClient.get_market via the series cache. Maker
+    fee is ZERO on `quadratic` and `flat` series — most markets.
 
     For Polymarket.US: uniform Θ × C × p × (1−p) across all markets,
     banker's rounded to $0.01 on the total. Maker fee is a REBATE
@@ -122,7 +183,7 @@ def fee_for_fill(
         )
     # Kalshi (default)
     if fee_type is None:
-        fee_type = "standard"
+        fee_type = "quadratic"
     qty = Decimal(quantity)
     if qty <= _ZERO:
         return _ZERO
@@ -130,9 +191,13 @@ def fee_for_fill(
     if role in overrides:
         per = Decimal(str(overrides[role]))
     elif role == "taker":
-        per = taker_fee_per_contract(price)
+        per = taker_fee_per_contract(
+            price, fee_type=fee_type, fee_multiplier=fee_multiplier,
+        )
     else:
-        per = maker_fee_per_contract(price, fee_type=fee_type)
+        per = maker_fee_per_contract(
+            price, fee_type=fee_type, fee_multiplier=fee_multiplier,
+        )
     if per <= _ZERO:
         return _ZERO
     total_raw = per * qty

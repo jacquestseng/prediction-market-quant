@@ -277,6 +277,24 @@ class KalshiClient:
         self.settings = settings or get_settings()
         self._private_key = _load_private_key(self.settings.private_key_path)
         self._client: Optional[httpx.AsyncClient] = None
+        # Per-event_ticker category cache. Kalshi puts category on the
+        # EVENT, not the market — so we cache it per event to avoid
+        # one /events fetch per market scan. Verified session-19 against
+        # live API: market.category is None for all 10k+ markets, but
+        # event.category is correctly populated ('Sports', 'Politics',
+        # 'Economics', 'Climate', 'Crypto', 'Culture', 'Tech',
+        # 'Worldview', 'Entertainment'). Cache lives for the process —
+        # event categories don't change.
+        self._event_category_cache: dict[str, Optional[str]] = {}
+        # Per-series_ticker fee_type + fee_multiplier cache. Same pattern
+        # as event categories: Kalshi puts fee_type on the SERIES, not
+        # the market. Verified session-19 against live API:
+        # market.fee_type is None for all markets; series.fee_type is
+        # one of 'quadratic'|'quadratic_with_maker_fees'|'flat' per
+        # the OpenAPI spec at api_reference/get_series.md. Critical for
+        # accurate EV math: 'quadratic' series have ZERO maker fees,
+        # but pre-session-19 pmq charged 25%-of-taker on every market.
+        self._series_fee_cache: dict[str, tuple[str, float]] = {}
 
     # ---- lifecycle -----------------------------------------------------
 
@@ -410,9 +428,82 @@ class KalshiClient:
             return to_decimal(data["balance_dollars"])
         return Decimal(int(data.get("balance", 0))) / Decimal(100)
 
+    async def get_event(self, event_ticker: str) -> dict:
+        """GET /events/{event_ticker}. Returns the raw event payload.
+
+        Used by the runner's market hydration to populate Market.category
+        (which Kalshi exposes only at the event level — see
+        _event_category_cache docstring). Cached at the call site, not
+        here, since this client method may be invoked outside the
+        category-fetch path.
+        """
+        data = await self.get(f"/events/{event_ticker}")
+        return data.get("event", {})
+
+    async def _category_for_event(self, event_ticker: str) -> Optional[str]:
+        """Cached event-category lookup. None on fetch failure (the
+        market still works, just goes into the 'other' domain bucket).
+        """
+        if event_ticker in self._event_category_cache:
+            return self._event_category_cache[event_ticker]
+        try:
+            ev = await self.get_event(event_ticker)
+            cat = ev.get("category")
+        except Exception:
+            cat = None
+        self._event_category_cache[event_ticker] = cat
+        return cat
+
+    async def _fee_type_for_series(
+        self, series_ticker: str,
+    ) -> tuple[str, float]:
+        """Cached series fee_type + fee_multiplier lookup. Defaults to
+        ('quadratic', 1.0) — the most-common Kalshi default — on fetch
+        failure or missing series_ticker.
+        """
+        if not series_ticker:
+            return ("quadratic", 1.0)
+        if series_ticker in self._series_fee_cache:
+            return self._series_fee_cache[series_ticker]
+        ft, mult = "quadratic", 1.0
+        try:
+            data = await self.get(f"/series/{series_ticker}")
+            s = data.get("series", {}) if isinstance(data, dict) else {}
+            ft = s.get("fee_type") or "quadratic"
+            mv = s.get("fee_multiplier")
+            if mv is not None:
+                try:
+                    mult = float(mv)
+                except (TypeError, ValueError):
+                    mult = 1.0
+        except Exception:
+            pass
+        self._series_fee_cache[series_ticker] = (ft, mult)
+        return (ft, mult)
+
     async def get_market(self, ticker: str) -> Market:
         data = await self.get(f"/markets/{ticker}")
-        return parse_market(data["market"])
+        m = parse_market(data["market"])
+        # Session-19: hydrate category (from event) + fee_type/multiplier
+        # (from series) since Kalshi exposes these only at parent levels.
+        from dataclasses import replace
+        updates: dict = {}
+        if m.category is None and m.event_ticker:
+            cat = await self._category_for_event(m.event_ticker)
+            if cat is not None:
+                updates["category"] = cat
+        # Fee hydration: m.fee_type comes from the market payload (None
+        # in practice). Always check series for the canonical value.
+        series = m.series_ticker or (
+            m.event_ticker.split("-")[0] if m.event_ticker else ""
+        )
+        if series:
+            ft, mult = await self._fee_type_for_series(series)
+            updates["fee_type"] = ft
+            updates["fee_multiplier"] = mult
+        if updates:
+            m = replace(m, **updates)
+        return m
 
     async def get_markets(
         self,
@@ -442,6 +533,25 @@ class KalshiClient:
             params["mve_filter"] = mve_filter
         data = await self.get("/markets", params=params)
         markets = [parse_market(m) for m in data.get("markets", [])]
+        # Session-19: hydrate both category (event) and fee_type/multiplier
+        # (series). Both caches hit ~100% on a bulk pass since markets
+        # cluster by event/series. Cost: 5-20 fetches per 200-market batch.
+        from dataclasses import replace
+        for i, m in enumerate(markets):
+            updates: dict = {}
+            if m.category is None and m.event_ticker:
+                cat = await self._category_for_event(m.event_ticker)
+                if cat is not None:
+                    updates["category"] = cat
+            series = m.series_ticker or (
+                m.event_ticker.split("-")[0] if m.event_ticker else ""
+            )
+            if series:
+                ft, mult = await self._fee_type_for_series(series)
+                updates["fee_type"] = ft
+                updates["fee_multiplier"] = mult
+            if updates:
+                markets[i] = replace(m, **updates)
         return markets, data.get("cursor") or None
 
     async def get_orderbook(self, ticker: str) -> OrderBookSnapshot:

@@ -341,3 +341,115 @@ def test_extreme_sigma_doesnt_blow_up_spread():
         assert Decimal("0.01") <= s.fair_value <= Decimal("0.99"), (
             f"signal price {s.fair_value} is out of legal range"
         )
+
+
+# ---------------------------------------------------------------------------
+# σ methodology tests (session-19 fix)
+# ---------------------------------------------------------------------------
+
+def test_sigma_uses_increment_stdev_not_level_stdev():
+    """σ must be computed as stdev(increments)/sqrt(dt), not stdev(levels).
+
+    Regression test for session-19 methodology bug. AS canonical form
+    requires σ from dS = σ·dW (stdev of increments per unit time).
+    A trending mid would have HUGE level-stdev but ~zero increment-stdev;
+    a mean-reverting mid is the reverse. The fixed implementation
+    correctly handles both.
+    """
+    import math
+    from src.strategies.lip_market_maker import _MidWindow
+
+    # Mean-reverting mid (oscillating ±2¢ around 0.50)
+    w = _MidWindow()
+    t0 = datetime.now(timezone.utc)
+    osc = [0.50, 0.52, 0.48, 0.50, 0.52, 0.48, 0.50, 0.52, 0.48, 0.50, 0.52, 0.48]
+    for i, m in enumerate(osc):
+        w.add(t0 + timedelta(seconds=i), Decimal(str(m)))
+    sigma_meanrev = w.sigma()
+
+    # Strongly-trending mid (linear up; near-zero increment vol)
+    w2 = _MidWindow()
+    trend = [0.50 + 0.005 * i for i in range(12)]
+    for i, m in enumerate(trend):
+        w2.add(t0 + timedelta(seconds=i), Decimal(str(round(m, 4))))
+    sigma_trend = w2.sigma()
+
+    # Trending mid: small increments → small σ. Mean-reverting: large
+    # increments → large σ. The level-stdev (old methodology) would
+    # have FLIPPED this ranking (trend mid level-stdev > meanrev level-stdev).
+    assert sigma_trend < sigma_meanrev, (
+        f"σ ranking inverted: trend σ={sigma_trend:.4f} should be < "
+        f"meanrev σ={sigma_meanrev:.4f}. New methodology wrong."
+    )
+
+    # σ should be in $/sqrt(day) units. Mean-reverting at ±2¢ per
+    # second → per-day σ ≈ 0.02 × sqrt(86400) ≈ $5.88/sqrt(day).
+    # Loose check: at least $0.10/sqrt(day) (tight bound implausible
+    # since the test data is small; verify dimensional sanity only).
+    assert sigma_meanrev >= 0.10, (
+        f"meanrev σ={sigma_meanrev:.4f} too small for ±2¢/sec increments — "
+        f"may indicate wrong unit conversion"
+    )
+
+
+def test_sigma_fallback_when_few_samples():
+    """Fewer than 10 samples → fallback to SIGMA_FALLBACK_DOLLARS_PER_SQRT_DAY."""
+    from src.strategies.lip_market_maker import _MidWindow
+    from src.strategies.lip_mm_config import SIGMA_FALLBACK_DOLLARS_PER_SQRT_DAY
+
+    w = _MidWindow()
+    t0 = datetime.now(timezone.utc)
+    for i, m in enumerate([0.50, 0.51, 0.49]):  # only 3 samples
+        w.add(t0 + timedelta(seconds=i), Decimal(str(m)))
+    assert w.sigma() == SIGMA_FALLBACK_DOLLARS_PER_SQRT_DAY
+
+
+def test_sigma_floors_at_min_value():
+    """Frozen mid → σ should NOT degenerate to zero (floor protects
+    against dimensional underflow that would zero out the AS budget)."""
+    from src.strategies.lip_market_maker import _MidWindow
+    from src.strategies.lip_mm_config import SIGMA_FLOOR_DOLLARS_PER_SQRT_DAY
+
+    w = _MidWindow()
+    t0 = datetime.now(timezone.utc)
+    for i in range(20):
+        w.add(t0 + timedelta(seconds=i), Decimal("0.50"))  # flat
+    assert w.sigma() >= SIGMA_FLOOR_DOLLARS_PER_SQRT_DAY
+
+
+def test_score_edge_signed_correctly():
+    """Per-side signed edge: BUY at p<fv has +edge, BUY at p>fv has -edge.
+
+    Regression test for the session-19 abs() bug where the score was
+    always boosted regardless of whether the trade direction was
+    actually +EV.
+    """
+    from src.strategies.lip_market_maker import LIPMarketMaker
+
+    mm = LIPMarketMaker()
+    fv = Decimal("0.50")
+    market = _mk_market(expires_in_days=1.0, lip=True)
+
+    # BUY at 0.49 with fv=0.50 → edge = +0.01 × size
+    score_good_buy = mm._score(
+        price=Decimal("0.49"), side="buy", size=10, fv=fv, market=market
+    )
+    # BUY at 0.51 with fv=0.50 → edge = -0.01 × size (NEGATIVE)
+    score_bad_buy = mm._score(
+        price=Decimal("0.51"), side="buy", size=10, fv=fv, market=market
+    )
+    # The bad-buy score should be LESS than the good-buy score by exactly
+    # the edge differential (2 × 0.01 × 10 = 0.20 dollars).
+    assert (score_good_buy - score_bad_buy) == Decimal("0.200000"), (
+        f"signed-edge math wrong: good_buy={score_good_buy} "
+        f"bad_buy={score_bad_buy} diff={score_good_buy - score_bad_buy}"
+    )
+
+    # Symmetric for sell
+    score_good_sell = mm._score(
+        price=Decimal("0.51"), side="sell", size=10, fv=fv, market=market
+    )
+    score_bad_sell = mm._score(
+        price=Decimal("0.49"), side="sell", size=10, fv=fv, market=market
+    )
+    assert (score_good_sell - score_bad_sell) == Decimal("0.200000")

@@ -84,12 +84,26 @@ class MetricResult:
 
 
 def _daily_pnl_series(fills: pd.DataFrame, *, bankroll_usd: float = 1000.0) -> pd.Series:
-    """Build a daily P&L series from a fills DataFrame.
+    """Build a daily realised-P&L series from a fills DataFrame.
 
-    Settlement P&L lands on the day the market resolves, distributed
-    linearly across the holding window. Per notes/metrics_decision.md
-    section E: this is a backtest-mode approximation; live mode will
-    use real EOD MTM from `eod_market_marks` (TBD table).
+    Session-19 fix: pre-fix this method split each fill's entry vs
+    settlement cashflows across two days (BUY → -cash on entry day,
+    +cash on settle day). On a maker-only strategy that opens many
+    positions on day N and settles them on day N+1, the entry day
+    looked like a $-100 loss and the settle day looked like a +$130
+    win, even though the actual P&L was +$30. This produced wildly
+    negative Sortino on healthy strategies (94% hit rate, real
+    settled gains, but Sortino -6.89 because day-1 cash outflow
+    looked like a loss).
+
+    Now: realised P&L for each settled fill lands ENTIRELY on the
+    settlement day, computed as `qty × (settle_price − entry_price) ×
+    sign − fee`, where sign=+1 for BUY and -1 for SELL. Open
+    (unsettled) fills contribute zero to the daily series — they
+    surface in `unrealised_pnl_usd` from the positions module instead.
+
+    This matches institutional accounting (realised P&L on settle
+    date) and removes the entry/settle timing distortion.
 
     Required columns: ts, action, side, qty, fill_price, fee.
     Optional columns: settlement_price (None if open),
@@ -110,22 +124,25 @@ def _daily_pnl_series(fills: pd.DataFrame, *, bankroll_usd: float = 1000.0) -> p
     daily: dict[date, float] = {}
 
     for _, row in fills.iterrows():
+        settle_price = row.get("settlement_price")
+        settle_ts = row.get("settlement_ts")
+        if pd.isna(settle_price) or pd.isna(settle_ts):
+            # Unsettled — no realised P&L to attribute.
+            continue
         qty = float(row["qty"])
         price = float(row["fill_price"])
         fee = float(row["fee"]) if "fee" in fills.columns else 0.0
         action = row["action"]
-        sign = -1.0 if action == "buy" else 1.0
-        # entry cash flow on the fill day
-        entry_day = row["ts"].date()
-        daily[entry_day] = daily.get(entry_day, 0.0) + sign * qty * price - fee
-
-        # if settled, terminal cash flow on settlement day
-        settle_price = row.get("settlement_price")
-        settle_ts = row.get("settlement_ts")
-        if pd.notna(settle_price) and pd.notna(settle_ts):
-            terminal = -sign * qty * float(settle_price)
-            settle_day = settle_ts.date()
-            daily[settle_day] = daily.get(settle_day, 0.0) + terminal
+        sp = float(settle_price)
+        # P&L on YES side: BUY YES @ p, settles at sp → (sp − p)·qty.
+        # SELL YES @ p (short), settles at sp → (p − sp)·qty.
+        # NO side: settlement_price already converted to YES-equivalent
+        # at the IO boundary in metrics_io.fills_dataframe (NO settles
+        # at 1−yes_settle), so a NO BUY/SELL still uses YES-axis math.
+        sign = +1.0 if action == "buy" else -1.0
+        realised = sign * qty * (sp - price) - fee
+        settle_day = settle_ts.date()
+        daily[settle_day] = daily.get(settle_day, 0.0) + realised
 
     return pd.Series(daily).sort_index()
 

@@ -5,8 +5,10 @@ Frontend: Tailwind CSS + Chart.js + Inter font, all from CDN.
 Theme: dark mode default, monospace numerics, KPI card grid, equity curves.
 
 Information architecture (operator-decision-driven):
-- /now            "I just sat down" landing — per-venue mode, today KPI strip,
-                  health pulse, per-module status, active alerts. 10s refresh.
+- /now ("Overview") "I just sat down" landing — per-venue mode, today KPI strip,
+                    health pulse, per-module status, active alerts. 10s refresh.
+                    Tab labelled "Overview" in the nav (the URL stays `/now`
+                    for back-compat with bookmarks; `/overview` aliased too).
 - /performance    Equity curve with annotations, Sortino panel, drill-downs
                   for FLB / LIP MM / Module 6.
 - /risk           Per-event/category exposure, daily-loss buffer, recent
@@ -73,7 +75,18 @@ def _build_version() -> str:
 
 
 _BUILD_VERSION = _build_version()
-_BUILD_LOADED_AT = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+def _now_pt_str(fmt: str = "%Y-%m-%d %H:%M PT") -> str:
+    """Local-import-safe 'now in Pacific' formatter. Used at module
+    import time before _to_pt is reachable."""
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo("America/Los_Angeles")
+    except ImportError:
+        tz = timezone(timedelta(hours=-7))
+    return datetime.now(timezone.utc).astimezone(tz).strftime(fmt)
+
+
+_BUILD_LOADED_AT = _now_pt_str()
 
 
 # ---- HTML scaffolding -----------------------------------------------------
@@ -439,42 +452,44 @@ h1 { font-weight: 700; }
 /* (.section-title is defined above with the session-14 styles) */
 """
 
-# Navigation organised into logical sections per session-14 dashboard
-# rebuild. Each item is (path, label, group). Groups render as columns
-# in the nav bar with a divider between them. The order within each
-# group is "most-frequent-click first".
+# Navigation organised into 4 operator-task buckets (session-19
+# dashboard reorg). The nav surface should match the operator's
+# question-of-the-moment, not the SQL table the data comes from.
 #
-#   NOW          — landing & current-state surfaces
-#   PERFORMANCE  — risk-adjusted returns, kill criteria
-#   EXECUTION    — fills, orders, adverse selection
-#   MARKETS      — universe + signals + cross-venue
-#   OPS          — system health, alerts, reconciliation
-#   GATES        — promotion / readiness / strategies dossier
-#   FORENSICS    — single-market trace, params, backtests
-# Session-17 nav: Title Case professional labels; /trace removed from
-# nav (still reachable via the top-right ticker search bar that points
-# to /trace); /now relabeled to "Overview" — it's a meta dashboard
-# that always shows the full picture regardless of the mode toggle.
+#   TRADE      — "what is happening with my capital right now"
+#                Overview (landing) → Positions → Performance → Risk
+#   DIAGNOSE   — "why did/didn't X fill" (drilldown trio)
+#                Fills → Funnel  (Trace via header search box)
+#   CONFIGURE  — "what is the bot trading and how"
+#                Markets → Strategies → Backtests
+#   OPS        — "is the bot healthy + ready to promote"
+#                Gates → System
+#
+# Routes intentionally NOT in top nav (still reachable via deep links
+# from inside other pages, the header search bar, or a typed URL):
+#   /trace     — reached via the header search bar (Enter to trace)
+#   /alerts    — embedded into /system (full-page version is the link)
+#   /logs      — debug-only; the CLI (`pmq logs`) is preferred
+#   /research  — linked from /strategies (the dossier page)
+#   /universe  — content is embedded into /markets
+#
+# Deleted routes (session-19): /killcriteria (covered by /strategies +
+# /promotion), /params (config-snapshots history is in /system), /
+# kalshi-flb (legacy redirect; use /performance?module=flb_residual),
+# /overview (legacy alias of /now).
 _NAV_ITEMS = [
-    ("/now", "Overview", "overview"),
-    ("/positions", "Positions", "trading"),
-    ("/risk", "Risk", "trading"),
-    ("/performance", "Performance", "alpha"),
-    ("/fills", "Fills", "execution"),
-    ("/funnel", "Funnel", "execution"),
-    ("/markets", "Markets", "universe"),
+    ("/now", "Overview", "trade"),
+    ("/positions", "Positions", "trade"),
+    ("/performance", "Performance", "trade"),
+    ("/risk", "Risk", "trade"),
+    ("/fills", "Fills", "diagnose"),
+    ("/funnel", "Funnel", "diagnose"),
+    ("/markets", "Markets", "configure"),
+    ("/strategies", "Strategies", "configure"),
+    ("/backtests", "Backtests", "configure"),
+    ("/promotion", "Gates", "ops"),
     ("/system", "System", "ops"),
-    ("/promotion", "Gates", "gates"),
-    ("/strategies", "Strategies", "gates"),
-    ("/backtests", "Backtests", "research"),
-    ("/params", "Config", "research"),
 ]
-# Routes intentionally NOT in nav (still working URLs):
-#   /trace        — reached via the header search bar (Enter to trace)
-#   /killcriteria — embedded into /promotion (legacy alias)
-#   /alerts       — embedded into /system (legacy alias)
-#   /logs         — debug-only; CLI is preferred (`pmq logs`)
-#   /universe, /research, /kalshi-flb, /overview — legacy redirects
 
 
 def _per_venue_modes() -> dict[str, str]:
@@ -725,11 +740,29 @@ def _filter_persistence_script() -> str:
 def _health_beacon() -> str:
     """Compute global health: green if everything's flowing, yellow if
     quiet but ws connected, red if any critical signal. Surfaces in the
-    sticky header so the operator always sees system state at a glance."""
+    sticky header so the operator always sees system state at a glance.
+
+    Session-19: replaced misleading '0 fills/min' (which made every
+    quiet hour read as broken) with a context-aware fills-per-hour
+    label and an inline today's-fill count.
+    """
     counters = _pipeline_counters()
     ws_ok = bool(counters.get("ws_connected"))
     has_books = (counters.get("book_updates_60s", 0) or 0) > 0
-    fills_60s = counters.get("fills_60s", 0) or 0
+    n_books = counters.get("book_updates_60s", 0) or 0
+    n_trades = counters.get("public_trades_60s", 0) or 0
+    # Today's fill count (UTC-day) — much more useful than fills_60s
+    # because most maker fills happen at <1/min during quiet hours.
+    fills_today = 0
+    try:
+        with db.cursor() as c:
+            c.execute(
+                "SELECT COUNT(*) AS n FROM fills "
+                "WHERE ts >= datetime('now', 'start of day')"
+            )
+            fills_today = c.fetchone()["n"] or 0
+    except Exception:
+        pass
     # Recent critical alerts
     n_crit = 0
     try:
@@ -742,13 +775,29 @@ def _health_beacon() -> str:
     except Exception:
         pass
     if n_crit > 0:
-        return ('<span class="health-beacon bad"><span class="pulse"></span>'
+        return ('<span class="health-beacon bad" title="critical alerts in last hour">'
+                '<span class="pulse"></span>'
                 f'CRITICAL · {n_crit} alert{"s" if n_crit!=1 else ""} (1h)</span>')
     if not ws_ok:
-        return '<span class="health-beacon bad"><span class="pulse"></span>WS down</span>'
+        return ('<span class="health-beacon bad" title="websocket disconnected">'
+                '<span class="pulse"></span>WS down</span>')
     if not has_books:
-        return '<span class="health-beacon warn"><span class="pulse"></span>quiet (no book updates)</span>'
-    return f'<span class="health-beacon good"><span class="pulse"></span>healthy · {fills_60s} fills/min</span>'
+        return ('<span class="health-beacon warn" '
+                'title="WS connected but no book updates flowing — likely between markets">'
+                '<span class="pulse"></span>quiet · no book updates</span>')
+    # WS up + books flowing → "engine green". Sub-label tells user
+    # the actual market activity level so a quiet hour vs busy hour
+    # is distinguishable.
+    activity = ("busy" if n_trades >= 5
+                else "moderate" if n_trades >= 1
+                else "quiet (overnight)")
+    return (
+        '<span class="health-beacon good" '
+        f'title="WS up, {n_books} book updates/min, {n_trades} trades/min, '
+        f'{fills_today} fills today">'
+        f'<span class="pulse"></span>healthy · {activity} · '
+        f'{fills_today} fills today</span>'
+    )
 
 
 def _layout(title: str, body_html: str, *, active_path: str = "/now",
@@ -825,7 +874,7 @@ def _layout(title: str, body_html: str, *, active_path: str = "/now",
         <input class="with-icon" type="text" name="ticker" placeholder="search ticker (Enter to trace)..." autocomplete="off">
       </form>
       <div class="text-xs mono" style="color:var(--fg-2);">
-        {datetime.now(timezone.utc).strftime("%H:%M:%S UTC")}
+        {_now_pt_str("%H:%M:%S PT")}
       </div>
     </div>
   </div>
@@ -841,7 +890,7 @@ def _layout(title: str, body_html: str, *, active_path: str = "/now",
     </main>
     <footer class="mt-12 pt-5 border-t text-xs mono" style="color:var(--fg-2); border-color:var(--border);">
       pmq · build <code>{_BUILD_VERSION}</code> loaded {_BUILD_LOADED_AT}
-      <span class="ml-3">·</span> keyboard: g+(n,o,u,p,r,m,k,f,s,h)
+      <span class="ml-3">·</span> keyboard: g+(n=overview, o=positions, p=performance, r=risk, f=fills, u=funnel, k=markets, g=strategies, m=gates, s=system) · / focuses search
       <span class="ml-3">·</span> next refresh in {refresh_seconds}s
       <br><span class="text-xs" style="color:var(--fg-2); opacity:0.6;">
       CLAUDE.md P1–P6 · all writes gated through src/core/execution.py
@@ -859,10 +908,15 @@ def _layout(title: str, body_html: str, *, active_path: str = "/now",
       if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
       if (e.key === 'g') {{ pending = Date.now(); return; }}
       if (pending && Date.now() - pending < 1500) {{
-        const map = {{ n: '/now', p: '/performance', r: '/risk', m: '/promotion',
-                       k: '/markets', f: '/fills', s: '/system', t: '/trace',
-                       o: '/positions', u: '/funnel', a: '/alerts',
-                       g: '/strategies', x: '/killcriteria' }};
+        // 4-bucket nav per session-19 reorg.
+        // Trade:    n=now, o=positions, p=performance, r=risk
+        // Diagnose: f=fills, u=funnel, t=trace
+        // Configure: k=markets, g=strategies, b=backtests
+        // Ops:      m=gates(promotion), s=system, a=alerts
+        const map = {{ n: '/now', o: '/positions', p: '/performance', r: '/risk',
+                       f: '/fills', u: '/funnel', t: '/trace',
+                       k: '/markets', g: '/strategies', b: '/backtests',
+                       m: '/promotion', s: '/system', a: '/alerts' }};
         if (map[e.key]) {{ window.location.href = map[e.key]; }}
         pending = null;
       }}
@@ -1044,6 +1098,137 @@ def _last_heartbeat() -> Optional[dict]:
     except Exception:
         return None
     return dict(rows[0]) if rows else None
+
+
+# ---- Local-time display (PT) ---------------------------------------------
+#
+# All timestamps in the DB are stored as UTC ISO strings. The user is
+# in Pacific time. These helpers convert UTC → PT for display while
+# leaving the underlying data untouched.
+#
+# Uses zoneinfo.ZoneInfo("America/Los_Angeles") for proper DST handling
+# (Python 3.9+; the pmq venv runs Python 3.12). Falls back to a naive
+# UTC-7 offset if zoneinfo isn't available (shouldn't happen on the
+# user's setup).
+
+try:
+    from zoneinfo import ZoneInfo as _ZoneInfo
+    _PT_TZ = _ZoneInfo("America/Los_Angeles")
+except ImportError:  # pragma: no cover — defensive fallback
+    _PT_TZ = timezone(timedelta(hours=-7))
+
+
+def _to_pt(ts_str: Optional[str]) -> Optional[datetime]:
+    """Parse a UTC ISO string and convert to Pacific time.
+    Returns None if parse fails. Handles both 'Z' and '+00:00' suffixes."""
+    if not ts_str:
+        return None
+    try:
+        s = ts_str.replace("Z", "+00:00")
+        # Some legacy rows lack timezone info; assume UTC.
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(_PT_TZ)
+    except (TypeError, ValueError):
+        return None
+
+
+def _fmt_pt(ts_str: Optional[str], *, fmt: str = "%Y-%m-%d %H:%M") -> str:
+    """UTC ISO → 'YYYY-MM-DD HH:MM' in Pacific. '—' on parse failure.
+
+    Default format omits seconds. For per-fill displays where seconds
+    matter, pass `fmt='%Y-%m-%d %H:%M:%S'`.
+    """
+    pt = _to_pt(ts_str)
+    if pt is None:
+        return "—"
+    return pt.strftime(fmt)
+
+
+def _fmt_pt_short(ts_str: Optional[str]) -> str:
+    """Compact 'MMM-DD HH:MM PT' display. Drops the year for tighter
+    table layouts."""
+    pt = _to_pt(ts_str)
+    if pt is None:
+        return "—"
+    return pt.strftime("%m-%d %H:%M")
+
+
+def _clv_summary(
+    *, mode: Optional[str] = None, days: int = 30,
+) -> Optional[dict]:
+    """CLV (closing-line value) summary across all settled fills.
+
+    Returns the operator's headline execution-edge number: average
+    realised payout minus average fill cost, weighted by quantity. A
+    positive number means the bot consistently filled on the right
+    side of the eventual settlement (per CLAUDE.md P1 — execution
+    edge dominates forecasting edge).
+
+    Returns None when no settled fills exist in the window.
+    """
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    where = "WHERE f.ts >= ? AND r.settlement_value_cents IS NOT NULL"
+    params: list = [cutoff]
+    if mode:
+        where += " AND f.mode = ?"
+        params.append(mode)
+    try:
+        with db.cursor() as c:
+            c.execute(
+                "SELECT f.fill_price, f.qty, f.action, f.side, "
+                "       r.settlement_value_cents "
+                "  FROM fills f "
+                "  JOIN market_resolutions r ON r.market_ticker = f.market_ticker "
+                f"  {where} LIMIT 5000",
+                params,
+            )
+            rows = list(c.fetchall())
+    except Exception:
+        return None
+    if not rows:
+        return None
+
+    n = 0
+    total_qty = 0
+    cum_edge_dollars = 0.0
+    n_winners = 0
+    for r in rows:
+        try:
+            fill_px = float(r["fill_price"])
+            payout = float(r["settlement_value_cents"]) / 100.0
+            qty = int(r["qty"])
+            action = r["action"]
+            if action == "buy":
+                edge_per = payout - fill_px
+            else:
+                edge_per = fill_px - payout
+            cum_edge_dollars += edge_per * qty
+            total_qty += qty
+            n += 1
+            if edge_per > 0:
+                n_winners += 1
+        except (TypeError, ValueError):
+            continue
+    if n == 0 or total_qty == 0:
+        return None
+    return {
+        "n_settled": n,
+        "total_qty": total_qty,
+        "avg_edge_per_contract": cum_edge_dollars / total_qty,
+        "total_edge_dollars": cum_edge_dollars,
+        "win_rate": n_winners / n,
+    }
+
+
+def _bankroll_context_subline(mode: str) -> str:
+    """One-line explanation of which bankroll source the page is using.
+    Used as KPI sub-text so the operator never confuses paper notional
+    with live venue cash. Mode is pre-resolved (paper/live/demo)."""
+    if mode in ("live", "demo"):
+        return "venue API · real money"
+    return "paper notional + realised P&L · sim only"
 
 
 def _daily_pnl_rows_filtered(mode: Optional[str] = None) -> list[dict]:
@@ -1257,13 +1442,29 @@ def _bankroll_dynamic_usd(mode: Optional[str] = None) -> Decimal:
     if effective_mode in ("live", "demo"):
         v = static.quantize(Decimal("0.01"))
     else:
-        rows = _daily_pnl_rows_filtered(mode=effective_mode)
+        # Session-19: switched from daily_pnl table to live position
+        # computation. The daily_pnl table is updated by the daily
+        # report job and lags real-time settlements; the user spotted
+        # a $5 discrepancy between dashboard ($39.76) and live
+        # list_positions ($44.86). list_positions is settlement-aware
+        # in real time so it's always correct. Falls back to daily_pnl
+        # if list_positions errors (back-compat).
         cum = Decimal("0")
-        for r in rows:
-            try:
-                cum += Decimal(str(r.get("realized_pnl_dollars") or 0))
-            except (TypeError, ArithmeticError):
-                continue
+        try:
+            from src.core.positions import list_positions
+            for p in list_positions(
+                include_closed=True, mode_filter=effective_mode,
+            ):
+                if p.realised_pnl_usd is not None:
+                    cum += p.realised_pnl_usd
+        except Exception:
+            # Fallback to daily_pnl table if positions module errors
+            rows = _daily_pnl_rows_filtered(mode=effective_mode)
+            for r in rows:
+                try:
+                    cum += Decimal(str(r.get("realized_pnl_dollars") or 0))
+                except (TypeError, ArithmeticError):
+                    continue
         v = (static + cum).quantize(Decimal("0.01"))
     if v < Decimal("1"):
         v = Decimal("1")
@@ -1293,22 +1494,49 @@ def _open_exposure_dollars() -> tuple[float, int]:
 
 
 def _paper_clock_days(venue: str) -> int:
-    """Count distinct UTC days with at least one paper-mode session log.
-    Per CLAUDE.md P6.c, live promotion requires ≥30 days per venue."""
-    paper_dir = LOGS_DIR / "paper"
-    if not paper_dir.exists():
-        return 0
+    """Count distinct UTC days where the runner had ≥1 paper-mode
+    heartbeat with this venue's API actually responding.
+
+    Per CLAUDE.md P6.c live promotion requires ≥30 days per venue,
+    independently. Audit fix: prior version counted session-log
+    file mtimes which (a) gave Kalshi and Polymarket the same total
+    even when one venue was disabled or auth-failed, and (b) counted
+    a day where the runner crashed before any data flowed through.
+
+    The new check uses heartbeats: a day where heartbeats in paper
+    mode wrote a non-null balance for this venue is a paper-day for
+    that venue. The heartbeat raw_json carries
+    `kalshi_balance_usd` / `polymarket_balance_usd` (str or null)
+    and the runner only populates those when the respective
+    `client.get_balance()` succeeded.
+    """
+    key_field = (
+        "kalshi_balance_usd" if venue == "kalshi"
+        else "polymarket_balance_usd"
+    )
     days: set[str] = set()
-    for p in paper_dir.iterdir():
-        # Session file naming: session_<ISO_TS>.jsonl. Both venues run from
-        # the same supervisor, so each paper-day counts for both venues —
-        # that's a simplification; per-venue paper logs would be tighter
-        # but require runner-side logging changes.
-        try:
-            days.add(datetime.fromtimestamp(p.stat().st_mtime, tz=timezone.utc)
-                     .strftime("%Y%m%d"))
-        except OSError:
-            continue
+    try:
+        with db.cursor() as c:
+            c.execute(
+                "SELECT ts, raw_json FROM heartbeats "
+                "WHERE mode = 'paper' AND raw_json IS NOT NULL "
+                "ORDER BY id DESC LIMIT 50000"
+            )
+            for r in c.fetchall():
+                try:
+                    raw = json.loads(r["raw_json"] or "{}")
+                except Exception:
+                    continue
+                val = raw.get(key_field)
+                if val is None or val == "None":
+                    continue
+                ts = r["ts"]
+                if not ts:
+                    continue
+                day = ts[:10]  # YYYY-MM-DD
+                days.add(day)
+    except Exception:
+        pass
     return len(days)
 
 
@@ -1367,9 +1595,13 @@ def _positions_snapshot() -> dict[str, dict]:
     out: dict[str, dict] = {}
     try:
         with db.cursor() as c:
+            # Audit fix: venue lives in the dedicated `fills.venue`
+            # column (added session 13). The previous version read it
+            # from `raw_json` where insert_fill never writes it, so
+            # every PM fill was misattributed to Kalshi on /positions.
             c.execute(
                 "SELECT f.market_ticker, f.module_id, "
-                "       COALESCE(f.raw_json, '{}') AS rj, "
+                "       COALESCE(f.venue, 'kalshi') AS venue, "
                 "       f.side, f.action, f.qty, f.fill_price, f.fee, "
                 "       f.simulated, "
                 "       r.market_result AS result, r.settled_ts "
@@ -1377,13 +1609,7 @@ def _positions_snapshot() -> dict[str, dict]:
                 "    ON r.market_ticker = f.market_ticker"
             )
             for row in c.fetchall():
-                # Derive venue from raw_json if present, else default kalshi.
-                venue = "kalshi"
-                try:
-                    rj = json.loads(row["rj"] or "{}")
-                    venue = rj.get("venue") or "kalshi"
-                except Exception:
-                    pass
+                venue = row["venue"] or "kalshi"
                 key = f"{row['market_ticker']}::{row['module_id']}::{venue}"
                 signed = row["qty"] if row["action"] == "buy" else -row["qty"]
                 if row["side"] == "no":
@@ -1515,10 +1741,15 @@ _MODULE_VENUES: dict[str, tuple[str, ...]] = {
 
 def _promotion_readiness(module_id: str, venue: str) -> dict:
     """Compute P6.c gate status for (module, venue). Returns dict of
-    boolean checks the page can render as ✓/✗."""
+    boolean checks the page can render as ✓/✗.
+
+    Audit fix: metrics now restricted to mode='paper'. Promotion is
+    a paper→live decision; mixing in fill rows from earlier demo or
+    backtest sessions inflates apparent fills + Sortino.
+    """
     bt = _backtest_status(module_id)
     paper_days = _paper_clock_days(venue)
-    metrics = _per_module_metrics(module_id, days=30)
+    metrics = _per_module_metrics(module_id, days=30, mode="paper")
     try:
         from src.core.kill_criteria import CHECKS
         kc = CHECKS.get(module_id)
@@ -2064,27 +2295,82 @@ def _page_now(query: dict | None = None) -> str:
     realised_tone = "good" if cum_realised > 0 else "bad" if cum_realised < 0 else ""
     equity_tone = "good" if (equity - bankroll_static) > 0 else "bad" if (equity - bankroll_static) < 0 else ""
     if is_live:
-        bankroll_sub = "venue API · live balance"
+        # Live: bankroll comes from the same venue API that drives
+        # the venue cards below. To make this relationship visible
+        # to the operator, the venue cards in live mode show a
+        # "(= bankroll)" annotation rather than just "real money".
+        bankroll_sub = "venue API · live (real money)"
         equity_sub = f"bankroll + ${unreal_total:+,.2f} unrealised"
     else:
+        # Paper: bankroll is the paper notional + realised. The
+        # venue cards below show ACTUAL real money on accounts (the
+        # cash that's NOT being paper-traded). Both are useful to
+        # see together — the venue cash is what the operator could
+        # promote to live with.
         bankroll_sub = (
-            f"start ${bankroll_static:,.0f} · {cum_realised:+,.2f} realised"
+            f"paper · start ${bankroll_static:,.0f} · {cum_realised:+,.2f} realised"
         )
         equity_sub = f"bankroll + ${unreal_total:+,.2f} unrealised"
+    # Open positions — actual net contracts held, not orders sitting
+    # in the book. Computed from fills minus settlements (the bot has
+    # no persistent position-book; it's reconstructed each render).
+    n_open_pos = len(open_positions)
+    open_pos_dollars = sum(
+        (abs(float(p.notional_usd or 0)) for p in open_positions), 0.0,
+    )
+
+    # Headline CLV pill — the execution-edge number from CLAUDE.md P1.
+    clv = _clv_summary(mode=flt_mode, days=30)
+    if clv is not None:
+        clv_per = clv["avg_edge_per_contract"]
+        clv_card = _kpi_card(
+            "CLV / contract",
+            f"${clv_per:+.4f}",
+            tone="good" if clv_per > 0 else "bad" if clv_per < 0 else "",
+            sub=f"win {clv['win_rate']*100:.0f}% · n={clv['n_settled']} settled",
+        )
+    else:
+        clv_card = _kpi_card(
+            "CLV / contract", "—",
+            sub="awaiting first settled fill",
+        )
+
+    # Session-19 Overview cleanup: venue cards are removed from the
+    # Overview entirely. They live on /system (full venue + heartbeat
+    # detail). On Overview:
+    #   - Paper mode: bankroll = paper notional; venue cards would be
+    #     real-money distractions on a sim view, so we hide them.
+    #   - Live mode: bankroll IS the venue API balance; showing both
+    #     was duplication. Bankroll's sub-text now spells out the
+    #     per-venue split so the operator still sees the breakdown
+    #     without two cards saying the same thing.
+    if is_live:
+        bk_split_parts = []
+        if bal_k is not None:
+            bk_split_parts.append(f"K ${bal_k:,.0f}")
+        if bal_p is not None:
+            bk_split_parts.append(f"P ${bal_p:,.0f}")
+        bk_split = " + ".join(bk_split_parts) if bk_split_parts else "—"
+        bankroll_sub_full = (
+            f"venue API · {bk_split} · hb {_fmt_age(hb_age_s)}"
+        )
+    else:
+        bankroll_sub_full = bankroll_sub  # paper: "paper · start $X · realised"
+
     venue_row = (
         _kpi_card("Bankroll", f"${bankroll:,.2f}",
                   tone=realised_tone if not is_live else "",
-                  sub=bankroll_sub)
+                  sub=bankroll_sub_full)
         + _kpi_card("Equity (MTM)", f"${equity:,.2f}",
                     tone=equity_tone,
                     sub=equity_sub)
-        + _kpi_card("Kalshi $", f"${bal_k:,.2f}" if bal_k is not None else "—",
-                    sub=f"venue · hb {_fmt_age(hb_age_s)}")
-        + _kpi_card("Polymarket $",
-                    f"${bal_p:,.2f}" if bal_p is not None else "—",
-                    sub="venue · PM API key required")
-        + _kpi_card("Open exposure", f"${open_exposure:,.0f}",
-                    sub=f"{n_open} open orders")
+        + _kpi_card("Open positions", f"{n_open_pos}",
+                    tone="good" if n_open_pos > 0 else "",
+                    sub=f"${open_pos_dollars:,.0f} notional · "
+                        f'<a href="/positions">view</a>')
+        + clv_card
+        + _kpi_card("Open quote orders", f"{n_open}",
+                    sub=f"${open_exposure:,.0f} notional in book")
         + _kpi_card("Last fill", _fmt_age(last_fill_age_s),
                     tone="bad" if (last_fill_age_s is not None
                                     and last_fill_age_s > 4 * 3600
@@ -2104,8 +2390,16 @@ def _page_now(query: dict | None = None) -> str:
         '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-3">'
         + active_pnl_row + '</div>'
         '<div class="text-xs text-gray-500 uppercase tracking-wider mb-1 mt-2">'
-        'Venue + activity</div>'
-        '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">'
+        'Capital + execution edge'
+        '<span class="caption" style="text-transform:none; margin-left:8px;">'
+        + (
+            "bankroll = live venue API balance (real money) · "
+            "see /system for per-venue heartbeat detail"
+            if is_live else
+            "bankroll = paper notional + realised · "
+            "venue cash on exchanges shown on /system"
+        ) + '</span></div>'
+        '<div class="grid grid-cols-2 md:grid-cols-3 gap-3 mb-4">'
         + venue_row + "</div>"
     )
 
@@ -2172,11 +2466,31 @@ def _page_now(query: dict | None = None) -> str:
         + "".join(module_cards) + "</div>"
     )
 
-    # Active alerts
-    alerts = _recent_alerts(limit=8)
-    if alerts:
+    # Active alerts — session-19: filter to last 24h on the Overview
+    # page. Stale alerts (>24h old) get hidden behind a one-line link
+    # to /system (full alerts table). Pre-fix the dashboard would
+    # show 8 runner_crash warnings from 2 days ago, dominating the
+    # screen even when the runner had been healthy for 24h.
+    raw_alerts = _recent_alerts(limit=20)
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+    fresh_alerts: list[dict] = []
+    stale_count = 0
+    for a in raw_alerts:
+        try:
+            a_ts = datetime.fromisoformat(a["ts"].replace("Z", "+00:00"))
+            if a_ts.tzinfo is None:
+                a_ts = a_ts.replace(tzinfo=timezone.utc)
+        except Exception:
+            a_ts = None
+        if a_ts is None or a_ts >= cutoff:
+            fresh_alerts.append(a)
+        else:
+            stale_count += 1
+        if len(fresh_alerts) >= 8:
+            break
+    if fresh_alerts:
         alert_rows = []
-        for a in alerts:
+        for a in fresh_alerts:
             sev = a["severity"]
             sev_pill = "bad" if sev == "critical" else "warn" if sev == "warning" else "muted"
             alert_rows.append(
@@ -2184,20 +2498,31 @@ def _page_now(query: dict | None = None) -> str:
                 f'<span class="pill {sev_pill}">{html.escape(sev)}</span>'
                 f'<code class="text-xs">{html.escape(a["code"])}</code>'
                 f'<div class="flex-1 text-sm text-gray-300">{html.escape(a["message"])}</div>'
-                f'<div class="text-xs text-gray-500 mono">{html.escape(a["ts"])}</div>'
+                f'<div class="text-xs text-gray-500 mono">{html.escape(_fmt_pt(a["ts"]))}</div>'
                 f'</div>'
             )
+        stale_line = (
+            f'<div class="text-xs text-gray-500 mt-2">'
+            f'+{stale_count} older alert(s) hidden — see '
+            f'<a href="/system">/system</a> for full history</div>'
+            if stale_count > 0 else ""
+        )
         alerts_html = (
             '<div class="surface p-3 mb-4">'
             '<div class="text-xs uppercase tracking-wider text-gray-500 mb-2">'
-            'Recent alerts</div>'
-            + "".join(alert_rows) + "</div>"
+            'Recent alerts <span class="text-gray-600 normal-case">(last 24h)</span></div>'
+            + "".join(alert_rows) + stale_line + "</div>"
         )
     else:
+        if stale_count > 0:
+            msg = (
+                f'No alerts in the last 24h ({stale_count} older — '
+                f'see <a href="/system">/system</a>).'
+            )
+        else:
+            msg = 'No alerts. <a class="ml-2" href="/system">/system</a>'
         alerts_html = (
-            '<div class="surface p-3 mb-4 text-sm text-gray-500">'
-            'No alerts in the last 50 events. <a class="ml-2" href="/system">/system</a>'
-            '</div>'
+            f'<div class="surface p-3 mb-4 text-sm text-gray-500">{msg}</div>'
         )
 
     # Bottom rail — universe + mappings
@@ -2257,10 +2582,25 @@ def _page_now(query: dict | None = None) -> str:
             x_title="hour (UTC)", y_title="fills",
         )
     else:
+        # Be honest about WHY this is empty rather than saying "no data."
+        hour_now = datetime.now(timezone.utc).hour
+        is_overnight = hour_now < 13 or hour_now >= 2
+        hint = (
+            "Probably normal — US business hours (13:00–02:00 UTC) is "
+            "when Kalshi public-trade volume is highest, and paper "
+            "fills require a public trade printing through your limit. "
+            if is_overnight
+            else "This IS during US business hours, which is unusual. "
+                 "Check the WS connection and watchlist liquidity — "
+        )
         fills_chart_html = (
-            '<div class="surface p-4 mb-4 text-sm text-gray-500">'
-            'No fills in the last 48h. <a href="/fills">/fills</a> · '
-            '<a href="/system">/system</a> for pipeline state.</div>'
+            '<div class="surface p-4 mb-4 text-sm" style="color:var(--fg-2);">'
+            f'<strong>No fills in the last 48h.</strong> {hint}'
+            '<a href="/fills">/fills</a> for fill history · '
+            '<a href="/funnel">/funnel</a> for risk-block diagnosis · '
+            '<a href="/system">/system</a> for pipeline state · '
+            '<a href="/markets">/markets</a> to check liquid count.'
+            '</div>'
         )
 
     body = (
@@ -2315,7 +2655,18 @@ def _page_promotion(_query: dict | None = None) -> str:
         '<th>READY?</th>'
         '</tr></thead><tbody>'
     )
+    # Hide inert cross-venue modules — they're enabled=False until
+    # outcome_mappings.yaml is populated (Stage 2 deferred per the
+    # session-7 D7-8 decision). Showing them on /promotion creates
+    # a permanent wall of "incomplete" pills with no operator action.
+    inert_modules = {
+        "cross_venue_lead_lag",
+        "cross_venue_retail_fade",
+        "cross_venue_calibration_residual",
+    }
     for mid, venues in _MODULE_VENUES.items():
+        if mid in inert_modules:
+            continue
         for venue in venues:
             r = _promotion_readiness(mid, venue)
             ready_pill = (
@@ -2341,6 +2692,14 @@ def _page_promotion(_query: dict | None = None) -> str:
                 f'</tr>'
             )
     body += '</tbody></table></div>'
+    body += (
+        '<div class="text-xs text-gray-500 mt-2">'
+        'Cross-venue Modules 7/8/9 are intentionally hidden — they remain '
+        '<code>enabled=False</code> pending population of '
+        '<code>config/outcome_mappings.yaml</code> (Stage 2 deferred per '
+        'session-7 D7-8). They appear once mappings are verified.'
+        '</div>'
+    )
 
     # Kill criteria — embedded directly here (session-16 consolidation;
     # /killcriteria is now a legacy alias). The two pages had near-
@@ -2411,8 +2770,29 @@ def _page_performance(query: dict | None = None) -> str:
     period_total = sum(_today_pnl_by_module(mode=flt_mode or None).values())
     wtd, mtd = _wtd_mtd_pnl(mode=flt_mode or None)
     cum_pnl_total = period_total + (mtd - period_total)  # mtd captures longer
+    # CLV is the headline execution-edge number per CLAUDE.md P1.
+    # Surface it in the KPI strip so the operator sees it immediately
+    # without having to scroll to a chart on /fills.
+    clv = _clv_summary(mode=flt_mode or None, days=30)
+    if clv is not None:
+        clv_per = clv["avg_edge_per_contract"]
+        clv_tone = "good" if clv_per > 0 else "bad" if clv_per < 0 else ""
+        clv_card = _kpi_card(
+            "CLV / contract",
+            f"${clv_per:+.4f}",
+            tone=clv_tone,
+            sub=(f"win {clv['win_rate']*100:.0f}% · "
+                 f"n={clv['n_settled']} settled · "
+                 f"total ${clv['total_edge_dollars']:+,.2f}"),
+        )
+    else:
+        clv_card = _kpi_card(
+            "CLV / contract", "—",
+            sub="awaiting settled fills (need ≥1 resolved market)",
+        )
+
     body += (
-        '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">'
+        '<div class="grid grid-cols-2 md:grid-cols-5 gap-3 mb-4">'
         + _kpi_card("Bankroll", f"${float(bankroll):,.2f}",
                     sub=f"{flt_mode or 'active mode'} · {bankroll_source}")
         + _kpi_card("Today P&L",
@@ -2425,14 +2805,38 @@ def _page_performance(query: dict | None = None) -> str:
         + _kpi_card("MTD P&L", f"${mtd:+,.2f}",
                     tone="good" if mtd >= 0 else "bad",
                     sub="month-to-date")
+        + clv_card
         + '</div>'
     )
+
+    # CLV explainer (always shown — quietly when CLV is empty)
+    body += (
+        '<div class="chart-hint mb-4">'
+        '<strong>CLV (closing-line value)</strong> is the average edge '
+        'per contract: <code>realised payout − fill price</code> for '
+        'buys, sign-flipped for sells. Positive CLV means the bot '
+        'consistently filled on the right side of the eventual '
+        'settlement — the empirical test of whether maker quotes are '
+        'capturing edge net of adverse selection (CLAUDE.md P1).'
+        '</div>'
+    )
+
+    # ---- LIP shadow rebate (session-19 gap-1 closure) ----
+    # Real Kalshi pays LIP rebates as end-of-period batch settlements.
+    # Paper mode never sees them, so the bot's _score formula factors
+    # rebate into trade decisions but no rebate income lands in P&L.
+    # The shadow accumulator persists per-quote estimates so the
+    # operator can see "we WOULD have earned $X today" before live.
+    body += _lip_shadow_rebate_section(mode=flt_mode or None)
 
     # Equity curve — mode-filtered
     labels, total_series, per_module = _equity_curve_data(
         days=30, mode=flt_mode or None,
     )
     body += _equity_curve_chart(labels, total_series, per_module)
+
+    # CLV scatter — promoted from /fills. Mode-filtered.
+    body += _performance_clv_chart(mode=flt_mode or None, days=30)
 
     # P&L attribution stacked area — surfaces "which module drives
     # today's P&L move?" without flipping between cards.
@@ -2660,8 +3064,10 @@ def _page_performance_drill(
     # Module-specific drill
     if module_id == "flb_residual":
         body += _flb_drilldown_html()
+        body += _flb_orders_vs_fills_html()
     elif module_id == "lip_mm":
         body += _lip_drilldown_html()
+        body += _module_orders_vs_fills_html("lip_mm", label="LIP MM")
     elif module_id == "informed_flow_fader":
         body += _iff_drilldown_html()
 
@@ -2734,6 +3140,154 @@ def _mz_diagnostic_block(module_id: str) -> str:
         f'(z|>1.96 on either coefficient triggers).'
         f'</div></div>'
     )
+
+
+def _module_orders_vs_fills_html(module_id: str, *, label: str) -> str:
+    """Generic per-market quote-efficiency table for any module.
+
+    Same shape as _flb_orders_vs_fills_html but parameterised. Used
+    by FLB and LIP MM drill-downs.
+    """
+    try:
+        with db.cursor() as c:
+            c.execute(
+                "SELECT market_ticker, "
+                "       COUNT(*) AS n_orders, "
+                "       (SELECT COUNT(*) FROM fills f "
+                "         WHERE f.market_ticker = o.market_ticker "
+                "           AND f.module_id = ?) AS n_fills "
+                "  FROM orders o "
+                " WHERE module_id = ? "
+                " GROUP BY market_ticker "
+                "HAVING n_orders > 5 "
+                " ORDER BY n_fills DESC LIMIT 25",
+                (module_id, module_id),
+            )
+            rows = list(c.fetchall())
+    except Exception:
+        return ""
+    if not rows:
+        return ""
+    total_orders = sum(r["n_orders"] for r in rows)
+    total_fills = sum(r["n_fills"] for r in rows)
+    overall = (total_fills / total_orders * 100) if total_orders else 0.0
+    out = (
+        f'<h3 class="text-sm font-semibold text-gray-300 mt-4 mb-2">'
+        f'{html.escape(label)} · per-market quote efficiency</h3>'
+        '<div class="surface p-3 text-xs mb-3" style="color:var(--fg-2);">'
+        f'<strong style="color:var(--fg-1);">Across {len(rows)} markets:</strong> '
+        f'{total_orders:,} re-quotes → {total_fills:,} fills '
+        f'(<strong>{overall:.2f}%</strong> per-quote rate). '
+        'NOTE: this is NOT comparable to Bürgi θ=0.60 — θ measures the '
+        'probability of fill GIVEN a public-trade event reaches our price; '
+        'this measures fills per cancel-replace, which is naturally 100-1000× '
+        'lower because most quotes get cancelled before any matching trade. '
+        'A per-quote rate of 0.5-3% translates to ~30-60% per-trade-event.'
+        '</div>'
+    )
+    rows_html = []
+    for r in rows:
+        n_o, n_f = r["n_orders"], r["n_fills"]
+        rate = (n_f / n_o * 100) if n_o else 0.0
+        tone = "good" if n_f > 0 else "muted"
+        rows_html.append([
+            f'<a class="mono text-xs" href="/trace?ticker={html.escape(r["market_ticker"])}">{html.escape(r["market_ticker"])}</a>',
+            f'{n_o:,}',
+            f'<span class="{tone}">{n_f}</span>',
+            f'{rate:.2f}%',
+        ])
+    out += _table(
+        rows_html,
+        ["market", "quote re-posts", "fills", "fill rate (per quote)"],
+        num_cols={1, 2, 3},
+    )
+    return out
+
+
+def _flb_orders_vs_fills_html() -> str:
+    """Per-market quote count vs fill count vs Bürgi θ=0.60 prediction.
+
+    Bürgi 2026 §4 reports an empirical maker-matching probability of
+    θ=0.60 for orders that rest at the BBO. Our paper sim caps this
+    at 50% (MAKER_FILL_SHARE in execution.py:347) for a defensive
+    estimate; live Kalshi may pay closer to 60-80% on tight markets.
+
+    This panel surfaces:
+    - Total quotes posted per market (= cancel-replace count)
+    - Total fills per market
+    - Implied fill rate (fills / quotes) — should be 1-5% for a
+      maker doing its job (most quotes get cancelled before they
+      fill). MUCH lower than Bürgi θ because θ measures fill
+      probability for orders that REACH a public-trade event, not
+      for every cancel-replace.
+    - Compared against θ=0.60 baseline from the paper.
+
+    Operator's question this answers: 'is the paper sim's 50%
+    MAKER_FILL_SHARE roughly matching the rate Bürgi predicts?'
+    """
+    try:
+        with db.cursor() as c:
+            c.execute(
+                "SELECT market_ticker, "
+                "       COUNT(*) AS n_orders, "
+                "       (SELECT COUNT(*) FROM fills f "
+                "         WHERE f.market_ticker = o.market_ticker "
+                "           AND f.module_id = 'flb_residual') AS n_fills "
+                "  FROM orders o "
+                " WHERE module_id = 'flb_residual' "
+                " GROUP BY market_ticker "
+                "HAVING n_orders > 5 "
+                " ORDER BY n_fills DESC LIMIT 25"
+            )
+            rows = list(c.fetchall())
+    except Exception:
+        return ""
+    if not rows:
+        return ""
+
+    total_orders = sum(r["n_orders"] for r in rows)
+    total_fills = sum(r["n_fills"] for r in rows)
+    overall_rate = (total_fills / total_orders * 100) if total_orders else 0.0
+
+    out = (
+        '<h3 class="text-sm font-semibold text-gray-300 mt-4 mb-2">'
+        'FLB quote efficiency · per-market orders → fills</h3>'
+        '<div class="surface p-3 text-xs mb-3" style="color:var(--fg-2);">'
+        '<strong style="color:var(--fg-1);">How to read this:</strong> '
+        f'across {len(rows)} active FLB markets, {total_orders:,} quote '
+        f'cancel-replaces produced {total_fills:,} fills '
+        f'(<strong>{overall_rate:.2f}%</strong> overall fill efficiency). '
+        '<strong>This is NOT comparable to Bürgi θ=0.60.</strong> '
+        'Bürgi\'s θ measures the probability that a resting order at '
+        'the BBO gets filled when a public trade event reaches our '
+        'price — not the probability that any given cancel-replace '
+        'produces a fill. Our paper sim uses MAKER_FILL_SHARE=0.50 as '
+        'a defensive proxy for θ. In a busy market a single resting '
+        'order may sit through many cancel-replace cycles before a '
+        'matching trade arrives, so per-quote fill rates of 0.5-3% '
+        'translate to per-trade-event fill rates of 30-60%.'
+        '</div>'
+    )
+
+    rows_html = []
+    for r in rows:
+        n_o = r["n_orders"]
+        n_f = r["n_fills"]
+        rate = (n_f / n_o * 100) if n_o else 0.0
+        # Color tone based on whether we're getting any fills at all
+        tone = "good" if n_f > 0 else "muted"
+        rows_html.append([
+            f'<a class="mono text-xs" href="/trace?ticker={html.escape(r["market_ticker"])}">{html.escape(r["market_ticker"])}</a>',
+            f'{n_o:,}',
+            f'<span class="{tone}">{n_f}</span>',
+            f'{rate:.2f}%',
+        ])
+    out += _table(
+        rows_html,
+        ["market", "quote re-posts", "fills", "fill rate (per quote)"],
+        num_cols={1, 2, 3},
+    )
+    return out
 
 
 def _flb_drilldown_html() -> str:
@@ -3062,9 +3616,17 @@ def _iff_drilldown_html() -> str:
 
 
 def _page_markets(query: dict | None = None) -> str:
-    """Watchlist + cross-venue mappings + discovery output."""
+    """Watchlist + cross-venue mappings + discovery output.
+
+    Audit fix: /markets is in _FILTERABLE_ROUTES (so the global
+    venue/period bar renders) but the watchlist previously ignored
+    the venue filter. The venue param now narrows the watchlist
+    table; mappings/discovery tabs are config views and remain
+    venue-agnostic by design.
+    """
     query = query or {}
     tab = query.get("tab", "watchlist")
+    flt_venue = _normalise_venue(query.get("venue"))
     body = (
         '<div class="flex gap-2 mb-4 text-sm">'
         + ' '.join(
@@ -3081,12 +3643,12 @@ def _page_markets(query: dict | None = None) -> str:
     elif tab == "discovery":
         body += _markets_discovery_html()
     else:
-        body += _markets_watchlist_html()
+        body += _markets_watchlist_html(venue_filter=flt_venue)
 
     return _layout("Markets", body, active_path="/markets", refresh_seconds=30)
 
 
-def _markets_watchlist_html() -> str:
+def _markets_watchlist_html(venue_filter: str = "") -> str:
     """Live watchlist with mid prices + freshness + venue split.
 
     Session-16 rebuild: instead of just listing universe-snapshot
@@ -3105,10 +3667,16 @@ def _markets_watchlist_html() -> str:
             )
             snap_row = c.fetchone()
             # Live mids — what the watchlist is currently tracking
-            c.execute(
+            mid_sql = (
                 "SELECT market_ticker, venue, mid, yes_bid, yes_ask, ts, "
-                "       ingested_ts FROM market_mids ORDER BY ingested_ts DESC"
+                "       ingested_ts FROM market_mids"
             )
+            mid_params: list = []
+            if venue_filter:
+                mid_sql += " WHERE venue = ?"
+                mid_params.append(venue_filter)
+            mid_sql += " ORDER BY ingested_ts DESC"
+            c.execute(mid_sql, mid_params)
             mid_rows = list(c.fetchall())
     except Exception:
         snap_row, mid_rows = None, []
@@ -3149,26 +3717,86 @@ def _markets_watchlist_html() -> str:
     for r in mid_rows:
         by_venue.setdefault(r["venue"] or "kalshi", []).append(dict(r))
 
+    # Compute liquidity bucket per row: "liquid" = both sides quoted +
+    # spread <= 3¢, "thin" = both sides quoted + spread <= 10¢, else
+    # "wide" (one-sided or huge spread = effectively untradable).
+    def _liquidity_bucket(r: dict) -> str:
+        try:
+            yb = r["yes_bid"]
+            ya = r["yes_ask"]
+            if yb is None or ya is None:
+                return "wide"
+            sp = float(ya) - float(yb)
+            if sp <= 0.03:
+                return "liquid"
+            if sp <= 0.10:
+                return "thin"
+            return "wide"
+        except (TypeError, ValueError):
+            return "wide"
+
+    enriched = []
+    for r in mid_rows:
+        rd = dict(r)
+        rd["_liq"] = _liquidity_bucket(rd)
+        enriched.append(rd)
+    n_liquid = sum(1 for r in enriched if r["_liq"] == "liquid")
+    n_thin = sum(1 for r in enriched if r["_liq"] == "thin")
+    n_wide = sum(1 for r in enriched if r["_liq"] == "wide")
+
     out += (
-        '<div class="grid grid-cols-1 md:grid-cols-3 gap-3 mb-4">'
-        + _kpi_card("Tracked markets", str(len(mid_rows)),
-                    sub="market_mids · live")
-        + _kpi_card("Kalshi", str(len(by_venue.get("kalshi", []))),
-                    sub="K side")
-        + _kpi_card("Polymarket", str(len(by_venue.get("polymarket", []))),
-                    sub="PM side")
+        '<div class="grid grid-cols-2 md:grid-cols-5 gap-3 mb-4">'
+        + _kpi_card("Tracked", str(len(mid_rows)),
+                    sub="market_mids · all venues")
+        + _kpi_card("Liquid (≤3¢)", str(n_liquid),
+                    tone="good" if n_liquid > 5 else "warn",
+                    sub="tradable · maker-friendly")
+        + _kpi_card("Thin (3–10¢)", str(n_thin),
+                    sub="thin book · taker-only")
+        + _kpi_card("Wide (>10¢)", str(n_wide),
+                    sub="effectively dead — won't fill")
+        + _kpi_card("K · PM split",
+                    f"{len(by_venue.get('kalshi', []))} · "
+                    f"{len(by_venue.get('polymarket', []))}",
+                    sub="per venue")
         + '</div>'
     )
 
-    # Build the table — one row per (ticker, venue), with stale flag
+    # Operator hint — most markets in the universe are "wide" by nature;
+    # tell them how to act on the liquid count.
+    if n_liquid < 5:
+        out += (
+            '<div class="chart-hint mb-4" '
+            'style="border-left-color:var(--warn); '
+            'background:rgba(251,191,36,0.06);">'
+            f'<strong>Only {n_liquid} liquid markets right now.</strong> '
+            'Fills require liquid markets. Common causes: overnight '
+            '(US off-hours, fewer trades), weekend, or watchlist '
+            'dominated by long-tail markets. Fix levers: raise the '
+            'volume floor in <code>_build_watchlist</code> '
+            '(<code>src/live/runner.py</code>), or wait for US '
+            'business hours when volume returns.'
+            '</div>'
+        )
+
+    # Build the table — sorted liquid-first so operator sees actionable
+    # markets at the top, not a wall of dead 96¢-spread tickers.
+    enriched.sort(key=lambda r: (
+        {"liquid": 0, "thin": 1, "wide": 2}[r["_liq"]],
+        # within bucket: tighter spread first
+        (float(r["yes_ask"]) - float(r["yes_bid"]))
+        if r["yes_bid"] is not None and r["yes_ask"] is not None
+        else 1.0,
+    ))
+
     out += (
         '<div class="section-title">Live watchlist '
-        '<span class="caption">latest mid + freshness · '
+        '<span class="caption">sorted by liquidity (tight spreads first) · '
         f'{len(mid_rows)} markets</span></div>'
     )
     rows = []
     now = datetime.now(timezone.utc)
-    for r in mid_rows[:200]:  # cap at 200 to avoid huge tables
+    for r in enriched[:200]:  # cap at 200 to avoid huge tables
         try:
             ing = datetime.fromisoformat(r["ingested_ts"].replace("Z", "+00:00"))
             age = (now - ing).total_seconds()
@@ -3185,7 +3813,7 @@ def _markets_watchlist_html() -> str:
             fresh_pill = '<span class="pill warn">aging</span>'
         else:
             fresh_pill = '<span class="pill bad">stale</span>'
-        # Spread = ask - bid
+        # Spread = ask - bid, with liquidity pill
         spread = "—"
         try:
             if r["yes_bid"] is not None and r["yes_ask"] is not None:
@@ -3193,18 +3821,24 @@ def _markets_watchlist_html() -> str:
                 spread = f"{sp*100:.1f}¢"
         except (TypeError, ValueError):
             pass
+        liq_pill = (
+            '<span class="pill good">liquid</span>' if r["_liq"] == "liquid"
+            else '<span class="pill warn">thin</span>' if r["_liq"] == "thin"
+            else '<span class="pill bad">wide</span>'
+        )
         rows.append([
-            f'<a class="mono text-xs" href="/trace?ticker={html.escape(r["market_ticker"])}">{html.escape(r["market_ticker"][:38])}</a>',
+            f'<a class="mono text-xs" href="/trace?ticker={html.escape(r["market_ticker"])}" title="{html.escape(r["market_ticker"])}">{html.escape(r["market_ticker"])}</a>',
             _venue_pill(r["venue"] or "kalshi"),
             f'${float(r["mid"]):.4f}' if r["mid"] else "—",
             f'<span class="mono">{spread}</span>',
+            liq_pill,
             fresh_pill,
             (f"{int(age)}s" if age is not None else "—"),
         ])
     out += _table(
         rows,
-        ["ticker", "venue", "mid", "spread", "freshness", "age"],
-        num_cols={2, 3, 5},
+        ["ticker", "venue", "mid", "spread", "liquidity", "freshness", "age"],
+        num_cols={2, 3, 6},
     )
     return out
 
@@ -3304,7 +3938,7 @@ def _page_fills(query: dict | None = None) -> str:
                 "SELECT module_id, COALESCE(venue, 'kalshi') AS venue, "
                 "       COUNT(*) AS n, "
                 "       SUM(CAST(fill_price AS REAL) * qty) AS notional, "
-                "       SUM(CAST(fee AS REAL) * qty) AS fee_total "
+                "       SUM(CAST(fee AS REAL)) AS fee_total "
                 f"  FROM fills {where} GROUP BY module_id, venue "
                 "  ORDER BY n DESC",
                 params,
@@ -3355,8 +3989,12 @@ def _page_fills(query: dict | None = None) -> str:
     # KPIs
     n_real = sum(1 for r in rows if not r["simulated"])
     n_sim = len(rows) - n_real
+    # Fee in the fills table is TOTAL for the fill (already includes
+    # qty × per-contract). Pre-session-19 the dashboard multiplied by
+    # qty AGAIN, inflating reported fees by ~7× (avg qty per fill).
+    # positions.py uses fee directly and is correct.
     total_notional = sum(float(r["fill_price"]) * r["qty"] for r in rows)
-    total_fee = sum(float(r["fee"]) * r["qty"] for r in rows)
+    total_fee = sum(float(r["fee"]) for r in rows)
     body += (
         '<div class="grid grid-cols-1 md:grid-cols-5 gap-3 mb-4">'
         + _kpi_card("Fills shown", str(len(rows)),
@@ -3370,7 +4008,10 @@ def _page_fills(query: dict | None = None) -> str:
         + '</div>'
     )
 
-    # Hourly cadence chart
+    # Hourly cadence chart. Audit fix: venue filter now applied here
+    # too — previously the KPI cards above respected venue but the
+    # cadence bars did not, so a venue=polymarket page showed PM
+    # totals next to all-venue hourly bars.
     chart_where_parts: list[str] = []
     chart_params: list = []
     if flt_module:
@@ -3379,6 +4020,9 @@ def _page_fills(query: dict | None = None) -> str:
     if flt_mode:
         chart_where_parts.append("AND mode = ?")
         chart_params.append(flt_mode)
+    if flt_venue:
+        chart_where_parts.append("AND COALESCE(venue, 'kalshi') = ?")
+        chart_params.append(flt_venue)
     fill_labels, fill_counts = _hourly_series(
         "fills", hours=flt_hours,
         where=" ".join(chart_where_parts),
@@ -3466,11 +4110,11 @@ def _page_fills(query: dict | None = None) -> str:
                else '<span class="pill good">real</span>')
         action_tone = "good" if r["action"] == "buy" else "warn"
         fr.append([
-            f'<span class="mono text-xs">{html.escape(r["ts"][:19])}</span>',
+            f'<span class="mono text-xs" title="{html.escape(r["ts"])} UTC">{html.escape(_fmt_pt(r["ts"], fmt="%m-%d %H:%M:%S"))}</span>',
             f'<span class="tag-mini">{html.escape(r["mode"])}</span>',
             _venue_pill(r["venue"]),
             f'<a class="mono" href="/fills?module={html.escape(r["module_id"] or "")}">{html.escape(r["module_id"] or "")}</a>',
-            f'<a class="mono text-xs" href="/trace?ticker={html.escape(r["market_ticker"])}">{html.escape(r["market_ticker"][:30])}</a>',
+            f'<a class="mono text-xs" href="/trace?ticker={html.escape(r["market_ticker"])}" title="{html.escape(r["market_ticker"])}">{html.escape(r["market_ticker"])}</a>',
             f'<span class="{action_tone}">{r["side"]} {r["action"]}</span>',
             str(r["qty"]),
             f'${float(r["fill_price"]):.3f}',
@@ -3576,6 +4220,166 @@ def _flb_term_histogram_html() -> str:
     )
 
 
+def _performance_clv_chart(*, mode: Optional[str] = None, days: int = 30) -> str:
+    """CLV scatter for /performance — fetches its own data, mode-aware.
+
+    Differs from _clv_scatter_html (used on /fills) in that it queries
+    the DB itself rather than taking pre-fetched rows. Renders the
+    same scatter so the operator sees per-module adverse-selection
+    visually.
+    """
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    where = "WHERE f.ts >= ? AND r.settlement_value_cents IS NOT NULL"
+    params: list = [cutoff]
+    if mode:
+        where += " AND f.mode = ?"
+        params.append(mode)
+    try:
+        with db.cursor() as c:
+            c.execute(
+                "SELECT f.fill_price, f.qty, f.fee, f.side, f.action, "
+                "       f.module_id, COALESCE(f.venue, 'kalshi') AS venue, "
+                "       r.settlement_value_cents, r.market_result "
+                f"  FROM fills f "
+                f"  JOIN market_resolutions r ON r.market_ticker = f.market_ticker "
+                f"  {where} LIMIT 1000",
+                params,
+            )
+            rows = list(c.fetchall())
+    except Exception:
+        return ""
+    if not rows:
+        return (
+            '<div class="surface p-4 mb-4 text-sm" style="color:var(--fg-2);">'
+            'CLV scatter unavailable: no settled fills yet in this window. '
+            'A market must <em>resolve</em> (binary settles to YES=$1 or NO=$0) '
+            'before its fill becomes a CLV data point. '
+            'Most fills have been on markets that haven\'t resolved yet.'
+            '</div>'
+        )
+    return _clv_scatter_html(rows)
+
+
+def _lip_shadow_rebate_section(*, mode: Optional[str] = None) -> str:
+    """Render the LIP shadow rebate section for /performance.
+
+    Reads from the lip_estimates table (session-19 gap-1 closure).
+    Shows: today's estimated rebate, last 7 days totals, per-market
+    breakdown of last 24h. Paper-mode rebates are ESTIMATES — real
+    Kalshi pays end-of-period batch settlements that don't land in
+    paper. The estimate uses the same formula as `_score`'s e_lip
+    term: (your_size / target_size) × (pool / period_seconds).
+    """
+    from datetime import date, timedelta as _td
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    week_ago = (datetime.now(timezone.utc) - _td(days=7)).strftime("%Y-%m-%d")
+
+    where = "WHERE date >= ?"
+    params: list = [week_ago]
+    if mode:
+        where += " AND mode = ?"
+        params.append(mode)
+
+    try:
+        with db.cursor() as c:
+            # Today's total
+            today_params = [today] + ([mode] if mode else [])
+            today_where = "WHERE date = ?" + (" AND mode = ?" if mode else "")
+            c.execute(
+                "SELECT COALESCE(SUM(CAST(estimated_rebate_usd AS REAL)),0) AS s, "
+                "       COALESCE(SUM(n_quote_seconds),0) AS qs "
+                f"  FROM lip_estimates {today_where}",
+                today_params,
+            )
+            r = c.fetchone()
+            today_rebate = float(r["s"] or 0)
+            today_quote_secs = int(r["qs"] or 0)
+
+            # Last 7d total
+            c.execute(
+                "SELECT COALESCE(SUM(CAST(estimated_rebate_usd AS REAL)),0) AS s "
+                f"  FROM lip_estimates {where}",
+                params,
+            )
+            week_rebate = float(c.fetchone()["s"] or 0)
+
+            # Per-market breakdown today
+            c.execute(
+                "SELECT market_ticker, "
+                "       CAST(estimated_rebate_usd AS REAL) AS r, "
+                "       n_quote_seconds AS qs, last_updated_ts "
+                f"  FROM lip_estimates {today_where} "
+                "  ORDER BY r DESC LIMIT 20",
+                today_params,
+            )
+            per_market = list(c.fetchall())
+    except Exception:
+        return ""
+
+    if today_rebate == 0 and week_rebate == 0:
+        return (
+            '<div class="surface p-3 mb-4 text-sm" style="color:var(--fg-2);">'
+            '<strong>LIP shadow rebate</strong>: no estimates yet. The '
+            'accumulator populates as LIP MM quotes — start the runner '
+            'and check back after a quote refresh cycle (30s).'
+            '</div>'
+        )
+
+    # Daily-average from week
+    daily_avg = week_rebate / 7
+
+    body = (
+        '<div class="section-title">LIP shadow rebate '
+        '<span class="caption">paper-mode estimate · real rebate paid '
+        'by Kalshi as end-of-period batch settlement</span></div>'
+        '<div class="grid grid-cols-1 md:grid-cols-3 gap-3 mb-4">'
+        + _kpi_card("Today (est)", f"${today_rebate:+,.4f}",
+                    tone="good" if today_rebate > 0 else "",
+                    sub=f"{today_quote_secs:,} quote-seconds")
+        + _kpi_card("7d total (est)", f"${week_rebate:+,.4f}",
+                    tone="good" if week_rebate > 0 else "",
+                    sub=f"avg ${daily_avg:,.4f}/day")
+        + _kpi_card("Status", "estimate-only",
+                    tone="warn",
+                    sub="real rebate lands at period end")
+        + '</div>'
+    )
+
+    if per_market:
+        body += (
+            '<div class="section-title">Today\'s estimated rebate by market'
+            '<span class="caption">top 20 by estimated rebate</span></div>'
+        )
+        rows = [[
+            f'<a class="mono text-xs" href="/trace?ticker={html.escape(m["market_ticker"])}">{html.escape(m["market_ticker"])}</a>',
+            f'${float(m["r"]):.4f}',
+            f'{int(m["qs"]):,}',
+            f'<span class="mono text-xs" title="{html.escape(m["last_updated_ts"])} UTC">{_fmt_pt(m["last_updated_ts"], fmt="%m-%d %H:%M:%S")}</span>',
+        ] for m in per_market]
+        body += _table(
+            rows,
+            ["ticker", "est rebate", "quote-secs", "last updated"],
+            num_cols={1, 2},
+        )
+
+    body += (
+        '<div class="chart-hint mt-3">'
+        'How this works: Kalshi LIP pays a share of each market\'s '
+        'reward pool based on (your_size × distance_multiplier) summed '
+        'across 1-second snapshots over the period. The bot estimates '
+        'this per quote-emission using the formula in '
+        '<code>estimate_lip_reward_per_contract_per_second</code>. The '
+        'estimate ASSUMES we know <code>total_qualifying_size</code> '
+        '(the pool of OTHER makers competing for the same rebate); if '
+        'reality has more makers, our share is smaller and actual '
+        'rebate will be lower than estimated. Use this as an upper-bound '
+        'sanity check, not a guarantee.'
+        '</div>'
+    )
+
+    return body
+
+
 def _clv_scatter_html(clv_rows: list) -> str:
     """Render the CLV (closing line value) scatter chart.
 
@@ -3667,17 +4471,27 @@ def _clv_scatter_html(clv_rows: list) -> str:
 # ---- /funnel — signal-to-fill conversion --------------------------------
 
 
-def _risk_blocks_summary_html(cutoff: str, mode_filter: str = "") -> str:
+def _risk_blocks_summary_html(
+    cutoff: str, mode_filter: str = "", venue_filter: str = "",
+) -> str:
     """T49: surface why orders are getting REJECTED by the risk manager.
 
     Joins ``risk_blocks`` aggregated by primary_code. Operator answer
     to "why aren't signals becoming orders?"
+
+    Audit fix: previously venue_filter was ignored, so a /funnel page
+    filtered to venue=polymarket would still report Kalshi-side risk
+    blocks. The risk_blocks table has its own venue column from
+    session 16 T49.
     """
     where_extra = ""
     params: list = [cutoff]
     if mode_filter:
-        where_extra = " AND mode = ?"
+        where_extra += " AND mode = ?"
         params.append(mode_filter)
+    if venue_filter:
+        where_extra += " AND venue = ?"
+        params.append(venue_filter)
     try:
         with db.cursor() as c:
             c.execute(
@@ -3726,7 +4540,9 @@ def _risk_blocks_summary_html(cutoff: str, mode_filter: str = "") -> str:
     return block
 
 
-def _funnel_diagnosis_html(cutoff: str, mode_filter: str = "") -> str:
+def _funnel_diagnosis_html(
+    cutoff: str, mode_filter: str = "", venue_filter: str = "",
+) -> str:
     """Diagnose 'lots of signals, no fills' with live data.
 
     Surfaces the operationally critical question: WHY is the bot
@@ -3742,31 +4558,53 @@ def _funnel_diagnosis_html(cutoff: str, mode_filter: str = "") -> str:
       few fill opportunities).
     - Risk/cap blocking — surfaced separately by
       ``_risk_blocks_summary_html`` (T49).
+
+    Audit fix: the join to ``market_mids`` now matches on BOTH
+    market_ticker AND venue. The previous query joined on ticker
+    only, so an order on Polymarket would average mids from any
+    Kalshi market that happened to share its slug — the
+    "current_mid" column for PM rows was effectively garbage. Mode
+    and venue filters from the global filter bar are now honoured
+    too.
     """
     rows: list[dict] = []
+    extras = ""
+    extra_params: list = []
+    if mode_filter:
+        extras += " AND o.mode = ?"
+        extra_params.append(mode_filter)
+    if venue_filter:
+        extras += " AND COALESCE(o.venue, 'kalshi') = ?"
+        extra_params.append(venue_filter)
     try:
         with db.cursor() as c:
-            # Per-(module, ticker) recent order vs current mid distance.
-            # Joins orders to market_mids — flags when bot quotes far
-            # from the inside.
-            c.execute("""
+            # Per-(module, ticker, venue) recent order vs current mid.
+            # The market_mids row is keyed (market_ticker, venue) so
+            # the join must include venue or we mis-pair PM orders
+            # against Kalshi mids and vice versa.
+            c.execute(f"""
                 SELECT o.module_id,
                        o.market_ticker,
+                       COALESCE(o.venue, 'kalshi') AS venue,
                        AVG(CAST(o.limit_price AS REAL)) AS avg_quote_px,
                        AVG(CAST(m.mid AS REAL)) AS current_mid,
                        COUNT(*) AS n_orders,
                        (SELECT COUNT(*) FROM fills f
                           WHERE f.module_id = o.module_id
                             AND f.market_ticker = o.market_ticker
+                            AND COALESCE(f.venue, 'kalshi') =
+                                COALESCE(o.venue, 'kalshi')
                             AND f.ts >= ?) AS n_fills
                   FROM orders o
-                  LEFT JOIN market_mids m ON m.market_ticker = o.market_ticker
-                 WHERE o.ts >= ?
-                 GROUP BY o.module_id, o.market_ticker
+                  LEFT JOIN market_mids m
+                    ON m.market_ticker = o.market_ticker
+                   AND m.venue = COALESCE(o.venue, 'kalshi')
+                 WHERE o.ts >= ?{extras}
+                 GROUP BY o.module_id, o.market_ticker, venue
                  HAVING n_orders >= 5
                  ORDER BY n_orders DESC
                  LIMIT 25
-            """, (cutoff, cutoff))
+            """, (cutoff, cutoff, *extra_params))
             for r in c.fetchall():
                 rows.append(dict(r))
     except Exception:
@@ -3836,7 +4674,8 @@ def _funnel_diagnosis_html(cutoff: str, mode_filter: str = "") -> str:
         )
         flag_rows = [[
             f'<span class="mono">{html.escape(r["module_id"] or "?")}</span>',
-            f'<a class="mono text-xs" href="/trace?ticker={html.escape(r["market_ticker"])}">{html.escape(r["market_ticker"][:32])}</a>',
+            _venue_pill(r.get("venue") or "kalshi"),
+            f'<a class="mono text-xs" href="/trace?ticker={html.escape(r["market_ticker"])}" title="{html.escape(r["market_ticker"])}">{html.escape(r["market_ticker"])}</a>',
             str(r["n_orders"]),
             f'${r["avg_quote_px"]:.4f}',
             f'${r["current_mid"]:.4f}',
@@ -3845,9 +4684,9 @@ def _funnel_diagnosis_html(cutoff: str, mode_filter: str = "") -> str:
         ] for r in flagged[:15]]
         block += _table(
             flag_rows,
-            ["module", "ticker", "n_orders", "avg quote px",
+            ["module", "venue", "ticker", "n_orders", "avg quote px",
              "current mid", "distance from mid", "fills"],
-            num_cols={2, 3, 4, 5, 6},
+            num_cols={3, 4, 5, 6, 7},
         )
 
     if healthy:
@@ -3858,7 +4697,8 @@ def _funnel_diagnosis_html(cutoff: str, mode_filter: str = "") -> str:
         )
         h_rows = [[
             f'<span class="mono">{html.escape(r["module_id"] or "?")}</span>',
-            f'<a class="mono text-xs" href="/trace?ticker={html.escape(r["market_ticker"])}">{html.escape(r["market_ticker"][:32])}</a>',
+            _venue_pill(r.get("venue") or "kalshi"),
+            f'<a class="mono text-xs" href="/trace?ticker={html.escape(r["market_ticker"])}" title="{html.escape(r["market_ticker"])}">{html.escape(r["market_ticker"])}</a>',
             str(r["n_orders"]),
             f'${r["avg_quote_px"]:.4f}' if r["avg_quote_px"] else "—",
             f'${r["current_mid"]:.4f}' if r["current_mid"] else "—",
@@ -3866,9 +4706,9 @@ def _funnel_diagnosis_html(cutoff: str, mode_filter: str = "") -> str:
         ] for r in healthy[:5]]
         block += _table(
             h_rows,
-            ["module", "ticker", "n_orders", "avg quote px",
+            ["module", "venue", "ticker", "n_orders", "avg quote px",
              "current mid", "fills"],
-            num_cols={2, 3, 4, 5},
+            num_cols={3, 4, 5, 6},
         )
 
     block += '</div>'
@@ -3909,10 +4749,16 @@ def _page_funnel(query: dict | None = None) -> str:
 
     # Top-of-page diagnostic block: explains the most-common signals→
     # no-fills failure modes with live data. Operator's first stop when
-    # the funnel looks empty.
-    body += _funnel_diagnosis_html(cutoff, mode_filter=flt_mode)
+    # the funnel looks empty. Audit fix: venue_filter now flows through
+    # so that selecting venue=polymarket actually narrows the diagnosis
+    # query (previously it was ignored — Kalshi rows leaked in).
+    body += _funnel_diagnosis_html(
+        cutoff, mode_filter=flt_mode, venue_filter=flt_venue,
+    )
     # T49: separate block for orders rejected by risk manager
-    body += _risk_blocks_summary_html(cutoff, mode_filter=flt_mode)
+    body += _risk_blocks_summary_html(
+        cutoff, mode_filter=flt_mode, venue_filter=flt_venue,
+    )
 
     # Per-(module, venue) funnel rows. The signals + orders + fills
     # tables get joined by (module_id, COALESCE(venue,'kalshi')).
@@ -3996,15 +4842,38 @@ def _page_funnel(query: dict | None = None) -> str:
     distinct_modules = len({k[0] for k in funnel.keys()})
     body += (
         '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">'
-        + _kpi_card("Signals", str(total_sig), sub=f"last {flt_hours}h")
-        + _kpi_card("Orders", str(total_ord),
-                    sub=(f"{total_ord/max(1,total_sig)*100:.0f}% of signals" if total_sig else "—"))
-        + _kpi_card("Fills", str(total_fill),
+        + _kpi_card("Strategy evaluations", f"{total_sig:,}",
+                    sub=f"last {flt_hours}h · 'signal' rows")
+        + _kpi_card("Quote posts", f"{total_ord:,}",
+                    sub=("includes refreshes — maker bots re-post "
+                         "every 30–120s, so this is much higher than "
+                         "trade ideas"))
+        + _kpi_card("Fills", f"{total_fill:,}",
                     tone="good" if total_fill > 0 else "warn",
-                    sub=(f"{total_fill/max(1,total_ord)*100:.1f}% of orders" if total_ord else "—"))
+                    sub=("paper sim: fill when public trade prints "
+                         "through limit"))
         + _kpi_card("Modules active", str(distinct_modules),
                     sub="distinct module_ids")
         + '</div>'
+    )
+
+    # Honest framing: the signal/order/fill ratios people expect from
+    # a funnel chart don't apply to a maker bot. Explain once, here.
+    body += (
+        '<div class="chart-hint mb-4">'
+        '<strong>How to read this page.</strong> A market maker '
+        'continuously re-posts limit orders as the book moves '
+        '(LIP MM every 30–120s; FLB on every book update). Each '
+        're-post is a row in the <code>orders</code> table — so '
+        '"quote posts" is dominated by refreshes, not by distinct '
+        'trade ideas. Expect <strong>fills/posts under 1%</strong> '
+        'for any maker workload — it is not a malfunction. The '
+        'numbers worth watching are: '
+        '(a) <strong>signals &gt; 0</strong> (strategies are alive), '
+        '(b) <strong>fills &gt; 0</strong> when the market is liquid, '
+        '(c) <strong>risk-block code distribution</strong> below — '
+        'tells you which cap is binding.'
+        '</div>'
     )
 
     # Per-(module, venue) stacked bar — drops out the conversion path
@@ -4022,28 +4891,29 @@ def _page_funnel(query: dict | None = None) -> str:
     fills_data = [funnel[k].get("fills", 0) for k in keys_sorted]
     body += _chart_block(
         chart_id="funnel-bars",
-        title="Conversion · signal → order → fill (per module · venue)",
+        title="Activity per module · evaluations → quote posts → fills",
         height=260, chart_kind="bar",
         labels=chart_labels,
         datasets=[
-            {"label": "signals only (no order)", "data": sigs_only,
+            {"label": "strategy evaluations (no quote posted)", "data": sigs_only,
              "backgroundColor": _palette_translucent(2, 0.45),
              "borderColor": _palette_color(2), "borderWidth": 1},
-            {"label": "orders unfilled", "data": ord_only,
+            {"label": "quote posts (refreshes, not yet filled)", "data": ord_only,
              "backgroundColor": _palette_translucent(0, 0.45),
              "borderColor": _palette_color(0), "borderWidth": 1},
-            {"label": "filled", "data": fills_data,
+            {"label": "fills", "data": fills_data,
              "backgroundColor": _palette_translucent(1, 0.65),
              "borderColor": _palette_color(1), "borderWidth": 1},
         ],
         stacked=True, y_format="count",
-        sub=f"{len(chart_labels)} (module · venue) cohorts",
+        sub=f"{len(chart_labels)} (module · venue) cohorts · "
+            "log-scale would compress; bars are linear so quote-post dominance is visible",
         x_title="module @ venue", y_title="event count",
     )
 
     # Per-(module, venue) breakdown table
     body += ('<div class="section-title">Per cohort'
-             '<span class="caption">module &times; venue conversion</span></div>')
+             '<span class="caption">module &times; venue activity</span></div>')
     rows = []
     for k in keys_sorted:
         mid, venue = k
@@ -4051,41 +4921,52 @@ def _page_funnel(query: dict | None = None) -> str:
         sig = e.get("signals", 0)
         ord_n = e.get("orders", 0)
         fill_n = e.get("fills", 0)
-        sig_to_ord = (ord_n / sig * 100) if sig else 0
-        ord_to_fill = (fill_n / ord_n * 100) if ord_n else 0
+        # Refreshes-per-fill is a more meaningful maker number than
+        # fill-rate. "We refresh ~N times per fill" tells the operator
+        # how active the bot is being for each capture.
+        if fill_n > 0:
+            refresh_per_fill = ord_n / fill_n
+            rpf_str = f"{refresh_per_fill:,.0f}×"
+        else:
+            rpf_str = "—"
         if sig == 0 and ord_n == 0:
             diag, diag_tone = "no activity", "muted"
         elif sig == 0:
             diag, diag_tone = "orders without signals (cross-venue)", "warn"
         elif ord_n == 0:
-            diag, diag_tone = "signals but no orders (risk-blocked)", "warn"
+            diag, diag_tone = "signals but no quotes (risk-blocked)", "warn"
         elif fill_n == 0:
-            diag, diag_tone = "orders unfilled (limit not crossed)", "warn"
+            diag, diag_tone = "quotes posted, none filled yet", "warn"
         else:
-            diag, diag_tone = "active", "good"
+            diag, diag_tone = f"active · {fill_n} fills", "good"
         rows.append([
             f'<a class="mono" href="/performance?module={mid}">{html.escape(mid)}</a>',
             _venue_pill(venue),
-            str(sig),
-            str(ord_n),
-            f"{sig_to_ord:.0f}%",
-            str(fill_n),
-            f"{ord_to_fill:.1f}%",
+            f"{sig:,}",
+            f"{ord_n:,}",
+            f"{fill_n:,}",
+            rpf_str,
             f'<span class="pill {diag_tone}">{html.escape(diag)}</span>',
         ])
     body += _table(
         rows,
-        ["module", "venue", "signals", "orders", "sig→ord", "fills", "ord→fill", "diagnosis"],
-        num_cols={2, 3, 4, 5, 6},
+        ["module", "venue", "evaluations", "quote posts", "fills", "posts/fill", "status"],
+        num_cols={2, 3, 4, 5},
     )
 
     body += (
         '<div class="chart-hint mt-3">'
-        'Healthy cohort: non-zero signals AND non-zero fills. Zero fills with '
-        'non-zero orders typically means (a) limits not crossed by recent '
-        'public trades, (b) behind the queue at our level, or (c) dormant '
-        'markets. Paper simulator fills only when a public trade prints '
-        'THROUGH the limit — see <code>PaperSimulator.on_public_trade</code> '
+        '<strong>posts/fill</strong> is the more honest metric for a '
+        'maker: "how many times does the bot re-quote per capture?" '
+        'A typical LIP MM workload runs 100–1000× during quiet hours '
+        '(prices barely move; quotes get cancelled and re-posted) and '
+        'tightens during active markets. '
+        '<strong>quotes posted, none filled yet</strong> typically means '
+        '(a) limits not crossed by recent public trades, '
+        '(b) we\'re behind the queue at our level, or '
+        '(c) the markets in this cohort are dormant. '
+        'Paper simulator fills only when a public trade prints THROUGH '
+        'the limit — see <code>PaperSimulator.on_public_trade</code> '
         'in <code>src/core/execution.py</code>.'
         '</div>'
     )
@@ -4106,10 +4987,37 @@ def _venue_pill(venue: str) -> str:
     return '<span class="pill muted">k</span>'
 
 
-def _mtm_freshness(mtm_ts: Optional[str]) -> str:
-    """Show a stale-mid warning if the market_mids snapshot is older
-    than 5 min. Critical for live trading: a stale mid means the MTM
-    column is lying about real exposure."""
+def _mtm_freshness(
+    mtm_ts: Optional[str],
+    *,
+    days_to_expiry: Optional[float] = None,
+    market_result: Optional[str] = None,
+) -> str:
+    """Freshness pill for an MTM mid timestamp — context-aware.
+
+    Three states (most-specific first):
+      1. Market already settled (`market_result` not None) → "settled"
+         pill (info, not warn). The mid genuinely will never update again
+         and the position is closed; that's not a bug.
+      2. Market expires within ~1 hour → "expiring" pill (info). Mid may
+         freeze as Kalshi caps trading near the close; warning would be
+         spurious.
+      3. Otherwise: stale only if age > 5min AND market is still
+         actively tradable. This is the case where MTM is genuinely
+         lying about exposure and the operator should know.
+
+    Pre-session-19 the function ignored expiry/settlement and threw
+    "stale" warnings on every just-resolved FLB position. The fix is
+    here in the renderer (the underlying mid-persist subscription gap
+    is fixed in runner._build_watchlist).
+    """
+    if market_result is not None:
+        return ('<span class="pill muted" title="market settled — mid by design will not update">'
+                'settled</span>')
+    if days_to_expiry is not None and 0 <= days_to_expiry < (1.0 / 24):
+        # Within 1 hour of expiry — Kalshi often caps trading.
+        return ('<span class="pill muted" title="market expires within 1 hour">'
+                'expiring</span>')
     if not mtm_ts:
         return ""
     try:
@@ -4118,7 +5026,9 @@ def _mtm_freshness(mtm_ts: Optional[str]) -> str:
         return ""
     age = (datetime.now(timezone.utc) - ts).total_seconds()
     if age > 300:  # 5 min stale threshold
-        return f'<span class="mtm-stale" title="mid is {int(age/60)}m old">stale</span>'
+        return (f'<span class="mtm-stale" '
+                f'title="last book update {int(age/60)} min ago — '
+                f'WS subscription may be dropped">stale</span>')
     return ""
 
 
@@ -4140,36 +5050,108 @@ def _direction_pill(p) -> str:
 
 
 def _mtm_pct_html(p) -> str:
-    """MTM % vs avg fill price — gain/loss per contract relative to
-    the entry price. For long YES at $0.50 with current mid $0.55,
-    MTM% = +10%. For short YES at $0.50 with current mid $0.45,
-    MTM% = +10% as well (we win when mid drops)."""
+    """MTM display — % vs entry, plus per-contract dollar move.
+
+    For PURE-direction positions (only buys, or only sells): the %
+    is direction-adjusted (positive = winning). Long YES at $0.50
+    with mid $0.55 → +10%. Short YES at $0.50 with mid $0.45 → +10%.
+
+    Session-19 fix for MIXED-direction positions: when a position
+    has BOTH buys and sells (e.g., FLB bought NO then later bought
+    YES on same market), the simple "(entry - mid) / entry" formula
+    doesn't reflect actual P&L because there's no single "entry."
+    For these we use ``unrealised_pnl_usd / abs(notional_usd)`` —
+    actual capital-weighted return — and tag the display "mixed"
+    so the operator knows the % is interpreted differently.
+
+    The per-contract dollar move is always meaningful (price move
+    on the YES axis) so we show it alongside.
+    """
     if p.mtm_mid is None or p.avg_fill_price <= 0:
         return '<span style="color:var(--fg-2);">—</span>'
     try:
-        # Direction-adjusted move (positive = winning)
         mid = float(p.mtm_mid)
         entry = float(p.avg_fill_price)
-        if p.net_yes >= 0:  # long YES
+        unreal = float(p.unrealised_pnl_usd or 0)
+        notional = abs(float(p.notional_usd or 0))
+        # Detect mixed-direction position: notional sign and net_yes
+        # sign should agree for a pure-direction book. When they
+        # diverge or notional is small relative to gross, it's mixed.
+        signed_notional = float(p.notional_usd or 0)
+        is_mixed = (
+            (p.net_yes > 0 and signed_notional <= 0) or
+            (p.net_yes < 0 and signed_notional >= 0) or
+            # Also flag if the notional is implausibly small for the
+            # net_yes count — happens when buys and sells partially
+            # cancelled the cost basis.
+            (abs(p.net_yes) > 0 and notional < abs(p.net_yes) * entry * 0.5)
+        )
+
+        if is_mixed:
+            # MIXED position (buys AND sells in different directions).
+            # No single "entry price" — % vs entry is meaningless. Show
+            # just the unrealised $ and a "mixed" tag so the operator
+            # knows to look at the next column for the actual P&L.
+            tone = "good" if unreal >= 0 else "bad"
+            return (
+                f'<span class="mono {tone}" '
+                f'title="MIXED position (buys + sells in opposite '
+                f'directions). No single entry price — see Unrealised P&L '
+                f'column for actual $. net_yes={p.net_yes:+d}, '
+                f'signed_notional=${signed_notional:+.2f}">'
+                f'<span style="color:var(--fg-2); font-size:10px;">mixed</span> '
+                f'${unreal:+.2f}'
+                f'</span>'
+            )
+
+        # Pure-direction position: classic entry vs mid.
+        if p.net_yes >= 0:
             move = (mid - entry) / entry
-        else:  # short YES (net_yes < 0)
+            dollar_move = mid - entry
+        else:
             move = (entry - mid) / entry
+            dollar_move = entry - mid
         pct = move * 100
         tone = "good" if pct >= 0 else "bad"
-        return f'<span class="mono {tone}">{pct:+.2f}%</span>'
+        pct_display = max(-999.0, min(999.0, pct))
+        suffix = "+" if pct_display != pct else ""
+        return (
+            f'<span class="mono {tone}" '
+            f'title="entry yes-eq=${entry:.4f}, mid=${mid:.4f}, '
+            f'per-contract move=${dollar_move:+.4f}">'
+            f'{pct_display:+.0f}%{suffix}'
+            f'<span style="color:var(--fg-2); font-size:10px;"> / '
+            f'${dollar_move:+.3f}/ct</span></span>'
+        )
     except (ArithmeticError, TypeError, ValueError):
         return '<span style="color:var(--fg-2);">—</span>'
 
 
 def _time_to_resolve_html(p) -> str:
     """For open positions: days/hours until expected resolution.
-    Uses ``expires_ts`` (settled_ts of similar markets) or
-    ``days_to_expiry`` if available."""
+
+    Session-19: when a position shows "expired" but is still in the
+    OPEN tab, it means the market is past its scheduled close but
+    the bot hasn't ingested the settlement yet. For paper mode this
+    happens because /portfolio/settlements only returns rows for
+    REAL filled orders — paper-sim fills produce no settlement
+    events. Run `pmq ingest-settlements` to backfill from
+    /v2/markets.result for finalized markets (also auto-runs daily
+    via supervisor).
+    """
     if p.days_to_expiry is None:
         return '<span style="color:var(--fg-2);">—</span>'
     d = p.days_to_expiry
     if d < 0:
-        return '<span class="pill warn">expired</span>'
+        hours_past = int(-d * 24)
+        # Make it visually distinct so the user knows this isn't a
+        # normal "open position" — it's awaiting settlement.
+        return (
+            f'<span class="pill bad" title="market is {hours_past}h past '
+            f'scheduled expiration but settlement row not yet ingested. '
+            f'Run `pmq ingest-settlements` to backfill from /v2/markets.result.">'
+            f'expired {hours_past}h ago</span>'
+        )
     if d < 1:
         hours = int(d * 24)
         return f'<span class="mono warn">{hours}h</span>'
@@ -4177,23 +5159,39 @@ def _time_to_resolve_html(p) -> str:
 
 
 def _ord_fill_html(p) -> str:
-    """Quote refreshes / fills. Audit-2.3: explicitly NOT a fill-rate.
-    The orders table records every quote refresh on a maker market
-    (LIP MM at 30s cadence; FLB on every book update), so the
-    refresh:fill ratio is naturally 100s-to-1 without indicating
-    anything wrong. Tone is now neutral — we show fills count
-    coloured by presence (green if any, dim if zero).
+    """Quote-refresh count / fill count. NOT a fill rate.
+
+    The orders table records every cancel-replace as a row. A market
+    maker re-posts every 30s as the book moves, plus on every ≥2-tick
+    change, so a market quoted for 8 hours produces ~960 'order' rows
+    naturally. Same goes for FLB which re-evaluates on every book
+    update. Most of those re-posts are CANCELLED before they fill —
+    that's the maker's job.
+
+    The fill column is what matters; the quote-refresh count is
+    operational noise. We show both with a clear separator and
+    explanatory tooltip, but the fill count is what's tone-coloured.
     """
+    quote_label = f"{p.n_orders:,} quotes posted"
+    fill_label = f"{p.n_fills} fills"
+    tooltip = (
+        f"{p.n_orders:,} cancel-replace 'orders' (each is a 30s quote "
+        f"refresh, not a unique trade attempt) led to {p.n_fills} actual "
+        f"fills. The ratio is naturally 100-1000:1 for a maker bot — it "
+        f"is not a 'fill rate' in any meaningful sense."
+    )
     if p.n_fills > 0:
         return (
-            f'<span class="mono good" title="quote refreshes / fills">'
-            f'{p.n_orders:,}<span style="color:var(--fg-2); font-size:10px;">'
-            f'/{p.n_fills}</span></span>'
+            f'<span class="mono" title="{html.escape(tooltip)}">'
+            f'<span style="color:var(--fg-2); font-size:10px;">{p.n_orders:,} re-quotes →</span> '
+            f'<span class="good">{p.n_fills} fill{"s" if p.n_fills != 1 else ""}</span>'
+            f'</span>'
         )
     return (
-        f'<span class="mono" style="color:var(--fg-2);" '
-        f'title="quote refreshes / fills (no fill yet)">'
-        f'{p.n_orders:,}/0</span>'
+        f'<span class="mono" title="{html.escape(tooltip)}">'
+        f'<span style="color:var(--fg-2); font-size:10px;">{p.n_orders:,} re-quotes →</span> '
+        f'<span style="color:var(--fg-2);">0 fills yet</span>'
+        f'</span>'
     )
 
 
@@ -4222,6 +5220,18 @@ def _ann_ev_html(p) -> str:
             or abs(p.notional_usd) < Decimal("0.01")
         ):
             return '<span style="color:var(--fg-2);">—</span>'
+        # Session-19: for positions on EXPIRED markets (past
+        # scheduled close, settlement not yet ingested), the MTM is
+        # the LAST observed mid before close — frozen and meaningless
+        # for forward projection. Show "awaiting settle" instead of
+        # an extrapolated annualized return.
+        if p.days_to_expiry is not None and p.days_to_expiry <= 0:
+            return (
+                '<span class="mono muted" title="market expired; '
+                'awaiting settlement ingest. Realised P&L lands once '
+                'pmq ingest-settlements runs (auto-daily via supervisor).">'
+                'awaiting settle</span>'
+            )
         try:
             rate = float(p.unrealised_pnl_usd) / abs(float(p.notional_usd))
             raw_pct = rate * 100.0
@@ -4233,6 +5243,13 @@ def _ann_ev_html(p) -> str:
             tone = "good" if raw_pct >= 0 else "bad"
             if horizon_days is None:
                 hint = "—"
+            elif horizon_days < 1.0:
+                # Settling within 24h — annualizing makes no sense and
+                # the negative-MTM "extrapolated annualized return"
+                # display has scared operators in past sessions.
+                # Show just the raw + "settles soon" hint.
+                h_hours = horizon_days * 24
+                hint = f"{h_hours:.0f}h to settle"
             elif horizon_days < 7.0:
                 hint = f"{horizon_days:.1f}d horizon"
             else:
@@ -4299,11 +5316,17 @@ def _position_row_html(p, *, show_mtm: bool) -> list[str]:
     ord_fill_str = _ord_fill_html(p)
 
     if show_mtm:
-        # Current mid + freshness
+        # Current mid + context-aware freshness pill (settled / expiring /
+        # stale / fresh). See _mtm_freshness docstring.
         current_str = (
-            f'${float(p.mtm_mid):.4f} {_mtm_freshness(p.mtm_ts)}'
+            f'${float(p.mtm_mid):.4f} '
+            f'{_mtm_freshness(p.mtm_ts, days_to_expiry=p.days_to_expiry, market_result=p.market_result)}'
             if p.mtm_mid is not None
-            else '<span style="color:var(--fg-2);">—</span>'
+            else (
+                # Even with no mid, surface settled/expiring state if known
+                f'<span style="color:var(--fg-2);">no mid</span> '
+                f'{_mtm_freshness(None, days_to_expiry=p.days_to_expiry, market_result=p.market_result)}'
+            )
         )
         unrealised_str = (
             f'<span class="{"good" if (p.unrealised_pnl_usd or 0) >= 0 else "bad"}">'
@@ -4312,7 +5335,7 @@ def _position_row_html(p, *, show_mtm: bool) -> list[str]:
             else '<span style="color:var(--fg-2); font-size:11px;">no mid</span>'
         )
         return [
-            f'<a class="mono text-xs" href="/trace?ticker={html.escape(p.market_ticker)}">{html.escape(p.market_ticker[:30])}</a>',
+            f'<a class="mono text-xs" href="/trace?ticker={html.escape(p.market_ticker)}" title="{html.escape(p.market_ticker)}">{html.escape(p.market_ticker)}</a>',
             _venue_pill(p.venue),
             mode_pill,
             f'<a class="mono" href="/positions?module={html.escape(p.module_id)}">{html.escape(p.module_id)}</a>',
@@ -4322,7 +5345,7 @@ def _position_row_html(p, *, show_mtm: bool) -> list[str]:
             unrealised_str,
             _ann_ev_html(p),
             ord_fill_str,
-            html.escape(p.open_ts[:16]) if p.open_ts else '—',
+            (f'<span title="{html.escape(p.open_ts)} UTC">{_fmt_pt(p.open_ts)}</span>' if p.open_ts else '—'),
             _time_to_resolve_html(p),
         ]
     # Closed positions
@@ -4345,7 +5368,7 @@ def _position_row_html(p, *, show_mtm: bool) -> list[str]:
         f'<span class="pill {result_pill_class}">{html.escape(result_label)}</span>'
     )
     return [
-        f'<a class="mono text-xs" href="/trace?ticker={html.escape(p.market_ticker)}">{html.escape(p.market_ticker[:30])}</a>',
+        f'<a class="mono text-xs" href="/trace?ticker={html.escape(p.market_ticker)}" title="{html.escape(p.market_ticker)}">{html.escape(p.market_ticker)}</a>',
         _venue_pill(p.venue),
         mode_pill,
         f'<span class="mono">{html.escape(p.module_id)}</span>',
@@ -4356,7 +5379,7 @@ def _position_row_html(p, *, show_mtm: bool) -> list[str]:
         _ann_ev_html(p),
         ord_fill_str,
         html.escape(p.open_ts[:16]) if p.open_ts else '—',
-        html.escape((p.settled_ts or p.last_fill_ts or "")[:16]),
+        (lambda raw: f'<span title="{html.escape(raw)} UTC">{_fmt_pt(raw)}</span>' if raw else '—')(p.settled_ts or p.last_fill_ts or ""),
     ]
 
 
@@ -4394,12 +5417,30 @@ def _page_positions(query: dict | None = None) -> str:
     flt_module = query.get("module", "")
     flt_mode = _normalise_mode(query.get("mode"))
     flt_venue = _normalise_venue(query.get("venue"))
+    # Session-19: ticker (substring match), event (prefix match before
+    # last hyphen), fee_tier filter additions.
+    flt_ticker = query.get("ticker", "").strip()
+    flt_event = query.get("event", "").strip()
+    flt_fee_tier = query.get("fee_tier", "").strip()  # quadratic, quadratic_with_maker_fees, flat
     view = query.get("view", "open")
     if view not in ("open", "closed", "all"):
         view = "open"
+    # Sort key — operator's main filter for "what should I look at first?"
+    # Defaults differ per view: open = worst MTM (problems first); closed
+    # = recent (latest settlements). All maps to recent.
+    sort = query.get("sort", "")
+    valid_sorts = {
+        "recent": "Recently placed",
+        "expiring_soon": "Expiring soonest",
+        "biggest": "Biggest |notional|",
+        "worst_mtm": "Worst unrealised",
+        "best_mtm": "Best unrealised",
+    }
+    if sort not in valid_sorts:
+        sort = "worst_mtm" if view == "open" else "recent"
 
-    # Page-local filter bar (module only — global filters render above)
-    def _link(view_key: str) -> str:
+    # Page-local filter bar (module + sort — global mode/venue render above)
+    def _link(view_key: str, sort_override: Optional[str] = None) -> str:
         params = []
         if flt_module:
             params.append(f"module={urllib.parse.quote(flt_module)}")
@@ -4409,12 +5450,38 @@ def _page_positions(query: dict | None = None) -> str:
             params.append(f"venue={flt_venue}")
         if view_key != "open":
             params.append(f"view={view_key}")
+        s = sort_override if sort_override is not None else sort
+        # Don't include sort if it matches the per-view default
+        view_default = "worst_mtm" if view_key == "open" else "recent"
+        if s != view_default:
+            params.append(f"sort={s}")
         return "/positions" + ("?" + "&".join(params) if params else "")
 
+    sort_options = "".join(
+        f'<option value="{k}"{" selected" if k == sort else ""}>{v}</option>'
+        for k, v in valid_sorts.items()
+    )
+    fee_tier_options = "".join(
+        f'<option value="{k}"{" selected" if k == flt_fee_tier else ""}>{v}</option>'
+        for k, v in [
+            ("", "all fee tiers"),
+            ("quadratic", "quadratic (maker free)"),
+            ("quadratic_with_maker_fees", "quadratic + maker fees"),
+            ("flat", "flat (index)"),
+        ]
+    )
     page_filter = (
-        '<form class="flex gap-2 items-center mb-3 text-sm" method="get">'
+        '<form class="flex flex-wrap gap-2 items-center mb-3 text-sm" method="get">'
         '<label class="text-xs" style="color:var(--fg-2);">module:</label>'
-        f'<input name="module" type="text" value="{html.escape(flt_module)}" placeholder="lip_mm" style="width: 14em;">'
+        f'<input name="module" type="text" value="{html.escape(flt_module)}" placeholder="lip_mm" style="width: 12em;">'
+        '<label class="text-xs ml-2" style="color:var(--fg-2);">ticker:</label>'
+        f'<input name="ticker" type="text" value="{html.escape(flt_ticker)}" placeholder="KX-substring" style="width: 12em;">'
+        '<label class="text-xs ml-2" style="color:var(--fg-2);">event:</label>'
+        f'<input name="event" type="text" value="{html.escape(flt_event)}" placeholder="event prefix" style="width: 12em;">'
+        '<label class="text-xs ml-2" style="color:var(--fg-2);">sort:</label>'
+        f'<select name="sort" class="filter-select" onchange="this.form.submit()">{sort_options}</select>'
+        '<label class="text-xs ml-2" style="color:var(--fg-2);">fee:</label>'
+        f'<select name="fee_tier" class="filter-select" onchange="this.form.submit()">{fee_tier_options}</select>'
         + (f'<input type="hidden" name="mode" value="{html.escape(flt_mode)}">' if flt_mode else '')
         + (f'<input type="hidden" name="venue" value="{html.escape(flt_venue)}">' if flt_venue else '')
         + (f'<input type="hidden" name="view" value="{html.escape(view)}">' if view != "open" else '')
@@ -4431,6 +5498,46 @@ def _page_positions(query: dict | None = None) -> str:
         include_closed=True,
         limit_closed=200,
     )
+    # Apply session-19 client-side filters (ticker substring, event
+    # prefix, fee_tier). list_positions doesn't take these directly so
+    # we filter after the fetch — small N so it's fine.
+    if flt_ticker:
+        ft = flt_ticker.lower()
+        positions = [p for p in positions if ft in p.market_ticker.lower()]
+    if flt_event:
+        # Event = everything before the last hyphen of the market ticker
+        ev_low = flt_event.lower()
+        def _event_of(p) -> str:
+            parts = p.market_ticker.split("-")
+            return ("-".join(parts[:-1]) if len(parts) > 1 else p.market_ticker).lower()
+        positions = [p for p in positions if _event_of(p).startswith(ev_low)]
+    if flt_fee_tier:
+        # Fee tier lookup: query market_mids for fee_type. Cheaper than
+        # touching the live API. Keyed (venue, ticker).
+        fee_lookup: dict[tuple[str, str], str] = {}
+        try:
+            with db.cursor() as c:
+                c.execute(
+                    "SELECT market_ticker, venue, raw_json "
+                    "  FROM market_mids "
+                    " WHERE market_ticker IN (" +
+                    ",".join(["?"] * len(positions)) + ")",
+                    [p.market_ticker for p in positions],
+                )
+                for r in c.fetchall():
+                    try:
+                        raw = json.loads(r["raw_json"] or "{}")
+                        fee_lookup[(r["venue"], r["market_ticker"])] = (
+                            raw.get("fee_type") or "quadratic"
+                        )
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        positions = [
+            p for p in positions
+            if fee_lookup.get((p.venue, p.market_ticker), "quadratic") == flt_fee_tier
+        ]
     summary = positions_summary(positions)
     open_pos = [p for p in positions if p.market_result is None]
     closed_pos = [p for p in positions if p.market_result is not None]
@@ -4453,20 +5560,66 @@ def _page_positions(query: dict | None = None) -> str:
     unrealised_total = float(summary["unrealised_pnl_usd"])
     weighted_ann = summary.get("weighted_annualized_return_pct")
     n_closed_with_ann = summary.get("n_closed_with_ann", 0)
+    avg_cap_for_ann = summary.get("avg_capital_locked_usd")
     # Audit-2.5: suppress the ann% display when the closed-position
     # sample is below MIN_FILLS_FOR_STATS (matches the STATE.md
     # convention so the dashboard and STATE.md never disagree).
     MIN_CLOSED_FOR_ANN = 10
+    # Session-19: ALSO suppress when the window or capital base is too
+    # small to extrapolate to a year. The +139,861% number the user
+    # caught came from $44 realized × 365/(2-day window) ÷ $9 avg
+    # locked × 100 — mathematically valid, operationally meaningless.
+    # Floor the displayed number at 999% and add an "extrapolated"
+    # qualifier when the underlying window is short (<7d) OR the
+    # capital base is tiny (<$100). These are dimensional sanity gates,
+    # not statistical claims.
+    MIN_WINDOW_DAYS_FOR_ANN = 7
+    MIN_CAPITAL_FOR_ANN_USD = 100
+    ANN_DISPLAY_CAP_PCT = 999.0
+    weighted_ann_qualifier = ""
     if weighted_ann is None or n_closed_with_ann < MIN_CLOSED_FOR_ANN:
         weighted_ann_str = "—"
         weighted_ann_tone = "muted"
-    else:
-        weighted_ann_str = f"{weighted_ann:+.1f}%"
-        weighted_ann_tone = (
-            "good" if (weighted_ann or 0) >= 1.0
-            else "warn" if (weighted_ann or 0) >= 0
-            else "bad"
+        weighted_ann_qualifier = (
+            f"need {MIN_CLOSED_FOR_ANN} closed (have {n_closed_with_ann})"
         )
+    else:
+        # Compute window in days from open/close timestamps in summary
+        # (positions_summary returns the closed-window via the
+        # capital-dollar-days denom, but not the window directly —
+        # derive from realised/(weighted_ann/100 × avg_cap × 1/365)).
+        too_short_window = False
+        too_small_cap = False
+        if (
+            avg_cap_for_ann is not None
+            and avg_cap_for_ann < MIN_CAPITAL_FOR_ANN_USD
+        ):
+            too_small_cap = True
+        if abs(weighted_ann) > ANN_DISPLAY_CAP_PCT:
+            too_short_window = True  # cap blew up = small window or capital
+        if too_small_cap or too_short_window:
+            capped = max(-ANN_DISPLAY_CAP_PCT,
+                         min(ANN_DISPLAY_CAP_PCT, weighted_ann))
+            sign = "+" if capped == ANN_DISPLAY_CAP_PCT else "-" if capped == -ANN_DISPLAY_CAP_PCT else ""
+            weighted_ann_str = f"{capped:+.0f}%{sign}"
+            weighted_ann_tone = "warn"
+            weighted_ann_qualifier = (
+                f"capped — too small to annualize "
+                f"(${avg_cap_for_ann:,.0f} avg locked)"
+                if avg_cap_for_ann else "capped — extrapolation noise"
+            )
+        else:
+            weighted_ann_str = f"{weighted_ann:+.1f}%"
+            weighted_ann_tone = (
+                "good" if (weighted_ann or 0) >= 1.0
+                else "warn" if (weighted_ann or 0) >= 0
+                else "bad"
+            )
+            weighted_ann_qualifier = (
+                f"$-days locked: ${avg_cap_for_ann:,.0f} · floor 1%"
+                if avg_cap_for_ann is not None
+                else "$-weighted on closed · floor 1%"
+            )
     n_orders = summary.get("n_orders_total", 0)
     n_fills = summary.get("n_fills_total", 0)
     # Audit-2.3: do NOT compute "fill rate" as fills/orders. The
@@ -4527,13 +5680,7 @@ def _page_positions(query: dict | None = None) -> str:
         + _kpi_card("Ann return",
                     weighted_ann_str,
                     tone=weighted_ann_tone,
-                    sub=(
-                        f"need {MIN_CLOSED_FOR_ANN} closed (have {n_closed_with_ann})"
-                        if n_closed_with_ann < MIN_CLOSED_FOR_ANN
-                        else f"$-days locked: ${avg_cap:,.0f} · floor 1%"
-                        if avg_cap is not None
-                        else "$-weighted on closed · floor 1%"
-                    ))
+                    sub=weighted_ann_qualifier)
         + _kpi_card("Fills / hour",
                     f"{fills_per_hour:.2f}" if fills_per_hour is not None else "—",
                     sub=(
@@ -4565,20 +5712,61 @@ def _page_positions(query: dict | None = None) -> str:
 
     # The actual table(s) per view
     if view == "open":
-        body += _positions_open_section(open_pos)
+        body += _positions_open_section(open_pos, sort=sort)
     elif view == "closed":
-        body += _positions_closed_section(closed_pos)
+        body += _positions_closed_section(closed_pos, sort=sort)
     else:  # all
-        body += _positions_open_section(open_pos)
-        body += _positions_closed_section(closed_pos)
+        body += _positions_open_section(open_pos, sort=sort)
+        body += _positions_closed_section(closed_pos, sort=sort)
 
     return _layout("Positions", body, active_path="/positions",
                    refresh_seconds=20)
 
 
-def _positions_open_section(open_pos: list) -> str:
+def _sort_positions(positions: list, sort: str, *, default_open: bool) -> list:
+    """Apply the operator's chosen sort to a position list. Falls back
+    to the per-view default when sort is unset.
+    """
+    def _signed(x) -> float:
+        try:
+            return float(x or 0)
+        except (TypeError, ValueError):
+            return 0.0
+    if sort == "recent":
+        return sorted(positions, key=lambda p: p.open_ts or "", reverse=True)
+    if sort == "expiring_soon":
+        # Ascending by days_to_expiry; None goes last.
+        def _key(p):
+            return (
+                0 if p.days_to_expiry is not None else 1,
+                p.days_to_expiry if p.days_to_expiry is not None else 1e9,
+            )
+        return sorted(positions, key=_key)
+    if sort == "biggest":
+        return sorted(positions, key=lambda p: abs(_signed(p.notional_usd)), reverse=True)
+    if sort == "best_mtm":
+        return sorted(positions, key=lambda p: _signed(p.unrealised_pnl_usd), reverse=True)
+    if sort == "worst_mtm":
+        return sorted(positions, key=lambda p: _signed(p.unrealised_pnl_usd))
+    # Defaults
+    if default_open:
+        return sorted(positions, key=lambda p: _signed(p.unrealised_pnl_usd))
+    return sorted(positions, key=lambda p: p.last_fill_ts or p.open_ts or "", reverse=True)
+
+
+_SORT_LABELS = {
+    "recent": "most-recently placed first",
+    "expiring_soon": "expiring soonest first",
+    "biggest": "biggest |notional| first",
+    "worst_mtm": "worst unrealised first",
+    "best_mtm": "best unrealised first",
+}
+
+
+def _positions_open_section(open_pos: list, *, sort: str = "worst_mtm") -> str:
+    sub = _SORT_LABELS.get(sort, "live exposure")
     out = ('<div class="section-title">Open positions'
-           '<span class="caption">live exposure · sorted by absolute unrealised P&amp;L</span>'
+           f'<span class="caption">{sub}</span>'
            '</div>')
     if not open_pos:
         return out + (
@@ -4589,24 +5777,22 @@ def _positions_open_section(open_pos: list) -> str:
             '<a href="/system">/system</a> if no fills are flowing.'
             '</div>'
         )
-    open_pos = sorted(
-        open_pos, key=lambda p: abs(p.unrealised_pnl_usd or Decimal("0")),
-        reverse=True,
-    )
+    open_pos = _sort_positions(open_pos, sort, default_open=True)
     rows = [_position_row_html(p, show_mtm=True) for p in open_pos[:200]]
     return out + _table(
         rows,
         ["Ticker", "Venue", "Mode", "Module", "Entry",
          "Mid", "MTM", "Unrealised P&L", "Ann EV",
-         "Ord/Fill", "Placed", "To Resolve"],
+         "Re-quotes → Fills", "Placed", "To Resolve"],
         # numeric (right-aligned mono): Current, MTM, Unrealised, Ann EV, Ord/Fill
         num_cols={5, 6, 7, 8, 9},
     )
 
 
-def _positions_closed_section(closed_pos: list) -> str:
+def _positions_closed_section(closed_pos: list, *, sort: str = "recent") -> str:
+    sub = _SORT_LABELS.get(sort, "settled / closed")
     out = ('<div class="section-title">Closed positions'
-           '<span class="caption">settled (yes / no / void) and manual closes · sorted most-recent first</span>'
+           f'<span class="caption">settled (yes / no / void) and manual closes · {sub}</span>'
            '</div>')
     if not closed_pos:
         return out + (
@@ -4616,11 +5802,12 @@ def _positions_closed_section(closed_pos: list) -> str:
             'with <code>pmq ingest-settlements</code>.'
             '</div>'
         )
+    closed_pos = _sort_positions(closed_pos, sort, default_open=False)
     rows = [_position_row_html(p, show_mtm=False) for p in closed_pos[:200]]
     return out + _table(
         rows,
         ["Ticker", "Venue", "Mode", "Module", "Result", "Entry",
-         "Settle Px", "Realised P&L", "Ann Return", "Ord/Fill",
+         "Settle Px", "Realised P&L", "Ann Return", "Re-quotes → Fills",
          "Placed", "Closed"],
         num_cols={6, 7, 8, 9},
     )
@@ -4629,10 +5816,66 @@ def _positions_closed_section(closed_pos: list) -> str:
 # ---- /system -------------------------------------------------------------
 
 
+_PROC_CACHE: dict[str, Any] = {"ts": 0.0, "rows": []}
+_PROC_CACHE_TTL = 30.0  # seconds
+
+
+def _live_processes_cached() -> list[list[str]]:
+    """Return cached process-list rows. Re-probes via Get-CimInstance
+    at most once per ``_PROC_CACHE_TTL`` seconds; otherwise serves the
+    last-known list. /system auto-refreshes every 15s and the
+    powershell call costs ~1s per invocation, so without this cache
+    the page rendered slowly and held a worker thread idle."""
+    import time
+    now = time.monotonic()
+    if now - _PROC_CACHE["ts"] < _PROC_CACHE_TTL and _PROC_CACHE["rows"]:
+        return _PROC_CACHE["rows"]
+    proc_rows: list[list[str]] = []
+    try:
+        import subprocess
+        out = subprocess.check_output(
+            ["powershell", "-NoProfile", "-Command",
+             "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
+             "Where-Object { $_.CommandLine -like '*prediction-market-quant*' } | "
+             "ForEach-Object { \"$($_.ProcessId)|$($_.CommandLine)\" }"],
+            text=True, timeout=5,
+        )
+        for line in out.splitlines():
+            if "|" not in line:
+                continue
+            pid_s, cmd = line.split("|", 1)
+            tag = "supervisor" if "supervisor" in cmd else \
+                  "runner" if "runner" in cmd else \
+                  "dashboard" if "dashboard" in cmd else \
+                  "other"
+            proc_rows.append([pid_s.strip(),
+                              f'<span class="pill muted">{tag}</span>',
+                              f'<code class="text-xs">{html.escape(cmd[:120])}</code>'])
+    except Exception:
+        pass
+    _PROC_CACHE["ts"] = now
+    _PROC_CACHE["rows"] = proc_rows
+    return proc_rows
+
+
 def _page_system(_query: dict | None = None) -> str:
     """Pipeline counters, WS status, DB metrics, recent alerts. Charts:
     pipeline-volume timeseries, WS uptime, alert severity breakdown."""
-    body = ""
+    # Banner up top: separate "is the engine running" (this page's
+    # job) from "how is the bot performing" (/performance) and "what
+    # is my real money" (the venue-cash readouts here are NOT the
+    # trading bankroll in paper mode).
+    body = (
+        '<div class="surface p-3 mb-4 text-xs" style="color:var(--fg-2);">'
+        '<strong style="color:var(--fg-1);">/system shows infrastructure '
+        'health</strong> — WS connection, DB growth, pipeline event rates, '
+        'reconciliation drift. Bankroll/P&L lives on '
+        '<a href="/performance">/performance</a>; positions on '
+        '<a href="/positions">/positions</a>. Venue-cash numbers below are '
+        'the <em>real money</em> on each account (K+P API balance), '
+        'independent of paper trading capital.'
+        '</div>'
+    )
 
     counters = _pipeline_counters()
     body += (
@@ -4648,23 +5891,32 @@ def _page_system(_query: dict | None = None) -> str:
         + '</div>'
     )
 
-    # Pipeline volume time-series — visible "is the firehose flowing"
+    # Pipeline volume time-series — visible "is the firehose flowing".
+    # Audit fix: previously the two series were length-padded with
+    # trailing zeros against the longer label list. Because
+    # _hourly_series starts at the FIRST observed hour (not 72h ago)
+    # the two series often had different start hours, and zero-pad-
+    # at-end shifted the shorter series onto the wrong x-axis ticks.
+    # Re-key both series by hour-string and align against the union.
     fill_labels, fill_counts = _hourly_series("fills", hours=72)
     sig_labels, sig_counts = _hourly_series("signals", hours=72)
-    # Use the longer of the two as the x-axis
-    labels = fill_labels if len(fill_labels) >= len(sig_labels) else sig_labels
-    if labels:
+    if fill_labels or sig_labels:
+        fills_by_hr = dict(zip(fill_labels, fill_counts))
+        sigs_by_hr = dict(zip(sig_labels, sig_counts))
+        all_hours = sorted(set(fill_labels) | set(sig_labels))
         body += _chart_block(
             chart_id="sys-pipeline",
             title="Pipeline volume · last 72h",
             height=220, chart_kind="line",
-            labels=labels,
+            labels=all_hours,
             datasets=[
-                {"label": "signals", "data": sig_counts + [0]*(len(labels)-len(sig_counts)),
+                {"label": "signals",
+                 "data": [sigs_by_hr.get(h, 0) for h in all_hours],
                  "borderColor": _palette_color(0), "backgroundColor": "transparent",
                  "borderWidth": 1.5, "tension": 0.3,
                  "pointRadius": 0, "pointHoverRadius": 3},
-                {"label": "fills", "data": fill_counts + [0]*(len(labels)-len(fill_counts)),
+                {"label": "fills",
+                 "data": [fills_by_hr.get(h, 0) for h in all_hours],
                  "borderColor": _palette_color(1), "backgroundColor": "transparent",
                  "borderWidth": 1.5, "tension": 0.3,
                  "pointRadius": 0, "pointHoverRadius": 3},
@@ -4794,7 +6046,7 @@ def _page_system(_query: dict | None = None) -> str:
                 else "—"
             )
             rr.append([
-                f'<span class="mono text-xs">{html.escape(r["ts"][:19])}</span>',
+                f'<span class="mono text-xs" title="{html.escape(r["ts"])} UTC">{html.escape(_fmt_pt(r["ts"], fmt="%m-%d %H:%M:%S"))}</span>',
                 venue_pill,
                 f'<code class="text-xs">{html.escape(src)}</code>',
                 value_str,
@@ -4827,15 +6079,21 @@ def _page_system(_query: dict | None = None) -> str:
         ws_pill = ('<span class="pill good">live</span>' if r["ws_connected"]
                    else '<span class="pill bad">down</span>')
         pdr.append([
-            f'<span class="mono text-xs">{html.escape(r["ts"][:19])}</span>',
+            f'<span class="mono text-xs" title="{html.escape(r["ts"])} UTC">{html.escape(_fmt_pt(r["ts"], fmt="%m-%d %H:%M:%S"))}</span>',
             f'<span class="pill muted">{html.escape(r["mode"])}</span>',
             f"${(r['balance_cents'] or 0)/100:.2f}",
             str(r["n_open_orders"] or 0),
             str(r["fills_last_60s"] or 0),
             ws_pill,
         ])
-    body += '<div class="section-title">Recent heartbeats</div>'
-    body += _table(pdr, ["ts", "mode", "balance", "open_orders", "fills_60s", "ws"],
+    body += (
+        '<div class="section-title">Recent heartbeats '
+        '<span class="caption">venue cash = real money sitting in '
+        'K + PM accounts (NOT paper trading capital — '
+        'paper trades against the configured notional in '
+        '<a href="/performance">/performance</a>)</span></div>'
+    )
+    body += _table(pdr, ["ts", "mode", "venue cash (K+P)", "open_orders", "fills_60s", "ws"],
                    num_cols={2, 3, 4})
 
     # Recent alerts
@@ -4848,38 +6106,19 @@ def _page_system(_query: dict | None = None) -> str:
             sev_pill_cls = ("bad" if sev == "critical"
                              else "warn" if sev == "warning" else "muted")
             ar.append([
-                f'<span class="mono text-xs">{html.escape(a["ts"][:19])}</span>',
+                f'<span class="mono text-xs" title="{html.escape(a["ts"])} UTC">{html.escape(_fmt_pt(a["ts"], fmt="%m-%d %H:%M:%S"))}</span>',
                 f'<span class="pill {sev_pill_cls}">{html.escape(sev)}</span>',
                 f'<code class="text-xs">{html.escape(a["code"])}</code>',
                 html.escape(a["message"][:200]),
             ])
         body += _table(ar, ["ts", "severity", "code", "message"])
 
-    # Process tree (Windows-friendly probe of running pmq processes)
+    # Process tree (Windows-friendly probe of running pmq processes).
+    # Audit fix: cached for 30s to avoid spawning powershell on every
+    # 15s page refresh — Get-CimInstance takes ~600-1500ms on Windows
+    # and was the dominant cost of rendering /system.
     body += '<div class="section-title">Live processes</div>'
-    proc_rows: list[list[str]] = []
-    try:
-        import subprocess
-        out = subprocess.check_output(
-            ["powershell", "-NoProfile", "-Command",
-             "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
-             "Where-Object { $_.CommandLine -like '*prediction-market-quant*' } | "
-             "ForEach-Object { \"$($_.ProcessId)|$($_.CommandLine)\" }"],
-            text=True, timeout=5,
-        )
-        for line in out.splitlines():
-            if "|" not in line:
-                continue
-            pid_s, cmd = line.split("|", 1)
-            tag = "supervisor" if "supervisor" in cmd else \
-                  "runner" if "runner" in cmd else \
-                  "dashboard" if "dashboard" in cmd else \
-                  "other"
-            proc_rows.append([pid_s.strip(),
-                              f'<span class="pill muted">{tag}</span>',
-                              f'<code class="text-xs">{html.escape(cmd[:120])}</code>'])
-    except Exception:
-        pass
+    proc_rows = _live_processes_cached()
     if proc_rows:
         body += _table(proc_rows, ["pid", "kind", "cmd"], num_cols={0})
     else:
@@ -5179,19 +6418,6 @@ def _kill_criteria_table_html() -> str:
     return out
 
 
-def _page_killcriteria(_query: dict | None = None) -> str:
-    """Legacy alias — kill criteria are now embedded in /promotion."""
-    body = (
-        '<div class="empty mb-4">'
-        '<div class="empty-title">Kill criteria moved to /promotion.</div>'
-        'You can find this table embedded in the promotion gates page. '
-        '<a href="/promotion">Go to /promotion →</a>'
-        '</div>'
-    )
-    body += _kill_criteria_table_html()
-    return _layout("kill criteria · legacy", body, active_path="/killcriteria")
-
-
 def _page_universe(_query: dict | None = None) -> str:
     body = ""
     with db.cursor() as c:
@@ -5226,26 +6452,39 @@ def _page_universe(_query: dict | None = None) -> str:
 
 
 def _page_backtests(_query: dict | None = None) -> str:
+    """Backtest report viewer.
+
+    Audit fix: prior version charted ``data.get("sortino") or
+    data.get("sharpe")`` under a "Sortino over time" title — but the
+    backtest JSONs only carry ``sharpe`` (per-market Sharpe with the
+    documented inflation caveat). Showing it labelled as Sortino was
+    misleading. We now plot ``ann_return_on_locked_capital_pct``
+    over time — the Section I kill-criterion metric — and show both
+    Sortino (when present) and Sharpe in the table.
+    """
     body = ""
     files = sorted(LOGS_DIR.glob("backtest_*.json"), reverse=True)[:30]
 
-    # Sortino-vs-time chart by module
-    chart_data: dict[str, list[tuple[str, float]]] = {}
+    parsed: list[tuple[Path, dict]] = []
     for f in files:
         try:
-            data = json.loads(f.read_text(encoding="utf-8"))
+            parsed.append((f, json.loads(f.read_text(encoding="utf-8"))))
         except Exception:
             continue
+
+    # Chart: ann-return-on-locked-capital over time (Section I metric)
+    chart_data: dict[str, list[tuple[str, float]]] = {}
+    for f, data in parsed:
         mod = data.get("module", "?")
-        sortino = data.get("sortino") or data.get("sharpe") or 0
-        # File mtime as the X axis tick (latest backtest run)
+        ann_ret = data.get("ann_return_on_locked_capital_pct")
+        if not isinstance(ann_ret, (int, float)):
+            continue
         try:
             ts = datetime.fromtimestamp(f.stat().st_mtime, tz=timezone.utc).strftime("%m-%d %H:%M")
         except Exception:
             ts = "?"
-        chart_data.setdefault(mod, []).append((ts, float(sortino or 0)))
+        chart_data.setdefault(mod, []).append((ts, float(ann_ret)))
     if chart_data:
-        # Take union of all timestamps; align datasets per module
         all_ts = sorted({t for runs in chart_data.values() for t, _ in runs})
         datasets = []
         for i, (mod, runs) in enumerate(sorted(chart_data.items())):
@@ -5260,34 +6499,40 @@ def _page_backtests(_query: dict | None = None) -> str:
                 "pointRadius": 3,
             })
         body += _chart_block(
-            chart_id="bt-sortino",
-            title="Backtest Sortino over time · per module",
+            chart_id="bt-annret",
+            title="Annualised return on locked capital · per module",
             height=200, chart_kind="line",
             labels=all_ts, datasets=datasets,
-            y_format="",
+            y_format="pct",
+            sub="kill criterion: ≥ 1% per week (CLAUDE.md §I)",
         )
 
     rows: list[list[str]] = []
-    for f in files:
-        try:
-            data = json.loads(f.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        sharpe = data.get("sharpe", "—")
-        n_trades = data.get("n_trades", "—")
+    for f, data in parsed:
+        sortino = data.get("sortino", None)
+        sharpe = data.get("sharpe", None)
+        n_trades = data.get("n_trades") or data.get("n_fills") or "—"
         pnl = data.get("total_pnl_dollars", "—")
         ann_ret = data.get("ann_return_on_locked_capital_pct", "—")
         hit = data.get("hit_rate", "—")
-        max_dd = data.get("max_drawdown", "—")
-        sharpe_str = f"{sharpe:.2f}" if isinstance(sharpe, (int, float)) else str(sharpe)
+        max_dd = data.get("max_drawdown") or data.get("max_drawdown_dollars") or "—"
+        sortino_str = (f'<span class="mono">{sortino:+.2f}</span>'
+                       if isinstance(sortino, (int, float)) else "—")
+        sharpe_str = (f'<span class="mono text-gray-500">{sharpe:+.2f}</span>'
+                      if isinstance(sharpe, (int, float)) else "—")
         hit_str = f"{hit:.1%}" if isinstance(hit, float) else str(hit)
+        ann_tone = (
+            "good" if isinstance(ann_ret, (int, float)) and ann_ret >= 1
+            else "bad" if isinstance(ann_ret, (int, float)) else ""
+        )
         ann_str = (
-            f'<span class="{"good" if isinstance(ann_ret, (int,float)) and ann_ret >= 1 else "bad"}">'
-            f'{ann_ret:.2f}%</span>' if isinstance(ann_ret, (int, float)) else "—"
+            f'<span class="{ann_tone}">{ann_ret:.2f}%</span>'
+            if isinstance(ann_ret, (int, float)) else "—"
         )
         rows.append([
             f'<code class="text-xs">{html.escape(f.name)}</code>',
             f'<span class="mono">{html.escape(str(data.get("module", "")))}</span>',
+            sortino_str,
             sharpe_str,
             f"{n_trades:,}" if isinstance(n_trades, int) else str(n_trades),
             f"${pnl:,.2f}" if isinstance(pnl, (int, float)) else str(pnl),
@@ -5297,14 +6542,19 @@ def _page_backtests(_query: dict | None = None) -> str:
         ])
     body += _table(
         rows,
-        ["file", "module", "sharpe", "n_trades", "total_pnl", "ann_ret_on_cap%", "hit", "max_dd"],
-        num_cols={2, 3, 4, 5, 6, 7},
+        ["file", "module", "sortino", "sharpe (caveat)", "n_trades",
+         "total_pnl", "ann_ret_on_cap%", "hit", "max_dd"],
+        num_cols={2, 3, 4, 5, 6, 7, 8},
     )
     body += (
         '<div class="text-xs text-gray-500 mt-3">'
-        'Sharpe is the per-market Sharpe — see <code>methodology_caveat</code> in each JSON. '
-        'The honest kill-criterion metric is <code>ann_return_on_locked_capital_pct</code> '
-        '(must be ≥ 1% per week).'
+        '<strong>Metric guide:</strong> Sortino is the canonical risk-'
+        'adjusted return for prediction markets (CLAUDE.md §I). Sharpe '
+        'shown for context only — the legacy backtest writers report a '
+        'per-market Sharpe with the inflation caveat documented in '
+        '<code>methodology_caveat</code> on each JSON. The kill-criterion '
+        'metric is <code>ann_return_on_locked_capital_pct</code>: must '
+        'be ≥ 1% per week for FLB.'
         '</div>'
     )
     return _layout("Backtests", body, active_path="/backtests")
@@ -5733,36 +6983,6 @@ def _page_kalshi_flb(_query: dict | None = None) -> str:
                    active_path="/kalshi-flb")
 
 
-def _page_params(_query: dict | None = None) -> str:
-    body = ""
-    with db.cursor() as c:
-        c.execute(
-            "SELECT ts, raw_json FROM config_snapshots "
-            " WHERE mode != 'universe' ORDER BY id DESC LIMIT 1"
-        )
-        row = c.fetchone()
-    if not row:
-        body += '<div class="text-gray-500 text-sm">no config snapshots yet</div>'
-        return _layout("Config", body, active_path="/params")
-    body += f'<div class="text-xs text-gray-500 mb-3">As of <code>{html.escape(row["ts"])}</code></div>'
-    try:
-        data = json.loads(row["raw_json"])
-        body += f'<pre class="text-xs">{html.escape(json.dumps(data, indent=2))}</pre>'
-    except Exception:
-        body += f'<pre>{html.escape(row["raw_json"])}</pre>'
-    with db.cursor() as c:
-        c.execute(
-            "SELECT ts FROM config_snapshots "
-            " WHERE mode != 'universe' ORDER BY id DESC LIMIT 5"
-        )
-        prior = c.fetchall()
-    if prior:
-        body += '<div class="section-title">Recent snapshots</div>'
-        body += '<ul class="space-y-1 text-sm mono">'
-        for r in prior:
-            body += f'<li><code class="text-xs">{html.escape(r["ts"])}</code></li>'
-        body += "</ul>"
-    return _layout("Config", body, active_path="/params")
 
 
 def _page_trace(query: dict | None = None) -> str:
@@ -5847,7 +7067,7 @@ def _page_trace(query: dict | None = None) -> str:
              '<span class="caption">strategy emissions</span></div>')
     if sigs:
         sig_rows = [[
-            f'<span class="mono text-xs">{html.escape(r["ts"][:19])}</span>',
+            f'<span class="mono text-xs" title="{html.escape(r["ts"])} UTC">{html.escape(_fmt_pt(r["ts"], fmt="%m-%d %H:%M:%S"))}</span>',
             f'<span class="mono">{html.escape(r["module_id"] or "")}</span>',
             html.escape(r["side"]),
             f'${float(r["fair_value"]):.4f}' if r["fair_value"] else "—",
@@ -5863,7 +7083,7 @@ def _page_trace(query: dict | None = None) -> str:
              '<span class="caption">execution intent</span></div>')
     if orders:
         o_rows = [[
-            f'<span class="mono text-xs">{html.escape(r["ts"][:19])}</span>',
+            f'<span class="mono text-xs" title="{html.escape(r["ts"])} UTC">{html.escape(_fmt_pt(r["ts"], fmt="%m-%d %H:%M:%S"))}</span>',
             f'<span class="tag-mini">{html.escape(r["mode"])}</span>',
             _venue_pill(r["venue"]),
             f'<span class="mono">{html.escape(r["module_id"] or "")}</span>',
@@ -5880,7 +7100,7 @@ def _page_trace(query: dict | None = None) -> str:
              '<span class="caption">actuals · sim vs real</span></div>')
     if fills:
         f_rows = [[
-            f'<span class="mono text-xs">{html.escape(r["ts"][:19])}</span>',
+            f'<span class="mono text-xs" title="{html.escape(r["ts"])} UTC">{html.escape(_fmt_pt(r["ts"], fmt="%m-%d %H:%M:%S"))}</span>',
             f'<span class="tag-mini">{html.escape(r["mode"])}</span>',
             _venue_pill(r["venue"]),
             f'<span class="mono">{html.escape(r["module_id"] or "")}</span>',
@@ -5907,31 +7127,25 @@ _PARAM_ROUTES: dict[str, Any] = {
 }
 
 _ROUTES = {
-    # Operator decision pages
+    # Top-nav routes (4 buckets per session-19 reorg)
     "/": _page_now,             # / → /now (default landing)
     "/now": _page_now,
     "/risk": _page_risk,
     "/promotion": _page_promotion,
     "/system": _page_system,
-    # Reference / detail
     "/strategies": _page_strategies,
-    "/killcriteria": _page_killcriteria,
     "/backtests": _page_backtests,
-    "/params": _page_params,
+    # Off-nav but still reachable (linked from inside other pages, the
+    # header search bar, or a typed URL):
     "/alerts": _page_alerts,
-    # Legacy URL aliases — old bookmarks continue to work; some now
-    # surface their dedicated dossier handlers again (2026-05-08 fix:
-    # /research and /universe were pointing at wrong handlers, hiding
-    # their unique paper-table and universe-snapshot content):
-    #   /overview     → /now (landing)
-    #   /universe     → _page_universe (config_snapshots universe stats)
-    #   /kalshi-flb   → /performance?module=flb_residual
-    #   /research     → _page_research (papers + Kalshi docs reference)
-    "/overview": _page_now,
-    "/universe": _page_universe,
-    "/kalshi-flb": lambda: _page_performance_drill("flb_residual"),
     "/logs": _page_logs,
     "/research": _page_research,
+    "/universe": _page_universe,
+    # Legacy back-compat aliases — kept so old bookmarks don't 404:
+    "/overview": _page_now,
+    "/killcriteria": _page_promotion,  # kill criteria fold into Gates page
+    "/params": _page_system,            # config-snapshots fold into Ops page
+    "/kalshi-flb": lambda: _page_performance_drill("flb_residual"),
 }
 
 

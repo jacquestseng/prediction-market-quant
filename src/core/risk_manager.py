@@ -324,6 +324,17 @@ def kelly_size_dollars(
     """Kelly-fractional bet size in dollars at price `price` with `edge`
     expected return per dollar staked.
 
+    **CONTRACT — `price` MUST be the cash cost per contract on the
+    trading side**, NOT the YES-equivalent price. For:
+        BUY YES @ $0.85  → price=$0.85, payoff=$1−$0.85=$0.15
+        BUY NO  @ $0.85  → price=$0.85, payoff=$1−$0.85=$0.15  (same)
+        SELL YES @ $0.85 → price=$0.85, payoff=$1−$0.85=$0.15  (collateral)
+    A future caller passing `yes_eq_price` ($0.15 for a BUY NO @ $0.85)
+    would over-size by 0.85/0.15 ≈ 5.6× because Kelly's payoff term
+    would explode. The downstream `_max_contracts_under_caps` clamp in
+    runner.py uses the same `price` arg consistently, so both sides
+    must match — caller's responsibility.
+
     Per CLAUDE.md Section E: default to 1/4 Kelly. If edge or price is
     zero or non-positive, return 0.
     """
@@ -447,6 +458,16 @@ class RiskManager:
         )
         # Latest per-ticker mid for MTM. Updated by update_mid().
         self._latest_mid: dict[str, Decimal] = {}
+        # Per-(venue, ticker) market category cache so the exposure
+        # rebuilder can attribute per-category exposure correctly. Filled
+        # on every record_fill from the Market object passed in.
+        self._market_categories: dict[tuple[str, str], str] = {}
+        # Exposure-cache TTL: the cap check refreshes from positions.py
+        # at most every ``_EXPOSURE_REFRESH_TTL`` seconds OR after each
+        # fill (cache-bust below). Session-19 fix: replaces the buggy
+        # sign-by-buy/sell delta-update which let shorts subtract from
+        # exposure and allowed per-event cap breaches.
+        self._exposure_cache_ts: float = 0.0
 
         # Audit-10.1: HYDRATE per-event/category/module exposure from
         # OPEN positions in the DB. Pre-fix the runner started fresh
@@ -783,6 +804,130 @@ class RiskManager:
 
     # ---- decision API ------------------------------------------------
 
+    _EXPOSURE_REFRESH_TTL = 5.0  # seconds — cap-check freshness ceiling
+
+    def _refresh_exposure_rollups(self) -> None:
+        """Rebuild per-event/category/module exposure rollups from the
+        canonical ``positions.list_positions()`` source.
+
+        Session-19 fix: replaces the buggy "sign-by-buy/sell" delta
+        update path. The prior implementation did
+        ``_exposure[event] += sign × notional`` where sign=-1 for sells.
+        On a short YES position this caused the running total to
+        DECREASE on each fill, making the cap check see ~$0 exposure
+        while the actual capital at risk was $50+. Verified breach:
+        per-event cap $52, real exposure $94 (181% of cap).
+
+        Now we compute exposure as ``Σ |notional|`` over open positions,
+        matching what the dashboard /risk page shows. Cached for
+        ``_EXPOSURE_REFRESH_TTL`` seconds — busted on every
+        ``record_fill`` so a freshly-filled order is reflected on the
+        next cap check.
+        """
+        from src.core.positions import list_positions
+        new_event: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+        new_cat: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+        new_mod: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+        try:
+            positions = list_positions(
+                include_closed=False,
+                mode_filter=str(self.settings.mode),
+            )
+        except Exception:
+            # Don't block evaluate() on a transient DB error — fall back
+            # to the existing rollups (may be stale but non-zero).
+            return
+        for p in positions:
+            notional_abs = abs(p.notional_usd or Decimal("0"))
+            if notional_abs <= 0:
+                continue
+            parts = p.market_ticker.split("-")
+            event = "-".join(parts[:-1]) if len(parts) > 1 else p.market_ticker
+            new_event[event] += notional_abs
+            new_mod[p.module_id] += notional_abs
+            cat = self._market_categories.get(
+                (p.venue, p.market_ticker), "uncategorized"
+            )
+            new_cat[cat] += notional_abs
+        # Atomic swap so a cap check mid-rebuild never sees a half-built
+        # state.
+        self._exposure_usd = new_event
+        self._category_exposure_usd = new_cat
+        self._module_exposure_usd = new_mod
+        import time as _time
+        self._exposure_cache_ts = _time.time()
+
+    def _maybe_refresh_exposure(self) -> None:
+        """Refresh the exposure rollups if cache is older than TTL."""
+        import time as _time
+        if (_time.time() - self._exposure_cache_ts) > self._EXPOSURE_REFRESH_TTL:
+            self._refresh_exposure_rollups()
+
+    # Orders TTL — only orders submitted within this window count as
+    # "still live in the book" for cap-check purposes. Source-of-truth
+    # constant lives in lip_mm_config so risk_manager and the maker
+    # quote-refresh cadence stay aligned. See
+    # lip_mm_config.OUTSTANDING_ORDER_TTL_SECONDS for the rationale
+    # (3× QUOTE_REFRESH_SECONDS so prior orders age out before the
+    # next refresh's risk check).
+    @property
+    def _OUTSTANDING_ORDER_TTL_SECONDS(self) -> int:  # noqa: N802
+        from src.strategies.lip_mm_config import OUTSTANDING_ORDER_TTL_SECONDS
+        return OUTSTANDING_ORDER_TTL_SECONDS
+
+    def _outstanding_order_notional(
+        self,
+        *,
+        event_ticker: Optional[str] = None,
+        module_id: Optional[str] = None,
+    ) -> Decimal:
+        """Sum |limit_price × qty| over RECENT orders (status='submitted'
+        AND ts within the last ``_OUTSTANDING_ORDER_TTL_SECONDS``).
+
+        Used by ``evaluate()`` so the cap check counts in-flight orders,
+        not just filled ones. Without this, 100 outstanding qty=18
+        orders can collectively fill past the cap.
+        """
+        from src.core import db
+        from datetime import datetime, timedelta, timezone
+        cutoff = (
+            datetime.now(timezone.utc)
+            - timedelta(seconds=self._OUTSTANDING_ORDER_TTL_SECONDS)
+        ).isoformat()
+        try:
+            with db.cursor() as c:
+                if event_ticker is not None:
+                    # Match by event-ticker prefix (everything before the
+                    # last "-"). Conservative wildcard — narrows to this
+                    # event family.
+                    pattern = event_ticker + "-%"
+                    c.execute(
+                        "SELECT COALESCE(SUM(CAST(limit_price AS REAL) * qty), 0) "
+                        "  FROM orders "
+                        " WHERE status = 'submitted' "
+                        "   AND ts >= ? "
+                        "   AND market_ticker LIKE ?",
+                        (cutoff, pattern),
+                    )
+                elif module_id is not None:
+                    c.execute(
+                        "SELECT COALESCE(SUM(CAST(limit_price AS REAL) * qty), 0) "
+                        "  FROM orders "
+                        " WHERE status = 'submitted' "
+                        "   AND ts >= ? "
+                        "   AND module_id = ?",
+                        (cutoff, module_id),
+                    )
+                else:
+                    return Decimal("0")
+                row = c.fetchone()
+        except Exception:
+            return Decimal("0")
+        try:
+            return Decimal(str(row[0] or 0)).quantize(Decimal("0.01"))
+        except (TypeError, ArithmeticError):
+            return Decimal("0")
+
     def evaluate(
         self, *, order: Order, market: Market, module_id: str
     ) -> tuple[bool, tuple[str, ...]]:
@@ -793,11 +938,40 @@ class RiskManager:
         trade fails. Pattern adopted from kalshi-flb's
         `risk_manager.evaluate()` (notes/kalshi_flb_deep_audit.md row 1).
 
-        Caps the dollar value of the new exposure, not gross orders,
-        so a maker quote that hasn't filled doesn't count against the
-        cap (we re-evaluate on fill).
+        Caps are checked against |notional| from the canonical positions
+        source (refreshed at most every ``_EXPOSURE_REFRESH_TTL`` seconds,
+        cache-busted on each record_fill). The cap check ALSO includes
+        outstanding-order |notional| via ``_outstanding_order_notional``
+        so a flotilla of in-flight maker orders cannot collectively
+        fill past the cap (session-19 audit: 5009+ qty=1 orders sitting
+        on KXATPMATCH-26MAY09SINOFN-SIN had collectively pushed real
+        exposure to $79 / 152% of cap before any single new order's
+        cap check fired).
         """
-        notional = order.limit_price * Decimal(order.quantity)
+        self._maybe_refresh_exposure()
+        # Capital-at-risk for THIS order = max possible cash loss if the
+        # market settles against us:
+        #   BUY YES @ p:   max loss = qty × p          (entire premium)
+        #   SELL YES @ p:  max loss = qty × (1 - p)    (collateral)
+        #   BUY NO @ p:    max loss = qty × p          (entire premium)
+        #   SELL NO @ p:   max loss = qty × (1 - p)    (collateral)
+        # Session-19 fix for the "user flagged $0.06 SELL YES qty=89"
+        # case: pre-fix the cap saw $5.34 notional when real capital
+        # at risk was $83.66 collateral. That's why a short on a
+        # longshot blew past per-event cap.
+        if order.action == "buy":
+            notional = order.limit_price * Decimal(order.quantity)
+        else:  # sell — capital at risk is the collateral side
+            notional = (Decimal("1") - order.limit_price) * Decimal(order.quantity)
+        # Per-(event, module, category) outstanding-order overhang —
+        # add this to the rollups before the cap check so multiple
+        # in-flight maker orders can't collectively breach.
+        outstanding_event = self._outstanding_order_notional(
+            event_ticker=market.event_ticker, module_id=None
+        )
+        outstanding_module = self._outstanding_order_notional(
+            event_ticker=None, module_id=module_id
+        )
         reasons: list[str] = []
 
         if self.kill_switch_active():
@@ -806,27 +980,40 @@ class RiskManager:
                 f"${-self.daily_pnl_today():.2f} >= cap ${self.daily_loss_cap():.2f}"
             )
 
-        if self._exposure_usd[market.event_ticker] + notional > self.per_event_cap():
+        # Effective exposure = filled |notional| + outstanding-order
+        # |notional| + this order's |notional|. The "+ outstanding"
+        # piece is the session-19 fix for multi-quote-same-market cap
+        # breaches — without it, 100 in-flight orders can collectively
+        # push fills past cap.
+        effective_event = (
+            self._exposure_usd[market.event_ticker] + outstanding_event + notional
+        )
+        if effective_event > self.per_event_cap():
             reasons.append(
-                f"per_event_cap_exceeded: ${self._exposure_usd[market.event_ticker] + notional:.2f} "
-                f"would exceed cap ${self.per_event_cap():.2f} on event_ticker={market.event_ticker}"
+                f"per_event_cap_exceeded: ${effective_event:.2f} "
+                f"(filled ${self._exposure_usd[market.event_ticker]:.2f} + "
+                f"open ${outstanding_event:.2f} + new ${notional:.2f}) "
+                f"would exceed cap ${self.per_event_cap():.2f} on "
+                f"event_ticker={market.event_ticker}"
             )
 
         category_key = market.category or "uncategorized"
-        if (
-            self._category_exposure_usd[category_key] + notional
-            > self.per_category_cap()
-        ):
+        effective_category = (
+            self._category_exposure_usd[category_key] + outstanding_event + notional
+        )
+        if effective_category > self.per_category_cap():
             reasons.append(
-                f"per_category_cap_exceeded: category={category_key} cap=${self.per_category_cap():.2f}"
+                f"per_category_cap_exceeded: category={category_key} "
+                f"effective ${effective_category:.2f} > cap ${self.per_category_cap():.2f}"
             )
 
-        if (
-            self._module_exposure_usd[module_id] + notional
-            > self.per_module_cap()
-        ):
+        effective_module = (
+            self._module_exposure_usd[module_id] + outstanding_module + notional
+        )
+        if effective_module > self.per_module_cap():
             reasons.append(
-                f"per_module_cap_exceeded: module={module_id} cap=${self.per_module_cap():.2f}"
+                f"per_module_cap_exceeded: module={module_id} "
+                f"effective ${effective_module:.2f} > cap ${self.per_module_cap():.2f}"
             )
 
         if self.is_persistent_retry_suppressed(module_id, order.market_ticker):
@@ -992,12 +1179,21 @@ class RiskManager:
         mid_at_fill: Decimal,
     ) -> None:
         self.positions.apply_fill(fill)
-        notional = fill.fill_price * Decimal(fill.quantity)
-        sign = Decimal(1) if fill.action == "buy" else Decimal(-1)
-        self._exposure_usd[market.event_ticker] += sign * notional
+        # Cache the market category so the exposure rebuilder can
+        # attribute per-category exposure correctly. Without this the
+        # rebuilder defaults to "uncategorized" for everything.
+        venue_for_cat = (
+            getattr(fill, "venue", getattr(market, "venue", "kalshi")) or "kalshi"
+        )
         cat = market.category or "uncategorized"
-        self._category_exposure_usd[cat] += sign * notional
-        self._module_exposure_usd[module_id] += sign * notional
+        self._market_categories[(venue_for_cat, fill.market_ticker)] = cat
+        # Bust the exposure cache so the next evaluate() refreshes
+        # rollups from positions.list_positions(). Session-19 fix:
+        # the prior implementation did `_exposure[event] += sign × notional`
+        # where sign=-1 on sells caused the running total to *decrease*
+        # on shorts, masking per-event cap breaches. Refreshing from
+        # positions.py guarantees the cap sees actual capital at risk.
+        self._exposure_cache_ts = 0.0
         # Tag the AS record with ticker so settle_adverse_realised() can
         # look up mid_5min_later. Backwards-compat: older record_fill
         # path didn't tag, those records are skipped on settle (logged
@@ -1051,6 +1247,7 @@ class RiskManager:
         fill_venue = getattr(fill, "venue", getattr(market, "venue", "kalshi"))
         if outcome_id is not None:
             key = (outcome_id, fill_venue, module_id)
+            notional = fill.fill_price * Decimal(fill.quantity)
             # Buys add notional; sells reduce. Floor at 0 so a sell-to-close
             # doesn't go negative (we treat zero as "position cleared").
             delta = notional if fill.action == "buy" else -notional

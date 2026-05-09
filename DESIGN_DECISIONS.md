@@ -5,6 +5,218 @@ Newest entries at the top. Each section is dated.
 
 ---
 
+## 2026-05-07 — session 7
+
+### D7-1 — Universe selector: probe expansion + volume floor
+
+**Choice:** Expand `_build_watchlist` probe from 60 → 200 LIP-eligible
+tickers, sort the sample alphabetically (was hash-randomised), apply
+a volume floor of ≥100 contracts before diversification.
+
+**Alternatives considered:**
+- Stay at 60 probes, just add the volume floor — rejected because
+  60-of-4,611 is too small a sample to find active markets reliably
+  even with filtering. With set-iteration hash randomization the
+  sample varies per process and dominates the signal.
+- Probe all 4,611 — rejected because at 0.5 transactions per
+  GET /markets call on Basic tier, this would consume the entire
+  rate budget every 5-min refresh cycle.
+- Score by `last_trade_age_seconds` rather than `volume` — rejected
+  for v1 because the field isn't reliably exposed by /markets;
+  could reconsider in a future session if PM-style "trade velocity"
+  scoring proves to matter.
+
+**Reasoning:** Diagnosed in `notes/zero_fills_diagnosis.md`. Two days
+of paper running produced fills only when the random hash sample
+happened to include settling-this-week markets (gas, temperature).
+Increasing probe coverage and volume-filtering aligns the watchlist
+with the markets that actually trade. **Verified:** heartbeat at
+2026-05-07T05:07 UTC produced 4 paper fills + 3,705 book updates/min
++ 278 public trades/min on the watchlist.
+
+### D7-2 — Heartbeat counters: book / trade / signal / fill
+
+**Choice:** Add `n_book_updates_last_60s`, `n_public_trades_last_60s`,
+`n_signals_last_60s` to the runner's per-minute heartbeat alongside
+the existing `n_fills_last_60s`.
+
+**Reasoning:** Without these counters, "no fills overnight" and
+"pipeline broken" produced identical heartbeats. The Day-2 zero-fills
+incident was invisible to the operator because the only positive
+signal was `n_markets=10` and `balance_usd=20`. Operator clarity
+(PRIORITY A) requires future Claudes can answer "is the bot alive?"
+from the heartbeat alone.
+
+**Cost:** ~5 extra fields per heartbeat row in the DB; negligible.
+
+### D7-3 — No-fills supervisor alert (6h drought during business hours)
+
+**Choice:** Add `_check_no_fills_drought` to the supervisor's per-60s
+health loop. If zero fills in the last 6 hours during US business
+hours (13:00–02:00 UTC), fire a single WARNING alert, suppress
+duplicates with a sentinel file, reset on next fill.
+
+**Alternatives considered:**
+- Per-module no-fill alerts — rejected as too noisy; a single module
+  may have legitimately quiet days.
+- A daily summary alert — rejected as too coarse; a 24h drought
+  during market hours would already be a 4-hour problem.
+- 1-hour drought threshold — rejected as too noisy; intra-day fill
+  gaps of 2-3 hours are normal for low-volume modules.
+
+**Reasoning:** A 2-day silent fail must never recur. The check is
+cheap (one DB query per cycle) and the alert load is bounded
+(one per drought event, not one per cycle).
+
+### D7-4 — Clean-shutdown rc classifier (heuristic, not structural)
+
+**Choice:** When the supervisor sees `proc.returncode != 0`, peek the
+last 8 KB of the most-recently-modified paper session log for
+`runner_max_seconds_reached`. If found, downgrade the alert from
+WARNING `runner_crash` to INFO `runner_clean_restart`.
+
+**Reasoning:** Python on Windows reports `os._exit(-1)` as
+`4294967295` (unsigned int). The runner's `--max-seconds` exit path
+takes that route, so every clean periodic restart was tripping the
+crash alert. Operator clarity requires the alert system distinguish
+real crashes from planned restarts.
+
+**Trade-off:** This is a heuristic (file-content inspection) rather
+than a structural change. A future cleaner fix would be to give the
+runner a unique exit code for `max_seconds_reached` (e.g., 99) and
+read that directly. Deferred because changing exit code semantics
+risks breaking external supervisors that may depend on the current
+behavior.
+
+### D7-5 — Feng 2026 paper: context-only, no module
+
+**Choice:** Retain `feng_2026_minority_report_earnings_drift.pdf` in
+`research/papers/` but tag it explicitly "context only, no module"
+in `research/README.md`. Do NOT build a corporate-earnings trading
+module.
+
+**Alternatives considered:**
+- Build a Module 10 corporate-earnings strategy on Kalshi `KXEARN-*`
+  markets, kept `enabled=False` until backtest. Rejected because the
+  Feng mechanism (post-earnings drift) is in the underlying equity,
+  not the prediction-market price. Monetizing it requires equity
+  short-positioning, which is outside the bot's scope. Trading
+  prediction-market contracts without the equity hedge would be an
+  arbitrage gamble, not a research-grounded edge.
+- Retire the paper from the repo entirely. Rejected because the
+  paper's framework (informed-flow priors near earnings windows)
+  may inform future module designs and is worth keeping as
+  background reading.
+
+**Reasoning:** "No fantasy infrastructure" — adding a Module 10
+skeleton with no realistic path to profitability creates the same
+problem as the cross-venue strategies (`enabled=False` indefinitely,
+inert decoration). Better to mark the paper as understood-and-
+retired than to plant a module that won't bear fruit.
+
+### D7-6 — Ng (2025) paper: pending manual download
+
+**Choice:** Cite `papers/ng_peng_tao_zhou_2025_price_discovery.pdf`
+in the cross-venue lead-lag strategy and create a
+`_PENDING_DOWNLOAD.md` placeholder in `research/papers/` with the
+SSRN URL and a 30-second manual-fetch instruction.
+
+**Alternatives considered:**
+- Acquire automatically. Rejected — SSRN returns HTTP 403 to all
+  anonymous fetches of `Delivery.cfm`. Would require a logged-in
+  session cookie, which the agent cannot create.
+- Drop the citation and retire the paper. Rejected because
+  `cross_venue_lead_lag` is a real candidate for future promotion
+  (qualitatively backed even on .com data); deleting the citation
+  would be misleading.
+- Generate a synthetic "summary" PDF. Strongly rejected — research
+  citations must point at real papers.
+
+**Reasoning:** A `_PENDING_DOWNLOAD.md` placeholder is honest about
+the gap. The operator can complete the acquisition in under a
+minute when convenient.
+
+### D7-7 — CME macro: defer 90 days, not shelve
+
+**Choice:** Keep the `cme_macro` module wired and tested but
+unblock-deferred. Document a re-evaluation date of 2026-08-06 (90
+days from session 7). Don't reallocate its 15% capital allocation
+yet.
+
+**Alternatives considered:**
+- (a) Permanently shelve, free 15% allocation to FLB. Tempting given
+  FLB's 4.67% ann return on locked capital, but premature: the FLB
+  backtest is on a single 28-month window; expanding allocation 4×
+  before forward validation risks over-fitting risk.
+- (b) Hand-curate FedWatch CSV from CME's public data. Rejected as
+  high-effort low-leverage work for a single module; CME data
+  procurement is documented in `notes/cme_data_procurement.md` as
+  three options the user has not approved.
+- (c) Defer with re-eval date. **Chosen.** Keeps options open; forces
+  a future decision rather than allowing indefinite drift.
+
+**Reasoning:** The macro signal-set (FOMC, NFP, CPI surprise) is
+qualitatively distinct from FLB and IFF; reallocating its allocation
+to FLB shifts portfolio variance toward favorite-longshot, narrowing
+the alpha base. A 90-day re-eval gives time to see whether IFF
+(Module 6) backtests positively AND PM cross-venue strategies absorb
+the signal diversity instead. If by 2026-08-06 those modules are
+working AND CME is still blocked, then shelve.
+
+### D7-8 — Polymarket parity: shape decision (read+ingest+cross-venue, NOT per-module ports)
+
+**Choice:** Treat Polymarket parity as a **READ + INGEST + cross-venue
+strategy** scope, NOT a per-Kalshi-module port scope. Specifically:
+- Build PM trade ingestion (`src/data/polymarket_us_ingest.py`).
+- Use cross-venue strategies (Modules 7/8/9 in
+  `src/strategies/cross_venue.py`) as the PM-side trading surface.
+- Do NOT port LIP MM to Polymarket. PM has no LIP-equivalent rebate
+  program — the maker-discount + LIP edge that Module 0 exploits
+  doesn't exist on PM. (Verified against
+  `research/polymarket_us_docs/incentives/`.)
+- Do NOT port FLB residual to a separate
+  `src/strategies/polymarket_flb.py`. The existing Bayesian
+  calibrator is venue-agnostic; Module 5 will run on PM markets via
+  universe expansion once ≥30 days of .US trade data is collected.
+  Defer the file split until that recalibration is meaningful.
+- The `informed_flow_fader` (Module 6) already operates on arbitrary
+  venues via the `Market.venue` field; PM trades flow through its
+  retail-pressure window naturally once PM trade WS is decorated
+  with `outcome_id` from `outcome_mappings.yaml`.
+
+**Alternatives considered:**
+- Full per-module port (`polymarket_market_maker.py`,
+  `polymarket_flb.py`, `pm_macro.py`). Rejected because (i) PM has
+  no LIP rebate so MM port is structurally inapplicable; (ii) FLB
+  on PM is a recalibration, not a re-implementation; (iii) macro
+  on PM has too few markets for a parallel module today.
+- No PM-side strategies at all (read-only). Rejected because the
+  user explicitly stated PARITY (PRIORITY B) and has live access.
+
+**Reasoning:** "No decorative infrastructure" — porting LIP MM to a
+venue without LIP would create exactly the kind of empty-shell
+module the user warned against. The cross-venue strategies are
+research-grounded for PM specifically (Ng for lead-lag, Akey/Liu
+for retail-fade, Bürgi for calibration residual), and they're
+already venue-aware. Investment in Module 7/8/9 backtest +
+calibration is higher leverage than parallel module-pairs.
+
+### D7-9 — Memory bootstrap
+
+**Choice:** Initialize
+`~/.claude/projects/.../memory/MEMORY.md` with eight pointer entries
+covering user profile, two priorities, mode discipline, FLB-as-alpha,
+cross-venue inert state, .US distinction, project rename history,
+universe selector caveat, and operator cadence.
+
+**Reasoning:** A future Claude session loading without these memories
+would re-discover (and risk getting wrong) facts that the audit in
+this session already established. The two priorities (A: clarity,
+B: parity) in particular need to persist because they govern every
+subsequent design tradeoff.
+
+---
+
 ## 2026-05-06 — session 3
 
 ### kalshi-flb integration

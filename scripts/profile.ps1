@@ -17,23 +17,64 @@ function pmq {
     $vbsDashboard  = "$proj\scripts\start_dashboard.vbs"
     switch ($cmd) {
         "start" {
-            $sv = Get-WmiObject Win32_Process | Where-Object { $_.CommandLine -like "*src.live.supervisor*" }
+            # Get-CimInstance: pwsh-7-compatible replacement for Get-WmiObject
+            # (deprecated in pwsh 7+ and removed in some Windows builds).
+            $sv = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.supervisor*" }
             if ($sv) { Write-Host "Supervisor already running (PID $($sv.ProcessId))" -ForegroundColor Yellow }
             else { Start-Process "wscript.exe" -ArgumentList "`"$vbsSupervisor`"" -WindowStyle Hidden; Write-Host "Supervisor started." }
         }
+        "restart" {
+            # Convenience: stop then start in one call. Equivalent to
+            # `pmq stop && pmq start` but works even when the chain
+            # operator (`&&`) is unavailable (legacy Windows PowerShell 5.1).
+            & $MyInvocation.MyCommand.Name "stop"
+            Start-Sleep -Milliseconds 500
+            & $MyInvocation.MyCommand.Name "start"
+        }
         "stop" {
-            $sv = Get-WmiObject Win32_Process | Where-Object { $_.CommandLine -like "*src.live.supervisor*" -or $_.CommandLine -like "*src.live.runner*" }
-            if ($sv) { $sv | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; Write-Host "Supervisor + runner stopped." }
-            else { Write-Host "Supervisor was not running." }
+            # Graceful shutdown via sentinel file (Windows can't deliver
+            # SIGINT/SIGTERM to a backgrounded Python process). The
+            # supervisor polls $sentinel every 5s and triggers the same
+            # graceful path SIGINT would: terminate runner with
+            # SHUTDOWN_GRACE_SECONDS=10, flush DB, close WS, then exit.
+            $sentinel = Join-Path $proj "logs\_shutdown_requested.tmp"
+            $sv = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.supervisor*" -or $_.CommandLine -like "*src.live.runner*" }
+            if (-not $sv) {
+                Write-Host "Supervisor was not running."
+                # Clean up any stale sentinel from a prior crash.
+                if (Test-Path $sentinel) { Remove-Item $sentinel -Force -ErrorAction SilentlyContinue }
+                break
+            }
+            New-Item -ItemType File -Path $sentinel -Force | Out-Null
+            Get-Date | Out-File -FilePath $sentinel -Encoding utf8
+            Write-Host "Shutdown requested (sentinel written). Waiting up to 30s for graceful exit..."
+            $deadline = (Get-Date).AddSeconds(30)
+            $cleanExit = $false
+            while ((Get-Date) -lt $deadline) {
+                Start-Sleep -Milliseconds 500
+                $still = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.supervisor*" -or $_.CommandLine -like "*src.live.runner*" }
+                if (-not $still) { $cleanExit = $true; break }
+            }
+            if ($cleanExit) {
+                Write-Host "Supervisor + runner exited gracefully."
+            } else {
+                Write-Host "Graceful timeout - force-killing remaining processes." -ForegroundColor Yellow
+                $stragglers = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.supervisor*" -or $_.CommandLine -like "*src.live.runner*" }
+                if ($stragglers) {
+                    $stragglers | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+                    Write-Host "Force-killed."
+                }
+            }
+            if (Test-Path $sentinel) { Remove-Item $sentinel -Force -ErrorAction SilentlyContinue }
         }
         "status" {
-            $sv = Get-WmiObject Win32_Process | Where-Object { $_.CommandLine -like "*src.live.supervisor*" }
+            $sv = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.supervisor*" }
             if ($sv) { Write-Host "pmq-supervisor   Running (PID $($sv.ProcessId))" }
             else { Write-Host "pmq-supervisor   Not running" -ForegroundColor Yellow }
-            $rn = Get-WmiObject Win32_Process | Where-Object { $_.CommandLine -like "*src.live.runner*" -and $_.CommandLine -notlike "*src.live.supervisor*" }
+            $rn = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.runner*" -and $_.CommandLine -notlike "*src.live.supervisor*" }
             if ($rn) { Write-Host "pmq-runner       Running (PID $($rn.ProcessId))" }
             else { Write-Host "pmq-runner       Not running" -ForegroundColor Yellow }
-            $dh = Get-WmiObject Win32_Process | Where-Object { $_.CommandLine -like "*src.live.project_dashboard*" }
+            $dh = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.project_dashboard*" }
             if ($dh) { Write-Host "pmq-dashboard    Running (PID $($dh.ProcessId))" }
             else { Write-Host "pmq-dashboard    Not running" -ForegroundColor Yellow }
         }

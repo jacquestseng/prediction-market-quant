@@ -327,7 +327,17 @@ def test_fills_dataframe_joins_resolutions(tmp_path, monkeypatch):
 
 def test_compute_metrics_with_real_settlements_end_to_end(tmp_path, monkeypatch):
     """Insert paper fills + their resolutions, run the JOIN, verify
-    Sortino + hit_rate + ann-return-on-capital are non-None."""
+    Sortino + hit_rate + ann-return-on-capital are non-None.
+
+    Session-19: settlements are spread across distinct days so the
+    daily-P&L series has multiple observations. Pre-fix the test
+    relied on the old (buggy) cashflow-based attribution that split
+    each fill across entry-day + settle-day, accidentally producing
+    multiple daily observations even when all settlements landed
+    together. The new realised-P&L attribution puts each fill's
+    P&L entirely on its settle day — which means the test must
+    actually USE multiple settle days to exercise Sortino.
+    """
     _db = _isolated_db(tmp_path, monkeypatch)
     from src.core.domain import Fill
     from src.core.metrics_io import fills_dataframe
@@ -335,8 +345,9 @@ def test_compute_metrics_with_real_settlements_end_to_end(tmp_path, monkeypatch)
 
     base = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
-    # 8 winning + 2 losing fills, settled 5 days later
-    settled_ts = (base + timedelta(days=5)).isoformat()
+    # 8 winning + 2 losing fills, spread across 4 settle-days (days
+    # 5, 6, 7, 8). The 2 losers go to the day-6 bucket so day 6 is
+    # negative → enough variance for downside-stdev.
     for i in range(10):
         ticker = f"KX-{i:02d}"
         f = Fill(
@@ -348,6 +359,12 @@ def test_compute_metrics_with_real_settlements_end_to_end(tmp_path, monkeypatch)
         )
         _db.insert_fill(fill=f, mode="paper", module_id="t", fee_type="standard")
         result = "yes" if i < 8 else "no"
+        # Spread settlement over days 5, 6, 7, 8 — losers (i=8,9) on day 6.
+        if i in (8, 9):
+            settle_day = 6
+        else:
+            settle_day = 5 + (i % 4)  # 5,6,7,8,5,6,7,8
+        settled_ts = (base + timedelta(days=settle_day)).isoformat()
         _db.upsert_market_resolution(
             market_ticker=ticker, market_result=result,
             settlement_value_cents=100 if result == "yes" else 0,
@@ -362,5 +379,7 @@ def test_compute_metrics_with_real_settlements_end_to_end(tmp_path, monkeypatch)
     assert abs(m.hit_rate - 0.8) < 1e-9
     assert m.profit_factor is not None
     assert m.ann_return_on_locked_capital_pct is not None
-    # We had both up and down days, so Sortino should be defined
+    # Day 6 has 2 losses + ~2 wins = net negative; days 5/7/8 are all
+    # positive. Multiple daily observations + at least one down day →
+    # Sortino is defined.
     assert m.sortino_annualized is not None

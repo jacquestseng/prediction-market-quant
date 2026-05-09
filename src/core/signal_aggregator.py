@@ -87,15 +87,44 @@ class SignalAggregator:
         self, *, markets_by_ticker: dict[str, Market]
     ) -> list[QuoteRequest]:
         """Combine the buffered signals into QuoteRequests. Clears the
-        buffer on the way out."""
+        buffer on the way out.
+
+        Session-17: groups by (ticker, action) so a two-sided maker
+        (LIP MM bid + ask on same ticker) becomes TWO QRs — one for
+        BUY (bid intent) and one for SELL (ask intent) — instead of
+        one collapsed mid-priced order. The 'side' (YES vs NO) is
+        preserved across same-action signals via weighted average so
+        cross-strategy views still aggregate (m_a says "yes is worth
+        $0.40", m_b says "no is worth $0.60" both stay one QR).
+        """
         out: list[QuoteRequest] = []
         for ticker, sigs in self._buffer.items():
             sigs = self._apply_domain_priors(sigs, markets_by_ticker.get(ticker))
             if not sigs:
                 continue
-            qr = self._combine(ticker, sigs)
-            if qr is not None:
-                out.append(qr)
+            # Group by action only — bid intent stays separate from ask
+            # intent; side is folded into the weighted-fair-value combine.
+            by_action: dict[str, list[Signal]] = {}
+            for s in sigs:
+                key = getattr(s, "action", "buy")
+                by_action.setdefault(key, []).append(s)
+            for action, cohort_sigs in by_action.items():
+                # Use the dominant side from contributors (most-weight side).
+                # Stable tie-breaker: when counts are equal, the side that
+                # appears FIRST in the cohort wins (deterministic across
+                # process restarts, which Python's hash randomization
+                # would otherwise break for `set()` iteration order).
+                cohort_sides = [s.side for s in cohort_sigs]
+                from collections import Counter as _Counter
+                counts = _Counter(cohort_sides)
+                top_n = max(counts.values())
+                # First-occurrence-wins among the most-frequent sides
+                dom_side = next(s for s in cohort_sides if counts[s] == top_n)
+                qr = self._combine(
+                    ticker, cohort_sigs, side=dom_side, action=action,
+                )
+                if qr is not None:
+                    out.append(qr)
         self._buffer.clear()
         return out
 
@@ -127,7 +156,10 @@ class SignalAggregator:
             kept.append(s)
         return kept
 
-    def _combine(self, ticker: str, sigs: list[Signal]) -> Optional[QuoteRequest]:
+    def _combine(
+        self, ticker: str, sigs: list[Signal],
+        *, side: str = "yes", action: str = "buy",
+    ) -> Optional[QuoteRequest]:
         # Filter zero-allocation
         sigs = [s for s in sigs if self._capital.get(s.module_id, 0.0) > 0.0]
         if not sigs:
@@ -177,4 +209,6 @@ class SignalAggregator:
             contributing_module_ids=contributors,
             rationale=rationale,
             horizon_seconds=horizon,
+            side=side,  # type: ignore[arg-type]
+            action=action,  # type: ignore[arg-type]
         )

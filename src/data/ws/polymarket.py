@@ -49,6 +49,8 @@ from typing import Any, Awaitable, Callable, Optional
 
 import websockets
 
+from decimal import Decimal
+
 from src.core.domain import OrderBookSnapshot
 from src.core.venues.polymarket import (
     PolymarketClient,
@@ -71,6 +73,16 @@ SUB_TRADE = 3
 SUB_ORDER = 1
 SUB_POSITION = 3
 SUB_ACCOUNT_BALANCE = 4
+
+# REST mid sanity-check parameters. Polymarket.US WS does NOT expose
+# sequence numbers (unlike Kalshi's `seq`/`sid`), so a missed update
+# is silent. We compensate by polling the REST orderbook every
+# `WS_REST_SANITY_INTERVAL_SECONDS` and comparing the WS mirror's mid
+# vs REST. A divergence > `WS_REST_MID_DIVERGENCE_DOLLARS` for the
+# same ticker triggers a WARNING and a forced reconnect — defense in
+# depth against silent dropped updates.
+WS_REST_SANITY_INTERVAL_SECONDS = 60.0
+WS_REST_MID_DIVERGENCE_DOLLARS = Decimal("0.02")  # 2¢, ~ one PM tick on liquid books
 
 
 # ---- Callback types -------------------------------------------------------
@@ -109,7 +121,16 @@ class PolymarketWS:
     heartbeats stop").
     """
 
-    HEARTBEAT_TIMEOUT_SECONDS = 90.0
+    # 600s: low-volume PM markets (e.g., NBA MVP 30+ days out) can go
+    # silent for 5+ minutes at a time. WS-protocol pings (ping_interval
+    # below) keep the socket alive at the TCP layer; the heartbeat
+    # timeout is purely a "have we seen any market data" signal. At
+    # 180s the PM watcher was tearing down + reconnecting every ~3 min
+    # on quiet markets, generating an ERROR-level traceback per cycle
+    # and a 1-2s reconnect gap during which book updates were missed.
+    # Bumped to 600s after observing the cycle in
+    # session_20260508T064125Z.jsonl.
+    HEARTBEAT_TIMEOUT_SECONDS = 600.0
     RECONNECT_INITIAL_BACKOFF_SECONDS = 1.0
     RECONNECT_MAX_BACKOFF_SECONDS = 60.0
 
@@ -353,6 +374,103 @@ class PolymarketWS:
                 except Exception:
                     logger.exception("pmus_trade_cb_failed")
 
+    # ---- REST sanity check ----
+
+    async def _rest_mid_sanity_check(self) -> None:
+        """Periodically compare the WS mirror's top-of-book mid to a
+        fresh REST snapshot for a sample of subscribed tickers.
+
+        Polymarket.US WS lacks sequence numbers, so a dropped update
+        is otherwise silent. If the WS mirror diverges from REST by
+        more than ``WS_REST_MID_DIVERGENCE_DOLLARS`` we log a WARNING
+        and force a reconnect — that resubscribes and pulls fresh
+        snapshots. Without this guard, a strategy could quote against
+        stale book state until the next reconnect or trade print.
+
+        Sample size is capped at 5 tickers per check to stay within
+        the rate-limit envelope (REST get_orderbook is metered).
+
+        Sleep is interruptible by ``self._stop`` so a graceful
+        shutdown doesn't get stuck on a 60s sleep.
+        """
+        from src.core.venues.polymarket import parse_orderbook as _parse
+        while not self._stop.is_set():
+            try:
+                await asyncio.wait_for(
+                    self._stop.wait(),
+                    timeout=WS_REST_SANITY_INTERVAL_SECONDS,
+                )
+                return  # stop requested
+            except asyncio.TimeoutError:
+                pass
+            if self._ws is None or not self._books:
+                continue
+            sample = list(self._books.keys())[:5]
+            for ticker in sample:
+                ws_snap = self._books.get(ticker)
+                if ws_snap is None:
+                    continue
+                ws_mid = self._mid_of(ws_snap)
+                if ws_mid is None:
+                    continue
+                try:
+                    rest_payload = await self.client.get_orderbook(ticker)
+                except Exception as exc:
+                    logger.debug(
+                        "pmus_rest_sanity_fetch_failed",
+                        extra={"ticker": ticker, "error": str(exc)},
+                    )
+                    continue
+                try:
+                    rest_snap = _parse(ticker, rest_payload)
+                except Exception as exc:
+                    logger.debug(
+                        "pmus_rest_sanity_parse_failed",
+                        extra={"ticker": ticker, "error": str(exc)},
+                    )
+                    continue
+                rest_mid = self._mid_of(rest_snap)
+                if rest_mid is None:
+                    continue
+                divergence = abs(ws_mid - rest_mid)
+                if divergence > WS_REST_MID_DIVERGENCE_DOLLARS:
+                    logger.warning(
+                        "pmus_ws_rest_mid_divergence",
+                        extra={
+                            "ticker": ticker,
+                            "ws_mid": str(ws_mid),
+                            "rest_mid": str(rest_mid),
+                            "divergence": str(divergence),
+                            "threshold": str(WS_REST_MID_DIVERGENCE_DOLLARS),
+                        },
+                    )
+                    # Force reconnect: closing the socket trips the
+                    # outer run() loop's reconnect path, which
+                    # resubscribes everything and pulls fresh snapshots.
+                    # We DON'T return — the sanity loop continues so
+                    # the post-reconnect WS is also monitored.
+                    try:
+                        if self._ws is not None:
+                            await self._ws.close()
+                    except Exception:
+                        pass
+                    # Skip remaining tickers in this cycle; the next
+                    # cycle will run against the reconnected WS.
+                    break
+
+    @staticmethod
+    def _mid_of(snap: OrderBookSnapshot) -> Optional[Decimal]:
+        """Compute mid from a snapshot, or None if both sides empty."""
+        try:
+            yes_bid = snap.best_yes_bid
+            no_bid = snap.best_no_bid
+        except Exception:
+            return None
+        if yes_bid is None or no_bid is None:
+            return None
+        yes_ask = Decimal("1") - no_bid
+        return ((yes_bid + yes_ask) / Decimal("2")).quantize(Decimal("0.0001"))
+
     # ---- run loop ----
 
     async def run(self) -> None:
@@ -361,11 +479,26 @@ class PolymarketWS:
         Reconnects on:
         - websockets.ConnectionClosed
         - heartbeat timeout (no message for HEARTBEAT_TIMEOUT_SECONDS)
+        - REST/WS mid divergence (the new sanity check task)
         - any other exception in the consume coroutine
 
         Backoff: exponential from 1s to 60s, full-jitter (per AWS
         recommendation; mirrors kalshi_ws.py pattern)."""
         backoff = self.RECONNECT_INITIAL_BACKOFF_SECONDS
+        # Long-lived sanity-check task: survives across reconnects so
+        # we don't restart its 60s clock every reconnect cycle.
+        sanity_task = asyncio.create_task(self._rest_mid_sanity_check())
+        try:
+            await self._run_inner(backoff)
+        finally:
+            if not sanity_task.done():
+                sanity_task.cancel()
+            try:
+                await sanity_task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    async def _run_inner(self, backoff: float) -> None:
         while not self._stop.is_set():
             try:
                 if self._ws is None:
@@ -379,6 +512,12 @@ class PolymarketWS:
                     "pmus_ws_closed",
                     extra={"code": exc.code, "reason": str(exc)},
                 )
+            except asyncio.TimeoutError:
+                # Heartbeat watchdog tripped — a clean expected reconnect
+                # path on quiet markets. Already logged at WARNING by
+                # _consume_until_close (`pmus_heartbeat_timeout`); a
+                # second ERROR-with-traceback here was pure noise.
+                pass
             except Exception as exc:
                 logger.exception(
                     "pmus_ws_consume_crashed", extra={"error": str(exc)}

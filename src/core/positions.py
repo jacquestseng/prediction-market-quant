@@ -223,13 +223,35 @@ def list_positions(
         n_fills = len(fill_rows)
         if n_fills == 0:
             continue
-        # Cost basis: sum of (signed_qty * fill_price). For BUY YES at
-        # 0.55 × 100 = +$55 cost. For SELL YES at 0.55 × 100 = -$55
-        # (cash freed). The absolute value is "capital deployed" up
-        # to settlement.
+        # Cost basis in YES-EQUIVALENT signed dollars.
+        #
+        # Session-19 fix: previously this used (signed_qty * fill_price)
+        # directly, which is wrong for NO-side fills. The fills.fill_price
+        # column stores the price for the SIDE THAT WAS TRADED — for a
+        # BUY NO @ $0.85 fill, fill_price=$0.85 means "we paid $0.85 per
+        # NO contract". The terminal-value formula
+        # (terminal = net_yes * payout_per_yes) is in YES-EQUIVALENT
+        # units, so the cost basis must be too. Conversion:
+        #   yes_equivalent_price = fill_price       if side == 'yes'
+        #                        = 1 - fill_price   if side == 'no'
+        # Then signed_yes_equivalent_notional = signed_qty * yes_eq_px.
+        #
+        # Why this matters: for a BUY NO @ $0.85 qty=10 settling YES,
+        # the bot really lost $8.50 (paid $8.50 for NO contracts, got $0).
+        # Pre-fix the formula computed a -$1.50 P&L because it treated
+        # fill_price=$0.85 as YES-equivalent, when the YES-equivalent of
+        # BUY NO @ $0.85 is SELL YES @ $0.15 (cost basis -$1.50 in
+        # yes-equivalent dollars, not the actual -$8.50 cash outflow).
+        # Verified: BUY NO @ $0.85 qty=10 settle YES → net_yes=-10,
+        # yes_eq_notional=-10*0.15=-1.50, terminal=-10*1.0=-10,
+        # realised = -10 - (-1.50) = -8.50. ✓
+        def _yes_eq_price(r: dict) -> Decimal:
+            px = _row_decimal(r, "fill_price")
+            return px if r["side"] == "yes" else (Decimal("1") - px)
+
         notional = sum(
-            Decimal(_signed_qty(r)) * _row_decimal(r, "fill_price")
-            for r in fill_rows
+            (Decimal(_signed_qty(r)) * _yes_eq_price(r) for r in fill_rows),
+            Decimal("0"),
         )
         # Fee in the fills table is TOTAL for the fill (already includes
         # qty). Pre-2026-05-08 this multiplied fee × qty AGAIN, inflating
@@ -240,8 +262,17 @@ def list_positions(
             (_row_decimal(r, "fee") for r in fill_rows),
             Decimal("0"),
         )
+        # Average fill price in YES-EQUIVALENT units. For a YES fill
+        # this is the raw fill_price; for a NO fill it's (1 - fill_price)
+        # so the dashboard's display + MTM% math operate in a single
+        # consistent unit system. Pre-session-19 this used raw fill_price
+        # which produced absurd "+72.78%" displays for BUY NO @ $0.79
+        # positions (the YES-equivalent entry was actually $0.21, not
+        # $0.79; mid moved $0.21 → $0.215 = small loss, not 72% gain).
+        # Verified against the user-flagged tennis trade
+        # KXATPCHALLENGERMATCH-26MAY09HEIHOL-HOL.
         avg_fill = (
-            sum(_row_decimal(r, "fill_price") * Decimal(int(r["qty"]))
+            sum(_yes_eq_price(r) * Decimal(int(r["qty"]))
                 for r in fill_rows)
             / Decimal(sum(int(r["qty"]) for r in fill_rows))
         ).quantize(Decimal("0.0001"))

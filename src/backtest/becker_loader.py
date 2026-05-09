@@ -24,6 +24,8 @@ from src.core.config import BECKER_DATA_DIR
 
 KALSHI_MARKETS_DIR = BECKER_DATA_DIR / "kalshi" / "markets"
 KALSHI_TRADES_DIR = BECKER_DATA_DIR / "kalshi" / "trades"
+PM_MARKETS_DIR = BECKER_DATA_DIR / "polymarket" / "markets"
+PM_TRADES_DIR = BECKER_DATA_DIR / "polymarket" / "trades"
 
 
 def list_markets_files() -> list[Path]:
@@ -115,6 +117,80 @@ def iter_trades(
         ts = before if before.tzinfo else before.replace(tzinfo=timezone.utc)
         e = pc.field("created_time") <= pc.scalar(ts)
         expr = e if expr is None else (expr & e)
+    scanner = ds.scanner(columns=cols, filter=expr, batch_size=batch_size)
+    for batch in scanner.to_batches():
+        df = batch.to_pandas()
+        if not df.empty:
+            yield df
+
+
+# ---- Polymarket.com analogues (session 7 D7-8) ----------------------------
+# These are .com data — Becker indexed Polymarket before .US existed. Use
+# as a proxy for retail-flow patterns; recalibrate against live .US trade
+# data (table `pm_trades`, populated by runner._on_pm_trade) once ≥30
+# days accumulate.
+
+
+def list_pm_markets_files() -> list[Path]:
+    return sorted(PM_MARKETS_DIR.glob("markets_*.parquet"))
+
+
+def list_pm_trades_files() -> list[Path]:
+    return sorted(PM_TRADES_DIR.glob("trades_*.parquet"))
+
+
+def load_pm_markets(
+    *,
+    columns: Optional[tuple[str, ...]] = None,
+    max_files: Optional[int] = None,
+) -> pd.DataFrame:
+    """Load Becker's Polymarket markets table. Schema differs from
+    Kalshi — fields aren't pre-projected (caller supplies columns)."""
+    files = list_pm_markets_files()
+    if max_files is not None:
+        files = files[-max_files:]
+    if not files:
+        return pd.DataFrame()
+    cols = list(columns) if columns else None
+    ds = pds.dataset([str(p) for p in files], format="parquet")
+    tbl = ds.to_table(columns=cols)
+    return tbl.to_pandas()
+
+
+def iter_pm_trades(
+    *,
+    after: Optional[datetime] = None,
+    before: Optional[datetime] = None,
+    columns: Optional[tuple[str, ...]] = None,
+    batch_size: int = 1_000_000,
+) -> Iterator[pd.DataFrame]:
+    """Yield Becker Polymarket trade DataFrames. Same time-pushdown
+    pattern as `iter_trades` (Kalshi)."""
+    import pyarrow.compute as pc
+    files = [str(p) for p in list_pm_trades_files()]
+    if not files:
+        return
+    cols = list(columns) if columns else None
+    ds = pds.dataset(files, format="parquet")
+    expr = None
+    # PM time field name varies across Becker chunks; the `created_time`
+    # convention is consistent with Kalshi for the common batches but
+    # callers should fall back to filtering in Python if no time pushdown
+    # is possible on a given file set.
+    if after is not None:
+        ts = after if after.tzinfo else after.replace(tzinfo=timezone.utc)
+        try:
+            e = pc.field("created_time") >= pc.scalar(ts)
+            expr = e if expr is None else (expr & e)
+        except Exception:
+            pass
+    if before is not None:
+        ts = before if before.tzinfo else before.replace(tzinfo=timezone.utc)
+        try:
+            e = pc.field("created_time") <= pc.scalar(ts)
+            expr = e if expr is None else (expr & e)
+        except Exception:
+            pass
     scanner = ds.scanner(columns=cols, filter=expr, batch_size=batch_size)
     for batch in scanner.to_batches():
         df = batch.to_pandas()

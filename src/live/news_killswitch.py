@@ -15,7 +15,7 @@ xml.etree.ElementTree (stdlib) rather than adding `feedparser` as a
 dep. This is fine for the major-publisher feeds (RFC-conforming).
 
 References:
-- research/papers/mitts_ofir_2026_insider_trading_in_prediction_markets.pdf
+- research/papers/mitts_ofir_2026_iran_taylor_swift_informed_trading.pdf
 - CLAUDE.md S1
 """
 from __future__ import annotations

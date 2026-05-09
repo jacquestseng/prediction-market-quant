@@ -36,13 +36,13 @@ async def reconcile_balance(client: KalshiClient, *, internal_balance: Optional[
     if internal_balance is None:
         # First run — record the Kalshi value as baseline
         db.insert_reconciliation(
-            source="balance", kalshi_value=kalshi_bal, bot_value=None, drift=None,
+            source="balance", venue_value=kalshi_bal, bot_value=None, drift=None,
             note="baseline (no internal value yet)",
         )
         return
     drift = kalshi_bal - internal_balance
     db.insert_reconciliation(
-        source="balance", kalshi_value=kalshi_bal,
+        source="balance", venue_value=kalshi_bal,
         bot_value=internal_balance, drift=drift,
         note="balance check",
     )
@@ -50,7 +50,7 @@ async def reconcile_balance(client: KalshiClient, *, internal_balance: Optional[
         alerts.warn(
             "reconciliation_drift",
             f"balance drift {drift:+}: Kalshi=${kalshi_bal} vs internal=${internal_balance}",
-            kalshi_value=str(kalshi_bal),
+            venue_value=str(kalshi_bal),
             bot_value=str(internal_balance),
             drift=str(drift),
         )
@@ -81,7 +81,7 @@ async def reconcile_fills(client: KalshiClient) -> None:
         n_internal = int(c.fetchone()["n"])
     diff = n_kalshi - n_internal
     db.insert_reconciliation(
-        source="fills", kalshi_value=n_kalshi, bot_value=n_internal, drift=diff,
+        source="fills", venue_value=n_kalshi, bot_value=n_internal, drift=diff,
         note=f"last {RECONCILE_INTERVAL_SECONDS//3600}h",
     )
     if abs(diff) >= 1:
@@ -92,11 +92,110 @@ async def reconcile_fills(client: KalshiClient) -> None:
         )
 
 
-async def reconcile_loop(client: KalshiClient, stop_event: asyncio.Event) -> None:
+async def reconcile_positions(
+    client: KalshiClient,
+    *,
+    bot_positions: Optional[dict[str, int]] = None,
+) -> None:
+    """Compare Kalshi /portfolio/positions against the bot's PositionBook.
+
+    Per S3.1 (session 8 plan): silent attribution bugs are how live bots
+    bleed without the operator noticing — same class of bug as the
+    session-5 ``module_id="paper_fill"`` issue. Any drift in net contracts
+    on any ticker fires a **CRITICAL** alert (not a warning). The bot
+    never auto-corrects; the operator inspects.
+
+    `bot_positions` is the bot's view as `{ticker: net_yes_contracts}`.
+    Pass `None` from a cold-start to record a baseline.
+    """
+    try:
+        data = await client.get("/portfolio/positions", params={"limit": 200})
+    except Exception as exc:
+        logger.warning("reconcile_positions_fetch_failed", extra={"error": str(exc)})
+        return
+    market_positions = data.get("market_positions", []) or []
+    kalshi_view: dict[str, int] = {}
+    for p in market_positions:
+        ticker = p.get("ticker") or p.get("market_ticker")
+        if not ticker:
+            continue
+        # Kalshi reports `position` as signed contracts (positive = long YES,
+        # negative = short YES / long NO). See OpenAPI MarketPosition.
+        try:
+            kalshi_view[ticker] = int(p.get("position", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+
+    if bot_positions is None:
+        db.insert_reconciliation(
+            source="positions",
+            venue_value=str(len(kalshi_view)),
+            bot_value=None, drift=None,
+            note=f"baseline ({len(kalshi_view)} positions)",
+        )
+        return
+
+    # Symmetric difference: every ticker either side knows about.
+    all_tickers = set(kalshi_view) | set(bot_positions)
+    drifts: list[tuple[str, int, int, int]] = []
+    for t in all_tickers:
+        k = kalshi_view.get(t, 0)
+        b = bot_positions.get(t, 0)
+        if k != b:
+            drifts.append((t, k, b, k - b))
+
+    db.insert_reconciliation(
+        source="positions",
+        venue_value=str(len(kalshi_view)),
+        bot_value=str(len(bot_positions)),
+        drift=str(len(drifts)),
+        note=f"{len(drifts)} mismatches" if drifts else "match",
+    )
+
+    if drifts:
+        # Surface up to 5 worst (by absolute drift) in the message.
+        drifts.sort(key=lambda d: -abs(d[3]))
+        sample = ", ".join(
+            f"{t}: K={k} bot={b} (Δ{d:+})" for t, k, b, d in drifts[:5]
+        )
+        alerts.critical(
+            "reconciliation_position_drift",
+            f"{len(drifts)} position mismatches against Kalshi: {sample}",
+            n_drifts=len(drifts),
+            sample=sample,
+        )
+
+
+async def reconcile_loop(client: KalshiClient, stop_event: asyncio.Event,
+                         *, position_book_fn=None,
+                         balance_fn=None) -> None:
+    """`position_book_fn` is an optional zero-arg callable returning the
+    bot's current position view (`{ticker: net_yes_contracts}`). When set,
+    each cycle also reconciles positions and fires CRITICAL on drift.
+
+    `balance_fn` is an optional zero-arg callable returning the bot's
+    current internal cash balance as a Decimal. Without it, every cycle
+    only records baselines and balance-drift detection is permanently
+    disabled — the function exists for paper mode where there is no
+    "internal balance" to compare against. Live deployments MUST pass a
+    real callable so the DRIFT_THRESHOLD_DOLLARS check actually fires."""
     while not stop_event.is_set():
         try:
-            await reconcile_balance(client, internal_balance=None)
+            internal_balance: Optional[Decimal] = None
+            if balance_fn is not None:
+                try:
+                    internal_balance = balance_fn()
+                except Exception as exc:
+                    logger.warning("reconcile_balance_fn_error",
+                                   extra={"error": str(exc)})
+            await reconcile_balance(client, internal_balance=internal_balance)
             await reconcile_fills(client)
+            if position_book_fn is not None:
+                try:
+                    await reconcile_positions(client, bot_positions=position_book_fn())
+                except Exception as exc:
+                    logger.warning("reconcile_positions_loop_error",
+                                   extra={"error": str(exc)})
         except Exception as exc:
             logger.warning("reconcile_loop_error", extra={"error": str(exc)})
         try:
@@ -105,4 +204,7 @@ async def reconcile_loop(client: KalshiClient, stop_event: asyncio.Event) -> Non
             continue
 
 
-__all__ = ["reconcile_balance", "reconcile_fills", "reconcile_loop"]
+__all__ = [
+    "reconcile_balance", "reconcile_fills", "reconcile_positions",
+    "reconcile_loop",
+]

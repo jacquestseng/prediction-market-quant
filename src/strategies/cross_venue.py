@@ -18,7 +18,7 @@ default (`enabled=False` in config). Promotion to active requires:
 3. An entry in `notes/decisions.md` recording the promotion call.
 
 References (cited in each class docstring):
-- research/papers/ng_et_al_2026_polymarket_leads_kalshi.pdf
+- research/papers/ng_peng_tao_zhou_2025_price_discovery.pdf
 - research/papers/akey_gregoire_harvie_martineau_2026_who_wins.pdf
 - research/papers/liu_2026_wisdom_insider_sybil.pdf
 - research/papers/burgi_deng_whelan_2025_makers_takers_kalshi.pdf
@@ -193,7 +193,7 @@ class CrossVenueLeadLagStrategy(Strategy):
                 f"lead_lag: PM={p_mid} K={k_mid} delta={delta:+.4f} "
                 f"age={age_s:.1f}s target={target_fv}"
             ),
-            source_paper="research/papers/ng_et_al_2026_polymarket_leads_kalshi.pdf",
+            source_paper="research/papers/ng_peng_tao_zhou_2025_price_discovery.pdf",
             venue="kalshi",
         )]
 

@@ -99,6 +99,13 @@ class _RestingMakerOrder:
     placed_at: datetime
     queue_size_remaining: Decimal
     module_id: str = "unknown"
+    # Session-19: capture the market's fee_type + fee_multiplier at
+    # placement time so the maker-fill fee math is correct. Without
+    # this, the simulator defaulted to fee_type='quadratic' which is
+    # right for most markets but wrong for the 'quadratic_with_maker_fees'
+    # series (FED, ATPMATCH, etc. — verified live).
+    fee_type: str = "quadratic"
+    fee_multiplier: float = 1.0
 
 
 class PaperSimulator:
@@ -153,7 +160,13 @@ class PaperSimulator:
 
     # ---- placement ----
 
-    def place_taker(self, order: Order, *, fee_type: str = "standard") -> Optional[Fill]:
+    def place_taker(
+        self,
+        order: Order,
+        *,
+        fee_type: str = "quadratic",
+        fee_multiplier: float = 1.0,
+    ) -> Optional[Fill]:
         snap = self._books.get(order.market_ticker)
         if snap is None:
             return None
@@ -185,7 +198,8 @@ class PaperSimulator:
         # Polymarket.US uses uniform Theta*C*p*(1-p) banker's-rounded.
         fee = fee_for_fill(
             price=px, quantity=order.quantity, role="taker",
-            fee_type=fee_type, venue=order.venue,
+            fee_type=fee_type, fee_multiplier=fee_multiplier,
+            venue=order.venue,
         )
         fill = Fill(
             market_ticker=order.market_ticker,
@@ -205,7 +219,12 @@ class PaperSimulator:
         return fill
 
     def place_maker(
-        self, order: Order, *, fee_type: str = "standard", module_id: str = "unknown"
+        self,
+        order: Order,
+        *,
+        fee_type: str = "quadratic",
+        fee_multiplier: float = 1.0,
+        module_id: str = "unknown",
     ) -> Optional[Fill]:
         """Post the maker order to the virtual queue.
 
@@ -266,6 +285,8 @@ class PaperSimulator:
                 placed_at=now,
                 queue_size_remaining=capped_queue,
                 module_id=module_id,
+                fee_type=fee_type,
+                fee_multiplier=fee_multiplier,
             )
         )
         return None  # filled later
@@ -349,6 +370,7 @@ class PaperSimulator:
                 if fill_qty > 0:
                     fee = fee_for_fill(
                         price=our_price, quantity=fill_qty, role="maker",
+                        fee_type=r.fee_type, fee_multiplier=r.fee_multiplier,
                         venue=order.venue,
                     )
                     fill = Fill(
@@ -580,7 +602,11 @@ class ExecutionLayer:
         if order.time_in_force == "immediate_or_cancel" or order.post_only is False:
             # If the strategy explicitly requested IOC or did NOT request
             # post_only, treat as taker.
-            fill = self.simulator.place_taker(order, fee_type=market.fee_type)
+            fill = self.simulator.place_taker(
+                order,
+                fee_type=market.fee_type,
+                fee_multiplier=getattr(market, "fee_multiplier", 1.0),
+            )
             if fill is not None:
                 mid = mid_at_fill or self._best_mid_for(market)
                 self.risk.record_fill(
@@ -590,7 +616,10 @@ class ExecutionLayer:
         # post_only: stage as a maker — propagate module_id so on_public_trade
         # attributes the eventual fill to this strategy, not "paper_fill".
         return self.simulator.place_maker(
-            order, fee_type=market.fee_type, module_id=module_id
+            order,
+            fee_type=market.fee_type,
+            fee_multiplier=getattr(market, "fee_multiplier", 1.0),
+            module_id=module_id,
         )
 
     # ---- backtest -----------------------------------------------------
@@ -601,7 +630,11 @@ class ExecutionLayer:
         """Backtest replay: identical to paper for now, with the
         difference that the surrounding harness drives the order book and
         public-trade streams from a parquet file rather than the WS."""
-        return self.simulator.place_taker(order, fee_type=market.fee_type)
+        return self.simulator.place_taker(
+            order,
+            fee_type=market.fee_type,
+            fee_multiplier=getattr(market, "fee_multiplier", 1.0),
+        )
 
     # ---- real ---------------------------------------------------------
 

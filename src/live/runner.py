@@ -340,7 +340,14 @@ class Runner:
             ),
             # FLB capital raised from 0.10 → 0.20 (session-12) — the
             # validated alpha module absorbing IFF's freed allocation.
-            FLBResidualStrategy(module_id="flb_residual", capital_allocation=0.20),
+            # Session-19: position_fn wired so FLB can refuse
+            # direction-flipping entries (don't whipsaw between long
+            # YES and short YES on the same market).
+            FLBResidualStrategy(
+                module_id="flb_residual",
+                capital_allocation=0.20,
+                position_fn=self.risk.positions.net_yes,
+            ),
             CMEMacroStrategy(module_id="cme_macro", capital_allocation=0.15),
             # IFF disabled (capital_allocation=0) per session-12 decision:
             # backtest produced Sortino=-30 on Becker — the "fade retail"
@@ -816,6 +823,22 @@ class Runner:
             flb_min_lng = Decimal("0.01")  # legal-range floor
             flb_max_horizon = timedelta(days=TUNED_MAX_TTR_DAYS)
 
+            # Session-19: ported kalshi-flb operational gates onto the
+            # FLB universe (per the cross-project comparison in
+            # session-19 audit). pmq's FLB calibration is more
+            # sophisticated (Bayesian Bürgi+Le) than kalshi-flb's MZ-OLS,
+            # but the universe selector was missing kalshi-flb's three
+            # adverse-selection defenses: a spread cap, a 24h-volume
+            # floor, and (kept lighter here) NO market-age floor since
+            # FLB explicitly trades long-horizon markets where age
+            # matters less than for LIP-MM short-term quoting.
+            FLB_MAX_SPREAD_CENTS = 5  # 5¢ — looser than LIP's 3¢ since
+            # FLB intentionally trades extreme prices where the spread
+            # is wider by nature.
+            FLB_MIN_VOL_24H_DOLLARS = 50  # lower than LIP's 300 since
+            # FLB long-tail markets often have low recent activity but
+            # high OI (settling-soon politics).
+
             def _is_flb_eligible(m: Market) -> bool:
                 if m.status not in ("active", "open"):
                     return False
@@ -825,26 +848,50 @@ class Runner:
                         return False
                 # Price extreme: YES-ask near 1 (favorite buy) OR
                 # YES-bid near 0 (longshot sell).
+                price_ok = False
                 if m.yes_ask is not None and flb_min_fav <= m.yes_ask <= flb_max_fav:
-                    return True
-                if m.yes_bid is not None and flb_min_lng <= m.yes_bid <= flb_max_lng:
-                    return True
-                return False
+                    price_ok = True
+                elif m.yes_bid is not None and flb_min_lng <= m.yes_bid <= flb_max_lng:
+                    price_ok = True
+                if not price_ok:
+                    return False
+                # Spread cap (operational defense — wide spread = thin
+                # one-sided book, high adverse-selection cost).
+                sp = _spread_cents(m)
+                if sp is not None and sp > FLB_MAX_SPREAD_CENTS:
+                    return False
+                # 24h-volume floor (don't trade truly dead markets).
+                if _vol_24h_dollars(m) < FLB_MIN_VOL_24H_DOLLARS:
+                    return False
+                return True
 
             flb_eligible = [m for m in flb_candidates if _is_flb_eligible(m)]
-            # Rank by open_interest as a proxy for "real money parked
-            # here" — extreme-price long-tail markets often have low 24h
-            # volume but meaningful OI (settled-soon political/economic
-            # markets). Volume_24h alone misses these.
+            # Rank: (1) primary = OI + light volume weighting (scaled
+            # down from vol*10 to vol*2 per session-19 — Bürgi Table 6
+            # shows lowest-volume quintile has highest ψ); (2) tiebreak
+            # = fee-tier preference per kalshi-flb scanner.py:702-723:
+            # no_fee/quadratic markets win over quadratic_with_maker_fees
+            # because we keep the entire spread on a maker fill instead
+            # of paying ~0.4¢ in maker fees. Per session-19 fee audit.
+            _FEE_TIER_RANK = {
+                "quadratic": 0,        # no maker fee — best for makers
+                "flat": 0,             # also zero maker fee
+                "quadratic_with_maker_fees": 1,  # 25%-of-taker maker fee
+            }
             def _oi_or_vol(m: Market) -> int:
                 r = m.raw or {}
                 oi = r.get("open_interest_fp") or r.get("open_interest") or 0
                 vol = _vol_24h(m)
                 try:
-                    return int(float(oi)) + vol * 10  # vol weighted higher
+                    return int(float(oi)) + vol * 2
                 except (TypeError, ValueError):
                     return vol
-            flb_eligible.sort(key=_oi_or_vol, reverse=True)
+            def _flb_rank_key(m: Market) -> tuple[int, int]:
+                """Lower is better. Sort key: (fee_tier_rank, -volume_score)."""
+                fee_rank = _FEE_TIER_RANK.get(m.fee_type or "quadratic", 1)
+                # Negate so descending volume sorts as ascending value.
+                return (fee_rank, -_oi_or_vol(m))
+            flb_eligible.sort(key=_flb_rank_key)
             flb_watch = self._diversify_by_event_ticker(
                 flb_eligible, target_size=self.DEFAULT_FLB_WATCHLIST_SIZE,
             )
@@ -896,7 +943,55 @@ class Runner:
             if oid:
                 m_decorated = Market(**{**m.__dict__, "outcome_id": oid})  # type: ignore[arg-type]
                 self._markets[m.ticker] = m_decorated
-        self.ws.add_tickers([m.ticker for m in watch])
+
+        # Session-19 fix: keep WS subscription alive on every market we
+        # have an OPEN position on, regardless of whether it still meets
+        # current LIP/FLB eligibility. Pre-fix: the FLB watchlist refresh
+        # would drop a settling-soon market from the eligible pool, but
+        # the bot still held the position; with no fresh book updates
+        # the dashboard's MTM mid froze and showed "stale" forever.
+        # Now: union of (watchlist) + (kalshi tickers with abs(net_yes)
+        # > 0). REST-fetch any missing market objects so _markets has
+        # them and _persist_market_mids_now keeps writing fresh
+        # snapshots until settlement.
+        position_tickers: set[str] = set()
+        try:
+            from src.core.positions import list_positions
+            for p in list_positions(include_closed=False):
+                if (p.venue or "kalshi") == "kalshi" and p.market_ticker:
+                    position_tickers.add(p.market_ticker)
+        except Exception as exc:
+            logger.warning(
+                "position_subscription_check_failed",
+                extra={"error": f"{type(exc).__name__}: {exc}"},
+            )
+        watch_tickers = {m.ticker for m in watch}
+        missing = position_tickers - watch_tickers
+        for t in missing:
+            if t in self._markets:
+                # Already in memory (just not in this refresh's watch).
+                # _persist_market_mids_now will keep snapshotting it as
+                # long as it has bid/ask. Re-subscribe via WS in case
+                # the prior session lost the subscription.
+                continue
+            # Cold-fetch to re-populate self._markets so persist loop
+            # has something to snapshot.
+            try:
+                m_fetched = await self.client.get_market(t)
+                self._markets[t] = m_fetched
+                logger.info(
+                    "position_subscription_restored",
+                    extra={"ticker": t, "status": m_fetched.status},
+                )
+            except Exception as exc:
+                logger.warning(
+                    "position_subscription_fetch_failed",
+                    extra={"ticker": t, "error": f"{type(exc).__name__}: {exc}"},
+                )
+
+        # Final subscribe set = watchlist + position-held tickers
+        all_tickers = sorted(watch_tickers | position_tickers)
+        self.ws.add_tickers(all_tickers)
         logger.info(
             "watchlist_built",
             extra={
@@ -907,6 +1002,8 @@ class Runner:
                     1 for m in watch
                     if mapping.lookup(venue="kalshi", ticker=m.ticker)
                 ),
+                "n_position_held_added": len(missing),
+                "n_subscribed_total": len(all_tickers),
             },
         )
 
@@ -1214,19 +1311,21 @@ class Runner:
 
     # ---- Polymarket.US watcher ----------------------------------------
 
-    DEFAULT_PM_WATCHLIST_SIZE = 15  # audit-9.3: raised 10 → 15 to widen PM coverage
+    # Session-19: raised 15 → 50 after audit found PM has 277 liquid
+    # markets (out of 500 open) but we were tracking only 15. The
+    # mobile app shows many more. WS subscription cost on PM is low
+    # enough that 50 is fine; we'll see broader signal coverage.
+    DEFAULT_PM_WATCHLIST_SIZE = 50
 
-    # Audit-9.5: PM platforms its market data across categories on the
-    # mobile app and the gateway exposes them via the categories=
-    # query param. Pulling from multiple categories — sports + politics
-    # + weather — guarantees the watchlist reflects what an operator
-    # actually sees, not whichever futures the default-ordered list
-    # happens to surface.
+    # Categories scanned in addition to the default listing. Default
+    # listing returns ~500 markets which already covers almost
+    # everything; categories are a safety net for new types pmq
+    # hasn't seen before.
     PM_CATEGORIES_TO_SCAN = ("politics", "sports", "weather")
-    # Per-category fetch size. Default-ordered listings put long-dated
-    # futures first, so a wide N gives us enough to filter to truly-
-    # liquid markets after pass.
-    PM_PER_CATEGORY_LIMIT = 100
+    # Per-category fetch size. Raised 100 → 500 session-19 — PM's
+    # category endpoint truncates at ~200 per category, so 500 just
+    # gives us the full set with no extra cost.
+    PM_PER_CATEGORY_LIMIT = 500
 
     async def _build_pm_watchlist(self) -> None:
         """Build a Polymarket.US watchlist by scanning the categories
@@ -1269,9 +1368,14 @@ class Runner:
         # Also include the uncategorised default listing — covers any
         # category not in PM_CATEGORIES_TO_SCAN (e.g. new platform
         # additions).
+        # Session-19: pull the FULL default listing (up to 1000) — this
+        # is the primary source. Per-category scans above are a safety
+        # net for new market types not yet in the default list. Audit
+        # found 500 open PM markets / 277 liquid (vs the 15 we had
+        # been tracking).
         try:
             default_mkts = await self.pm_client.list_markets(
-                limit=self.PM_PER_CATEGORY_LIMIT, status="open",
+                limit=1000, status="open",
             )
             all_mkts.extend(default_mkts)
         except Exception as exc:

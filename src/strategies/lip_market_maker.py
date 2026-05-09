@@ -1,25 +1,76 @@
 """Module 0 — LIP-aware market maker (THE FOUNDATION).
 
-Quotes both sides of every LIP-eligible market with an Avellaneda-Stoikov
-half-spread + inventory skew, and posts only when the score
-    score = E[LIP_reward] + maker_fee_savings + edge - adverse_selection
-is positive (CLAUDE.md P4).
+Quotes both sides of every LIP-eligible market and posts only when
+the per-snapshot EV score is positive:
 
-References:
+    score = E[LIP_rebate] + maker_fee_savings + signed_edge - adverse_selection
+
+A snapshot must clear the score floor on BOTH sides simultaneously per
+the LIP scoring formula's two-sided liquidity requirement.
+
+# What this is NOT (be honest about it)
+
+This is NOT a canonical Avellaneda-Stoikov maker.
+
+A canonical AS maker computes a reservation price `r = mid - q·γ·σ²·(T-t)`
+and posts at `r ± δ` where `δ = γσ²(T-t) + (2/γ)·ln(1 + γ/κ)`. On a
+continuous-price asset where γσ²T evaluates to a meaningful number of
+dollars, that math FILLS at the optimal trade-off between fill rate and
+adverse selection.
+
+On Kalshi, with $0.01 ticks and binary contracts, γσ²T is sub-tick on
+typical liquid markets — so naive AS posting falls *inside* the natural
+inside spread and produces 0 fills (verified empirically session-16:
+64k orders / 24h, 0 fills). The canonical formula is dimensionally
+correct but operationally inert at this tick size.
+
+# What this IS
+
+A "post-at-inside maker with AS-derived widen-only ceiling and skew floor":
+
+  - **Quote placement** (lines 393-441): post at the natural inside
+    (improve by 1 tick when there's room; join when there isn't).
+    Skew the bid/ask DOWN when long, UP when short — same direction
+    as AS, magnitude floored at MAX_SKEW_TICKS so the skew actually
+    bites at full inventory.
+  - **AS as ceiling** (lines 357-360): if AS half-spread > 2 ticks
+    (rare on Kalshi — only triggers in unusual σ regimes), widen.
+    Otherwise the natural inside governs.
+  - **Score gate** (lines 451-486): emit only when LIP rebate +
+    maker savings + signed edge > adverse selection + min_margin × size.
+  - **Inventory penalty** (lines 503-545): EV-based, not a hard cap.
+    Beyond the per-market cap, the bid leg gets a 4-tick-per-extra-
+    contract penalty so flattening trades dominate building trades.
+    Preserves user intuition: ALWAYS quote when total EV is positive.
+
+# Calibration sources
+
+- LIP rebate: research/kalshi_docs/incentive_programs/kalshi_lip_scoring_formula.md
+  + live `/incentive_programs` API for per-market pool + target_size.
+- σ estimation: AS-canonical (stdev of price increments per unit time,
+  in $/sqrt(day)) per Avellaneda-Stoikov 2008 §3.2. The earlier
+  level-based stdev was a methodology bug — fixed session-19.
+- Adverse selection: live realised from
+  `risk_manager.adverse.average_realised`, fallback 1¢.
+- Bürgi 2026 §4: maker matching probability θ=0.60 (used by paper sim
+  in execution.py, not directly here).
+
+# References
 - research/kalshi_docs/incentive_programs/kalshi_lip_scoring_formula.md
-- research/papers/yang_2026_skilled_liquidity_provision.pdf §3.2 (AS skew)
-- research/papers/dellavedova_2026_execution_not_information.pdf (P1)
-- CLAUDE.md Section A P4 (LIP rebates first-class income), P2 (maker default)
+- research/papers/yang_2026_skilled_liquidity_provision.pdf §3.2 (AS framing)
+- research/papers/burgi_deng_whelan_2025_makers_takers_kalshi.pdf §4 (θ=0.60)
+- research/papers/dellavedova_2026_execution_not_information.pdf (CLAUDE.md P1)
+- Avellaneda-Stoikov 2008 "High-frequency trading in a limit order book"
+- CLAUDE.md Section A P4 (LIP first-class income), P2 (maker default forever)
 
-Scope (v1):
-- fair_value = mid unless aggregator combined a Signal with us.
-- Quote bid + ask, size = min(50 contracts, 1% of bankroll).
-- Refresh on >= 2-tick book change OR every 5 seconds.
-- Cancel-replace via the existing KalshiClient (cancel + create); we do
-  not yet use amend_order.
+# Operational scope
+- Fair value = mid unless the aggregator combined another module's signal.
+- Size: min(per_market_inventory_cap, 1% of bankroll worth of contracts at $0.50).
+- Refresh on ≥ 2-tick best-bid change OR every QUOTE_REFRESH_SECONDS.
+- Cancel-replace via the existing KalshiClient.
 - Server-side circuit breaker: every order is attached to a single
-  Kalshi Order Group with a 1000-contract / 15s rolling limit per
-  research/kalshi_docs/api_reference/create_order_group.md.
+  Kalshi Order Group with a 1000-contract / 15s rolling limit
+  (research/kalshi_docs/api_reference/create_order_group.md).
 """
 from __future__ import annotations
 
@@ -41,6 +92,27 @@ from src.core.domain import (
 from src.core.fees import maker_fee_per_contract, taker_fee_per_contract
 from src.core.logging import get_logger
 from src.strategies.base import Strategy
+from src.strategies.lip_mm_config import (
+    FAST_MOVE_PCT,
+    FAST_MOVE_SUPPRESSION_SECONDS,
+    FAST_MOVE_WINDOW_SECONDS,
+    GAMMA_DEFAULT,
+    INV_RISK_PER_EXTRA_CONTRACT_TICKS,
+    LIP_MAX_MID,
+    LIP_MAX_SPREAD_CENTS,
+    LIP_MIN_MID,
+    MAX_HALF_SPREAD_DOLLARS as CFG_MAX_HALF_SPREAD_DOLLARS,
+    MAX_SKEW_TICKS,
+    MIN_SCORE_MARGIN_DOLLARS,
+    MIN_TICK_BOOK_CHANGE as CFG_MIN_TICK_BOOK_CHANGE,
+    NEAR_EXPIRY_FLATTEN_MIN_CONTRACTS,
+    NEAR_EXPIRY_FLATTEN_SECONDS,
+    PER_MARKET_INVENTORY_CAP,
+    QUOTE_REFRESH_SECONDS as CFG_QUOTE_REFRESH_SECONDS,
+    SIGMA_FALLBACK_DOLLARS_PER_SQRT_DAY,
+    SIGMA_FLOOR_DOLLARS_PER_SQRT_DAY,
+    is_lip_excluded,
+)
 
 logger = get_logger(__name__)
 
@@ -74,9 +146,27 @@ def estimate_lip_reward_per_contract_per_second(
 class _MidWindow:
     """Rolling window of (timestamp, mid) for sigma estimation.
 
-    Per CLAUDE.md Section E: 30-min window. We compute the standard
-    deviation of mid moves; if the window has fewer than ~10 samples we
-    fall back to a conservative 1-cent.
+    Sigma is computed in the canonical Avellaneda-Stoikov form:
+    **standard deviation of price increments per unit time**, in
+    $/sqrt(day). The earlier implementation used `pstdev(price_levels)`
+    directly — a methodology bug because:
+
+      - For a trending mid the level-stdev OVERSTATES variability
+        (linear trend → huge stdev even with zero increment volatility).
+      - For a mean-reverting mid the level-stdev UNDERSTATES it
+        (oscillation around a stable mean → tiny stdev despite real
+        increment volatility).
+      - AS specifically wants `σ` from `dS = σ·dW`, i.e., variance of
+        INCREMENTS per unit time, so that γσ²(T-t) carries units of $.
+        Stdev of LEVELS has units of $ but is not per unit time;
+        multiplying by t_days gives $·days, not $.
+
+    Per Avellaneda-Stoikov 2008 §3.2 (Cornell PDF) and Yang 2026 §3.2
+    cited in lip_market_maker.py module header.
+
+    We sample `(ts, mid)` whenever the runner pushes a book update;
+    increments are `mid_t − mid_{t-Δt}` rescaled to per-day units via
+    `Δ / sqrt(Δt_days)`. The 30-min window per CLAUDE.md §E.
     """
 
     window_seconds: int = 30 * 60
@@ -89,10 +179,38 @@ class _MidWindow:
             self.history.popleft()
 
     def sigma(self) -> float:
+        """Returns σ in $/sqrt(day) — the AS canonical unit so that
+        γσ²·t_days carries units of dollars.
+
+        Constants in src/strategies/lip_mm_config.py:
+        - SIGMA_FALLBACK_DOLLARS_PER_SQRT_DAY: returned if <10 samples.
+        - SIGMA_FLOOR_DOLLARS_PER_SQRT_DAY: never go below this.
+        """
         if len(self.history) < 10:
-            return 0.01  # conservative fallback in dollars
-        vals = [float(m) for _, m in self.history]
-        return pstdev(vals) or 0.005
+            return SIGMA_FALLBACK_DOLLARS_PER_SQRT_DAY
+        # Compute per-second increment stdev, rescale to per-day units.
+        # Δt_seconds is the inter-sample gap; we use the median to avoid
+        # pathological gaps from WS reconnects warping the estimate.
+        diffs: list[float] = []
+        dts: list[float] = []
+        for i in range(1, len(self.history)):
+            t_prev, m_prev = self.history[i - 1]
+            t_now, m_now = self.history[i]
+            dt = t_now.timestamp() - t_prev.timestamp()
+            if dt <= 0:
+                continue
+            diffs.append(float(m_now - m_prev))
+            dts.append(dt)
+        if len(diffs) < 5:
+            return SIGMA_FALLBACK_DOLLARS_PER_SQRT_DAY
+        median_dt = sorted(dts)[len(dts) // 2]
+        if median_dt <= 0:
+            return SIGMA_FALLBACK_DOLLARS_PER_SQRT_DAY
+        # σ_per_sec = stdev(increments) / sqrt(median_dt). Rescale to
+        # per-day: σ_per_day = σ_per_sec × sqrt(86400).
+        sigma_per_sec = (pstdev(diffs) or 1e-6) / math.sqrt(median_dt)
+        sigma_per_day = sigma_per_sec * math.sqrt(86400.0)
+        return max(SIGMA_FLOOR_DOLLARS_PER_SQRT_DAY, sigma_per_day)
 
 
 # ---- Strategy ------------------------------------------------------------
@@ -113,6 +231,11 @@ class _MarketState:
     # went $0.78 → $0.05 in ~8 min. This deque catches that case.
     fast_mids: deque = field(default_factory=lambda: deque(maxlen=60))
     suppressed_until_ts: float = 0.0
+    # Session-19: timestamp of the most recent near-expiry flatten
+    # signal emission. Rate-limited to once per 60s per market so a
+    # partial fill on the close-out doesn't trigger immediate
+    # re-emission while position_fn updates are in flight.
+    _last_flatten_ts: float = 0.0
 
 
 class LIPMarketMaker(Strategy):
@@ -123,27 +246,13 @@ class LIPMarketMaker(Strategy):
     through the aggregator -> risk_manager -> execution). This class
     decides *what* to quote, not *how* to send it."""
 
+    # All tunable constants centralised in src/strategies/lip_mm_config.py
+    # with research citations and rationale. Class-level aliases preserve
+    # the existing API surface for tests / external callers.
     LIP_REFRESH_INTERVAL = 5 * 60  # seconds — refetch /incentive_programs
-    # Raised 5 → 30s in 2026-05-08 audit. The Kalshi LIP scoring formula
-    # samples once per second; our resting order qualifies as long as
-    # it's been resting for the full 1-second window containing the
-    # sample. We don't need to RE-quote every second — we need the
-    # quote to BE there. A 5s cancel-replace produced ~480 signals/min
-    # per active market (12 markets × 8/sec) for negligible fill-rate
-    # gain. 30s plus a tick_change override gives roughly 6× fewer
-    # signals while preserving responsiveness to real book moves.
-    QUOTE_REFRESH_SECONDS = 30
-    MIN_TICK_BOOK_CHANGE = 2  # cents
-    # Maker-cap on the AS half-spread. Without this, the Yang 2026 formula
-    # γσ²(T−t) explodes when (T−t) is in raw seconds (86,400 for a 1-day
-    # market) and σ is dollar-level pstdev — produces 10¢+ half-spreads
-    # that never cross the natural Kalshi book (which is typically 1-3¢
-    # wide). Empirically (session-16 diagnosis): 64k orders placed in
-    # 24h → 0 fills because every quote sat far outside the inside.
-    # Capping at 2 ticks ($0.02 half-spread = 4¢ wide) keeps us at the
-    # inside on most markets; adverse-selection widening adds on top
-    # when realised AS justifies it.
-    MAX_HALF_SPREAD_DOLLARS = Decimal("0.02")
+    QUOTE_REFRESH_SECONDS = CFG_QUOTE_REFRESH_SECONDS
+    MIN_TICK_BOOK_CHANGE = CFG_MIN_TICK_BOOK_CHANGE
+    MAX_HALF_SPREAD_DOLLARS = CFG_MAX_HALF_SPREAD_DOLLARS
 
     def __init__(
         self,
@@ -152,14 +261,14 @@ class LIPMarketMaker(Strategy):
         capital_allocation: float = 0.40,
         bankroll_usd: Decimal = Decimal("1000"),
         bankroll_fn: Optional[Callable[[], Decimal]] = None,
-        per_market_inventory_cap: int = 50,
-        gamma: float = 0.1,
+        per_market_inventory_cap: int = PER_MARKET_INVENTORY_CAP,
+        gamma: float = GAMMA_DEFAULT,
         target_pool_size_dollars: Decimal = Decimal("100"),
         target_qualifying_size: Decimal = Decimal("500"),
         adverse_estimate_fn: Optional[Callable[[], Decimal]] = None,
         position_fn: Optional[Callable[[str], int]] = None,
         incentive_fn: Optional[Callable[[str], Optional[dict]]] = None,
-        min_score_margin_dollars: Decimal = Decimal("0.001"),
+        min_score_margin_dollars: Decimal = MIN_SCORE_MARGIN_DOLLARS,
     ) -> None:
         """`adverse_estimate_fn` is a zero-arg callable returning the
         current realised adverse-selection in $/contract (typically
@@ -183,13 +292,11 @@ class LIPMarketMaker(Strategy):
         self._bankroll_static = bankroll_usd
         self.per_market_inventory_cap = per_market_inventory_cap
         self.gamma = gamma
-        # Audit-9.6 universe contribution band — see preferred_markets_kalshi.
-        # The mid-band is where the LIP scoring formula has the largest
-        # target_size (target ~ mid×(1−mid), peaks at $0.50, ≥36% of peak
-        # inside [0.10, 0.90]).
-        self._lip_min_mid = Decimal("0.10")
-        self._lip_max_mid = Decimal("0.90")
-        self._lip_max_spread_cents = 3  # tight maker quote — see _build_watchlist
+        # LIP universe band — peak target_size is at $0.50, ≥36% of peak
+        # inside [0.10, 0.90]. See lip_mm_config.py + LIP scoring formula.
+        self._lip_min_mid = LIP_MIN_MID
+        self._lip_max_mid = LIP_MAX_MID
+        self._lip_max_spread_cents = LIP_MAX_SPREAD_CENTS
         self.target_pool_size = target_pool_size_dollars
         self.target_qualifying = target_qualifying_size
         self.adverse_estimate_fn = adverse_estimate_fn
@@ -240,13 +347,17 @@ class LIPMarketMaker(Strategy):
           2. Mid in [0.10, 0.90] — peak LIP target_size band.
           3. Spread <= 3¢ — maker quote can land between bid and ask.
           4. Active + open + has both bid AND ask.
+          5. NOT in LIP_EXCLUDED_SERIES_PREFIXES (sports player props +
+             intraday crypto/index — high gamma, adverse-selection-prone).
         Cross-checked at quote time anyway; this filter just keeps the
-        WS subscription set focused on rebate-dense markets.
+        WS subscription set focused on rebate-dense, low-gamma markets.
         """
         from src.core.domain import derive_yes_ask
         out: list[Market] = []
         for m in all_markets:
             if m.ticker not in lip_tickers:
+                continue
+            if is_lip_excluded(m.ticker):
                 continue
             if m.status not in ("active", "open"):
                 continue
@@ -283,6 +394,12 @@ class LIPMarketMaker(Strategy):
         # Only quote LIP-eligible markets per CLAUDE.md P4.
         if not market.lip_eligible:
             return ()
+        # Session-19: skip high-gamma series even if Kalshi flags them
+        # LIP-eligible. Sports player props + intraday crypto/index
+        # produce informed-flow adverse selection that overwhelms LIP
+        # rebate. See lip_mm_config.LIP_EXCLUDED_SERIES_PREFIXES.
+        if is_lip_excluded(market.ticker):
+            return ()
         ms = self._state.get(market.ticker)
         if ms is None:
             ms = _MarketState(market=market)
@@ -294,16 +411,35 @@ class LIPMarketMaker(Strategy):
         # Decide whether to refresh the quote
         now_ts = snap.ts.timestamp()
 
-        # Fast-mid-move guard (audit 2026-05-08): suppress quoting for
-        # FAST_MOVE_SUPPRESSION_SECONDS if mid moved more than
-        # FAST_MOVE_PCT in the last FAST_MOVE_WINDOW_SECONDS. The 30-min
-        # σ window doesn't catch settling-day collapses (e.g.,
-        # KXAAAGASW-26MAY11 went $0.78 → $0.05 in 8 min while we kept
-        # posting at the inside and bleeding). DESIGN CHOICE (not from
-        # research): defense-in-depth on top of the AS budget.
-        FAST_MOVE_WINDOW_SECONDS = 180
-        FAST_MOVE_PCT = 0.10  # 10% relative move in 3 min
-        FAST_MOVE_SUPPRESSION_SECONDS = 300
+        # ---- Near-expiry inventory flatten (session-19) -------------------
+        # If market is within NEAR_EXPIRY_FLATTEN_SECONDS of settlement
+        # AND we hold meaningful inventory, switch from maker mode to
+        # taker close-out. Mean-reversion via natural maker fills
+        # doesn't have time to work this close to expiry, and
+        # settlement on a directional position can wipe out months of
+        # rebate. See lip_mm_config.NEAR_EXPIRY_FLATTEN_SECONDS.
+        if (
+            market.expiration_time is not None
+            and self.position_fn is not None
+        ):
+            ttc_seconds = (
+                market.expiration_time - datetime.now(timezone.utc)
+            ).total_seconds()
+            if 0 < ttc_seconds < NEAR_EXPIRY_FLATTEN_SECONDS:
+                try:
+                    qty_held = int(self.position_fn(market.ticker))
+                except Exception:
+                    qty_held = 0
+                if abs(qty_held) >= NEAR_EXPIRY_FLATTEN_MIN_CONTRACTS:
+                    return self._emit_flatten_signal(
+                        market=market, snap=snap, qty_held=qty_held,
+                        ttc_seconds=ttc_seconds,
+                    )
+
+        # Fast-mid-move guard — see lip_mm_config.py for constants.
+        # The 30-min σ window doesn't catch the settling-day collapse
+        # case (e.g., KXAAAGASW-26MAY11 went $0.78 → $0.05 in 8 min);
+        # this guard is the explicit short-circuit.
         if snap.mid is not None:
             ms.fast_mids.append((now_ts, float(snap.mid)))
         # Drop samples outside the window
@@ -380,7 +516,7 @@ class LIPMarketMaker(Strategy):
                 q_signed = 0
         cap = max(1, self.per_market_inventory_cap)
         q_normalized = max(-1.0, min(1.0, q_signed / cap))
-        MAX_SKEW_TICKS = 2  # max 2¢ shift when fully loaded
+        # MAX_SKEW_TICKS from lip_mm_config: max ¢ shift when fully loaded.
         skew_dollars_yang = self.gamma * (sigma ** 2) * t_remaining_days * q_normalized
         skew_dollars_floor = q_normalized * MAX_SKEW_TICKS * float(MIN_TICK)
         # Use whichever is larger in magnitude — Yang's formula governs
@@ -514,15 +650,8 @@ class LIPMarketMaker(Strategy):
             extra_excess = max(0, new_excess - old_excess)
             if extra_excess == 0:
                 return Decimal("0")
-            # Penalty = INV_RISK_PER_TICK × extra_excess × tick.
-            # 4 ticks-per-extra-contract is calibrated so that at
-            # extra_excess = qty (i.e. fully worsening fill of size
-            # `qty`), the penalty is qty × 4¢. With per_quote LIP
-            # rebate typically 0.5¢-2¢/contract, this dominates the
-            # rebate when we're already past cap — but rebates that
-            # are 4×+ larger than tick (rare LIP-bonus markets) can
-            # still pass.
-            INV_RISK_PER_EXTRA_CONTRACT_TICKS = 4
+            # Penalty calibrated against typical LIP rebate magnitudes
+            # (0.5-2¢/contract). Constants in lip_mm_config.py.
             return Decimal(extra_excess) * Decimal(INV_RISK_PER_EXTRA_CONTRACT_TICKS) * MIN_TICK
 
         inv_pen_bid = _inventory_penalty_for("buy", size)
@@ -584,6 +713,81 @@ class LIPMarketMaker(Strategy):
         n_attempted = 2  # bid + ask
         self.n_quotes_emitted += n_emitted
         self.n_quotes_rejected_low_ev += (n_attempted - n_emitted)
+
+        # Session-19 (gap 1): persist a SHADOW estimate of the LIP rebate
+        # this quote-period would earn. Real Kalshi pays rebates as
+        # end-of-period batch settlements that don't land in paper mode;
+        # this row makes paper-mode rebate income visible on the
+        # dashboard so the operator can validate "the strategy IS earning
+        # estimated rebate before going live." Per /performance display.
+        # Computation matches `_score`'s e_lip term: rebate per side per
+        # second × refresh_seconds × n_sides_emitted.
+        if n_emitted > 0:
+            try:
+                # Re-derive the LIP rebate per second per CONTRACT for this
+                # market — same formula as _score, kept here so the
+                # estimate persistence path doesn't depend on _score's
+                # internal state.
+                pool = self.target_pool_size
+                target = self.target_qualifying
+                period = 86400
+                if self.incentive_fn is not None:
+                    inc = self.incentive_fn(market.ticker)
+                    if inc:
+                        pr = inc.get("period_reward")
+                        if pr is not None:
+                            try:
+                                pool = Decimal(pr) / Decimal(100)
+                            except (TypeError, ArithmeticError):
+                                pass
+                        ts_fp = inc.get("target_size_fp")
+                        if ts_fp is not None:
+                            try:
+                                target = Decimal(str(ts_fp))
+                            except (TypeError, ArithmeticError):
+                                pass
+                        sd, ed = inc.get("start_date"), inc.get("end_date")
+                        if sd and ed:
+                            try:
+                                from datetime import datetime as _dt
+                                s_dt = _dt.fromisoformat(str(sd).replace("Z", "+00:00"))
+                                e_dt = _dt.fromisoformat(str(ed).replace("Z", "+00:00"))
+                                period = max(60, int((e_dt - s_dt).total_seconds()))
+                            except (ValueError, TypeError):
+                                pass
+                # Per-side per-second rebate × size × refresh_window × n_sides
+                e_per_sec = estimate_lip_reward_per_contract_per_second(
+                    pool_size_dollars=pool,
+                    your_size=Decimal(size),
+                    total_qualifying_size=target,
+                    seconds_in_period=period,
+                )
+                rebate_this_quote = (
+                    e_per_sec
+                    * Decimal(self.QUOTE_REFRESH_SECONDS)
+                    * Decimal(n_emitted)  # 1 if one-sided, 2 if both
+                )
+                quote_seconds_total = self.QUOTE_REFRESH_SECONDS * n_emitted
+                # Persist asynchronously-safe via the standard db
+                # cursor pattern. Best-effort — don't fail the quote
+                # emission if the DB write hiccups.
+                from src.core import db as _db
+                from src.core.config import get_settings as _gs
+                _db.upsert_lip_estimate(
+                    mode=str(_gs().mode),
+                    market_ticker=market.ticker,
+                    estimated_rebate_usd=rebate_this_quote,
+                    n_quote_seconds=quote_seconds_total,
+                )
+            except Exception as exc:
+                logger.debug(
+                    "lip_estimate_persist_failed",
+                    extra={
+                        "ticker": market.ticker,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    },
+                )
+
         if n_emitted == 0:
             adv_used = (
                 self.adverse_estimate_fn() if self.adverse_estimate_fn
@@ -608,6 +812,86 @@ class LIPMarketMaker(Strategy):
 
     async def on_trade(self, msg: dict, market: Market) -> Iterable[Signal]:
         return ()
+
+    def _emit_flatten_signal(
+        self,
+        *,
+        market: Market,
+        snap: OrderBookSnapshot,
+        qty_held: int,
+        ttc_seconds: float,
+    ) -> Iterable[Signal]:
+        """Emit a TAKER close-out order to flatten inventory near expiry.
+
+        Direction: long YES → SELL YES at the bid (cross spread); short
+        YES → BUY YES at the ask (cross spread). Both incur taker fee
+        but lock in current MTM, avoiding settlement risk.
+
+        We rate-limit one flatten signal per market per minute so a
+        partial fill on the close-out order doesn't trigger immediate
+        re-quoting (the runner needs time to record the fill and
+        update position_fn).
+        """
+        ms = self._state.get(market.ticker)
+        # Rate limit: 60s between flatten emissions
+        now_ts = snap.ts.timestamp()
+        last_flatten = getattr(ms, "_last_flatten_ts", 0.0) if ms else 0.0
+        if now_ts - last_flatten < 60.0:
+            return ()
+        if ms is not None:
+            ms._last_flatten_ts = now_ts  # type: ignore[attr-defined]
+
+        nat_bid = snap.best_yes_bid
+        nat_no_bid = snap.best_no_bid
+        nat_ask = (Decimal("1") - nat_no_bid) if nat_no_bid is not None else None
+        if nat_bid is None or nat_ask is None:
+            return ()
+
+        if qty_held > 0:
+            # Long YES — sell at the bid (cross spread)
+            limit_price = nat_bid
+            action: str = "sell"
+            qty_to_close = min(abs(qty_held), self.per_market_inventory_cap)
+            rationale = (
+                f"LIP MM near-expiry flatten: long {qty_held} YES, "
+                f"{int(ttc_seconds/60)} min to expiry. SELL YES @ "
+                f"{limit_price} (taker)."
+            )
+        else:
+            # Short YES — buy at the ask (cross spread)
+            limit_price = nat_ask
+            action = "buy"
+            qty_to_close = min(abs(qty_held), self.per_market_inventory_cap)
+            rationale = (
+                f"LIP MM near-expiry flatten: short {abs(qty_held)} YES, "
+                f"{int(ttc_seconds/60)} min to expiry. BUY YES @ "
+                f"{limit_price} (taker)."
+            )
+
+        logger.info(
+            "lip_mm_near_expiry_flatten",
+            extra={
+                "ticker": market.ticker,
+                "qty_held": qty_held,
+                "qty_to_close": qty_to_close,
+                "limit_price": str(limit_price),
+                "ttc_minutes": int(ttc_seconds / 60),
+            },
+        )
+        return [
+            Signal(
+                module_id=self.module_id,
+                market_ticker=market.ticker,
+                side="yes",
+                action=action,  # type: ignore[arg-type]
+                fair_value=limit_price,
+                confidence=1.0,  # high — settlement is imminent
+                urgency="immediate",  # taker mode — cross the spread
+                horizon_seconds=int(ttc_seconds),
+                rationale=rationale,
+                source_paper="research/papers/yang_2026_skilled_liquidity_provision.pdf",
+            )
+        ]
 
     # ---- helpers ----
 
@@ -703,13 +987,33 @@ class LIPMarketMaker(Strategy):
         # line 382 which uses size_floor; non-load-bearing for
         # placement-decision math.
         e_lip = e_lip_per_sec * Decimal(self.QUOTE_REFRESH_SECONDS)
-        # Maker savings vs taker for the same fill: taker_fee - maker_fee
+        # Maker savings vs taker for the same fill: taker_fee - maker_fee.
+        # Pass series-level fee_type + fee_multiplier (Kalshi puts these
+        # on the SERIES, not the market — KalshiClient hydrates them).
+        # On `quadratic` series (most markets) maker = 0, so savings =
+        # full taker fee — the correct number for the EV gate. Pre-
+        # session-19 the maker side defaulted to 25%-of-taker and savings
+        # was understated by 25% on every quadratic market.
+        ft = market.fee_type or "quadratic"
+        fm = getattr(market, "fee_multiplier", 1.0)
         savings = (
-            taker_fee_per_contract(price)
-            - maker_fee_per_contract(price, fee_type=market.fee_type)
+            taker_fee_per_contract(price, fee_type=ft, fee_multiplier=fm)
+            - maker_fee_per_contract(price, fee_type=ft, fee_multiplier=fm)
         ) * size_dec
-        # Edge: |fv - price| * size
-        edge = abs(fv - price) * size_dec
+        # Signed edge per side. For a maker BUY at the bid (price < fv)
+        # the edge is fv - price > 0. For a maker SELL at the ask
+        # (price > fv) the edge is price - fv > 0. The earlier
+        # implementation used abs(fv - price), which silently treated
+        # a BUY ABOVE mid (e.g., when post-at-inside puts our bid above
+        # fv during a fast-moving book) as a positive edge — a small
+        # but real bug that overstated EV in exactly the situations
+        # where adverse selection is most dangerous. Signed math here
+        # correctly turns those into negative-edge → score gate
+        # rejects → we don't quote.
+        if side == "buy":
+            edge = (fv - price) * size_dec
+        else:  # sell
+            edge = (price - fv) * size_dec
         # Adverse-selection proxy: pull live realised from the injected
         # callback if available; otherwise fall back to the 1¢ constant.
         # The callback is `risk_manager.adverse.average_realised` in

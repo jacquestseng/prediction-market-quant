@@ -153,12 +153,51 @@ def test_position_book_signs():
 def test_risk_manager_blocks_event_cap():
     reset_settings_cache()
     rm = RiskManager()
-    # Simulate already at exposure cap
+    # Simulate already at exposure cap. Since session-19 the rollups
+    # auto-refresh from list_positions() in evaluate(), so a direct
+    # `_exposure_usd["EV"] = cap` would be wiped. Set a future cache
+    # timestamp so the refresh is skipped — preserves the test's
+    # intent of "what does evaluate() do given a saturated cap state".
+    import time
     cap = rm.per_event_cap()
     rm._exposure_usd["EV"] = cap  # already maxed
+    rm._exposure_cache_ts = time.time() + 3600  # skip refresh
     ok, reason = rm.allow(order=_mk_order(qty=1), market=_mk_market(), module_id="m0")
     assert not ok
     assert reason == "per_event_cap_exceeded"
+
+
+def test_risk_manager_uses_collateral_for_short_capital_at_risk():
+    """Session-19: a SELL YES @ $0.06 qty=89 has $83.66 collateral
+    at risk, NOT $5.34 in cash flow. The cap check must use the
+    collateral side for shorts, otherwise a longshot short blows
+    past per-event cap (which is exactly what the user caught:
+    $83 short on a $52-cap event)."""
+    import time
+    reset_settings_cache()
+    rm = RiskManager()
+    rm._exposure_cache_ts = time.time() + 3600  # skip refresh
+    # 89 contracts × $0.94 collateral = $83.66 capital at risk
+    # Per-event cap on $1000 bankroll = $50, so this should be BLOCKED.
+    sell_order = _mk_order(side="yes", action="sell", price="0.06", qty=89)
+    ok, reasons = rm.evaluate(order=sell_order, market=_mk_market(), module_id="m0")
+    assert not ok
+    assert any("per_event_cap_exceeded" in r for r in reasons), (
+        f"expected cap rejection on 89 × $0.94 = $83.66 collateral, "
+        f"got reasons={reasons}"
+    )
+
+
+def test_risk_manager_buy_uses_premium_for_capital_at_risk():
+    """Symmetry check: a BUY YES @ $0.06 qty=89 has $5.34 capital at risk
+    (only the premium paid). Should be ALLOWED on a $52 cap."""
+    import time
+    reset_settings_cache()
+    rm = RiskManager()
+    rm._exposure_cache_ts = time.time() + 3600
+    buy_order = _mk_order(side="yes", action="buy", price="0.06", qty=89)
+    ok, reasons = rm.evaluate(order=buy_order, market=_mk_market(), module_id="m0")
+    assert ok, f"$5.34 BUY capital at risk should pass: reasons={reasons}"
 
 
 # ---- ExecutionLayer paper-mode ----

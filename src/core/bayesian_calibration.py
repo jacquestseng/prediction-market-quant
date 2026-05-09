@@ -88,24 +88,50 @@ def _conjugate_update(
 
 
 def _domain_of(category: Optional[str]) -> Domain:
-    """Map a Kalshi market category to one of Le's domain buckets."""
+    """Map a venue-native category string to a Le-2026 domain bucket.
+
+    Bucket grouping per Le 2026 §3 Table — same α intercepts apply
+    across markets within a bucket, so we want a coarse but defensible
+    mapping. Substring matching handles Kalshi's Title-Case 'Sports',
+    'Politics', 'Economics', 'Climate' as well as Polymarket's
+    'Pop Culture', 'World Affairs' etc.
+
+    Reference for venue category strings:
+    - Kalshi: per /v2/events response, event.category is one of
+      'Sports', 'Politics', 'Economics', 'Climate', 'Crypto', 'Culture',
+      'Tech', 'Worldview', 'Entertainment' (Title Case). Verified
+      session-19 against live API.
+    - Polymarket: /v1/markets/{slug} returns category + tags. Tags
+      include 'Politics', 'Sports', 'Crypto', 'Pop Culture',
+      'World Affairs', etc.
+    """
     if not category:
         return "other"
     cat = category.lower()
-    if "politic" in cat or "election" in cat:
+    if "politic" in cat or "election" in cat or "potus" in cat or "senate" in cat:
         return "politics"
-    if "sport" in cat or "nfl" in cat or "nba" in cat or "soccer" in cat:
+    if (
+        "sport" in cat
+        or "nfl" in cat or "nba" in cat or "mlb" in cat or "nhl" in cat
+        or "soccer" in cat or "tennis" in cat or "golf" in cat or "ufc" in cat
+    ):
         return "sports"
     if (
-        "macro" in cat or "fed" in cat or "cpi" in cat or "jobs" in cat
-        or "gdp" in cat or "rate" in cat
+        # Kalshi 'Economics' maps here — was missing pre-session-19.
+        "macro" in cat or "econom" in cat
+        or "fed" in cat or "cpi" in cat or "jobs" in cat
+        or "gdp" in cat or "rate" in cat or "inflation" in cat
     ):
         return "macro"
-    if "crypto" in cat or "btc" in cat or "eth" in cat:
+    if "crypto" in cat or "btc" in cat or "eth" in cat or "bitcoin" in cat:
         return "crypto"
-    if "weather" in cat or "climate" in cat or "temperature" in cat:
+    if "weather" in cat or "climate" in cat or "temperature" in cat or "hurricane" in cat:
         return "weather"
-    if "entertainment" in cat or "oscar" in cat or "music" in cat:
+    if (
+        "entertainment" in cat or "oscar" in cat or "music" in cat
+        or "pop culture" in cat or "celeb" in cat or "award" in cat
+        or "tv" in cat or "movie" in cat
+    ):
         return "entertainment"
     return "other"
 

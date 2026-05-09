@@ -82,6 +82,169 @@ TUNED_EDGE_FLOOR_DOLLARS = Decimal("0.003")
 # 1% floor matches the kill criterion (Section I.flb_residual.c).
 TUNED_MIN_ANNUALIZED_EV_PCT = 0.01
 
+# ---- Near-expiry filter (session-19 audit) ----
+# Skip new entries on markets resolving within this many MINUTES.
+#
+# Why: late-stage sports props (and other event-driven binaries) have
+# high information asymmetry — people watching the game know more than
+# the bot, and mid moves rapidly with each pitch / play. Opening a
+# short on YES at $0.05 with 30 min to go is exactly when the bot is
+# most adversely-selected. The user-flagged 2026-05-09T03:43 trades
+# (KXMLBHR-... SELL YES @ $0.05) lost -490% MTM almost immediately
+# because a pitcher gave up multiple at-bats with HR potential late
+# in a game.
+#
+# Bürgi 2025 §3 finds residual ψ is computed across ALL horizons but
+# notes adverse selection is concentrated near close. kalshi-flb
+# enforces a similar 60-min "min ttc" via its per-tier filter chain
+# (`scanner.py:316-359`).
+#
+# Default: 60 min. Lower for slow-resolving markets (politics/macro
+# don't have intra-period information shocks); higher for fast-event
+# markets (in-game sports props are the dangerous case).
+TUNED_MIN_TTR_MINUTES = 60
+
+
+# ---- TIER-AWARE FILTER CHAIN (session-19 port from kalshi-flb) ----
+#
+# Ported from kalshi-flb/config/strategy.yaml after a deep audit of
+# scanner.py:99-108 (tier_from_ttc) and 316-449 (filter chain). Source
+# values cited in the parallel audit report; rationale is in each
+# constant's docstring.
+#
+# Two-tier dimensions:
+#   1. DURATION tier (drives this filter chain):
+#      short_term:  ttc <= 24h
+#      medium_term: 24h < ttc <= 168h (7d)
+#      long_term:   ttc > 168h OR ttc unknown
+#   2. FEE tier (drives fee math + ranker tiebreak):
+#      'quadratic' / 'quadratic_with_maker_fees' / 'flat'
+#      Lives on the SERIES, hydrated by KalshiClient.
+#
+# Per-duration-tier filter values (kalshi-flb yaml:153-336):
+
+# tier_from_ttc helper
+def tier_from_ttc_hours(ttc_hours):
+    """Classify a market's duration tier from time-to-close in hours.
+    None falls through to long_term (most-conservative gate).
+    Source: kalshi-flb/src/scanner.py:99-108."""
+    if ttc_hours is None:
+        return "long_term"
+    if ttc_hours <= 24:
+        return "short_term"
+    if ttc_hours <= 168:
+        return "medium_term"
+    return "long_term"
+
+
+# Per-tier minimum market age in hours.
+#
+# Source: kalshi-flb/config/strategy.yaml:166-169 — cites BDW Table 5
+# day-by-day ψ. Long-term markets need 6h to settle into a stable price
+# discovery regime; short/medium are 2h.
+TIER_MIN_AGE_HOURS = {
+    "short_term": 2.0,
+    "medium_term": 2.0,
+    "long_term": 6.0,
+}
+
+# Per-tier minimum LIFETIME volume in dollars. Floors the bot to markets
+# with nontrivial trade activity — prevents posting on a $50-volume
+# market where the residual ψ is dominated by noise.
+#
+# Source: kalshi-flb/config/strategy.yaml:207-214 — derived from BDW
+# §3.1 (long_term=1000); short/medium operator-tuned vs fill rate.
+TIER_MIN_LIFETIME_VOLUME_DOLLARS = {
+    "short_term": 300,
+    "medium_term": 300,
+    "long_term": 1000,
+}
+
+# Per-tier minimum trade count in the last 24h. Adds a "this market
+# is actively traded right now" gate on top of the lifetime-volume
+# floor. Short-term needs 5 trades (it's about to close); long-term
+# needs 3 (deeper book provides depth even on quiet days).
+#
+# Source: kalshi-flb/config/strategy.yaml:241-248 — explicitly NOT
+# paper-grounded; pure operator heuristic iterated over Phase 2/3.
+TIER_MIN_TRADES_24H = {
+    "short_term": 5,
+    "medium_term": 3,
+    "long_term": 3,
+}
+
+# Per-tier minimum 24h contract count. pmq uses CONTRACT count from
+# Kalshi's volume_24h_fp as a proxy for trade-count, since
+# volume_24h_fp is exposed natively (no extra /trades API call needed
+# vs kalshi-flb which makes a per-candidate trades fetch). At avg
+# Kalshi trade size 10-50 contracts on liquid markets, the proxy
+# numbers below approximate kalshi-flb's TIER_MIN_TRADES_24H × 20
+# contracts/trade.
+TIER_MIN_VOLUME_24H_CONTRACTS = {
+    "short_term": 100,  # 5 trades × ~20 contracts
+    "medium_term": 60,  # 3 trades × ~20 contracts
+    "long_term": 60,
+}
+
+# Per-tier maximum spread in cents. Wide spreads imply one-sided book
+# activity — quoting wide gives us low fill probability and high
+# adverse-selection cost when we DO fill. Uniform 3¢ across tiers per
+# the BDW p.27 +2.6% maker-return benchmark math.
+#
+# Source: kalshi-flb/config/strategy.yaml:217-228.
+TIER_MAX_SPREAD_CENTS = {
+    "short_term": 3,
+    "medium_term": 3,
+    "long_term": 3,
+}
+
+# Per-tier MIN time-to-close (seconds before expiry below which we
+# refuse new entries). This is the late-game adverse-selection guard.
+# All tiers share a 2-hour floor in kalshi-flb; pmq tightens short_term
+# to 1 hour since the user-flagged MLB-HR class is the canonical
+# disaster. Note: TUNED_MIN_TTR_MINUTES (60) is the global override
+# used by the strategy code; per-tier values are reference for the
+# documentation.
+TIER_MIN_TTC_MINUTES = {
+    "short_term": 60,    # 1h — bot stays out of the last hour of fast events
+    "medium_term": 120,  # 2h — same as kalshi-flb yaml:252
+    "long_term": 120,
+}
+
+# Per-tier maker-quote TTL (minutes the order sits before being
+# cancelled). Short-term: 5 min — the bot wants fast cancel-replace as
+# the book moves rapidly near close. Long-term: 60 min — slow markets
+# tolerate longer-resting quotes.
+#
+# Source: kalshi-flb/config/strategy.yaml:87-97. Note: pmq's runtime
+# uses lip_mm_config.OUTSTANDING_ORDER_TTL_SECONDS (90s, used by the
+# risk manager to age stale orders out of cap counting). The per-tier
+# values here document INTENT for a future order-TTL refactor.
+TIER_ORDER_TTL_MINUTES = {
+    "short_term": 5,
+    "medium_term": 20,
+    "long_term": 60,
+}
+
+# Excluded series prefixes — markets where Bürgi explicitly excluded
+# the data class (per BDW paper) AND where pmq's calibrator can't
+# reasonably price residual ψ. Hourly-intraday markets in particular
+# have unpredictable mid moves dominated by news rather than mean
+# reversion to true probability.
+#
+# Source: kalshi-flb/config/fees.yaml:191-194.
+EXCLUDED_SERIES_PREFIXES = (
+    "KXBTC",   # Bitcoin hourly intraday — high vol, news-driven
+    "KXETH",   # Ethereum hourly intraday — same
+    "KXSPX",   # S&P 500 hourly intraday — index, news-driven
+)
+
+
+def is_excluded_series(market_ticker: str) -> bool:
+    """True if the market's series is in the excluded set. Uses
+    longest-prefix-match semantics (kalshi-flb's `is_excluded`)."""
+    return any(market_ticker.startswith(p) for p in EXCLUDED_SERIES_PREFIXES)
+
 # Source pointer
 PARAM_SEARCH_FILE = "logs/flb_param_search_20260506T202930Z.json"
 

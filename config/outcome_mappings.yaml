@@ -16,12 +16,28 @@
 #     description: <one-line human readable>
 #     kalshi: <ticker, exact value from Kalshi /markets>
 #     polymarket: <slug, exact value from gateway.polymarket.us>
+#     verified: <bool — has a human confirmed the two tickers really
+#                       refer to the same outcome?>
 #
 # Either kalshi or polymarket may be omitted; the lock only activates
 # when at least one position exists on each.
+#
+# IMPORTANT: outcome_id must be unique. Duplicate outcome_ids cause
+# the loader to keep the LAST entry and emit a warning.
+# IMPORTANT: a single Kalshi ticker may map to AT MOST ONE polymarket
+# slug (and vice versa). Many-to-many is a discovery-tool bug.
 
 mappings: []
 
+# Discovery procedure (Stage 2.5 work item):
+# 1. Run `python tools/discover_outcome_mappings.py --from-live`
+# 2. Review `config/outcome_mappings_candidates.yaml`
+# 3. For each candidate where the descriptions semantically match,
+#    add a mapping entry here with verified: true.
+# 4. Use Le 2026 domain priors to prioritize: politics + sports
+#    overlap most across venues; weather is .us-only on Kalshi
+#    typically; crypto is Kalshi-only post-2026.
+#
 # Examples (uncomment + populate as cross-venue overlap markets are
 # identified manually or via the universe selector heuristic):
 #
@@ -29,22 +45,10 @@ mappings: []
 #   description: FOMC decides 25bp cut at December 2026 meeting.
 #   kalshi: KXFED-26DEC-25CUT
 #   polymarket: fomc-december-2026-25bp-cut
+#   verified: true
 #
 # - outcome_id: super-bowl-lx-kc-wins
 #   description: Kansas City Chiefs win Super Bowl LX (2026-02-09).
 #   kalshi: KXSUPERBOWL-26-KC
 #   polymarket: aec-nfl-superbowl-lx-kc-phi-kc-wins
-#
-# - outcome_id: us-2028-pres-d-nominee-newsom
-#   description: Gavin Newsom is the 2028 Democratic presidential nominee.
-#   kalshi: KXPRESDNOM-28-NEWSOM
-#   polymarket: 2028-democratic-nominee-newsom
-
-# Discovery procedure (Stage 2.5 work item):
-# 1. Run `pmq universe --venue kalshi` and `pmq universe --venue polymarket`
-# 2. For each pair where the descriptions semantically match, add a
-#    mapping entry here. Manual review of ~50 entries; high signal,
-#    low automation value at our size.
-# 3. Use Le 2026 domain priors to prioritize: politics + sports
-#    overlap most across venues; weather is .us-only on Kalshi
-#    typically; crypto is Kalshi-only post-2026.
+#   verified: true

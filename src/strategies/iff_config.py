@@ -18,11 +18,17 @@ from decimal import Decimal
 
 
 # Trade-size buckets in dollars (size × price).
-# Retail clip: < $5 notional (small Robinhood-style bets)
-# Mid clip:    $5–$50  (active retail / small advisors)
-# Informed:    > $50    (institutional / informed)
-RETAIL_CLIP_NOTIONAL_MAX = Decimal("5.00")
-INFORMED_CLIP_NOTIONAL_MIN = Decimal("50.00")
+# Retail clip: < $20 notional (Kalshi clip distribution is larger than
+#                              Akey 2026's original $5 threshold — that
+#                              study used .com / Polymarket data where
+#                              wallet-funded retail dominates. Session-10
+#                              Becker probe showed zero signals at $5;
+#                              $20 admits the next-tier retail flow that
+#                              dominates Kalshi's volume by count).
+# Mid clip:    $20–$100  (active retail / small advisors)
+# Informed:    > $100    (institutional / informed)
+RETAIL_CLIP_NOTIONAL_MAX = Decimal("20.00")
+INFORMED_CLIP_NOTIONAL_MIN = Decimal("100.00")
 
 # Sliding window over which we compute retail pressure
 RETAIL_WINDOW_SECONDS = 15 * 60  # 15 min

@@ -291,6 +291,24 @@ CREATE TABLE IF NOT EXISTS pm_trades (
 );
 CREATE INDEX IF NOT EXISTS idx_pm_trades_ts ON pm_trades(ts);
 CREATE INDEX IF NOT EXISTS idx_pm_trades_slug ON pm_trades(market_slug);
+
+CREATE TABLE IF NOT EXISTS lip_estimates (
+    -- Session-19: shadow rebate accumulator. The bot estimates LIP
+    -- rebate per quote-second using the formula
+    --   E[rebate] = (your_size / total_qualifying_size) × (pool / period_sec)
+    -- and accumulates it here to make paper-mode LIP earnings VISIBLE.
+    -- Real Kalshi pays rebates as end-of-period batch settlements that
+    -- never land in paper mode; this table closes that visibility gap.
+    -- One row per (date, mode, market_ticker).
+    date TEXT NOT NULL,           -- YYYY-MM-DD UTC
+    mode TEXT NOT NULL,           -- 'paper' | 'live' | 'demo'
+    market_ticker TEXT NOT NULL,
+    estimated_rebate_usd TEXT NOT NULL,  -- Decimal as string
+    n_quote_seconds INTEGER NOT NULL,    -- approx total seconds quoted
+    last_updated_ts TEXT NOT NULL,
+    PRIMARY KEY (date, mode, market_ticker)
+);
+CREATE INDEX IF NOT EXISTS idx_lip_est_date ON lip_estimates(date);
 """
 
 # Source precedence for market_resolutions upsert. Higher number = more
@@ -298,6 +316,13 @@ CREATE INDEX IF NOT EXISTS idx_pm_trades_slug ON pm_trades(market_slug);
 RESOLUTION_SOURCE_PRECEDENCE = {
     "rest_settlements": 30,
     "ws_lifecycle": 20,
+    # Session-19: paper-mode synthetic ingest. Reads market.result
+    # from /v2/markets/{ticker} for finalized markets where the bot
+    # has open paper positions but never had real fills (so
+    # /portfolio/settlements has nothing). Lower precedence than
+    # real settlement endpoints — if a real settlement later lands,
+    # it overwrites the synthetic.
+    "paper_market_finalized": 15,
     "backtest": 10,
 }
 
@@ -585,6 +610,52 @@ def insert_alert(*, severity: str, code: str, message: str, payload: Optional[di
         c.execute(
             "INSERT INTO alerts (ts, severity, code, message, payload_json) VALUES (?, ?, ?, ?, ?)",
             (_ts_now(), severity, code, message, json.dumps(payload or {})),
+        )
+
+
+def upsert_lip_estimate(
+    *,
+    mode: str,
+    market_ticker: str,
+    estimated_rebate_usd: Decimal,
+    n_quote_seconds: int,
+    date: Optional[str] = None,
+) -> None:
+    """Accumulate paper-mode shadow LIP rebate estimates.
+
+    Session-19: gap-1 closure. The strategy's `_score` function
+    estimates per-quote rebate via the LIP scoring formula but doesn't
+    persist it. This makes paper-mode P&L PESSIMISTIC vs real-money
+    operation (rebate income is never credited). This upsert
+    accumulates the estimate per (date, mode, market) so the
+    dashboard can show 'we WOULD have earned $X today.'
+
+    Both ``estimated_rebate_usd`` and ``n_quote_seconds`` are ADDED
+    to existing values for the day. The default `date` is today UTC.
+    """
+    if date is None:
+        date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    with cursor() as c:
+        c.execute(
+            """INSERT INTO lip_estimates
+               (date, mode, market_ticker, estimated_rebate_usd,
+                n_quote_seconds, last_updated_ts)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(date, mode, market_ticker) DO UPDATE SET
+                   estimated_rebate_usd = CAST(
+                       (CAST(estimated_rebate_usd AS REAL)
+                        + CAST(excluded.estimated_rebate_usd AS REAL))
+                       AS TEXT),
+                   n_quote_seconds = n_quote_seconds + excluded.n_quote_seconds,
+                   last_updated_ts = excluded.last_updated_ts""",
+            (
+                date,
+                mode,
+                market_ticker,
+                str(estimated_rebate_usd),
+                int(n_quote_seconds),
+                _ts_now(),
+            ),
         )
 
 
@@ -926,6 +997,7 @@ __all__ = [
     "insert_pm_trade",
     "insert_reconciliation",
     "upsert_daily_pnl",
+    "upsert_lip_estimate",
     "upsert_market_resolution",
     "upsert_market_mid",
     "insert_risk_block",

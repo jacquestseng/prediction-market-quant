@@ -30,13 +30,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 
 from src.core.bayesian_calibration import BayesianCalibrator, get_default_calibrator
 from src.core.domain import MIN_TICK, Market, OrderBookSnapshot, Signal
+from src.core.fees import maker_fee_per_contract
 from src.core.signal_aggregator import is_le_opposite_direction_bias_category
 from src.strategies.base import Strategy
 from src.strategies.flb_config import (
+    EXCLUDED_SERIES_PREFIXES,
+    TIER_MAX_SPREAD_CENTS,
+    TIER_MIN_AGE_HOURS,
+    TIER_MIN_LIFETIME_VOLUME_DOLLARS,
+    TIER_MIN_TTC_MINUTES,
+    TIER_MIN_VOLUME_24H_CONTRACTS,
     TUNED_EDGE_FLOOR_DOLLARS,
     TUNED_FAVORITE_MAX_PRICE,
     TUNED_FAVORITE_MIN_PRICE,
@@ -45,6 +52,9 @@ from src.strategies.flb_config import (
     TUNED_LONGSHOT_MAX_PRICE,
     TUNED_MAX_TTR_DAYS,
     TUNED_MIN_ANNUALIZED_EV_PCT,
+    TUNED_MIN_TTR_MINUTES,
+    is_excluded_series,
+    tier_from_ttc_hours,
 )
 
 
@@ -115,6 +125,7 @@ class FLBResidualStrategy(Strategy):
     FAVORITE_MAX_PRICE = TUNED_FAVORITE_MAX_PRICE
     LONGSHOT_GUARD_MIN_PRICE = TUNED_LONGSHOT_GUARD_MIN_PRICE
     MAX_TIME_TO_RESOLUTION_DAYS = TUNED_MAX_TTR_DAYS
+    MIN_TIME_TO_RESOLUTION_MINUTES = TUNED_MIN_TTR_MINUTES
     MIN_ANNUALIZED_EV_PCT = TUNED_MIN_ANNUALIZED_EV_PCT
     EDGE_FLOOR_DOLLARS = TUNED_EDGE_FLOOR_DOLLARS
 
@@ -125,6 +136,7 @@ class FLBResidualStrategy(Strategy):
         capital_allocation: float = 0.10,
         calibrator: Optional[BayesianCalibrator] = None,
         kelly_fraction: float = TUNED_KELLY_FRACTION,
+        position_fn: Optional[Callable[[str], int]] = None,
     ) -> None:
         super().__init__(module_id=module_id, capital_allocation=capital_allocation)
         self.calibrator = calibrator or get_default_calibrator()
@@ -132,6 +144,14 @@ class FLBResidualStrategy(Strategy):
         # of the generic 0.25 — grid search showed 0.125 cuts max DD by
         # ~50% with negligible Sortino impact.
         self.kelly_fraction = kelly_fraction
+        # Per-(ticker) last-quote memo for dedup — mirrors the LIP MM
+        # pattern at lip_market_maker.py:468-475.
+        self._last_quote: dict[str, tuple[str, str, Decimal]] = {}
+        # Session-19: position lookup so we can refuse direction-flipping
+        # entries. If we're already short YES on this market, skip a
+        # BUY YES signal (and vice versa). Wired by the runner from
+        # `risk.positions.net_yes` in production. Tests can pass None.
+        self.position_fn = position_fn
 
     def domain_filter(self, market: Market) -> bool:
         # Skip Le 2026 opposite-bias categories for FLB-flavored signals.
@@ -186,101 +206,219 @@ class FLBResidualStrategy(Strategy):
     async def on_orderbook(
         self, snap: OrderBookSnapshot, market: Market
     ) -> Iterable[Signal]:
+        """Emit at most ONE maker BUY signal on the favorite side per book.
+
+        Session-19 canonicalisation (matching kalshi-flb's `trader.py:271`
+        and `paper_trades INSERT … VALUES (?, ?, ?, 'buy', …)`): every FLB
+        order is a BUY on the favorite side of the binary contract. There
+        is no SELL path, no longshot-sell semantics, no collateral
+        confusion.
+
+        Why one-direction is correct:
+        - At yes_price=0.85 with yes_favorite: BUY YES @ ~0.85 is the
+          favorite-buy edge — market underprices YES by Bürgi's ψ.
+        - At yes_price=0.15 with no_favorite at 0.85: BUY NO @ ~0.85
+          is the symmetric form. Bürgi ψ is symmetric in MAGNITUDE
+          around 0.5, so the BUY NO edge at no=0.85 mirrors the BUY YES
+          edge at yes=0.85 in pure-Bürgi terms.
+
+        **Le-domain α asymmetry** (intentional, not a bug):
+        Le 2026's domain α intercepts (politics +0.15, weather/
+        entertainment -0.09) shift the YES-side wr UP or DOWN at every
+        price level. This is asymmetric by design because Le studies
+        domain biases on YES outcomes specifically (e.g., politics
+        markets overprice YES — true_yes is HIGHER than naive Bürgi
+        suggests). Concretely on a politics market with yes=0.15:
+          - Naive Bürgi says true_yes ≈ 0.139, so BUY NO edge_lo ≈
+            (1 - 0.139) - 0.85 = 0.011.
+          - WITH +0.15 Le α: true_yes ≈ 0.140 (slightly higher), so
+            BUY NO edge_lo ≈ (1 - 0.140) - 0.85 = 0.010.
+          - The α makes BUY NO LESS attractive on politics longshots
+            because YES being overpriced means NO is correspondingly
+            less underpriced.
+        That's the correct economic interpretation — politics markets
+        bias toward YES, so betting on NO loses some of the structural
+        edge. The strategy's edge_lo gate naturally absorbs this.
+
+        Pre-session-19 the strategy ran two parallel branches (favorite
+        buy YES + longshot sell YES). The longshot branch had a bug
+        where the rationale said "sell" but the Signal action defaulted
+        to "buy" — the bot accidentally BOUGHT longshots for ~hours
+        before being caught. Unifying to one direction makes the bug
+        class structurally impossible.
+        """
         if not self.domain_filter(market):
             return ()
         if not self._time_horizon_acceptable(market):
             return ()
+        # Excluded series guard (BDW-paper exclusions: hourly intraday
+        # crypto/index that are news-driven, not mean-reverting).
+        if is_excluded_series(market.ticker):
+            return ()
+        # Tier-aware filter chain (session-19 port from kalshi-flb's
+        # scanner.py:316-449). Reject early on:
+        #   - market age below tier floor (price discovery still settling)
+        #   - lifetime volume below tier floor (residual ψ noise-dominated)
+        #   - spread above tier ceiling (one-sided book / wide quote)
+        # Trade-count gate is enforced by the universe selector at
+        # _build_watchlist time (avoids per-quote API calls).
+        if not self._tier_gates_pass(market):
+            return ()
 
-        out: list[Signal] = []
-
-        # ---- favorite buy ----
-        # Use the live YES ask. The kalshi-flb post-fill quote was
-        # favorite_bid + 1¢; we approximate by joining the queue at the
-        # current YES ask. Audit-9.2 (PM math HIGH-3): require BOTH
-        # yes_ask AND yes_bid present before emitting a maker quote.
-        # On a one-sided book (PM markets sometimes show ask-only or
-        # bid-only inventory), posting `bid + 1¢` is undefined; falling
-        # back to the ask itself crosses the spread and would be
-        # rejected by post_only=True. Cleanest behaviour is to skip.
-        yes_ask = snap.derived_yes_ask
+        # Need both bids to derive both asks. Read both from the snap
+        # (the live book) — using market.no_bid was wrong because the
+        # Market object can lag the snap during fast updates and tests
+        # commonly construct a Market once and then drive a different
+        # snap through on_orderbook.
         yes_bid = snap.best_yes_bid
-        if (
-            yes_ask is not None and yes_bid is not None
-            and self.FAVORITE_MIN_PRICE <= yes_ask <= self.FAVORITE_MAX_PRICE
-        ):
-            cal = self.calibrator.estimate(
-                price=yes_ask, category=market.category,
-                venue=getattr(market, "venue", None),
-            )
-            edge = Decimal(str(cal.edge_ci_lower_95))
-            if edge > self.EDGE_FLOOR_DOLLARS and self._annualized_ev_acceptable(
-                edge=edge, cost=yes_ask, market=market
-            ):
-                # CRITICAL (session-12): post at yes_bid + MIN_TICK to JOIN
-                # the queue, not at the calibrator's predicted win rate.
-                # Posting at calibrator output (e.g. 0.91) when market
-                # is yes_ask=0.85 produced 0 fills across 10s of thousands
-                # of orders. Match kalshi-flb's working pattern:
-                # `post_price = bid + 1¢` (kalshi-flb/src/trader.py:271).
-                quote_price = yes_bid + MIN_TICK
-                # Pin to legal range so post_only doesn't reject
-                quote_price = max(MIN_TICK, min(Decimal("0.99"), quote_price))
-                out.append(
-                    Signal(
-                        module_id=self.module_id,
-                        market_ticker=market.ticker,
-                        side="yes",
-                        fair_value=quote_price,
-                        confidence=self._confidence(cal, market),
-                        urgency="maker_only",
-                        horizon_seconds=self._horizon(market),
-                        rationale=(
-                            f"FLB favorite buy YES @ {quote_price} (bid+1¢) "
-                            f"calibrated_wr={cal.win_rate_mean:.4f} "
-                            f"edge_lo={edge:.4f} dom={cal.domain}"
-                        ),
-                        source_paper="research/papers/burgi_deng_whelan_2025_makers_takers_kalshi.pdf",
-                    )
-                )
+        no_bid = snap.best_no_bid
+        if yes_bid is None or no_bid is None:
+            return ()
 
-        # ---- longshot sell-YES (= buy NO at >= 0.85) ----
-        # The longshot guard is on the IMPLIED FAVORITE side: the
-        # equivalent NO favorite price must exceed LONGSHOT_GUARD_MIN_PRICE.
-        # kalshi-flb config/strategy.yaml: longshot_guard_min_price_cents=50.
-        if yes_bid is not None and yes_bid <= self.LONGSHOT_MAX_PRICE:
-            no_price = Decimal("1") - yes_bid
-            if no_price < self.LONGSHOT_GUARD_MIN_PRICE:
-                return out
-            cal_no = self.calibrator.estimate(
-                price=no_price, category=market.category,
-                venue=getattr(market, "venue", None),
+        # Derive asks (Kalshi orderbook returns bids only — see CLAUDE.md
+        # §F quirk #1). yes_ask = 1 - no_bid; no_ask = 1 - yes_bid.
+        yes_ask = Decimal("1") - no_bid
+        no_ask = Decimal("1") - yes_bid
+
+        # Determine favorite side. Use the ASK (conservative reference
+        # price — what we'd actually pay as a taker, and what we calibrate
+        # against). The favorite is whichever side has the higher ask.
+        if yes_ask >= no_ask:
+            fav_side: str = "yes"
+            fav_bid = yes_bid
+            fav_ask = yes_ask
+            yes_side_input_price = yes_ask  # calibrator takes YES-side price
+        else:
+            fav_side = "no"
+            fav_bid = no_bid
+            fav_ask = no_ask
+            yes_side_input_price = yes_bid  # YES is the longshot here; cal at yes_bid
+
+        # Gate: favorite price must be in the FLB sweet spot.
+        if not (
+            self.FAVORITE_MIN_PRICE <= fav_ask <= self.FAVORITE_MAX_PRICE
+        ):
+            return ()
+        # Longshot guard (kept from kalshi-flb): when favorite is NO, the
+        # implied YES longshot price (= yes_bid) must be above the legal
+        # tick floor — we don't trade markets where one side is ≤ 1¢ since
+        # the spread there is dominated by tick-rounding artifacts.
+        if fav_side == "no" and yes_bid < Decimal("0.01"):
+            return ()
+        if fav_side == "yes" and no_bid < Decimal("0.01"):
+            return ()
+
+        # Calibrate: feed the YES-side price into the Bayesian calibrator.
+        cal = self.calibrator.estimate(
+            price=yes_side_input_price,
+            category=market.category,
+            venue=getattr(market, "venue", None),
+        )
+
+        # Compute the edge for buying the FAVORITE side. The calibrator
+        # returns true_yes_wr; convert to the favorite-side win rate +
+        # edge:
+        #   favorite=YES: edge = true_yes_wr - fav_ask
+        #                 edge_lo (CI lower) = wr_ci_lower - fav_ask
+        #   favorite=NO:  true_no_wr = 1 - true_yes_wr
+        #                 edge      = (1 - true_yes_wr) - fav_ask
+        #                           = 1 - true_yes_wr - fav_ask
+        #                 edge_lo   = (1 - wr_ci_upper) - fav_ask
+        #                 (CI flips when we negate)
+        if fav_side == "yes":
+            fav_true_wr = Decimal(str(cal.win_rate_mean))
+            fav_edge_lo = Decimal(str(cal.edge_ci_lower_95))
+        else:
+            fav_true_wr = Decimal("1") - Decimal(str(cal.win_rate_mean))
+            fav_edge_lo = (
+                Decimal("1") - Decimal(str(cal.win_rate_ci_upper_95))
+            ) - fav_ask
+
+        # Session-19: subtract per-contract maker fee BEFORE the edge
+        # gate. On `quadratic` series (most markets) this is zero — no
+        # change in behavior. On `quadratic_with_maker_fees` series
+        # (ATPMATCH tennis, KXFED, KXCPI, KXNBASPREAD verified live)
+        # the maker fee is 25% × taker = ~$0.0022 per contract at
+        # P=0.85 — material vs the $0.003 edge floor. Pre-fix FLB was
+        # over-trading these markets because edge_lo > floor without
+        # accounting for the fee that eats most of it.
+        per_contract_fee = maker_fee_per_contract(
+            fav_ask,
+            fee_type=market.fee_type or "quadratic",
+            fee_multiplier=getattr(market, "fee_multiplier", 1.0),
+        )
+        fav_edge_lo_after_fee = fav_edge_lo - per_contract_fee
+
+        if fav_edge_lo_after_fee <= self.EDGE_FLOOR_DOLLARS:
+            return ()
+        if not self._annualized_ev_acceptable(
+            edge=fav_edge_lo_after_fee, cost=fav_ask, market=market,
+        ):
+            return ()
+
+        # Session-19 direction-conflict guard. If we already have a
+        # position on this ticker AND the new signal would trade
+        # AGAINST that position, skip emission. The user-flagged
+        # KXITFWMATCH-26MAY09ANSKUB-ANS trade on 2026-05-09 had FLB
+        # buying NO at $0.74-0.79 (short YES exposure), then 18 min
+        # later buying YES at $0.95 because the mid had whipsawed.
+        # Net outcome: 21 short YES + 15 long YES with a $-11 paper
+        # loss. The right behavior is "let the original position ride
+        # to settlement; don't double down by going the opposite
+        # direction on the same market."
+        if self.position_fn is not None:
+            try:
+                existing_net_yes = int(self.position_fn(market.ticker))
+            except Exception:
+                existing_net_yes = 0
+            # fav_side="yes" + action="buy" = increase long YES
+            # fav_side="no"  + action="buy" = increase short YES
+            new_direction_long_yes = (fav_side == "yes")
+            existing_long_yes = existing_net_yes > 0
+            existing_short_yes = existing_net_yes < 0
+            if new_direction_long_yes and existing_short_yes:
+                return ()  # would flip a short into long — skip
+            if (not new_direction_long_yes) and existing_long_yes:
+                return ()  # would flip a long into short — skip
+
+        # Quote at favorite_bid + MIN_TICK (kalshi-flb canonical post
+        # price; trader.py:271). Joins/improves the bid as a maker.
+        # Clamp to legal range so post_only doesn't reject.
+        quote_price = max(
+            MIN_TICK, min(Decimal("0.99"), fav_bid + MIN_TICK)
+        )
+
+        # Dedup: if our prior quote on this ticker is unchanged, don't
+        # emit again. The runner's existing maker order is still where
+        # we want it; re-emitting would just stack another submitted
+        # order in the queue (which would collectively fill past cap
+        # — session-19 audit caught 25k+ FLB orders accumulating on a
+        # single market). Mirrors LIP MM dedup at
+        # lip_market_maker.py:468-475.
+        prior = self._last_quote.get(market.ticker)
+        new_quote = (fav_side, "buy", quote_price)
+        if prior is not None and prior == new_quote:
+            return ()
+        self._last_quote[market.ticker] = new_quote
+
+        return [
+            Signal(
+                module_id=self.module_id,
+                market_ticker=market.ticker,
+                side=fav_side,  # type: ignore[arg-type]
+                action="buy",
+                fair_value=quote_price,
+                confidence=self._confidence(cal, market),
+                urgency="maker_only",
+                horizon_seconds=self._horizon(market),
+                rationale=(
+                    f"FLB favorite-buy {fav_side.upper()} @ {quote_price} "
+                    f"(bid+1¢) fav_ask={fav_ask} fav_true_wr={fav_true_wr:.4f} "
+                    f"edge_lo={fav_edge_lo:.4f} dom={cal.domain}"
+                ),
+                source_paper="research/papers/burgi_deng_whelan_2025_makers_takers_kalshi.pdf",
             )
-            yes_fair = Decimal(str(round(1 - cal_no.win_rate_mean, 4)))
-            edge = yes_bid - yes_fair  # selling YES at yes_bid > yes_fair is +EV
-            edge_lo = edge - Decimal(str(1.96 * cal_no.win_rate_se))  # 95% CI lower
-            if edge_lo > self.EDGE_FLOOR_DOLLARS:
-                # CRITICAL (session-12): post at yes_bid (sit on top of book)
-                # so a NO buyer paying (1 - yes_bid) for NO sells YES to us.
-                # Previously posted at yes_fair (calibrated value) — never
-                # filled because that price is below the actual book.
-                quote_price = max(MIN_TICK, min(Decimal("0.99"), yes_bid))
-                out.append(
-                    Signal(
-                        module_id=self.module_id,
-                        market_ticker=market.ticker,
-                        side="yes",
-                        fair_value=quote_price,
-                        confidence=self._confidence(cal_no, market),
-                        urgency="maker_only",
-                        horizon_seconds=self._horizon(market),
-                        rationale=(
-                            f"FLB longshot sell YES @ {quote_price} (bid) "
-                            f"yes_fair={yes_fair} edge_lo={edge_lo:.4f} dom={cal_no.domain}"
-                        ),
-                        source_paper="research/papers/burgi_deng_whelan_2025_makers_takers_kalshi.pdf",
-                    )
-                )
-        return out
+        ]
 
     async def on_trade(self, msg: dict, market: Market) -> Iterable[Signal]:
         # FLB doesn't react to public trades; book updates carry everything.
@@ -289,17 +427,115 @@ class FLBResidualStrategy(Strategy):
     # ---- helpers ------------------------------------------------------
 
     def _time_horizon_acceptable(self, market: Market) -> bool:
-        # Per notes/kalshi_flb_deep_audit.md row 21: prefer
-        # expected_expiration_time over close_time. The Market type
-        # already populates expiration_time from
-        # expected_expiration_time first (see kalshi_api.parse_market).
+        """Two-sided horizon gate.
+
+        Upper: TTR must be ≤ MAX_TIME_TO_RESOLUTION_DAYS (capital-lockup
+        guard per CLAUDE.md P5 + Bürgi 2025).
+
+        Lower (session-19 add): TTR must be ≥ MIN_TIME_TO_RESOLUTION_MINUTES
+        (info-asymmetry guard). Late-stage event-driven markets have
+        rapidly-moving mids dominated by people-watching-the-game who
+        know more than us — entering with 5-30 min to expiry on a sports
+        prop is exactly when adverse selection is highest. The
+        user-flagged 2026-05-09T03:43 trades (SELL YES @ $0.05 on MLB
+        HR markets settling within the hour) are the canonical example.
+
+        Per notes/kalshi_flb_deep_audit.md row 21: prefer
+        expected_expiration_time over close_time. The Market type
+        already populates expiration_time from
+        expected_expiration_time first (see kalshi_api.parse_market).
+        """
         if market.expiration_time is None:
             return True
         now = datetime.now(timezone.utc)
-        days = (market.expiration_time - now).total_seconds() / 86400.0
-        if days < 0:
+        seconds = (market.expiration_time - now).total_seconds()
+        if seconds < 0:
             return False
+        minutes = seconds / 60.0
+        if minutes < self.MIN_TIME_TO_RESOLUTION_MINUTES:
+            return False
+        days = seconds / 86400.0
         return days <= self.MAX_TIME_TO_RESOLUTION_DAYS
+
+    def _tier_gates_pass(self, market: Market) -> bool:
+        """Tier-aware quality filters per kalshi-flb scanner.py:316-449.
+
+        Operates on the duration tier (short/medium/long) which is
+        derived from time-to-close. Each tier carries its own:
+        - min lifetime volume   (BDW §3.1 floor; long_term=$1k)
+        - min market age        (BDW Table 5 day-by-day ψ)
+        - max spread cents      (BDW p.27 maker-return benchmark)
+
+        Trade-count and time-to-close gates are documented in flb_config
+        but enforced here only at a coarse level — the universe selector
+        handles trade-count via the runner-side filter, and TTC is
+        already gated by `_time_horizon_acceptable`.
+
+        Returns True if the market passes ALL tier gates.
+        """
+        # Compute time-to-close in hours
+        if market.expiration_time is not None:
+            now = datetime.now(timezone.utc)
+            ttc_hours = max(0, (market.expiration_time - now).total_seconds() / 3600.0)
+        else:
+            ttc_hours = None
+        tier = tier_from_ttc_hours(ttc_hours)
+
+        # Lifetime volume gate. market.volume is contracts; multiply by
+        # last_price (or yes_bid as conservative fallback) to get $-volume.
+        # On Kalshi these volume figures are lifetime, not 24h.
+        px_for_vol = market.last_price or market.yes_bid or Decimal("0.50")
+        try:
+            volume_dollars = float(market.volume) * float(px_for_vol)
+        except (TypeError, ValueError):
+            volume_dollars = 0.0
+        if volume_dollars < TIER_MIN_LIFETIME_VOLUME_DOLLARS[tier]:
+            return False
+
+        # 24h contract-count gate (proxy for trade-count). Per
+        # flb_config.TIER_MIN_VOLUME_24H_CONTRACTS comment: avoids
+        # the per-candidate /trades API call kalshi-flb makes.
+        try:
+            v24 = int(float(
+                (market.raw or {}).get("volume_24h_fp")
+                or (market.raw or {}).get("volume_24h")
+                or 0
+            ))
+        except (TypeError, ValueError):
+            v24 = 0
+        if v24 < TIER_MIN_VOLUME_24H_CONTRACTS[tier]:
+            return False
+
+        # Market age — open_time isn't directly on Market.raw, fall back
+        # gracefully: if we can't compute age, allow (the volume floor
+        # already screens out brand-new markets).
+        try:
+            open_str = (market.raw or {}).get("open_time")
+            if open_str:
+                open_dt = datetime.fromisoformat(open_str.replace("Z", "+00:00"))
+                age_hours = (
+                    datetime.now(timezone.utc) - open_dt
+                ).total_seconds() / 3600.0
+                if age_hours < TIER_MIN_AGE_HOURS[tier]:
+                    return False
+        except (TypeError, ValueError, AttributeError):
+            pass
+
+        # Spread gate. yes_ask = 1 - no_bid (Kalshi orderbook convention).
+        if market.yes_bid is not None and market.no_bid is not None:
+            yes_ask = Decimal("1") - market.no_bid
+            spread_cents = int((yes_ask - market.yes_bid) * Decimal(100))
+            if spread_cents > TIER_MAX_SPREAD_CENTS[tier]:
+                return False
+
+        # TTC floor (per-tier override of the global MIN_TTR_MINUTES;
+        # we keep this here in case future tuning differentiates tiers).
+        if ttc_hours is not None:
+            min_ttc_min = TIER_MIN_TTC_MINUTES[tier]
+            if ttc_hours * 60 < min_ttc_min:
+                return False
+
+        return True
 
     def _annualized_ev_acceptable(
         self, *, edge: Decimal, cost: Decimal, market: Market

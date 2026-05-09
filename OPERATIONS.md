@@ -10,6 +10,52 @@ the live state. This file tells you *what to do*; STATE tells you
 
 ---
 
+## External data — what to provide and where
+
+**1. CME FedWatch** (unblocks Module 1 `cme_macro` — currently deferred)
+
+CME's official API costs $25/month. Three free alternatives, in order
+of effort:
+
+| Path | Effort | Output |
+|---|---|---|
+| Manual snapshot | ~5 min/week | Copy probabilities table from cmegroup.com/markets/interest-rates/cme-fedwatch-tool.html into `data/cme_fedwatch_history.csv` (schema below) |
+| pyfedwatch + Yahoo Finance | ~1 hour dev | Reimplement methodology from raw Fed Funds futures (`ZQ=F` etc); fragile across data layout changes |
+| Paid CME API | $25/mo | Plug into `src/data/cme_fedwatch.py` `_CME_VOLUME_URL` (currently 404s on the free public endpoint) |
+
+CSV schema:
+```csv
+meeting_date,bucket_low_bps,bucket_high_bps,probability
+2026-06-18,425,450,0.42
+2026-06-18,450,475,0.48
+```
+
+`meeting_date` ISO; bps in basis points (425 = 4.25%); probability fraction in [0,1].
+
+Per `DESIGN_DECISIONS.md` D7-7, CME macro is **deferred to 2026-08-06**.
+Re-evaluate then; capital better spent forward-validating FLB until the
+2 alpha modules pass live-promotion gates.
+
+**2. Cross-venue outcome mappings** (unblocks Modules 7/8/9)
+
+```powershell
+# Refresh + auto-promote high-confidence (no manual review needed)
+python -m tools.discover_outcome_mappings --from-structural --auto-promote
+```
+
+The structural matcher (added session 11) extracts league + date + player
+tokens from K and PM tickers and auto-promotes pairs that agree on all
+three. Quality is high enough that manual review is optional. Run
+weekly via scheduled task or whenever you want fresh mappings.
+
+For interactive review of edge cases:
+```powershell
+pmq mappings review            # walks `verified: false` entries
+pmq mappings review --no-browser  # skip URL-opening
+```
+
+---
+
 ## Setting up the PowerShell profile (do this once)
 
 Two options — pick one.
@@ -44,6 +90,8 @@ immediately without editing the profile.
 
 | Task | Command |
 |---|---|
+| **One-screen morning briefing** (P&L, positions, CLV, alerts, kill criteria) | `pmq morning` |
+| **Cap-breach report** (positions exceeding new collateral-aware caps) | `pmq violations` |
 | Start supervisor (detached, survives terminal close) | `pmq start` |
 | Stop supervisor + runner | `pmq stop` |
 | Process status (sup / runner / dashboard) | `pmq status` |
@@ -67,6 +115,15 @@ immediately without editing the profile.
 | List recent resolutions | `pmq resolutions --limit 50` |
 | Full metric suite for one module | `pmq metrics flb_residual --days 30` |
 | Universe snapshot | `pmq universe` |
+
+## Recommended daily cadence
+
+1. **Morning** (5 min, with coffee): `pmq morning` — one-screen briefing.
+   If "All clear" verdict → done. If "ATTENTION" → open the dashboard.
+2. **Weekly Sunday 18:00 PT**: `pmq report weekly`, log decisions in
+   `notes/decisions.md`.
+3. **Before live deployment**: `pmq violations` (no breaches), then
+   `pmq morning` shows positive shadow-rebate trend, then `pmq promote`.
 
 ## Quick reference (without profile, raw commands)
 
@@ -134,6 +191,50 @@ venv\Scripts\python -m src.live.supervisor
 # before the runner exits.
 ```
 
+### Stopping the bot cleanly (Windows specifics)
+
+The supervisor installs handlers for **SIGINT (Ctrl+C)** and, on
+non-Windows, **SIGTERM**. When fired, it:
+
+1. SIGTERMs the runner subprocess.
+2. Waits up to **10 seconds** (`SHUTDOWN_GRACE_SECONDS`) for the
+   runner's `_shutdown()` to flush the DB, close WS connections,
+   write STATE.md, and (in live/demo) batch-cancel open orders.
+3. If the runner is still alive after 10s, escalates to SIGKILL.
+
+**Windows gotchas — important if you ever stop the bot from outside
+the foreground terminal:**
+
+| How you stop it | What signal arrives | Result |
+|---|---|---|
+| **Ctrl+C** in the foreground PowerShell | SIGINT | ✅ graceful path |
+| `Stop-Process -Id <pid>` | hard `TerminateProcess` | ❌ no signal — equivalent to SIGKILL on Linux |
+| Task Scheduler "End Task" | hard `TerminateProcess` | ❌ no signal |
+| `taskkill /pid <pid>` (no `/F`) | WM_CLOSE → only console apps with a window loop receive it; Python's asyncio supervisor does **not** | ❌ no graceful path |
+| `taskkill /pid <pid> /F` | hard `TerminateProcess` | ❌ no signal |
+
+**Bottom line:** on Windows there is no portable way to send SIGTERM
+to a non-foreground Python process. To stop the bot cleanly when the
+terminal is gone, use one of:
+
+```powershell
+pmq stop                       # the project's own helper (preferred)
+
+# Or, equivalently, the Task Scheduler "Stop":
+Stop-ScheduledTask -TaskName "pmq supervisor"
+# NOTE: Stop-ScheduledTask sends a hard terminate after a 3-minute
+# grace window. The first time the bot exits this way, expect any
+# resting LIP MM quotes to remain on Kalshi until the venue's own
+# Order Group rolling-15s circuit breaker auto-cancels them. PM has
+# no server-side breaker — the supervisor's restart-time
+# cancel-all-open-orders watchdog is what catches PM cleanup.
+```
+
+If you need a true graceful stop for a hard scheduled-task termination,
+foreground the bot first (open a PowerShell, attach with `pmq state`
+to find pid, focus the parent terminal, Ctrl+C). Or set
+`KALSHI_MODE=paper` so there are no resting orders to worry about.
+
 `KALSHI_MODE` controls what the runner does with the data:
 
 | Mode | Reads | Writes | Default? |
@@ -149,6 +250,65 @@ unless:
 
 - `logs/paper/` contains 30 distinct calendar days of session logs, AND
 - a positive-return backtest exists for every active module.
+
+---
+
+## Dashboard quick-reference
+
+The dashboard is at `http://127.0.0.1:8765` (started by `pmq dashboard`).
+Session-19 nav is grouped into 4 buckets:
+
+- **TRADE** — Overview (default landing) · Positions · Performance · Risk
+- **DIAGNOSE** — Fills · Funnel
+- **CONFIGURE** — Markets · Strategies · Backtests
+- **OPS** — Gates · System
+
+A few routes are kept as legacy URLs but **not surfaced in nav**:
+
+- `/logs` — debug-only JSONL log tail. Kept for triage; prefer
+  `/system` for normal ops or `tail -f logs/<mode>/session_*.jsonl`
+  from a terminal.
+- `/research`, `/universe`, `/kalshi-flb`, `/overview` — redirect to
+  consolidated successors (`/strategies`, `/markets`, FLB drill,
+  `/now`).
+- `/params`, `/killcriteria` — redirect to `/system` and `/promotion`
+  respectively (session-19 consolidation).
+
+Header search bar (top right) accepts a Kalshi ticker or PM slug → goes
+to `/trace?ticker=…` for single-market lifecycle audit.
+
+Filters per page (session-19):
+- `/positions` — module · ticker substring · event prefix · sort
+  (recent / expiring soonest / biggest / worst MTM / best MTM) · fee_tier
+  (all / quadratic / quadratic_with_maker_fees / flat). Sort + fee_tier
+  dropdowns auto-submit on change.
+- `/fills` — module · hours · venue · mode (global toggle).
+- All filterable pages also honor the global mode + venue + period bar
+  at the top, persisted across navigation via `localStorage`.
+
+All timestamps display in PT (Pacific Time) via
+`zoneinfo.ZoneInfo("America/Los_Angeles")`. Hover any timestamp to see
+the original UTC.
+
+Key sections worth knowing:
+- `/now` (Overview) — daily landing. KPI strip with bankroll, P&L,
+  open positions, CLV per contract. Pipeline pulse + last-fill age.
+- `/performance` — equity curve, CLV scatter, Sortino comparison,
+  per-module drilldowns. **LIP shadow rebate** section (session-19)
+  shows estimated rebate income for paper-mode visibility.
+- `/positions` — open / closed / all sub-tabs. Shows entry in
+  YES-equivalent units, MTM with both % and per-contract $.
+- `/fills` — execution analytics including CLV scatter against
+  settled fills.
+- `/funnel` — signal → quote → fill conversion per module/venue.
+  Diagnoses "why no fills" with risk-block + price-distance breakdown.
+- `/markets` — watchlist with liquidity bucket (liquid / thin / wide).
+- `/strategies?module=flb_residual` — FLB drilldown including
+  per-market quote-efficiency panel (vs Bürgi θ=0.60 context).
+- `/system` — pipeline counters, WS uptime, DB metrics, alerts,
+  reconciliation drift, live processes, recent log files. Heartbeat
+  table labels balance as "venue cash (K+P)" — that's REAL money on
+  exchange accounts, NOT paper trading capital.
 
 ---
 

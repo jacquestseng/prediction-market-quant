@@ -79,18 +79,42 @@ class OutcomeMappingTable:
             )
             return
         mappings = data.get("mappings") or []
+        # Defense against the Stage-3 discovery tool's many-to-many
+        # output: a single Kalshi ticker mapped to two PM slugs is a
+        # data-integrity bug — silently keeping the last write would
+        # corrupt the cross-venue lock. We detect collisions and skip
+        # the second occurrence with a structured warning.
         for entry in mappings:
             if not isinstance(entry, dict):
                 continue
             oid = entry.get("outcome_id")
             if not oid:
                 continue
+            oid_str = str(oid)
+            if oid_str in self._by_outcome_id:
+                logger.warning(
+                    "outcome_mappings_duplicate_outcome_id",
+                    extra={"outcome_id": oid_str},
+                )
+                continue
             m = OutcomeMapping(
-                outcome_id=str(oid),
+                outcome_id=oid_str,
                 description=str(entry.get("description") or ""),
                 kalshi=entry.get("kalshi"),
                 polymarket=entry.get("polymarket"),
             )
+            if m.kalshi and m.kalshi in self._by_kalshi:
+                logger.warning(
+                    "outcome_mappings_duplicate_kalshi_ticker",
+                    extra={"kalshi": m.kalshi, "outcome_id": oid_str},
+                )
+                continue
+            if m.polymarket and m.polymarket in self._by_polymarket:
+                logger.warning(
+                    "outcome_mappings_duplicate_polymarket_slug",
+                    extra={"polymarket": m.polymarket, "outcome_id": oid_str},
+                )
+                continue
             self._by_outcome_id[m.outcome_id] = m
             if m.kalshi:
                 self._by_kalshi[m.kalshi] = m
