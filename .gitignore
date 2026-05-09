@@ -91,4 +91,4 @@ kalshi-flb/venv/
 
 # becker dataset is upstream — keep its directory, ignore its data cache
 research/datasets/becker/data/
-research/datasets/becker/.venv/
+research/datasets/becker/.venv/.claude/scheduled_tasks.lock
