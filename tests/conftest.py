@@ -54,3 +54,35 @@ def _reset_env(monkeypatch):
     real .env file doesn't change behaviour mid-run."""
     for key in ("KALSHI_MODE", "POLYMARKET_MODE"):
         monkeypatch.delenv(key, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _clean_volatile_tables():
+    """Truncate state-bearing tables between tests so a test that
+    record_fill's a kill-switch loss doesn't pollute the next test's
+    bankroll/cap math. Runs ALL tests, before AND after, so tests can
+    rely on a clean baseline.
+
+    Audit follow-up: P0-21/P1-11 daily-loss kill switch persists to
+    daily_pnl_kill_switch on every fill. Without auto-clean, a test
+    that records a -$50 fill leaves behind state that subsequent
+    tests' RiskManager() instances hydrate at startup. orders + fills
+    are also state-bearing (cap rollups read them).
+    """
+    from src.core import db as _db
+    tables = ("daily_pnl_kill_switch", "orders", "fills",
+              "market_resolutions", "signals", "alerts")
+    for tbl in tables:
+        try:
+            with _db.cursor() as c:
+                c.execute(f"DELETE FROM {tbl}")
+        except Exception:
+            pass
+    yield
+    # Post-cleanup runs even if test fails
+    for tbl in tables:
+        try:
+            with _db.cursor() as c:
+                c.execute(f"DELETE FROM {tbl}")
+        except Exception:
+            pass

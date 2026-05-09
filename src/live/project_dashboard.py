@@ -7235,7 +7235,36 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=_BIND_PORT)
     ap.add_argument("--host", default=_BIND_HOST)
+    ap.add_argument(
+        "--i-know-binding-publicly-is-risky",
+        action="store_true",
+        help=(
+            "Required to bind to anything other than 127.0.0.1. The "
+            "dashboard has no auth — exposing it on the LAN means anyone "
+            "on the network can read every position, fill, and signal. "
+            "Confirms with this flag that you understand."
+        ),
+    )
     args = ap.parse_args()
+    # Audit P2-1: dashboard binds 127.0.0.1 by default, but --host
+    # accepts arbitrary values without warning. A mistyped or
+    # auto-completed `--host 0.0.0.0` exposes private trading data on
+    # the LAN. Require explicit acknowledgement for any non-localhost
+    # bind.
+    if args.host not in ("127.0.0.1", "localhost", "::1"):
+        if not args.i_know_binding_publicly_is_risky:
+            print(
+                f"[dashboard] REFUSED: --host {args.host} is not localhost. "
+                f"The dashboard has no auth. Pass "
+                f"--i-know-binding-publicly-is-risky to override.",
+                flush=True,
+            )
+            return 2
+        print(
+            f"[dashboard] WARNING: binding to {args.host} — anyone on the "
+            f"network can read positions/fills/signals. No auth.",
+            flush=True,
+        )
     db.get_conn()
     print(f"[dashboard] http://{args.host}:{args.port}")
     server = ThreadingHTTPServer((args.host, args.port), _Handler)

@@ -1,0 +1,72 @@
+"""Smoke tests for CLI subcommands (audit P1-19 follow-up).
+
+Verifies the most-used commands import cleanly and don't crash on
+empty / fresh state. Real CLI flows are validated manually by the
+operator; these tests catch import errors, missing args, or schema
+mismatches that would otherwise only surface in production.
+"""
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+import pytest
+
+
+def test_killcheck_runs_on_empty_db():
+    """`pmq killcheck` must not crash when daily_pnl is empty.
+    With no fills/pnl data all checks return insufficient → no
+    breaches → exit 0."""
+    from src.cli import cmd_killcheck
+    rc = cmd_killcheck(args=type("A", (), {})())
+    assert rc == 0
+
+
+def test_disabled_modules_runs_on_empty():
+    """`pmq disabled-modules` on a fresh project lists nothing → 0."""
+    from src.cli import cmd_disabled_modules
+    rc = cmd_disabled_modules(args=type("A", (), {})())
+    assert rc == 0
+
+
+def test_killcheck_breach_returns_nonzero_exit():
+    """A breached module makes `pmq killcheck` exit 1 — wired so an
+    operator's scheduled check can see it."""
+    from src.cli import cmd_killcheck
+    from src.core import db
+    from datetime import date, timedelta
+    # Seed 3 weeks of negative-Sortino lip_mm pnl
+    with db.cursor() as c:
+        for w_idx in range(3):
+            base = date.today() - timedelta(days=(3 - w_idx - 1) * 7)
+            for d_idx in range(5):
+                pnl = -10.0 + (5.0 if d_idx % 2 else -5.0)
+                d = base + timedelta(days=d_idx)
+                c.execute(
+                    """INSERT INTO daily_pnl (date, module_id, realized_pnl_dollars,
+                       n_fills, n_signals, hit_rate)
+                       VALUES (?, 'lip_mm', ?, 5, 5, 0.4)""",
+                    (d.isoformat(), pnl),
+                )
+    try:
+        rc = cmd_killcheck(args=type("A", (), {})())
+        # killcheck returns 1 when any module breached
+        assert rc == 1
+    finally:
+        # Clean up — also clears the disabled_modules.json side effect
+        with db.cursor() as c:
+            c.execute("DELETE FROM daily_pnl WHERE module_id='lip_mm'")
+        from src.core.kill_criteria import enable_module
+        enable_module("lip_mm")
+
+
+def test_violations_no_positions_exit_zero():
+    """`pmq violations` with no open positions exits 0 (clean)."""
+    from src.cli import cmd_violations
+    rc = cmd_violations(args=type("A", (), {})())
+    assert rc == 0

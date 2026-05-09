@@ -902,7 +902,14 @@ def cmd_violations(args) -> int:
     except UnicodeEncodeError:
         _sys.stdout.buffer.write(text.encode("utf-8", errors="replace") + b"\n")
         _sys.stdout.flush()
-    return 0
+    # Audit P2-19: return non-zero exit code when breaches detected so
+    # `pmq violations` can be wired into a daily Task Scheduler check
+    # that surfaces breaches to the operator. Pre-fix always returned 0.
+    n_breaches = (
+        len(event_breaches) + len(module_breaches)
+        + len(short_collateral_breaches)
+    )
+    return 1 if n_breaches > 0 else 0
 
 
 def cmd_flatten(args) -> int:
