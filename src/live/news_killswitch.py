@@ -43,10 +43,16 @@ logger = get_logger(__name__)
 # Free RSS feeds — verified at time of writing. Users can add their own
 # via env var KALSHI_NEWS_FEEDS (comma-separated).
 DEFAULT_FEEDS: tuple[str, ...] = (
-    "https://feeds.reuters.com/reuters/USdomesticNews",
+    # Reuters dropped public RSS in 2020 — DO NOT add reuters/* feeds
+    # back here without verifying they 200. Audit P0-1: pre-fix the
+    # Reuters URL was dead and silently 404'd; the killswitch was
+    # firing on 1/4 the configured feeds.
     "https://feeds.bbci.co.uk/news/world/us_and_canada/rss.xml",
-    "https://feeds.npr.org/1014/rss.xml",  # politics
-    "https://feeds.npr.org/1006/rss.xml",  # business
+    "https://feeds.npr.org/1014/rss.xml",  # NPR politics
+    "https://feeds.npr.org/1006/rss.xml",  # NPR business
+    "https://feeds.npr.org/1001/rss.xml",  # NPR top stories
+    # AP topic feeds — public, no key required
+    "https://apnews.com/index.rss",
 )
 
 POLL_INTERVAL_SECONDS = 60

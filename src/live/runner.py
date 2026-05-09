@@ -51,7 +51,7 @@ from src.core.config import (
     get_settings,
 )
 from src.core import db
-from src.core.domain import Market, Order, OrderBookSnapshot, Signal
+from src.core.domain import Fill, Market, Order, OrderBookSnapshot, Signal
 from src.core.execution import ExecutionLayer, new_client_order_id
 from src.core.kalshi_api import KalshiClient
 from src.core.logging import get_logger, install
@@ -307,7 +307,23 @@ class Runner:
         # (informed_flow_fader) and the cross-venue skeletons. Modules
         # 7-9 default to 0% allocation (observe-only); they earn capital
         # only after backtest + paper validation.
-        self.strategies: list[Strategy] = [
+        # Audit P0-4: kill-criteria evaluator now persists disabled
+        # modules at logs/disabled_modules.json. Read it at cold-start
+        # and skip instantiation. Operator re-enables manually via
+        # `pmq enable-module <id>` (logged in notes/decisions.md per
+        # CLAUDE.md §I weekly-review cadence).
+        try:
+            from src.core.kill_criteria import load_disabled_modules
+            self._disabled_modules: dict[str, dict] = load_disabled_modules()
+        except Exception:
+            self._disabled_modules = {}
+        if self._disabled_modules:
+            logger.warning(
+                "kill_criteria_disabled_modules_loaded",
+                extra={"modules": list(self._disabled_modules.keys())},
+            )
+
+        all_strategies: list[Strategy] = [
             LIPMarketMaker(
                 module_id="lip_mm",
                 capital_allocation=0.25,
@@ -375,6 +391,23 @@ class Runner:
                 book_cache=self._cross_venue_cache,
             ),
         ]
+        # Filter out kill-criterion-disabled modules. We keep them out
+        # of self.strategies entirely so they never receive book/trade
+        # callbacks, never emit signals, and never appear in the
+        # aggregator's capital map.
+        self.strategies: list[Strategy] = [
+            s for s in all_strategies
+            if s.module_id not in self._disabled_modules
+        ]
+        if len(self.strategies) < len(all_strategies):
+            logger.warning(
+                "kill_criteria_modules_skipped_at_startup",
+                extra={
+                    "skipped": [s.module_id for s in all_strategies
+                                if s.module_id in self._disabled_modules],
+                    "active": [s.module_id for s in self.strategies],
+                },
+            )
         self._capital_map = {s.module_id: s.capital_allocation for s in self.strategies}
         self.aggregator = SignalAggregator(self._capital_map)
         self.execution = ExecutionLayer(
@@ -545,6 +578,7 @@ class Runner:
                 self._flb_refresh_loop(),
                 self._fedwatch_refresh_loop(),
                 self._market_mids_persist_loop(),
+                self._news_killswitch_loop(),
             ]
             # Reconciliation: only meaningful when we have real fills on
             # the venue. Paper/backtest have no Kalshi-side state to
@@ -1191,8 +1225,122 @@ class Runner:
                 await self._handle_quote_request(qr)
 
     async def _on_fill(self, msg: dict) -> None:
-        # Fills from the user_fills channel — only relevant in live/demo.
-        logger.info("user_fill", extra=msg)
+        """Live user_fills WS handler. Fires only in live/demo mode.
+
+        Audit P0-2: pre-fix this was a one-line logger.info — fills
+        from the actual exchange were dropped on the floor. They didn't
+        increment _n_fills_last_60s, didn't call risk.record_fill,
+        didn't persist to DB, didn't update the daily-loss kill switch
+        accumulator. In live mode every real fill was invisible to
+        every metric, every cap check, every dashboard, and every
+        module-attribution counter. Single biggest live-mode gap.
+
+        Fix: parse the user_fills msg per
+        research/kalshi_docs/websockets/user_fills.md, build a Fill,
+        attribute module_id from the orders table by client_order_id,
+        call the same record_fill + db.insert_fill path that the
+        paper-mode _on_trade resolver uses.
+        """
+        try:
+            ticker = str(msg.get("market_ticker") or "")
+            if not ticker:
+                logger.info("user_fill_no_ticker", extra=msg)
+                return
+            side = str(msg.get("side") or "yes")
+            action = str(msg.get("action") or "buy")
+            # Prices and counts are fixed-point strings per Kalshi v2.
+            price_str = str(msg.get("yes_price_dollars") or "0")
+            count_str = str(msg.get("count_fp") or "0")
+            fee_str = str(msg.get("fee_cost") or "0")
+            try:
+                fill_price = Decimal(price_str)
+                qty = int(Decimal(count_str))
+                fee = Decimal(fee_str)
+            except (ArithmeticError, ValueError):
+                logger.warning("user_fill_parse_failed", extra=msg)
+                return
+            # NOTE on side: Kalshi's "side" field on the fill describes
+            # the market side our fill was on. For a SELL YES fill the
+            # WS reports side='yes' action='sell'. The yes_price_dollars
+            # is the YES-side price regardless. So our domain Fill needs
+            # the same convention as the strategy/paper path.
+            if qty <= 0 or fill_price <= 0:
+                logger.info("user_fill_zero_qty_or_price", extra=msg)
+                return
+            ts_ms = msg.get("ts_ms")
+            if ts_ms is not None:
+                fill_time = datetime.fromtimestamp(int(ts_ms) / 1000.0, tz=timezone.utc)
+            else:
+                fill_time = datetime.now(timezone.utc)
+            client_order_id = msg.get("client_order_id")
+            order_id = msg.get("order_id")
+
+            # Attribute to module by looking up the originating order.
+            module_id = "unknown"
+            try:
+                with db.cursor() as c:
+                    if client_order_id:
+                        c.execute(
+                            "SELECT module_id FROM orders "
+                            " WHERE client_order_id = ? LIMIT 1",
+                            (str(client_order_id),),
+                        )
+                        row = c.fetchone()
+                        if row and row["module_id"]:
+                            module_id = str(row["module_id"])
+                    if module_id == "unknown" and order_id:
+                        c.execute(
+                            "SELECT module_id FROM orders "
+                            " WHERE kalshi_order_id = ? LIMIT 1",
+                            (str(order_id),),
+                        )
+                        row = c.fetchone()
+                        if row and row["module_id"]:
+                            module_id = str(row["module_id"])
+            except Exception:
+                logger.exception("user_fill_module_lookup_failed", extra=msg)
+
+            f = Fill(
+                market_ticker=ticker, side=side,  # type: ignore[arg-type]
+                action=action,  # type: ignore[arg-type]
+                quantity=qty, fill_price=fill_price,
+                fee=fee, fill_time=fill_time, simulated=False,
+                client_order_id=str(client_order_id) if client_order_id else None,
+                order_id=str(order_id) if order_id else None,
+                venue="kalshi",
+            )
+            self._n_fills_last_60s += 1
+            self._cum_pnl_usd += (
+                f.fill_price * Decimal(f.quantity) - f.fee
+            ) * (Decimal(-1) if f.action == "buy" else Decimal(1))
+            m = self._markets.get(ticker)
+            if m is not None:
+                mid_for_as = self.risk._latest_mid.get(("kalshi", ticker), f.fill_price)
+                self.risk.record_fill(
+                    fill=f, market=m, module_id=module_id, mid_at_fill=mid_for_as,
+                )
+            try:
+                db.insert_fill(
+                    fill=f, mode=self.settings.mode, module_id=module_id,
+                    fee_type=(m.fee_type if m is not None else "standard"),
+                )
+            except Exception:
+                logger.warning(
+                    "user_fill_persist_failed",
+                    extra={"ticker": ticker, "client_order_id": client_order_id},
+                )
+            logger.info(
+                "user_fill_recorded",
+                extra={
+                    "ticker": ticker, "side": side, "action": action,
+                    "qty": qty, "price": str(fill_price), "fee": str(fee),
+                    "module_id": module_id,
+                    "client_order_id": client_order_id,
+                    "is_taker": msg.get("is_taker"),
+                },
+            )
+        except Exception:
+            logger.exception("user_fill_handler_failed", extra=msg)
 
     async def _handle_quote_request(self, qr) -> None:
         market = self._markets.get(qr.market_ticker)
@@ -1707,7 +1855,22 @@ class Runner:
                         "kill_switch_active": kill,
                     },
                 )
-                if kill:
+                if kill and not getattr(self, "_kill_switch_handled", False):
+                    # Audit P0-1: pre-fix this was JUST a log line —
+                    # `kill_switch_TRIPPED` showed up in stdout but
+                    # nothing stopped trading. Resting maker quotes
+                    # kept filling, dragging the bleed past the 5%
+                    # cap. New behaviour:
+                    #   1) Mark handled so we don't re-fire on every
+                    #      heartbeat tick (risk_manager still rejects
+                    #      new orders via evaluate()).
+                    #   2) Critical alert to ntfy + ALERTS.md trail.
+                    #   3) Cancel ALL open orders on BOTH venues so
+                    #      resting quotes can't fill us into deeper
+                    #      trouble.
+                    #   4) Set self._stop so the runner exits cleanly
+                    #      and the supervisor's restart loop kicks
+                    #      over the day's state.
                     logger.error(
                         "kill_switch_TRIPPED",
                         extra={
@@ -1715,6 +1878,38 @@ class Runner:
                             "cap_usd": str(self.risk.daily_loss_cap()),
                         },
                     )
+                    try:
+                        from src.live import alerts as _alerts
+                        _alerts.critical(
+                            code="kill_switch_tripped",
+                            message=(
+                                f"Daily-loss kill switch tripped: "
+                                f"${real + unreal} <= -${self.risk.daily_loss_cap()}. "
+                                f"Cancelling all open orders and stopping runner."
+                            ),
+                            mode=str(self.settings.mode),
+                            daily_pnl=str(real + unreal),
+                            cap=str(self.risk.daily_loss_cap()),
+                        )
+                    except Exception:
+                        logger.exception("kill_switch_alert_failed")
+                    self._kill_switch_handled = True
+                    # Cancel all open orders on whichever venues are
+                    # in a writable mode. Each call is best-effort and
+                    # logged on failure — we still want to stop even
+                    # if cancel partially fails.
+                    try:
+                        if str(self.settings.mode) in ("live", "demo"):
+                            await self._cancel_all_open_orders()
+                    except Exception:
+                        logger.exception("kill_switch_cancel_kalshi_failed")
+                    try:
+                        pm_mode = getattr(self.settings, "polymarket_mode", "paper")
+                        if str(pm_mode) == "live" and self.pm_client is not None:
+                            await self.pm_client.cancel_all_open_orders()
+                    except Exception:
+                        logger.exception("kill_switch_cancel_polymarket_failed")
+                    self._stop.set()
             except Exception as exc:
                 logger.warning("risk_health_failed", extra={"error": str(exc)})
             # Per-venue balances. CLAUDE.md P5+P6 (revised): venues are
@@ -1831,6 +2026,54 @@ class Runner:
                            "error": f"{type(exc).__name__}: {exc}"},
                 )
         return n
+
+    async def _news_killswitch_loop(self) -> None:
+        """News killswitch loop (CLAUDE.md S1 + Mitts/Ofir 2026).
+
+        Audit P0-3: previously the NewsKillswitch class existed in
+        src/live/news_killswitch.py but was NEVER instantiated. The
+        $143M-of-insider-profit defense was dead code. This loop wires
+        it up.
+
+        Only meaningful in modes where we actually have orders on the
+        venue (live/demo). Paper has no real orders to cancel; backtest
+        has no clock alignment with real news. The killswitch IS
+        allowed to write (cancels) regardless of mode discipline because
+        it's a defensive cancel — but skipping in non-write modes
+        avoids unnecessary REST traffic and noisy alerts.
+        """
+        if str(self.settings.mode) not in ("live", "demo"):
+            return
+        try:
+            from src.live.news_killswitch import NewsKillswitch, _MarketWatch, _normalize_keywords  # type: ignore[attr-defined]
+        except Exception:
+            logger.exception("news_killswitch_import_failed")
+            return
+
+        def _watches_provider() -> list:
+            out: list = []
+            for ticker, m in self._markets.items():
+                title = (m.raw or {}).get("title") if hasattr(m, "raw") else None
+                title_str = str(title or ticker)
+                category = getattr(m, "category", None)
+                kws = _normalize_keywords(title_str, category)
+                if kws:
+                    out.append(_MarketWatch(
+                        market_ticker=ticker, title=title_str,
+                        category=category, keywords=kws,
+                    ))
+            return out
+
+        ks = NewsKillswitch(
+            client=self.client, watches_provider=_watches_provider,
+        )
+        # Expose for kill-switch path coordination (so we can mark a
+        # ticker paused-by-news independently of cap-block paused).
+        self._news_killswitch = ks
+        try:
+            await ks.run_loop(self._stop)
+        except Exception:
+            logger.exception("news_killswitch_loop_failed")
 
     async def _market_mids_persist_loop(self) -> None:
         """Snapshot every watchlisted market's current best bid/ask/mid

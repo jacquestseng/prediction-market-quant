@@ -309,6 +309,20 @@ CREATE TABLE IF NOT EXISTS lip_estimates (
     PRIMARY KEY (date, mode, market_ticker)
 );
 CREATE INDEX IF NOT EXISTS idx_lip_est_date ON lip_estimates(date);
+
+CREATE TABLE IF NOT EXISTS daily_pnl_kill_switch (
+    -- Audit P0-21 / P1-11: persists today's daily-loss kill switch
+    -- accumulator across runner restarts. Pre-fix _daily_pnl_usd was
+    -- in-memory only — a mid-day supervisor restart reset to 0 and
+    -- another full 5%-of-bankroll budget could slip through before
+    -- trip. Bucket key is PT-local date (operator-aligned), not UTC,
+    -- so the day boundary doesn't shift mid-trading-session.
+    date TEXT NOT NULL,            -- YYYY-MM-DD America/Los_Angeles
+    mode TEXT NOT NULL,            -- 'paper' | 'live' | 'demo'
+    total_usd TEXT NOT NULL,       -- Decimal as string; signed (loss is negative)
+    updated_ts TEXT NOT NULL,      -- ISO UTC of last write
+    PRIMARY KEY (date, mode)
+);
 """
 
 # Source precedence for market_resolutions upsert. Higher number = more

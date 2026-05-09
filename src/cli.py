@@ -300,6 +300,47 @@ def _paper_settlement_backfill_sync() -> int:
     return asyncio.run(_backfill())
 
 
+def cmd_killcheck(args) -> int:
+    """Evaluate kill criteria. Auto-disables breached modules.
+    Same code path the supervisor's daily snapshot runs."""
+    from src.core.kill_criteria import evaluate_and_apply
+    checks = evaluate_and_apply()
+    breached = [c for c in checks if c.breached]
+    print(f"Evaluated {len(checks)} modules; {len(breached)} breached.")
+    for ck in checks:
+        flag = "🛑 BREACHED" if ck.breached else f"  {ck.distance}/3"
+        print(f"  {flag}  {ck.module_id:30s}  {ck.reason}")
+    return 1 if breached else 0
+
+
+def cmd_enable_module(args) -> int:
+    """Manually re-enable a previously disabled module."""
+    from src.core.kill_criteria import enable_module, load_disabled_modules
+    current = load_disabled_modules()
+    if args.module not in current:
+        print(f"Module '{args.module}' is not currently disabled.")
+        if current:
+            print(f"Currently disabled: {', '.join(current.keys())}")
+        return 1
+    enable_module(args.module)
+    print(f"Re-enabled '{args.module}'. Log a rationale in notes/decisions.md.")
+    return 0
+
+
+def cmd_disabled_modules(args) -> int:
+    """List currently disabled modules + when + why."""
+    from src.core.kill_criteria import load_disabled_modules
+    current = load_disabled_modules()
+    if not current:
+        print("No modules currently disabled.")
+        return 0
+    print(f"{len(current)} module(s) currently disabled:")
+    for mid, data in sorted(current.items()):
+        print(f"  {mid:32s}  since {data.get('since_iso', '?')}")
+        print(f"    reason: {data.get('reason', '?')}")
+    return 0
+
+
 def cmd_resolutions(args) -> int:
     from src.core import db
     with db.cursor() as c:
@@ -536,6 +577,23 @@ def build_parser() -> argparse.ArgumentParser:
         "ingest-settlements",
         help="run /portfolio/settlements ingest now (also fires daily via supervisor)",
     ).set_defaults(func=cmd_ingest_settlements)
+
+    sub.add_parser(
+        "killcheck",
+        help="evaluate kill criteria; auto-disables breached modules",
+    ).set_defaults(func=cmd_killcheck)
+
+    sp = sub.add_parser(
+        "enable-module",
+        help="re-enable a module that was kill-criterion auto-disabled",
+    )
+    sp.add_argument("module")
+    sp.set_defaults(func=cmd_enable_module)
+
+    sub.add_parser(
+        "disabled-modules",
+        help="list modules currently disabled by kill criteria",
+    ).set_defaults(func=cmd_disabled_modules)
 
     sp = sub.add_parser("resolutions", help="list recent market resolutions")
     sp.add_argument("--limit", type=int, default=20)

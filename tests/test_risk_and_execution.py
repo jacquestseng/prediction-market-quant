@@ -287,67 +287,77 @@ def _seed_order(*, side, action, limit_price, qty, ticker="EV-A-X", venue="kalsh
         )
 
 
-def test_outstanding_order_notional_collateral_for_sells(tmp_path, monkeypatch):
+def test_outstanding_order_notional_collateral_for_sells():
     """Audit P0-11: SELL YES @ $0.05 qty=89 has $84.66 collateral
     at risk. Pre-fix the rollup summed limit_price × qty = $4.45
     (cash flow), under-counting by ~19×."""
+    # Use conftest's session DB; just clear the orders table to start clean.
     from src.core import db as _db
-    monkeypatch.setattr(_db, "DB_PATH", tmp_path / "test.sqlite")
-    _db._conn = None
-    _ = _db.get_conn()  # ensure schema
+    with _db.cursor() as c:
+        c.execute("DELETE FROM orders")
     reset_settings_cache()
     rm = RiskManager()
-    # Seed a single SELL YES @ 0.05 qty=89
-    _seed_order(side="yes", action="sell", limit_price="0.05", qty=89, ticker="EV-A-X")
-    out = rm._outstanding_order_notional(event_ticker="EV-A", venue="kalshi")
-    # Expected collateral: (1 - 0.05) × 89 = $84.55
-    assert out == Decimal("84.55"), f"expected $84.55 collateral, got {out}"
+    try:
+        # Seed a single SELL YES @ 0.05 qty=89
+        _seed_order(side="yes", action="sell", limit_price="0.05", qty=89, ticker="EV-A-X")
+        out = rm._outstanding_order_notional(event_ticker="EV-A", venue="kalshi")
+        # Expected collateral: (1 - 0.05) × 89 = $84.55
+        assert out == Decimal("84.55"), f"expected $84.55 collateral, got {out}"
+    finally:
+        with _db.cursor() as c:
+            c.execute("DELETE FROM orders")
 
 
-def test_outstanding_order_notional_collateral_for_buy_no(tmp_path, monkeypatch):
+def test_outstanding_order_notional_collateral_for_buy_no():
     """BUY NO @ $0.20 qty=10: collateral on the buy side = $0.20 × 10 = $2.00.
     NOT $0.80 × 10 — buying NO uses cash equal to the price, same as
     BUY YES. Symmetric to the sells."""
     from src.core import db as _db
-    monkeypatch.setattr(_db, "DB_PATH", tmp_path / "test.sqlite")
-    _db._conn = None
-    _ = _db.get_conn()
+    with _db.cursor() as c:
+        c.execute("DELETE FROM orders")
     reset_settings_cache()
     rm = RiskManager()
-    _seed_order(side="no", action="buy", limit_price="0.20", qty=10, ticker="EV-B-X")
-    out = rm._outstanding_order_notional(event_ticker="EV-B", venue="kalshi")
-    # BUY NO is action='buy' → use lp × qty = 0.20 × 10 = 2.00
-    assert out == Decimal("2.00"), f"expected $2.00 cash, got {out}"
+    try:
+        _seed_order(side="no", action="buy", limit_price="0.20", qty=10, ticker="EV-B-X")
+        out = rm._outstanding_order_notional(event_ticker="EV-B", venue="kalshi")
+        # BUY NO is action='buy' → use lp × qty = 0.20 × 10 = 2.00
+        assert out == Decimal("2.00"), f"expected $2.00 cash, got {out}"
+    finally:
+        with _db.cursor() as c:
+            c.execute("DELETE FROM orders")
 
 
-def test_outstanding_order_notional_pm_uses_exact_match(tmp_path, monkeypatch):
+def test_outstanding_order_notional_pm_uses_exact_match():
     """Audit P0-12: PM tickers don't follow Kalshi's EVENT-DATE-STRIKE
     convention; market_ticker IS the event slug. Pattern-prefix matching
     misses PM markets entirely. The fix: pass venue='polymarket' →
     exact match."""
     from src.core import db as _db
-    monkeypatch.setattr(_db, "DB_PATH", tmp_path / "test.sqlite")
-    _db._conn = None
-    _ = _db.get_conn()
+    with _db.cursor() as c:
+        c.execute("DELETE FROM orders")
     reset_settings_cache()
     rm = RiskManager()
-    # PM market: ticker = event_ticker = slug
-    _seed_order(side="yes", action="buy", limit_price="0.40", qty=25,
-                ticker="will-event-x-happen", venue="polymarket")
-    # Kalshi-style pattern would NOT find this
-    out_kalshi_style = rm._outstanding_order_notional(
-        event_ticker="will-event-x-happen", venue="kalshi"
-    )
-    assert out_kalshi_style == Decimal("0"), (
-        "kalshi-style prefix match should miss PM exact-slug markets"
-    )
-    # PM-style exact match finds it
-    out_pm_style = rm._outstanding_order_notional(
-        event_ticker="will-event-x-happen", venue="polymarket"
-    )
-    assert out_pm_style == Decimal("10.00"), (
-        f"expected $10.00 (0.40 × 25) with PM exact match, got {out_pm_style}"
-    )
+    try:
+        # PM market: ticker = event_ticker = slug
+        _seed_order(side="yes", action="buy", limit_price="0.40", qty=25,
+                    ticker="will-event-x-happen", venue="polymarket")
+        # Kalshi-style pattern would NOT find this
+        out_kalshi_style = rm._outstanding_order_notional(
+            event_ticker="will-event-x-happen", venue="kalshi"
+        )
+        assert out_kalshi_style == Decimal("0"), (
+            "kalshi-style prefix match should miss PM exact-slug markets"
+        )
+        # PM-style exact match finds it
+        out_pm_style = rm._outstanding_order_notional(
+            event_ticker="will-event-x-happen", venue="polymarket"
+        )
+        assert out_pm_style == Decimal("10.00"), (
+            f"expected $10.00 (0.40 × 25) with PM exact match, got {out_pm_style}"
+        )
+    finally:
+        with _db.cursor() as c:
+            c.execute("DELETE FROM orders")
 
 
 def test_risk_kill_switch_fires_on_buy_no_unrealised_loss():

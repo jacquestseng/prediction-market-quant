@@ -761,9 +761,79 @@ class RiskManager:
 
         return reasons
 
+    @staticmethod
+    def _local_today_iso() -> str:
+        """Return today's ISO date in America/Los_Angeles (operator
+        local time). Audit P0-21: pre-fix the daily-loss kill switch
+        bucketed by UTC date — at 5pm PT the UTC date rolls over and
+        the day's accumulated loss reset to 0, allowing another full
+        5%-of-bankroll budget. Aligning on PT means the kill switch
+        respects the operator's day boundary.
+
+        zoneinfo is stdlib in Python 3.9+; falls back to UTC if the
+        IANA tz database isn't available (Windows occasionally lacks
+        it; we ship tzdata as a dep for safety)."""
+        from datetime import datetime as _dt
+        try:
+            from zoneinfo import ZoneInfo
+            return _dt.now(ZoneInfo("America/Los_Angeles")).date().isoformat()
+        except Exception:
+            from datetime import timezone as _tz
+            return _dt.now(_tz.utc).date().isoformat()
+
     def daily_pnl_today(self) -> Decimal:
-        from datetime import datetime as _dt, timezone as _tz
-        return self._daily_pnl_usd[_dt.now(_tz.utc).date().isoformat()]
+        # Lazy-hydrate from DB on first call after restart so a mid-day
+        # crash + restart doesn't reset the accumulator. Audit P1-11:
+        # pre-fix _daily_pnl_usd was in-memory only; a supervisor
+        # restart at 12:01 PT after a -4.9% morning would reset to 0
+        # and another -5% could slip through before trip.
+        today = self._local_today_iso()
+        if not getattr(self, "_daily_pnl_hydrated", False):
+            self._hydrate_daily_pnl_today()
+            self._daily_pnl_hydrated = True
+        return self._daily_pnl_usd[today]
+
+    def _hydrate_daily_pnl_today(self) -> None:
+        """Restore today's _daily_pnl_usd accumulator from the
+        ``daily_pnl_kill_switch`` table. Idempotent — overwrites the
+        in-memory value with the persisted one (which is canonical).
+        """
+        from src.core import db
+        today = self._local_today_iso()
+        try:
+            with db.cursor() as c:
+                c.execute(
+                    "SELECT total_usd FROM daily_pnl_kill_switch "
+                    " WHERE date = ? AND mode = ?",
+                    (today, str(self.settings.mode)),
+                )
+                row = c.fetchone()
+        except Exception:
+            return
+        if row and row["total_usd"] is not None:
+            try:
+                self._daily_pnl_usd[today] = Decimal(str(row["total_usd"]))
+            except (ArithmeticError, ValueError):
+                pass
+
+    def _persist_daily_pnl_today(self) -> None:
+        """Write today's accumulator to DB. Called from record_fill
+        after every update so a restart can reload."""
+        from src.core import db
+        today = self._local_today_iso()
+        total = self._daily_pnl_usd.get(today, Decimal("0"))
+        try:
+            with db.cursor() as c:
+                c.execute(
+                    "INSERT INTO daily_pnl_kill_switch (date, mode, total_usd, updated_ts) "
+                    " VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(date, mode) DO UPDATE SET "
+                    "  total_usd=excluded.total_usd, updated_ts=excluded.updated_ts",
+                    (today, str(self.settings.mode), str(total),
+                     datetime.now(timezone.utc).isoformat()),
+                )
+        except Exception:
+            pass  # best-effort; the in-memory copy is the operating one
 
     def unrealised_pnl(self) -> Decimal:
         """Mark every open position to its latest mid. Critical because
@@ -1392,8 +1462,18 @@ class RiskManager:
         mtm = (mid_at_fill - yes_eq_price) * signed_qty
         # Subtract the fill's fee from realized P&L
         mtm -= fill.fee
-        day = fill.fill_time.date().isoformat()
+        # Audit P0-21: bucket by PT-local date, not UTC. The kill
+        # switch reads daily_pnl_today() with the same convention.
+        # Fall back to fill's UTC date if zoneinfo unavailable.
+        try:
+            from zoneinfo import ZoneInfo
+            day = fill.fill_time.astimezone(ZoneInfo("America/Los_Angeles")).date().isoformat()
+        except Exception:
+            day = fill.fill_time.date().isoformat()
         self._daily_pnl_usd[day] += mtm
+        # Audit P1-11: persist so a supervisor restart preserves the
+        # day's accumulated loss for the kill switch.
+        self._persist_daily_pnl_today()
 
         # Reset the zero-fill streak — a fill happened
         self._zero_fill_streak.pop((module_id, fill.market_ticker), None)

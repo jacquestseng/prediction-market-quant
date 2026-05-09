@@ -126,6 +126,32 @@ def _daily_snapshot(today: date) -> None:
             }
     target.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
+    # Audit P0-4: also evaluate kill-criteria here. Auto-disable any
+    # breached module so the next runner restart skips it. Critical
+    # alert is raised by kill_criteria.disable_module via its logger
+    # call; we additionally emit a supervisor-level alert so the
+    # operator sees it even if log aggregation is broken.
+    try:
+        from src.core.kill_criteria import evaluate_and_apply
+        from src.live import alerts as _alerts
+        checks = evaluate_and_apply()
+        for ck in checks:
+            if ck.breached:
+                _alerts.critical(
+                    code="kill_criteria_breached",
+                    message=(
+                        f"Module {ck.module_id} breached kill criteria: "
+                        f"{ck.reason}. Auto-disabled — next runner restart "
+                        f"will skip it. Operator: review weekly report; "
+                        f"re-enable with `pmq enable-module {ck.module_id}` "
+                        f"after fix is logged in notes/decisions.md."
+                    ),
+                    module_id=ck.module_id,
+                    reason=ck.reason,
+                )
+    except Exception as exc:
+        print(f"[supervisor] kill_criteria_evaluation_failed: {exc}")
+
 
 def _is_clean_max_seconds_exit(rc: int) -> bool:
     """True if the most recently modified paper session log ends with

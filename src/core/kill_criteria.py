@@ -403,6 +403,108 @@ def run_all_checks() -> list[KillCheck]:
     return [fn() for fn in CHECKS.values()]
 
 
+# ---- Auto-disable wiring (audit P0-4 / kill criteria evaluator) ----
+#
+# Pre-fix: run_all_checks() returned KillCheck objects but nothing in
+# the codebase consumed them. CLAUDE.md §I promised "auto-disabled at
+# the next runner restart" — that wiring did not exist. Modules
+# breached and kept trading.
+#
+# Fix: persist disabled-module state in a small JSON file at
+# logs/disabled_modules.json (one source of truth), and the runner
+# reads it at startup to skip strategy instantiation. The supervisor's
+# daily checker writes it.
+#
+# JSON file is preferred over a DB table because (a) it's read at
+# runner cold-start before DB connection is established and (b) it's
+# trivially auditable / editable by the operator.
+
+import json as _json
+from pathlib import Path as _Path
+
+DISABLED_MODULES_PATH: _Path = (
+    _Path(__file__).resolve().parents[2] / "logs" / "disabled_modules.json"
+)
+"""JSON: {"disabled": [{"module_id": str, "reason": str, "since_iso": str}, ...]}"""
+
+
+def load_disabled_modules() -> dict[str, dict]:
+    """Returns {module_id: {reason, since_iso}}. Empty if no file or
+    parse-fail (defensive — never fail-closed on this read)."""
+    if not DISABLED_MODULES_PATH.exists():
+        return {}
+    try:
+        data = _json.loads(DISABLED_MODULES_PATH.read_text(encoding="utf-8"))
+    except (OSError, _json.JSONDecodeError):
+        return {}
+    out: dict[str, dict] = {}
+    for entry in (data.get("disabled") or []):
+        mid = entry.get("module_id")
+        if mid:
+            out[str(mid)] = {
+                "reason": entry.get("reason", ""),
+                "since_iso": entry.get("since_iso", ""),
+            }
+    return out
+
+
+def disable_module(module_id: str, *, reason: str) -> None:
+    """Mark a module disabled. Idempotent — re-disabling preserves
+    the original since_iso so the operator can see how long it's been
+    out. Atomic-write via temp+rename so a half-write can't corrupt
+    the file.
+    """
+    current = load_disabled_modules()
+    if module_id not in current:
+        current[module_id] = {
+            "reason": reason,
+            "since_iso": datetime.now(timezone.utc).isoformat(),
+        }
+        _write_disabled(current)
+        logger.warning(
+            "module_disabled",
+            extra={"module_id": module_id, "reason": reason},
+        )
+
+
+def enable_module(module_id: str) -> None:
+    """Manually re-enable a module. Operator action — kill criteria
+    don't re-enable on their own. Logged in notes/decisions.md per
+    CLAUDE.md §I weekly-review cadence."""
+    current = load_disabled_modules()
+    if module_id in current:
+        del current[module_id]
+        _write_disabled(current)
+        logger.info("module_enabled", extra={"module_id": module_id})
+
+
+def _write_disabled(current: dict[str, dict]) -> None:
+    DISABLED_MODULES_PATH.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "disabled": [
+            {"module_id": mid, **data}
+            for mid, data in sorted(current.items())
+        ]
+    }
+    tmp = DISABLED_MODULES_PATH.with_suffix(".tmp")
+    tmp.write_text(_json.dumps(payload, indent=2), encoding="utf-8")
+    tmp.replace(DISABLED_MODULES_PATH)
+
+
+def evaluate_and_apply() -> list[KillCheck]:
+    """Run all checks and disable any breached module that isn't
+    already disabled. Returns the list of checks for caller logging.
+
+    Wired from src/live/supervisor._daily_snapshot — runs once a day.
+    Operators can also invoke via `pmq killcheck` if added.
+    """
+    checks = run_all_checks()
+    for check in checks:
+        if check.breached:
+            disable_module(check.module_id, reason=check.reason)
+    return checks
+
+
 __all__ = [
     "KillCheck",
     "check_lip_mm",
@@ -410,5 +512,10 @@ __all__ = [
     "check_cme_macro",
     "check_informed_flow_fader",
     "run_all_checks",
+    "evaluate_and_apply",
+    "load_disabled_modules",
+    "disable_module",
+    "enable_module",
+    "DISABLED_MODULES_PATH",
     "CHECKS",
 ]
