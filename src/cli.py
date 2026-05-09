@@ -300,6 +300,191 @@ def _paper_settlement_backfill_sync() -> int:
     return asyncio.run(_backfill())
 
 
+def cmd_doctor(args) -> int:
+    """Audit-22b H7: 30-second health snapshot for daily ops.
+
+    Aggregates the most-asked questions:
+      - Is the supervisor running? (lockfile + recent heartbeat)
+      - Is the runner getting fills?
+      - Are kill criteria approaching breach?
+      - DB size growing?
+      - Any disabled modules?
+      - Latest alert severity?
+
+    Cheap; doesn't write anything. Run from the morning routine.
+    """
+    import os, json, sys
+    from datetime import datetime, timezone, timedelta
+    from pathlib import Path
+    from src.core import db
+    from src.core.config import LOGS_DIR
+    print("=" * 60)
+    print("pmq doctor — health snapshot")
+    print("=" * 60)
+    # Supervisor lockfile
+    lock = LOGS_DIR / "_supervisor.pid"
+    if lock.exists():
+        try:
+            pid = int(lock.read_text().strip())
+            print(f"  supervisor pid: {pid} (lockfile present)")
+        except Exception:
+            print(f"  supervisor lockfile: present but unreadable")
+    else:
+        print(f"  supervisor: not running (no lockfile at {lock})")
+    # Health.json freshness
+    health = Path("health.json")
+    if health.exists():
+        age = (
+            datetime.now(timezone.utc).timestamp() - health.stat().st_mtime
+        )
+        print(f"  health.json: updated {int(age)}s ago")
+    else:
+        print(f"  health.json: missing")
+    # DB size — avoid emoji on Windows console (cp1252 chokes).
+    try:
+        sz = db.DB_PATH.stat().st_size / (1024 * 1024)
+        warn = " (>100MB; consider pmq predeploy to prune)" if sz > 100 else ""
+        print(f"  db size: {sz:.1f} MB{warn}")
+    except Exception as exc:
+        print(f"  db size: unavailable ({exc})")
+    # Recent fills
+    try:
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+        with db.cursor() as c:
+            c.execute(
+                "SELECT mode, COUNT(*) AS n FROM fills "
+                " WHERE ts >= ? GROUP BY mode", (cutoff,),
+            )
+            rows = c.fetchall()
+            for r in rows:
+                print(f"  fills (24h, {r['mode']}): {r['n']}")
+            if not rows:
+                print(f"  fills (24h): 0")
+    except Exception:
+        pass
+    # Disabled modules
+    try:
+        from src.core.kill_criteria import load_disabled_modules
+        d = load_disabled_modules() or {}
+        if d:
+            print(f"  disabled modules: {', '.join(sorted(d.keys()))}")
+        else:
+            print(f"  disabled modules: none")
+    except Exception:
+        pass
+    # Latest alert
+    try:
+        with db.cursor() as c:
+            c.execute(
+                "SELECT ts, severity, code FROM alerts "
+                " ORDER BY ts DESC LIMIT 1"
+            )
+            r = c.fetchone()
+            if r:
+                print(f"  latest alert: [{r['severity']}] {r['code']} at {r['ts']}")
+    except Exception:
+        pass
+    # Open positions count (paper + live)
+    try:
+        from src.core.positions import list_positions
+        for mf in ("paper", "live"):
+            try:
+                p = list_positions(include_closed=False, mode_filter=mf)
+                if p:
+                    print(f"  open positions ({mf}): {len(p)}")
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return 0
+
+
+def cmd_predeploy(args) -> int:
+    """Audit-22b H7: pre-live validation runbook in one command.
+
+    Runs:
+      1. pmq readiness --mode={target}
+      2. db_rollup.materialize (so dashboard shows fresh numbers)
+      3. db.prune_orphan_resolutions + ANALYZE
+      4. report DB size after
+
+    If the supervisor is already running, the DB-mutation steps will
+    contend with the runner's writes; predeploy detects this and
+    skips mutations with a clear "stop supervisor first" hint.
+    Returns rc=1 on any FAIL from readiness.
+    """
+    import asyncio
+    from pathlib import Path
+    from src.core.config import LOGS_DIR
+    target = getattr(args, "mode", None) or "live"
+    print("=" * 60)
+    print(f"pmq predeploy — pre-{target} validation")
+    print("=" * 60)
+    # Detect running supervisor — DB-mutation steps will contend.
+    supervisor_running = (LOGS_DIR / "_supervisor.pid").exists()
+    if supervisor_running:
+        print(
+            "\n  NOTE: supervisor is running. DB-mutation steps will "
+            "skip to avoid lock contention.\n"
+            "  For a full clean run: `pmq stop && pmq predeploy "
+            f"--mode={target} && pmq start`."
+        )
+    # 1. Readiness — read-only, always runs.
+    print("\n[1/4] Readiness check...")
+    from src.live.readiness_check import run_readiness_checks, format_summary
+    checks = asyncio.run(run_readiness_checks(target_mode=target))
+    print(format_summary(checks))
+    n_fail = sum(1 for c in checks if c.status == "FAIL")
+    # 2. Rollup — write; skip if supervisor is running.
+    print("\n[2/4] Daily P&L rollup rebuild...")
+    if supervisor_running:
+        print("  SKIPPED (supervisor running)")
+    else:
+        try:
+            from src.core import db_rollup
+            result = db_rollup.materialize(since_days=30)
+            print(
+                f"  rebuilt: {result.get('rows', 0)} rows / "
+                f"{result.get('days', 0)} days"
+            )
+        except Exception as exc:
+            print(f"  rollup failed: {exc}")
+    # 3. Prune + ANALYZE — write; skip if supervisor running.
+    print("\n[3/4] DB prune + ANALYZE...")
+    if supervisor_running:
+        print("  SKIPPED (supervisor running)")
+    else:
+        try:
+            from src.core import db
+            n = db.prune_orphan_resolutions()
+            print(f"  pruned orphan resolutions: {n}")
+            with db.cursor() as c:
+                c.execute("ANALYZE")
+            print(f"  ANALYZE complete")
+        except Exception as exc:
+            print(f"  prune/analyze failed: {exc}")
+    # 4. Final size — read.
+    print("\n[4/4] Final state:")
+    try:
+        from src.core import db
+        sz = db.DB_PATH.stat().st_size / (1024 * 1024)
+        print(f"  db size: {sz:.1f} MB")
+    except Exception:
+        pass
+    print("\n" + "=" * 60)
+    if n_fail:
+        print(f"PREDEPLOY: NOT READY — {n_fail} FAIL items in readiness check above.")
+        if any(c.name == "backtest" and c.status == "FAIL" for c in checks):
+            print(
+                "\nTo address 'backtest' FAIL: run `pmq backtest <module>` "
+                "for each active module. Backtests must be ≤30 days old "
+                "AND have positive Sortino. See logs/backtest_*.json."
+            )
+        return 1
+    print(f"PREDEPLOY: GO — readiness passed; cleanup done.")
+    return 0
+
+
 def cmd_readiness(args) -> int:
     """Audit-22 F1: live readiness self-test.
 
@@ -719,6 +904,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="target mode to validate (default: live)",
     )
     sp.set_defaults(func=cmd_readiness)
+
+    sub.add_parser(
+        "doctor",
+        help="(audit-22b H7) 30-second daily health snapshot — "
+             "supervisor pid, DB size, recent fills, disabled modules, "
+             "latest alert, open positions",
+    ).set_defaults(func=cmd_doctor)
+
+    sp = sub.add_parser(
+        "predeploy",
+        help="(audit-22b H7) pre-live validation runbook: readiness + "
+             "rollup rebuild + prune + ANALYZE in one command",
+    )
+    sp.add_argument(
+        "--mode", choices=("live", "demo", "paper"), default="live",
+        help="target mode to validate (default: live)",
+    )
+    sp.set_defaults(func=cmd_predeploy)
 
     sp = sub.add_parser("resolutions", help="list recent market resolutions")
     sp.add_argument("--limit", type=int, default=20)

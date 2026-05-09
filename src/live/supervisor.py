@@ -471,8 +471,14 @@ async def _runner_lifecycle() -> None:
                     # prune (3M+ row table after a long uptime) cannot
                     # block the heartbeat loop. 30s budget per prune;
                     # if exceeded the next daily snapshot retries.
+                    # Audit-22b H1: also prune orphan resolutions —
+                    # the lifecycle filter keeps NEW orphans out, but
+                    # legacy ones still bloat the DB.
                     try:
-                        from src.core.db import prune_old_signals, prune_old_orders
+                        from src.core.db import (
+                            prune_old_signals, prune_old_orders,
+                            prune_orphan_resolutions,
+                        )
                         loop = asyncio.get_running_loop()
                         n_sig = await asyncio.wait_for(
                             loop.run_in_executor(
@@ -486,10 +492,17 @@ async def _runner_lifecycle() -> None:
                             ),
                             timeout=30.0,
                         )
-                        if n_sig or n_ord:
+                        n_orph = await asyncio.wait_for(
+                            loop.run_in_executor(
+                                None, prune_orphan_resolutions,
+                            ),
+                            timeout=60.0,  # cross-table EXISTS check is slower
+                        )
+                        if n_sig or n_ord or n_orph:
                             print(
                                 f"[supervisor] db prune: signals={n_sig} "
-                                f"resolved_orders={n_ord} (>30d old)",
+                                f"resolved_orders={n_ord} "
+                                f"orphan_resolutions={n_orph} (>30d / orphan)",
                                 flush=True,
                             )
                     except asyncio.TimeoutError:

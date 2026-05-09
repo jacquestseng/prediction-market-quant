@@ -2456,14 +2456,40 @@ def _page_now(query: dict | None = None) -> str:
             sortino_str = (
                 f"{m['sortino']:.2f}" if m.get('sortino') is not None else "—"
             )
+            sharpe_str = (
+                f"{m['sharpe']:.2f}" if m.get('sharpe') is not None else "—"
+            )
             hr_str = (
                 f"{m['hit_rate']*100:.0f}%" if m.get('hit_rate') is not None else "—"
             )
+            # Audit-22b H5: Sortino trend (4-week LSF slope) gives the
+            # operator early warning before kill criteria fire. Negative
+            # slope = decay; positive = improving. Hidden when not
+            # enough data to fit (sortino_trend returns None).
+            try:
+                from src.core.kill_criteria import sortino_trend as _trend
+                slope = _trend(mid, weeks=4)
+            except Exception:
+                slope = None
+            if slope is None:
+                trend_str = ""
+            elif slope > 0.1:
+                trend_str = (
+                    f' · <span class="good">↑{slope:+.2f}/wk</span>'
+                )
+            elif slope < -0.1:
+                trend_str = (
+                    f' · <span class="bad">↓{slope:+.2f}/wk</span>'
+                )
+            else:
+                trend_str = f' · trend {slope:+.2f}/wk'
             metric_line = (
                 f'<div class="text-xs text-gray-400 mono">'
                 f'Sortino <strong>{sortino_str}</strong> · '
+                f'Sharpe <strong>{sharpe_str}</strong> · '
                 f'hit <strong>{hr_str}</strong> · '
-                f'fills <strong>{m["n_fills"]}</strong></div>'
+                f'fills <strong>{m["n_fills"]}</strong>'
+                f'{trend_str}</div>'
             )
         tone = "good" if mtoday > 0 else "bad" if mtoday < 0 else ""
         module_cards.append(
@@ -3002,9 +3028,16 @@ def _page_performance_drill(
     mean_days = m.get("mean_holding_days") or 0.0
     enough_n = n_fills_settled >= MIN_FILLS_FOR_STATS
     enough_window = mean_days >= MIN_HOLDING_DAYS_FOR_ANN
+    # Audit-22b H5: 4-week Sortino trend (early-warning of decay).
+    try:
+        from src.core.kill_criteria import sortino_trend as _trend_fn
+        sortino_4w_slope = _trend_fn(module_id, weeks=4)
+    except Exception:
+        sortino_4w_slope = None
     cards = ""
     for label, val, fmt, gate in [
         ("Sortino (ann)", m.get("sortino"), "{:+.2f}", "n"),
+        ("Sortino trend (4w)", sortino_4w_slope, "{:+.2f}/wk", "none"),
         ("Sharpe (ann)", m.get("sharpe"), "{:+.2f}", "n"),
         ("Hit rate", m.get("hit_rate"), "{:.1%}", "n"),
         ("Profit factor", m.get("profit_factor"), "{:.2f}", "n"),
@@ -5066,19 +5099,28 @@ def _mtm_freshness(
 
 
 def _direction_pill(p) -> str:
-    """Direction + avg fill price as plain colored TEXT (no pill outline).
+    """Audit-22b H4: display position in NATIVE side (the one actually
+    placed) so dashboard reading matches the fill record. Pre-fix this
+    showed "SELL · YES @ $0.14" for what was actually 4 BUY NO orders
+    at $0.86 on the user-flagged MIAKSTOWERS28 trade — the YES-eq
+    conversion buried the real direction and the real cash price,
+    making the "108 contracts × $0.86 = $92.44 spent" sequence read
+    as "108 contracts × $0.14 = $15 collateral" mentally.
 
-    Per operator request 2026-05-08:
-      - Long YES → green text "BUY · YES @ $0.78"
-      - Short YES (or long NO) → red text "SELL · YES @ $0.78"
-      - Flat → muted "—"
-    Uses bare `good`/`bad` classes (line 206 CSS) which are color-only;
-    `pill good` / `pill bad` would add the unwanted background/border."""
-    px = float(p.avg_fill_price)
+    avg_fill_price stays in YES-equivalent (positions_yes_equivalent
+    memory) for MTM math; we de-convert here for display only:
+      - net_yes > 0 (long YES): BUY YES @ yes_eq_price
+      - net_yes < 0 (long NO):  BUY NO @ (1 − yes_eq_price)
+        (No SELL paths shown — FLB canonical form per session-19
+        unification, and any non-FLB SELL path is rare enough that
+        the runner can render it via the inverse mapping if needed.)
+    Color: green long, red short."""
+    yes_eq_px = float(p.avg_fill_price)
     if p.net_yes > 0:
-        return f'<span class="mono good">BUY · YES @ ${px:.4f}</span>'
+        return f'<span class="mono good">BUY · YES @ ${yes_eq_px:.4f}</span>'
     if p.net_yes < 0:
-        return f'<span class="mono bad">SELL · YES @ ${px:.4f}</span>'
+        no_px = 1.0 - yes_eq_px
+        return f'<span class="mono bad">BUY · NO @ ${no_px:.4f}</span>'
     return '<span class="mono" style="color:var(--fg-2);">flat</span>'
 
 

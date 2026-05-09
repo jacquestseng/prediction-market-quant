@@ -128,6 +128,13 @@ class FLBResidualStrategy(Strategy):
     MIN_TIME_TO_RESOLUTION_MINUTES = TUNED_MIN_TTR_MINUTES
     MIN_ANNUALIZED_EV_PCT = TUNED_MIN_ANNUALIZED_EV_PCT
     EDGE_FLOOR_DOLLARS = TUNED_EDGE_FLOOR_DOLLARS
+    # Audit-22b H2: per-ticker concentration cap (defense-in-depth
+    # against cap-rollup regressions). 30 contracts × $0.85 ≈ $25
+    # capital at risk on a typical favorite, well under the per-event
+    # cap at $1k bankroll. Prevents the MIAKSTOWERS28-class disaster
+    # of 4 fills accumulating to 108 contracts even if the cap math
+    # breaks again.
+    MAX_PER_TICKER_CONTRACTS = 30
 
     def __init__(
         self,
@@ -380,6 +387,20 @@ class FLBResidualStrategy(Strategy):
                 return ()  # would flip a short into long — skip
             if (not new_direction_long_yes) and existing_long_yes:
                 return ()  # would flip a long into short — skip
+            # Audit-22b H2: per-ticker concentration cap. Even if the
+            # direction matches, refuse to ADD to a position once it
+            # exceeds a threshold. The MIAKSTOWERS28 disaster
+            # (2026-05-09) had FLB add 4 times to a BUY NO position,
+            # going from 7 → 57 → 107 → 108 contracts on the same
+            # market because the cap rollup was under-counting (P0-Fix1
+            # in audit-22b). The cap fix prevents the rollup bypass,
+            # but a defense-in-depth strategy-level cap means even a
+            # future cap-math regression can't repeat the disaster.
+            # 30 contracts ≈ $25-30 on a typical favorite at $0.85 —
+            # roughly half the per-event cap at $1k bankroll, leaving
+            # cap room for a different module on the same event.
+            if abs(existing_net_yes) >= self.MAX_PER_TICKER_CONTRACTS:
+                return ()
 
         # Quote at favorite_bid + MIN_TICK (kalshi-flb canonical post
         # price; trader.py:271). Joins/improves the bid as a maker.

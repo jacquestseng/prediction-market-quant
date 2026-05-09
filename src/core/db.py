@@ -623,6 +623,33 @@ def prune_old_signals(*, retention_days: int = 30) -> int:
         return 0
 
 
+def prune_orphan_resolutions() -> int:
+    """Audit-22b H1: drop market_resolutions rows that have no matching
+    fill or order in the DB. The audit-21 P3 lifecycle filter prevents
+    NEW orphans from accumulating, but the legacy ones (~99% of the
+    table on a long-running paper instance) are still on disk.
+
+    Safe to run anytime — the only consumer of resolutions is the
+    fills × resolutions JOIN for P&L / CLV, and a JOIN against an
+    orphan resolution returns nothing useful anyway.
+
+    Returns count deleted.
+    """
+    try:
+        with cursor() as c:
+            c.execute(
+                "DELETE FROM market_resolutions "
+                "WHERE NOT EXISTS ("
+                "  SELECT 1 FROM fills f WHERE f.market_ticker = market_resolutions.market_ticker"
+                ") AND NOT EXISTS ("
+                "  SELECT 1 FROM orders o WHERE o.market_ticker = market_resolutions.market_ticker"
+                ")"
+            )
+            return c.rowcount or 0
+    except Exception:
+        return 0
+
+
 def prune_old_orders(*, retention_days: int = 30) -> int:
     """Delete orders rows older than retention_days where status is
     NOT 'submitted' (only filled/cancelled/expired/failed).

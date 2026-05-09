@@ -122,13 +122,21 @@ immediately without editing the profile.
 
 ## Recommended daily cadence
 
-1. **Morning** (5 min, with coffee): `pmq morning` — one-screen briefing.
+1. **Morning** (1 min): `pmq doctor` — 30-second health snapshot
+   (supervisor pid, DB size, fills 24h, disabled modules, latest
+   alert, open positions). If anything looks wrong, dig in.
+2. **Morning** (5 min, with coffee): `pmq morning` — one-screen briefing.
    If "All clear" verdict → done. If "ATTENTION" → open the dashboard.
-2. **Weekly Sunday 18:00 PT**: `pmq report weekly`, log decisions in
+3. **Weekly Sunday 18:00 PT**: `pmq report weekly`, log decisions in
    `notes/decisions.md`. Also run `pmq violations` and `pmq killcheck`
    to catch any auto-disable events from the supervisor's daily run.
-3. **Before live deployment**: `pmq violations` (no breaches), then
-   `pmq morning` shows positive shadow-rebate trend, then `pmq promote`.
+4. **Before live deployment**:
+   - `pmq stop` (so DB-mutation steps can run cleanly)
+   - `pmq predeploy --mode=live` (readiness + rollup + prune in one
+     command; rc=0 means GO)
+   - Address any FAIL items (typical: missing recent backtests; run
+     `pmq backtest <module>` per active module)
+   - `pmq start`, watch first 60 minutes via `pmq doctor` + dashboard.
 
 ## Pre-live GO/NO-GO checklist
 

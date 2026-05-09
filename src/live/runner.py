@@ -2456,6 +2456,12 @@ class Runner:
                                 ),
                             },
                         )
+                    # Audit-22b H6: feed status into WS so reconnect
+                    # noise is suppressed during maintenance.
+                    try:
+                        self.ws.set_quiet_mode(not new_trading)
+                    except Exception:
+                        pass
                 except Exception:
                     # Don't tear anything down on a single failed poll —
                     # we'll retry on the next heartbeat tick.

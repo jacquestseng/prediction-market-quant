@@ -62,7 +62,7 @@ def _check_kalshi_key() -> CheckResult:
     except ConfigError as exc:
         return CheckResult("kalshi_key", "FAIL",
                            f"settings load failed: {exc}")
-    p = Path(s.kalshi_private_key_path) if s.kalshi_private_key_path else None
+    p = Path(s.private_key_path) if s.private_key_path else None
     if p is None:
         return CheckResult("kalshi_key", "FAIL",
                            "KALSHI_PRIVATE_KEY_PATH not set")

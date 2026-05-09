@@ -211,6 +211,58 @@ async def test_flb_direction_conflict_guard():
 
 
 @pytest.mark.asyncio
+async def test_flb_per_ticker_concentration_cap():
+    """Audit-22b H2: FLB must refuse to ADD to a same-direction
+    position once |net_yes| >= MAX_PER_TICKER_CONTRACTS. Defense-in-
+    depth against cap-rollup regressions: even if the per-event cap
+    math breaks again, this strategy-level cap prevents the
+    MIAKSTOWERS28-class disaster (4 fills walking from 7 → 108
+    contracts on the same market because cap math under-counted by
+    6× on YES-equivalent rollup vs cash sizing).
+
+    Threshold (30 contracts) is set in flb_residual.py
+    MAX_PER_TICKER_CONTRACTS — roughly half the per-event cap at $1k
+    bankroll, leaving room for other modules on the same event.
+    """
+    s = FLBResidualStrategy(position_fn=lambda t: -30)  # at cap, short YES
+    # NO favorite at 0.93 — would normally emit BUY NO (same direction
+    # as our short-YES position); concentration cap should refuse.
+    sigs = list(await s.on_orderbook(_snap(yes_bid="0.05", no_bid="0.93"), _market()))
+    assert sigs == [], (
+        f"FLB should refuse ADD past per-ticker cap (|-30| ≥ 30): got {len(sigs)}"
+    )
+    # Just under the cap — adding is allowed.
+    s2 = FLBResidualStrategy(position_fn=lambda t: -29)
+    sigs2 = list(await s2.on_orderbook(_snap(yes_bid="0.05", no_bid="0.93"), _market()))
+    assert len(sigs2) >= 1, (
+        f"FLB should allow add when |net_yes|=29 < 30: got {len(sigs2)}"
+    )
+    # Symmetric on the long-YES side.
+    s3 = FLBResidualStrategy(position_fn=lambda t: +30)
+    sigs3 = list(await s3.on_orderbook(_snap(yes_bid="0.93", no_bid="0.05"), _market()))
+    assert sigs3 == [], (
+        f"FLB should refuse ADD past per-ticker cap (long YES): got {len(sigs3)}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_flb_excludes_sports_player_props():
+    """Audit-22b P0-Fix3: FLB must skip player-prop sports markets.
+    These have lottery-ticket microstructure (single-event variance
+    flips price 0.14 → 0.99) and don't satisfy Bürgi's
+    mean-reversion-on-favorites assumption."""
+    from src.strategies.flb_config import is_excluded_series
+    # Sample of the audit-22b additions
+    assert is_excluded_series("KXMLBHR-26MAY091610WSHMIA-MIAKSTOWERS28-1")
+    assert is_excluded_series("KXNHLGOAL-26MAY09VGKBOS-PLAYER1")
+    assert is_excluded_series("KXNBAREB-26MAY09LALDEN-LBJ10")
+    assert is_excluded_series("KXATPMATCH-26MAY09-XYZ")
+    # Politics / macro should NOT be excluded
+    assert not is_excluded_series("PRES-2028-TRUMP")
+    assert not is_excluded_series("KXFED-26JUN-25BP")
+
+
+@pytest.mark.asyncio
 async def test_flb_fee_aware_gate_nonstandard_tighter():
     """Session-19: `quadratic_with_maker_fees` series charge 25% × taker
     as maker fee. For a marginal-edge entry (just above the $0.003

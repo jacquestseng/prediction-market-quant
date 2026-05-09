@@ -310,6 +310,14 @@ class KalshiWS:
         self._last_msg_at: float = 0.0
         # Reconnect bookkeeping
         self._reconnect_attempts: int = 0
+        # Audit-22b H6: when the venue reports trading_active=False
+        # (Kalshi maintenance window), suppress the noise: ws closes
+        # are expected and reconnect failures are not actionable. The
+        # runner's heartbeat poll of /exchange/status sets this via
+        # set_quiet_mode(); the WS stays quietly retrying without
+        # firing ERROR-level logs that the supervisor's no-fills
+        # detector would otherwise interpret as a broken bot.
+        self._quiet_mode: bool = False
         self._connected_at: float = 0.0
         # Subscriptions to replay on reconnect
         self._subscribed_orderbook_initial_snapshot: bool = True
@@ -347,6 +355,23 @@ class KalshiWS:
         removed = [t for t in self.tickers if t in to_drop]
         self.tickers = kept
         return removed
+
+    def set_quiet_mode(self, quiet: bool) -> None:
+        """Audit-22b H6: toggle reconnect-noise suppression.
+
+        Called by the runner's heartbeat when /exchange/status reports
+        trading_active flipping. While quiet=True, heartbeat-timeout
+        and reconnect-scheduled log lines are downgraded so the
+        supervisor's no-fills detector and ntfy alert stream stay
+        clean during scheduled maintenance windows.
+        """
+        if self._quiet_mode != quiet:
+            logger.info(
+                "ws_quiet_mode_changed",
+                extra={"quiet": quiet,
+                       "reason": "kalshi_trading_active toggled"},
+            )
+        self._quiet_mode = quiet
 
     def on_trade(self, cb: TradeCallback) -> None:
         self._trade_callbacks.append(cb)
@@ -595,10 +620,19 @@ class KalshiWS:
                 return
             since = time.monotonic() - self._last_msg_at
             if since > self.HEARTBEAT_TIMEOUT_SECONDS:
-                logger.error(
-                    "ws_heartbeat_timeout",
-                    extra={"silent_seconds": round(since, 1)},
-                )
+                # Audit-22b H6: downgrade ERROR→INFO during scheduled
+                # maintenance so the supervisor's no-fills and the
+                # ntfy CRITICAL channel stay quiet.
+                if self._quiet_mode:
+                    logger.info(
+                        "ws_heartbeat_timeout_during_maintenance",
+                        extra={"silent_seconds": round(since, 1)},
+                    )
+                else:
+                    logger.error(
+                        "ws_heartbeat_timeout",
+                        extra={"silent_seconds": round(since, 1)},
+                    )
                 try:
                     await self._ws.close()
                 except Exception:
