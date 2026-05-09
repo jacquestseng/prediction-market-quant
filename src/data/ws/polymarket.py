@@ -138,16 +138,29 @@ class PolymarketWS:
         self.client = client or PolymarketClient()
         self.tickers: set[str] = set()
         self._ws: Optional[Any] = None
+        # Audit-22 B1: separate socket for /v1/ws/private. The two
+        # endpoints have independent heartbeats, subscriptions, and
+        # reconnect cadences. Multiplexing them on one socket would
+        # have to serialise market and order updates which is what
+        # Polymarket itself avoids.
+        self._ws_private: Optional[Any] = None
         self._subs: dict[str, _Subscription] = {}
         self._book_cbs: list[BookCallback] = []
         self._trade_cbs: list[TradeCallback] = []
         self._fill_cbs: list[FillCallback] = []
         self._stop = asyncio.Event()
         self._last_msg_ts: float = time.monotonic()
+        self._last_priv_msg_ts: float = time.monotonic()
         self._req_counter: int = 0
         # Local book mirror per ticker (last full snapshot), updated by
         # MARKET_DATA messages. The runner reads via property.
         self._books: dict[str, OrderBookSnapshot] = {}
+        # Audit-22 B1: per-order filledQuantity high-water mark. PM
+        # ORDER updates carry the cumulative filled qty on the order;
+        # we emit a delta = current - previous to the fill callbacks.
+        # Without this, a partial-fill followed by a complete-fill
+        # would double-count: 30 + 100 instead of 30 + 70.
+        self._order_fills_seen: dict[str, int] = {}
 
     # ---- registration ----
 
@@ -180,6 +193,40 @@ class PolymarketWS:
         # Re-use the client's signing infra. Method is "GET" for the
         # WS upgrade per docs.
         return self.client._signed_headers("GET", ws_path)
+
+    async def connect_private(self) -> None:
+        """Open the /v1/ws/private endpoint.
+
+        Audit-22 B1: required for live PM trading. Without subscribing
+        to ORDER updates here, real-money fills land on PM's side but
+        never reach risk.record_fill, db.insert_fill, or the daily-loss
+        kill switch. The runner's PM live-mode gate refuses to start
+        unless PMQ_PM_B1_READY=1 (operator's explicit acknowledgement
+        that this path is wired and tested).
+
+        Auth headers identical to /v1/ws/markets — Ed25519 over
+        f"{ts_ms}GET/v1/ws/private". Per
+        research/polymarket_us_docs/api_reference/websocket/overview.md.
+        """
+        try:
+            headers = self._signed_headers("/v1/ws/private")
+        except RuntimeError as exc:
+            # Private endpoint REQUIRES auth — without it PM rejects
+            # immediately. Log loudly so the operator notices in paper
+            # mode (the runner doesn't depend on this connection in
+            # paper, but a misconfigured key file would otherwise be
+            # silent until live cutover).
+            logger.warning("pmus_private_ws_no_auth", extra={"reason": str(exc)})
+            raise
+        logger.info("pmus_private_ws_connecting", extra={"url": WS_PRIVATE_URL})
+        self._ws_private = await websockets.connect(
+            WS_PRIVATE_URL,
+            additional_headers=list(headers.items()),
+            ping_interval=20, ping_timeout=20,
+            max_size=4 * 1024 * 1024,
+        )
+        self._last_priv_msg_ts = time.monotonic()
+        logger.info("pmus_private_ws_connected", extra={"url": WS_PRIVATE_URL})
 
     async def connect_public(self) -> None:
         """Open the markets (public-data) WS.
@@ -237,6 +284,42 @@ class PolymarketWS:
             "pmus_subscribed",
             extra={"channel": "MARKET_DATA" if not lite else "MARKET_DATA_LITE",
                    "rid": rid, "n_tickers": len(self.tickers)},
+        )
+
+    async def subscribe_orders(self) -> None:
+        """Subscribe to ORDER updates on the private WS.
+
+        Audit-22 B1: ORDER updates carry per-fill notifications via the
+        ``filledQuantity`` field on each order. We track high-water
+        marks per order_id and emit deltas to the fill callbacks
+        (registered with on_fill()).
+
+        Subscription is per-staged-tickers — same pattern as the public
+        market_data subscription. PM will only push order updates for
+        these slugs. Resubscribe after every reconnect (handled in
+        run_private).
+        """
+        if self._ws_private is None:
+            raise RuntimeError("PolymarketWS: private WS not connected")
+        if not self.tickers:
+            logger.warning("pmus_subscribe_orders_empty_tickers")
+            return
+        rid = self._next_request_id()
+        self._subs[rid] = _Subscription(
+            request_id=rid, subscription_type=SUB_ORDER,
+            market_slugs=sorted(self.tickers),
+        )
+        await self._ws_private.send(json.dumps({
+            "subscribe": {
+                "request_id": rid,
+                "subscription_type": SUB_ORDER,
+                "market_slugs": sorted(self.tickers),
+            }
+        }))
+        logger.info(
+            "pmus_subscribed",
+            extra={"channel": "ORDER", "rid": rid,
+                   "n_tickers": len(self.tickers), "endpoint": "private"},
         )
 
     async def subscribe_trades(self) -> None:
@@ -311,11 +394,17 @@ class PolymarketWS:
             return
         # Private channels (only relevant on the private WS)
         if sub_type == SUB_ORDER:
-            for cb in self._fill_cbs:
-                try:
-                    await cb(msg)
-                except Exception:
-                    logger.exception("pmus_fill_cb_failed")
+            await self._handle_order_update(msg)
+            return
+        if sub_type == SUB_POSITION:
+            # Position updates are informational; the runner relies on
+            # ORDER deltas + risk.record_fill for capital tracking.
+            # Logged at DEBUG so the operator can grep for them if a
+            # reconciliation drifts.
+            logger.debug("pmus_position_update", extra={"msg_keys": list(msg.keys())})
+            return
+        if sub_type == SUB_ACCOUNT_BALANCE:
+            logger.debug("pmus_balance_update", extra={"msg_keys": list(msg.keys())})
             return
 
         # Unknown — log and continue
@@ -352,6 +441,99 @@ class PolymarketWS:
                     logger.exception(
                         "pmus_book_cb_failed", extra={"ticker": ticker}
                     )
+
+    async def _handle_order_update(self, msg: dict) -> None:
+        """Parse an ORDER subscription_snapshot or _update message and
+        emit per-fill deltas to the registered fill callbacks.
+
+        Audit-22 B1: PM ORDER messages carry the cumulative
+        ``filledQuantity`` on each order. We track high-water marks
+        per ``id`` and emit (current - previous) as a fill delta. A
+        partial-fill (filledQuantity 30 → 100) followed by another
+        partial (100 → 130) yields two delta callbacks: 30 and 70 and 30.
+
+        On the snapshot (initial dump), we ALSO update the high-water
+        but don't emit fill callbacks for already-filled qty — those
+        fills happened before the runner started, and re-replaying
+        them through risk.record_fill would corrupt the daily-loss
+        accumulator. The snapshot's purpose is to seed the high-water
+        map so subsequent updates can compute deltas correctly.
+
+        Per research/polymarket_us_docs/api_reference/websocket/overview.md
+        message shape:
+
+          {
+            "request_id": "...",
+            "subscription_type": 1,
+            "order_subscription_snapshot": { "orders": [...], "eof": true }
+          }
+          or:
+          {
+            "request_id": "...",
+            "subscription_type": 1,
+            "order_subscription_update": { "orders": [...] }
+          }
+        """
+        is_snapshot = "order_subscription_snapshot" in msg
+        body = (
+            msg.get("order_subscription_snapshot")
+            or msg.get("order_subscription_update")
+            or {}
+        )
+        orders = body.get("orders") or []
+        for order in orders:
+            order_id = order.get("id") or order.get("order_id")
+            if not order_id:
+                continue
+            try:
+                # filledQuantity is the cumulative qty filled on the
+                # order. PM uses camelCase per docs but we accept
+                # both for safety.
+                filled = int(order.get("filledQuantity")
+                             or order.get("filled_quantity")
+                             or 0)
+            except (TypeError, ValueError):
+                continue
+            previous = self._order_fills_seen.get(order_id, 0)
+            # Always update the high-water; on snapshot we set the
+            # baseline silently. On updates, we emit the delta.
+            if filled <= previous:
+                # No new fill (PM may resend the same row on heartbeat).
+                continue
+            delta = filled - previous
+            self._order_fills_seen[order_id] = filled
+            if is_snapshot:
+                # Don't replay pre-startup fills.
+                continue
+            # Build a normalized fill payload for the runner-side
+            # _on_pm_fill handler. Field names mirror what the runner
+            # already expects from Kalshi's user_fills.
+            payload = {
+                "order_id": order_id,
+                "client_order_id": order.get("clientOrderId"),
+                "market_slug": order.get("marketSlug") or order.get("market_slug"),
+                "side": order.get("side"),  # "buy" / "sell"
+                "delta_quantity": delta,
+                "filled_quantity": filled,
+                "total_quantity": order.get("quantity"),
+                # Average fill price — PM gives weighted-avg over fills
+                # on the order. For a single-fill update this matches
+                # the actual fill price; for a multi-partial it's the
+                # blended average so far. Good enough for risk
+                # accounting at our size.
+                "price": (str(order.get("averagePrice"))
+                          if order.get("averagePrice") is not None
+                          else str(order.get("price") or "0")),
+                "status": order.get("status"),
+                "ts": order.get("updatedAt") or order.get("createdAt"),
+                "raw": order,
+            }
+            for cb in self._fill_cbs:
+                try:
+                    await cb(payload)
+                except Exception:
+                    logger.exception("pmus_fill_cb_failed",
+                                     extra={"order_id": order_id})
 
     async def _handle_trade(self, msg: dict) -> None:
         """Forward TRADE messages to the trade callbacks. The runner's
@@ -561,6 +743,97 @@ class PolymarketWS:
                 continue
             await self._dispatch(msg)
 
+    async def run_private(self) -> None:
+        """Audit-22 B1: consume loop for /v1/ws/private.
+
+        Runs in parallel with run() (the markets-WS loop). Auto-
+        reconnects on disconnect with exponential backoff. On
+        reconnect, resubscribes ORDER for the staged tickers. The
+        order-fill high-water (_order_fills_seen) survives across
+        reconnects so post-reconnect snapshots don't replay fills.
+        """
+        backoff = self.RECONNECT_INITIAL_BACKOFF_SECONDS
+        while not self._stop.is_set():
+            try:
+                if self._ws_private is None:
+                    await self.connect_private()
+                    await self.subscribe_orders()
+                    backoff = self.RECONNECT_INITIAL_BACKOFF_SECONDS
+                await self._consume_private_until_close()
+            except websockets.ConnectionClosed as exc:
+                logger.warning(
+                    "pmus_private_ws_closed",
+                    extra={"code": exc.code, "reason": str(exc)},
+                )
+            except asyncio.TimeoutError:
+                # Heartbeat watchdog tripped — same pattern as the
+                # public-WS loop. Already logged at WARNING by
+                # _consume_private_until_close.
+                pass
+            except RuntimeError as exc:
+                # connect_private raises if no auth available — this
+                # is a permanent config error, not a network blip.
+                # Log loudly and exit the loop so the operator sees
+                # it instead of an endless reconnect cycle.
+                logger.error(
+                    "pmus_private_ws_no_auth_terminal",
+                    extra={"reason": str(exc)},
+                )
+                return
+            except Exception as exc:
+                logger.exception(
+                    "pmus_private_ws_consume_crashed",
+                    extra={"error": str(exc)},
+                )
+            try:
+                if self._ws_private is not None:
+                    await self._ws_private.close()
+            except Exception:
+                pass
+            self._ws_private = None
+            if self._stop.is_set():
+                break
+            sleep_for = backoff * (0.5 + random.random())
+            logger.info(
+                "pmus_private_ws_reconnect_in",
+                extra={"seconds": round(sleep_for, 2)},
+            )
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=sleep_for)
+            except asyncio.TimeoutError:
+                pass
+            backoff = min(self.RECONNECT_MAX_BACKOFF_SECONDS, backoff * 2)
+
+    async def _consume_private_until_close(self) -> None:
+        """Inner consume loop for the private WS.
+
+        Mirrors _consume_until_close but on the _ws_private socket and
+        with _last_priv_msg_ts as the heartbeat anchor. Separation
+        means a quiet markets stream doesn't trip the private
+        heartbeat watchdog and vice versa.
+        """
+        while not self._stop.is_set():
+            try:
+                raw = await asyncio.wait_for(
+                    self._ws_private.recv(),
+                    timeout=self.HEARTBEAT_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "pmus_private_heartbeat_timeout",
+                    extra={"timeout_s": self.HEARTBEAT_TIMEOUT_SECONDS},
+                )
+                raise
+            self._last_priv_msg_ts = time.monotonic()
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError:
+                logger.warning(
+                    "pmus_private_ws_bad_json", extra={"raw": str(raw)[:200]},
+                )
+                continue
+            await self._dispatch(msg)
+
     async def close(self) -> None:
         self._stop.set()
         if self._ws is not None:
@@ -569,6 +842,12 @@ class PolymarketWS:
             except Exception:
                 pass
             self._ws = None
+        if self._ws_private is not None:
+            try:
+                await self._ws_private.close()
+            except Exception:
+                pass
+            self._ws_private = None
 
 
 __all__ = [

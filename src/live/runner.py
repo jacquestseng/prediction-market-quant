@@ -2058,6 +2058,11 @@ class Runner:
             return
         self.pm_ws.on_book(self._on_pm_book)
         self.pm_ws.on_trade(self._on_pm_trade)
+        # Audit-22 B1: register the user-fill handler so private-WS
+        # ORDER updates land in risk.record_fill + db.insert_fill +
+        # daily-loss kill switch. Without this, real-money PM fills
+        # are invisible to risk plumbing.
+        self.pm_ws.on_fill(self._on_pm_fill)
 
     async def _on_pm_book(self, snap: OrderBookSnapshot) -> None:
         """Polymarket book update — fan out to strategies the same way
@@ -2134,14 +2139,206 @@ class Runner:
         for qr in qrs:
             await self._handle_quote_request(qr)
 
+    async def _on_pm_fill(self, msg: dict) -> None:
+        """Polymarket private-WS user fill. Audit-22 B1.
+
+        Mirrors Kalshi's _on_fill: parses the PM order-update delta,
+        attributes the fill to a module via the orders table, and
+        calls the same risk.record_fill + db.insert_fill path.
+        Without this, real-money PM fills land on PM's side but are
+        invisible to:
+          - the risk ledger (cap checks against dynamic exposure)
+          - the daily-loss kill switch (5% of bankroll trip)
+          - the dashboard MTM
+          - module attribution
+          - reconciliation drift detection
+          - the maker-pair watchdog (cross-venue cleanup)
+
+        Per research/polymarket_us_docs/api_reference/websocket/overview.md
+        order-update fields. Payload normalized by
+        PolymarketWS._handle_order_update.
+        """
+        try:
+            order_id = str(msg.get("order_id") or "")
+            ticker = str(msg.get("market_slug") or "")
+            if not order_id or not ticker:
+                logger.info("pm_fill_no_order_or_ticker", extra=msg)
+                return
+            delta = int(msg.get("delta_quantity") or 0)
+            if delta <= 0:
+                return
+            try:
+                fill_price = Decimal(str(msg.get("price") or "0"))
+            except (ArithmeticError, ValueError):
+                logger.warning("pm_fill_price_parse_failed", extra=msg)
+                return
+            if fill_price <= 0:
+                logger.info("pm_fill_zero_price", extra=msg)
+                return
+            # PM "side" maps to YES (buy) / NO (sell) on the binary
+            # contract under the canonical YES-axis convention. PM
+            # orders are placed with side=buy/sell against the YES
+            # outcome by default. Strategies set the action explicitly
+            # so we attribute via the orders table when possible.
+            pm_side = str(msg.get("side") or "buy").lower()
+            # Default action follows the side; attribution may override.
+            action = "buy" if pm_side == "buy" else "sell"
+            # Polymarket.US orders are denominated against YES outcome
+            # by default; record the fill on the YES side. If the
+            # originating order was on the NO side (rare; happens when
+            # a strategy explicitly trades the NO contract), the
+            # orders-table lookup below carries the correct side.
+            side = "yes"
+            ts_str = msg.get("ts")
+            try:
+                fill_time = (
+                    datetime.fromisoformat(str(ts_str).replace("Z", "+00:00"))
+                    if ts_str else datetime.now(timezone.utc)
+                )
+            except (TypeError, ValueError):
+                fill_time = datetime.now(timezone.utc)
+            client_order_id = msg.get("client_order_id")
+            # Attribute to module via orders table. Same lookup path
+            # as Kalshi _on_fill.
+            module_id = "unknown"
+            try:
+                with db.cursor() as c:
+                    if client_order_id:
+                        c.execute(
+                            "SELECT module_id, side, action FROM orders "
+                            " WHERE client_order_id = ? LIMIT 1",
+                            (str(client_order_id),),
+                        )
+                        row = c.fetchone()
+                        if row:
+                            if row["module_id"]:
+                                module_id = str(row["module_id"])
+                            if row["side"]:
+                                side = str(row["side"])  # type: ignore[assignment]
+                            if row["action"]:
+                                action = str(row["action"])
+                    if module_id == "unknown":
+                        c.execute(
+                            "SELECT module_id, side, action FROM orders "
+                            " WHERE kalshi_order_id = ? LIMIT 1",
+                            (order_id,),
+                        )
+                        row = c.fetchone()
+                        if row:
+                            if row["module_id"]:
+                                module_id = str(row["module_id"])
+                            if row["side"]:
+                                side = str(row["side"])  # type: ignore[assignment]
+                            if row["action"]:
+                                action = str(row["action"])
+            except Exception:
+                logger.exception("pm_fill_module_lookup_failed", extra=msg)
+
+            # PM uses Θ × C × p × (1-p) banker's-rounded; let
+            # fees.polymarket_us_fee_for_fill compute it.
+            from src.core.fees import polymarket_us_fee_for_fill
+            try:
+                fee = polymarket_us_fee_for_fill(
+                    qty=delta, price=fill_price, is_maker=False,
+                )
+            except Exception:
+                fee = Decimal("0")
+
+            f = Fill(
+                market_ticker=ticker, side=side,  # type: ignore[arg-type]
+                action=action,  # type: ignore[arg-type]
+                quantity=delta, fill_price=fill_price,
+                fee=fee, fill_time=fill_time, simulated=False,
+                client_order_id=str(client_order_id) if client_order_id else None,
+                order_id=order_id,
+                venue="polymarket",
+            )
+            self._n_fills_last_60s += 1
+            self._cum_pnl_usd += (
+                f.fill_price * Decimal(f.quantity) - f.fee
+            ) * (Decimal(-1) if f.action == "buy" else Decimal(1))
+            m = self._markets.get(ticker)
+            if m is None:
+                # Same hydration fallback as Kalshi side. Without a
+                # cached market we synthesize a minimal one so the
+                # fill still books against risk.
+                try:
+                    m = await self.pm_client.get_market(ticker)  # type: ignore[union-attr]
+                    self._markets[ticker] = m
+                except Exception as exc:
+                    logger.warning(
+                        "pm_fill_market_rehydrate_failed",
+                        extra={"ticker": ticker, "error": str(exc)},
+                    )
+                    m = Market(
+                        ticker=ticker, event_ticker=ticker,
+                        series_ticker=ticker, status="unknown",
+                        yes_bid=None, yes_ask=None,
+                        no_bid=None, no_ask=None,
+                        last_price=None, volume=0, open_interest=0,
+                        venue="polymarket",
+                    )
+            mid_for_as = self.risk._latest_mid.get(("polymarket", ticker))
+            if mid_for_as is None:
+                mid_for_as = (
+                    (Decimal("1") - f.fill_price) if f.side == "no"
+                    else f.fill_price
+                )
+            self.risk.record_fill(
+                fill=f, market=m, module_id=module_id, mid_at_fill=mid_for_as,
+            )
+            try:
+                db.insert_fill(
+                    fill=f, mode=self.settings.mode, module_id=module_id,
+                    fee_type="pmus",
+                )
+            except Exception:
+                logger.warning(
+                    "pm_fill_persist_failed",
+                    extra={"ticker": ticker, "client_order_id": client_order_id},
+                )
+            if client_order_id:
+                try:
+                    db.update_order_status(
+                        client_order_id=str(client_order_id),
+                        status="filled",
+                        kalshi_order_id=order_id,
+                    )
+                except Exception:
+                    pass
+            logger.info(
+                "pm_fill_recorded",
+                extra={
+                    "ticker": ticker, "side": side, "action": action,
+                    "qty": delta, "price": str(fill_price),
+                    "fee": str(fee), "module_id": module_id,
+                    "venue": "polymarket",
+                    "order_id": order_id,
+                },
+            )
+        except Exception:
+            logger.exception("pm_fill_handler_crashed", extra={"msg": msg})
+
     async def _run_pm_ws(self) -> None:
         """Spawn the PM WS consume loop. Crashes are logged but don't
         bring down the Kalshi side — gather() with return_exceptions
-        absorbs them."""
+        absorbs them.
+
+        Audit-22 B1: in live PM mode we ALSO start the private-WS
+        consume loop (run_private) in parallel with the markets loop.
+        Without it, ORDER updates never reach _on_pm_fill and real
+        fills are invisible to risk.
+        """
         if self.pm_ws is None:
             return
+        # In paper mode we only need the markets WS; private requires
+        # auth and the operator may not have credentials at all. In
+        # live PM mode we MUST run both.
+        coros = [self.pm_ws.run()]
+        if self.settings.polymarket_mode == "live":
+            coros.append(self.pm_ws.run_private())
         try:
-            await self.pm_ws.run()
+            await asyncio.gather(*coros, return_exceptions=True)
         except Exception:
             logger.exception("pm_ws_run_crashed")
 
