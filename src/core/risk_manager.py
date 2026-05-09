@@ -1359,8 +1359,10 @@ class RiskManager:
         widened. Audit (2026-05-08).
         """
         from datetime import timedelta as _td
+        from datetime import datetime as _dt, timezone as _tz
         FIVE_MIN = _td(minutes=5)
         mid_lookup: dict[datetime, Decimal] = {}
+        now_ts = _dt.now(_tz.utc)
         for rec in self.adverse.history:
             if rec.realised is not None:
                 continue
@@ -1371,7 +1373,20 @@ class RiskManager:
             # records (post-fix) will resolve.
             if ticker is None:
                 continue
-            mid = self.mid_at(ticker=ticker, ts=target_ts)
+            # Audit P1-10: widen tolerance for older fills. On thin
+            # markets the mid may not update for minutes at a time, so
+            # the default 90s window misses every settle. For fills
+            # whose target_ts is >30 min in the past (well-stale), use
+            # a 5-min tolerance — coarser but lets average_realised()
+            # actually accumulate signal on illiquid markets.
+            target_age = (now_ts - target_ts).total_seconds()
+            if target_age > 1800:  # 30 min stale
+                tol = 300.0
+            elif target_age > 600:  # 10 min stale
+                tol = 180.0
+            else:
+                tol = 90.0
+            mid = self.mid_at(ticker=ticker, ts=target_ts, tolerance_seconds=tol)
             if mid is not None:
                 mid_lookup[rec.ts] = mid
         if mid_lookup:

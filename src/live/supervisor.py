@@ -231,7 +231,21 @@ async def _check_no_fills_drought() -> None:
                 pass
         return
     if sentinel.exists():
-        return  # already alerted on this drought; wait for fills
+        # Audit P3-12: max-age fallback. If the sentinel is stuck due
+        # to AV-scanner lock or similar OS quirk, the operator stops
+        # being told about a sustained drought. After 24h, force-unlink
+        # so the next drought-alert attempt fires.
+        try:
+            sentinel_age_h = (
+                now.timestamp() - sentinel.stat().st_mtime
+            ) / 3600.0
+            if sentinel_age_h > 24:
+                sentinel.unlink()
+                # fall through to re-alert
+            else:
+                return
+        except OSError:
+            return  # already alerted on this drought; wait for fills
     alerts.warn(
         "no_fills_drought",
         f"Zero fills in the last {DROUGHT_HOURS}h during US business "

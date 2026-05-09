@@ -165,7 +165,10 @@ class NewsKillswitch:
         self.watches_provider = watches_provider
         self.feeds = feeds or DEFAULT_FEEDS
         self.poll_interval = poll_interval_seconds
-        self._seen_titles: set[str] = set()
+        # Audit P3-9: was a `set` with arbitrary trim order; switched
+        # to a dict (insertion-ordered in Py3.7+) so the most-recently-
+        # seen titles are preserved when we trim.
+        self._seen_titles: dict[str, None] = {}
         self._paused_until: dict[str, float] = {}  # ticker -> unpause_at_monotonic
 
     def is_paused(self, ticker: str) -> bool:
@@ -224,7 +227,7 @@ class NewsKillswitch:
                 key = f"{h.title}|{h.link}"
                 if key in self._seen_titles:
                     continue
-                self._seen_titles.add(key)
+                self._seen_titles[key] = None
                 hits = _matches(h.title, watches)
                 for ticker in hits:
                     n_cancel = await self.cancel_orders_for_market(ticker)
@@ -238,9 +241,14 @@ class NewsKillswitch:
                         ticker=ticker, headline=h.title, link=h.link,
                     )
                     n_actions += 1
-        # Trim seen-titles to bound memory
+        # Trim seen-titles to bound memory. Audit P3-9: dict iteration
+        # is insertion-ordered, so taking the last 2000 keys preserves
+        # the MOST RECENTLY seen titles. Pre-fix `list(set)[-2000:]`
+        # gave arbitrary order, evicting some recent titles and
+        # producing duplicate alerts on the same headline.
         if len(self._seen_titles) > 5000:
-            self._seen_titles = set(list(self._seen_titles)[-2000:])
+            keep = list(self._seen_titles.keys())[-2000:]
+            self._seen_titles = {k: None for k in keep}
         return n_actions
 
     async def run_loop(self, stop_event: asyncio.Event) -> None:

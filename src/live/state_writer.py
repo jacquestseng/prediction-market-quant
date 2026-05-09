@@ -50,10 +50,18 @@ def _format_age(seconds: float) -> str:
 
 
 def _paper_session_days() -> int:
+    """Count distinct UTC days where a paper RUNNER session ran.
+
+    Audit P3-3: pre-fix iterated ALL files in LOGS_PAPER_DIR, including
+    fills_YYYYMMDD.jsonl files. Both file types share days but the
+    fills file's mtime can drift from the session's actual run day.
+    Match only `session_*.jsonl` so the count reflects actual runner
+    sessions.
+    """
     if not LOGS_PAPER_DIR.exists():
         return 0
     days = set()
-    for p in LOGS_PAPER_DIR.iterdir():
+    for p in LOGS_PAPER_DIR.glob("session_*.jsonl"):
         try:
             ts = p.stat().st_mtime
             days.add(datetime.fromtimestamp(ts, tz=timezone.utc).date())

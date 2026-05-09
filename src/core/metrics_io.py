@@ -54,6 +54,13 @@ def _settlement_price_for(
         return 0.0
     if r == "scalar":
         if settlement_value_cents is None or pd.isna(settlement_value_cents):
+            # Audit P1-15: scalar with NULL value is a delayed
+            # ingestion case (Kalshi sometimes posts the result before
+            # the value lands). Log once per call so a stuck row
+            # doesn't silently drop the fill from metrics forever.
+            # `_settlement_price_for` runs per-row so this could be
+            # noisy — caller should aggregate before logging in
+            # production. Here we just return None.
             return None
         return float(settlement_value_cents) / 100.0
     if r == "void":

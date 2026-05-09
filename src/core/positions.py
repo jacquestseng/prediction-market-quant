@@ -271,11 +271,19 @@ def list_positions(
         # $0.79; mid moved $0.21 → $0.215 = small loss, not 72% gain).
         # Verified against the user-flagged tennis trade
         # KXATPCHALLENGERMATCH-26MAY09HEIHOL-HOL.
-        avg_fill = (
-            sum(_yes_eq_price(r) * Decimal(int(r["qty"]))
-                for r in fill_rows)
-            / Decimal(sum(int(r["qty"]) for r in fill_rows))
-        ).quantize(Decimal("0.0001"))
+        # Audit P3-3: defensive divide-by-zero guard. A zero-qty row
+        # shouldn't exist (Order constructor rejects qty<=0) but if
+        # data is hand-edited or restored from a partial backup, fall
+        # back to the first row's price rather than crash.
+        total_qty = sum(int(r["qty"]) for r in fill_rows)
+        if total_qty <= 0:
+            avg_fill = _yes_eq_price(fill_rows[0]).quantize(Decimal("0.0001"))
+        else:
+            avg_fill = (
+                sum(_yes_eq_price(r) * Decimal(int(r["qty"]))
+                    for r in fill_rows)
+                / Decimal(total_qty)
+            ).quantize(Decimal("0.0001"))
         first = min(fill_rows, key=lambda r: r["ts"])
         last = max(fill_rows, key=lambda r: r["ts"])
 
