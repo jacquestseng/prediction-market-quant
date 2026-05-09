@@ -92,6 +92,10 @@ immediately without editing the profile.
 |---|---|
 | **One-screen morning briefing** (P&L, positions, CLV, alerts, kill criteria) | `pmq morning` |
 | **Cap-breach report** (positions exceeding new collateral-aware caps) | `pmq violations` |
+| **Emergency: cancel all orders + stop runner** | `pmq panic-stop` |
+| **Evaluate kill criteria + auto-disable breached modules** | `pmq killcheck` |
+| **List currently kill-criterion-disabled modules** | `pmq disabled-modules` |
+| **Re-enable a previously disabled module** | `pmq enable-module <id>` |
 | Start supervisor (detached, survives terminal close) | `pmq start` |
 | Stop supervisor + runner | `pmq stop` |
 | Process status (sup / runner / dashboard) | `pmq status` |
@@ -121,9 +125,36 @@ immediately without editing the profile.
 1. **Morning** (5 min, with coffee): `pmq morning` — one-screen briefing.
    If "All clear" verdict → done. If "ATTENTION" → open the dashboard.
 2. **Weekly Sunday 18:00 PT**: `pmq report weekly`, log decisions in
-   `notes/decisions.md`.
+   `notes/decisions.md`. Also run `pmq violations` and `pmq killcheck`
+   to catch any auto-disable events from the supervisor's daily run.
 3. **Before live deployment**: `pmq violations` (no breaches), then
    `pmq morning` shows positive shadow-rebate trend, then `pmq promote`.
+
+## Emergency procedures
+
+### "I need to stop the bot RIGHT NOW with no orders left alive"
+
+Run `pmq panic-stop`. It:
+1. Cancels all open orders on Kalshi (live/demo only)
+2. Cancels all open orders on Polymarket.US (live only — no demo)
+3. Writes the shutdown sentinel so the supervisor brings the runner
+   down cleanly (clean DB close, log flush, etc.)
+
+Safer than `kill -9` because the venue side is cleared first. Run from
+any terminal — `pmq panic-stop` works from outside the project root.
+
+### "A module breached kill criteria but I want it back"
+
+Kill criteria persist disabled modules in `logs/disabled_modules.json`.
+The runner skips them at cold-start. After fixing the underlying
+issue:
+
+```
+pmq disabled-modules           # see what's disabled and why
+pmq enable-module flb_residual # re-enable
+```
+
+Log a rationale in `notes/decisions.md` per CLAUDE.md §I.
 
 ## Quick reference (without profile, raw commands)
 

@@ -123,7 +123,7 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of session 19 (2026-05-09):
 
 - **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq`. Polymarket added as second venue per revised P5.
-- **~26,500 LOC src + 8,500 LOC tests, 390 tests (all passing).** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (target ~42s end-to-end). Session-20 pre-live audit: +25 tests covering RSA-PSS round-trip, kill criteria breach scenarios, bankroll validation, _outstanding_order_notional collateral, LIP MM near-expiry flatten, MTM YES/NO axis, cross-venue/CME action direction.
+- **~26,500 LOC src + 8,500 LOC tests, 399 tests (all passing).** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (target ~42s end-to-end). Session-20 pre-live audit: +34 tests covering RSA-PSS round-trip, kill criteria breach scenarios, bankroll validation, _outstanding_order_notional collateral, LIP MM near-expiry flatten, MTM YES/NO axis, cross-venue/CME action direction, daily-loss kill switch boundary + persistence, PM banker's rounding, PM marketSides/bestBidQuote fallback, CLI smoke (killcheck/disabled-modules/violations).
 - **Modules**:
   - Module 0 lip_mm — Kalshi-only market maker (LIP rebate model, post-at-inside with AS-derived ceiling + skew floor; NOT canonical Avellaneda-Stoikov — see `lip_mm_canonical_form` memory)
   - Module 5 flb_residual — favorite-longshot residual; **session-19 unified to "always BUY the favorite side"** (no SELL paths — eliminates the entire wrong-direction bug class). Tier-aware filters per kalshi-flb spec
@@ -153,7 +153,7 @@ Python venv lives at `venv/` (Windows). Install deps:
 pip install -r requirements.txt
 ```
 
-Test command: `venv/Scripts/python.exe -m pytest tests/ -q` (390 tests; ~42s on a typical Windows dev box). pytest is installed in the venv. There is no lint or build step — keep it that way unless ruff catches a real bug class. `conftest.py` redirects `db.DB_PATH` to a per-session tmp file so tests never touch `db/pmq.sqlite`.
+Test command: `venv/Scripts/python.exe -m pytest tests/ -q` (399 tests; ~42s on a typical Windows dev box). pytest is installed in the venv. There is no lint or build step — keep it that way unless ruff catches a real bug class. `conftest.py` redirects `db.DB_PATH` to a per-session tmp file so tests never touch `db/pmq.sqlite`. Session-20 added a `_clean_volatile_tables` autouse fixture that truncates `daily_pnl_kill_switch / orders / fills / market_resolutions / signals / alerts` between tests so a record_fill in one test doesn't pollute another.
 
 `research/datasets/becker/` is a separately-managed third-party project (uv + Make based) with its own `pyproject.toml`, `Makefile`, and `data/` cache. Treat it as a vendored dataset/tool, not part of this project's build. Its commands (`uv sync`, `make setup`, `make index`, `make analyze`) only apply inside that subdirectory.
 

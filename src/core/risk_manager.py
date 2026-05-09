@@ -1084,9 +1084,20 @@ class RiskManager:
                         base_sql += "   AND market_ticker = ? "
                         params.append(event_ticker)
                     else:
-                        # Kalshi: prefix match on EVENT-DATE-STRIKE family
-                        base_sql += "   AND market_ticker LIKE ? "
-                        params.append(event_ticker + "-%")
+                        # Kalshi: prefix match on EVENT-DATE-STRIKE family.
+                        # Audit P2-16: escape SQL wildcards in event_ticker
+                        # so a future event with `_` or `%` in the name
+                        # doesn't over-match. Kalshi tickers don't use
+                        # underscores today but defending against future
+                        # changes costs nothing.
+                        escaped = (
+                            event_ticker
+                            .replace("\\", "\\\\")
+                            .replace("%", "\\%")
+                            .replace("_", "\\_")
+                        )
+                        base_sql += "   AND market_ticker LIKE ? ESCAPE '\\' "
+                        params.append(escaped + "-%")
                 elif module_id is not None:
                     base_sql += "   AND module_id = ? "
                     params.append(module_id)

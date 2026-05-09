@@ -62,6 +62,11 @@ MIN_TICK = Decimal("0.01")
 only check this constant where logic actually depends on the tick — never
 hard-code "0.01" in business code."""
 
+MAX_LIMIT_PRICE = Decimal("0.99")
+"""Kalshi rejects orders at $1.00 (no upside) and $0.00 (no downside).
+The legal upper bound for a limit price is $0.99, lower bound MIN_TICK.
+Centralised here so strategies don't hardcode 0.99 in business code."""
+
 
 # ---- Decimal helpers ---------------------------------------------------------
 

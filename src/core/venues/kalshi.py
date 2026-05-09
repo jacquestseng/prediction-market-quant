@@ -386,9 +386,29 @@ class KalshiClient:
                 body = r.json()
             except Exception:
                 body = r.text
+            # Audit P3-12: redact sensitive headers / signed payloads
+            # from logged body. Kalshi 401/403 responses can echo back
+            # the rejected Authorization-style headers in error.detail.
+            # Strip anything that looks like a signature or key id.
+            log_body = body
+            try:
+                if isinstance(body, dict):
+                    REDACTED = "<REDACTED>"
+                    SENSITIVE_KEYS = {
+                        "authorization", "kalshi-access-key",
+                        "kalshi-access-signature", "kalshi-access-timestamp",
+                        "private_key", "api_secret", "secret",
+                    }
+                    log_body = {
+                        k: (REDACTED if k.lower() in SENSITIVE_KEYS else v)
+                        for k, v in body.items()
+                    }
+            except Exception:
+                pass
             logger.error(
                 "kalshi_http_error",
-                extra={"method": method, "path": path, "status": r.status_code, "body": body},
+                extra={"method": method, "path": path,
+                       "status": r.status_code, "body": log_body},
             )
             raise KalshiAPIError(r.status_code, body, path)
         if r.status_code == 204 or not r.content:
