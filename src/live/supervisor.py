@@ -503,6 +503,31 @@ async def _runner_lifecycle() -> None:
                             f"[supervisor] db prune failed: {exc}",
                             flush=True,
                         )
+                    # Audit-22 F3: DB-size monitor. Emit current size
+                    # to logs daily; WARN above 100 MB so the operator
+                    # knows when prune isn't keeping up. SQLite handles
+                    # multi-GB DBs fine but query latency degrades and
+                    # backups slow down at scale.
+                    try:
+                        from src.core.db import DB_PATH as _DB_PATH
+                        sz_mb = (
+                            _DB_PATH.stat().st_size / (1024 * 1024)
+                            if _DB_PATH.exists() else 0.0
+                        )
+                        print(
+                            f"[supervisor] db size: {sz_mb:.1f} MB",
+                            flush=True,
+                        )
+                        if sz_mb > 100.0:
+                            alerts.warn(
+                                "db_size_growing",
+                                f"pmq.sqlite is {sz_mb:.1f} MB; consider "
+                                f"running prune_old_fills(60) or truncating "
+                                f"resolved_orders manually.",
+                                size_mb=round(sz_mb, 1),
+                            )
+                    except Exception:
+                        pass
                     # Materialize daily_pnl rollup so the dashboard's
                     # equity curve reads from the rollup table instead
                     # of reconstructing per-fill on every request

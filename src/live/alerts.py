@@ -80,6 +80,33 @@ def _topic_for_severity(severity: str) -> Optional[str]:
 # snooze map.
 _SNOOZE_UNTIL: dict[str, float] = {}
 
+# Audit-22 F3: per-(severity, code) push throttling. Without this, a
+# pathological condition (e.g., risk_block firing 50× per minute on
+# illiquid markets) used to spam the operator's phone — they'd silence
+# notifications and miss a real CRITICAL hours later. Throttle window
+# applies only to PUSH; DB + ALERTS.md recording remain. CRITICAL
+# severity bypasses the throttle so a kill_switch_tripped or
+# bankroll_mismatch always reaches the operator.
+_THROTTLE_LAST_PUSH: dict[str, float] = {}
+_THROTTLE_WINDOW_SECONDS = 5 * 60  # 5 min default
+
+
+def _should_push(*, severity: str, code: str) -> bool:
+    """True if a push should fire now for (severity, code).
+
+    CRITICAL bypasses throttle. Other severities throttle to one push
+    per code per _THROTTLE_WINDOW_SECONDS.
+    """
+    import time as _time
+    if severity == "critical":
+        return True
+    last = _THROTTLE_LAST_PUSH.get(code)
+    now = _time.monotonic()
+    if last is not None and (now - last) < _THROTTLE_WINDOW_SECONDS:
+        return False
+    _THROTTLE_LAST_PUSH[code] = now
+    return True
+
 
 def snooze(code: str, *, minutes: int = 60) -> None:
     """Suppress pushes for `code` for `minutes`. DB + ALERTS.md
@@ -181,7 +208,11 @@ def emit(
         # KeyError class as the session 1 'module' bug); use 'text'.
         extra={"severity": severity, "code": code, "text": message, "payload": payload or {}},
     )
-    if push and not is_snoozed(code):
+    # Audit-22 F3: throttle non-CRITICAL pushes per code so a flapping
+    # condition can't notification-spam the operator. CRITICAL bypass
+    # ensures kill_switch / bankroll_mismatch / operator_action_required
+    # always reach the phone.
+    if push and not is_snoozed(code) and _should_push(severity=severity, code=code):
         topic = _topic_for_severity(severity)
         if topic:
             _ntfy_publish(severity=severity, code=code, message=message,

@@ -300,6 +300,22 @@ def _paper_settlement_backfill_sync() -> int:
     return asyncio.run(_backfill())
 
 
+def cmd_readiness(args) -> int:
+    """Audit-22 F1: live readiness self-test.
+
+    Run before flipping KALSHI_MODE / POLYMARKET_MODE to live. Returns
+    rc=0 only if every check is OK or SKIP. WARNs do not fail; FAILs
+    do. Pair with the OPERATIONS.md GO/NO-GO checklist.
+    """
+    import asyncio
+    from src.live.readiness_check import run_readiness_checks, format_summary
+    target = getattr(args, "mode", None) or "live"
+    checks = asyncio.run(run_readiness_checks(target_mode=target))
+    print(format_summary(checks))
+    n_fail = sum(1 for c in checks if c.status == "FAIL")
+    return 1 if n_fail > 0 else 0
+
+
 def cmd_panic_stop(args) -> int:
     """Audit P0-32 safety: emergency stop. Cancels all open orders on
     BOTH Kalshi and Polymarket.US, then writes the shutdown sentinel
@@ -692,6 +708,17 @@ def build_parser() -> argparse.ArgumentParser:
         "disabled-modules",
         help="list modules currently disabled by kill criteria",
     ).set_defaults(func=cmd_disabled_modules)
+
+    sp = sub.add_parser(
+        "readiness",
+        help="(audit-22 F1) run live-mode self-test: env, key, paper "
+             "log, backtest, bankroll, clock drift, B1 ack",
+    )
+    sp.add_argument(
+        "--mode", choices=("live", "demo", "paper"), default="live",
+        help="target mode to validate (default: live)",
+    )
+    sp.set_defaults(func=cmd_readiness)
 
     sp = sub.add_parser("resolutions", help="list recent market resolutions")
     sp.add_argument("--limit", type=int, default=20)

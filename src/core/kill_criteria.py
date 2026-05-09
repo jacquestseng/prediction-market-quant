@@ -105,6 +105,39 @@ def _weekly_sortinos(module_id: str, *, weeks: int = 8) -> list[float]:
 _weekly_sharpes = _weekly_sortinos
 
 
+def sortino_trend(module_id: str, *, weeks: int = 4) -> Optional[float]:
+    """Audit-22 F4: return the weekly slope of the Sortino series for
+    `module_id` over the most recent `weeks`. Positive = improving,
+    negative = decaying. Returns None if not enough weeks of data.
+
+    The kill criteria fire on 3 consecutive weeks of negative Sortino
+    AND poor hit rate AND poor return-on-locked-capital — by then the
+    strategy has been bleeding for weeks. This trend gives the
+    operator early warning so they can manually pause and investigate
+    before the kill criterion forces it. Used by the weekly report
+    and surfaced on the dashboard.
+
+    Slope is computed via a simple least-squares fit:
+        slope = Σ((x_i - x̄)(y_i - ȳ)) / Σ((x_i - x̄)²)
+    over (week_index, sortino) pairs. No SciPy dependency.
+    """
+    sortinos = _weekly_sortinos(module_id, weeks=weeks)
+    # Drop empty leading weeks (no fills); we want the trend across
+    # observed performance only.
+    sortinos = [s for s in sortinos if s != 0.0]
+    if len(sortinos) < 3:
+        return None
+    n = len(sortinos)
+    xs = list(range(n))
+    x_mean = sum(xs) / n
+    y_mean = sum(sortinos) / n
+    num = sum((xs[i] - x_mean) * (sortinos[i] - y_mean) for i in range(n))
+    den = sum((xs[i] - x_mean) ** 2 for i in range(n))
+    if den == 0:
+        return 0.0
+    return num / den
+
+
 def _weekly_ann_return_on_locked_capital(
     module_id: str, *, weeks: int = 8,
 ) -> list[float]:

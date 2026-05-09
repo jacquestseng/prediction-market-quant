@@ -2394,6 +2394,11 @@ class Runner:
         last = time.monotonic()
         last_bankroll_check = 0.0
         last_clock_drift_check = time.monotonic()  # checked at startup; recheck hourly
+        # Audit-22 F2: track Kalshi exchange-status so we can suppress
+        # reconnect noise during scheduled maintenance windows. Polled
+        # every 5 min via /exchange/status; flag is consumed by the
+        # WS reconnect path.
+        last_exchange_status_check = 0.0
         while not self._stop.is_set():
             await asyncio.sleep(60)
             now = time.monotonic()
@@ -2413,6 +2418,35 @@ class Runner:
                 except Exception:
                     logger.debug("periodic_clock_drift_check_failed")
                 last_clock_drift_check = now
+            # Audit-22 F2: poll Kalshi exchange-status every 5 min.
+            # During scheduled maintenance trading_active=False; we set
+            # self._kalshi_trading_active so the WS reconnect path can
+            # downgrade WARN→INFO. Keeps the operator's noise floor
+            # quiet on Sunday early-AM maintenance windows.
+            if (now - last_exchange_status_check) > 300:
+                try:
+                    status = await self.client.get_exchange_status()
+                    new_trading = bool(status.get("trading_active", True))
+                    new_exchange = bool(status.get("exchange_active", True))
+                    prev_trading = getattr(self, "_kalshi_trading_active", True)
+                    self._kalshi_trading_active = new_trading
+                    self._kalshi_exchange_active = new_exchange
+                    if prev_trading != new_trading:
+                        logger.info(
+                            "kalshi_trading_status_changed",
+                            extra={
+                                "trading_active": new_trading,
+                                "exchange_active": new_exchange,
+                                "estimated_resume": status.get(
+                                    "exchange_estimated_resume_time"
+                                ),
+                            },
+                        )
+                except Exception:
+                    # Don't tear anything down on a single failed poll —
+                    # we'll retry on the next heartbeat tick.
+                    logger.debug("kalshi_exchange_status_poll_failed")
+                last_exchange_status_check = now
             # Audit P1-11: bankroll-vs-actual ratio check moved into
             # heartbeat loop (was startup-only). Hourly cadence so the
             # operator sees it within 60 min if they withdraw funds
