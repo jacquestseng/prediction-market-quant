@@ -444,11 +444,21 @@ class FLBResidualStrategy(Strategy):
         expected_expiration_time over close_time. The Market type
         already populates expiration_time from
         expected_expiration_time first (see kalshi_api.parse_market).
+
+        Audit P1.6 / strategy P0-4: pre-fix this returned True (allow)
+        when expiration_time was None. The user-flagged MLB HR
+        disaster class can recur on data-quality regressions where
+        Kalshi serves a market without expiration_time. Now: fall back
+        to close_time; if BOTH missing, refuse to trade (fail-CLOSED).
         """
-        if market.expiration_time is None:
-            return True
+        deadline = market.expiration_time or market.close_time
+        if deadline is None:
+            # Fail-CLOSED: refuse to trade markets with no expiry data.
+            # Conservative — better to skip a few markets than risk
+            # the sports-prop adverse-selection class.
+            return False
         now = datetime.now(timezone.utc)
-        seconds = (market.expiration_time - now).total_seconds()
+        seconds = (deadline - now).total_seconds()
         if seconds < 0:
             return False
         minutes = seconds / 60.0

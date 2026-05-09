@@ -52,19 +52,31 @@ def _sig(module: str, fv: str, conf: float, urgency: str = "normal", side: str =
     )
 
 
-def test_aggregator_combines_two_opposite_signals_with_weighted_average():
+def test_aggregator_keeps_opposite_side_signals_separate():
+    """Audit P0-5 / P1.4: two signals with OPPOSITE sides express
+    DIFFERENT orders (BUY YES vs BUY NO) and must remain separate
+    QRs. Pre-fix the aggregator grouped by action only, weighted-
+    averaged the fair_values across sides, then picked a side by
+    count — producing nonsense single QRs at wrong-side, wrong-price.
+
+    Verified: m_a says BUY YES @ $0.40, m_b says BUY NO @ $0.60.
+    These are OPPOSING positions; keeping them as TWO separate QRs
+    lets the runner emit two opposing orders (correct) rather than
+    one collapsed mid-priced order (the old broken behaviour).
+    """
     agg = SignalAggregator(module_capital={"m_a": 0.5, "m_b": 0.5})
-    # m_a says fair=0.40 with conf=0.6, m_b says fair=0.60 with conf=0.4.
-    # Weights: 0.5*0.6=0.30, 0.5*0.4=0.20. Total=0.50.
-    # Weighted avg = (0.40*0.30 + 0.60*0.20) / 0.50 = (0.12+0.12)/0.50 = 0.48.
     agg.add(_sig("m_a", "0.40", 0.6, "normal", "yes"))
     agg.add(_sig("m_b", "0.60", 0.4, "normal", "no"))
     out = agg.aggregate(markets_by_ticker={"X-Y": _market()})
-    assert len(out) == 1
-    qr = out[0]
-    assert qr.market_ticker == "X-Y"
-    assert qr.fair_value == Decimal("0.4800")
-    assert set(qr.contributing_module_ids) == {"m_a", "m_b"}
+    # Two QRs — one per (side, action) cohort.
+    assert len(out) == 2
+    sides = {qr.side for qr in out}
+    assert sides == {"yes", "no"}
+    # Each QR carries its OWN signal's fair_value (no weighted-average
+    # across sides — that math was the bug).
+    by_side = {qr.side: qr for qr in out}
+    assert by_side["yes"].fair_value == Decimal("0.4000")
+    assert by_side["no"].fair_value == Decimal("0.6000")
 
 
 def test_aggregator_takes_max_urgency():

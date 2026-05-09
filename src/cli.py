@@ -1061,17 +1061,53 @@ def cmd_morning(args) -> int:
     out.append("=" * 68)
 
     # --- P&L per mode (paper / live) -----------------------------------
+    # Audit P1.3 / integration F35a: daily_pnl table has columns
+    # (date, module_id, ...) — NO `mode` column. The pre-fix query
+    # 'WHERE mode = ?' always raised OperationalError, caught by the
+    # outer `except Exception`, returning (0.0, 0). `pmq morning`
+    # always reported \$0/\$0/\$0 per mode — the operator briefing
+    # was broken.
+    #
+    # Fix: compute per-mode realized P&L directly from settled fills
+    # joined against market_resolutions. Same formula as
+    # risk_manager._cumulative_realised_pnl. fills DOES have a mode
+    # column.
     def _sum_realized(mode: str, since: datetime) -> tuple[float, int]:
         try:
             with db.cursor() as c:
                 c.execute(
-                    "SELECT COALESCE(SUM(realized_pnl_dollars),0) AS p, "
-                    "       COALESCE(SUM(n_fills),0) AS n "
-                    "  FROM daily_pnl WHERE mode = ? AND date >= ?",
+                    """
+                    SELECT f.fill_price, f.qty, f.fee, f.action, f.side,
+                           r.settlement_value_cents
+                      FROM fills f
+                      JOIN market_resolutions r
+                            ON r.market_ticker = f.market_ticker
+                     WHERE f.mode = ?
+                       AND date(f.ts) >= ?
+                       AND r.settlement_value_cents IS NOT NULL
+                    """,
                     (mode, since.strftime("%Y-%m-%d")),
                 )
-                r = c.fetchone()
-                return float(r["p"] or 0.0), int(r["n"] or 0)
+                total_pnl = 0.0
+                n_fills = 0
+                for row in c.fetchall():
+                    try:
+                        settle_yes = float(row["settlement_value_cents"]) / 100.0
+                        leg_payout = (
+                            settle_yes if row["side"] == "yes"
+                            else (1.0 - settle_yes)
+                        )
+                        sign = -1.0 if row["action"] == "buy" else 1.0
+                        qty = float(row["qty"])
+                        fill_price = float(row["fill_price"])
+                        fee = float(row["fee"] or 0)
+                        cost = sign * qty * fill_price
+                        payout = -sign * qty * leg_payout
+                        total_pnl += cost + payout - fee
+                        n_fills += 1
+                    except (TypeError, ValueError, ArithmeticError):
+                        continue
+                return total_pnl, n_fills
         except Exception:
             return 0.0, 0
 

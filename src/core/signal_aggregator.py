@@ -102,26 +102,27 @@ class SignalAggregator:
             sigs = self._apply_domain_priors(sigs, markets_by_ticker.get(ticker))
             if not sigs:
                 continue
-            # Group by action only — bid intent stays separate from ask
-            # intent; side is folded into the weighted-fair-value combine.
-            by_action: dict[str, list[Signal]] = {}
+            # Audit P1.4 / strategy P0-5: group by (side, action) so
+            # FLB's BUY-NO doesn't collapse with LIP MM's BUY-YES into
+            # one weighted-avg QR at a nonsense mid-price routed to a
+            # picked-by-count side. Pre-fix: grouping by action only
+            # meant cross-strategy collisions on the same ticker
+            # produced wrong-side, wrong-price orders.
+            #
+            # Each (side, action) becomes its own QR so:
+            #   - LIP MM's two-sided maker (BUY-YES bid + SELL-YES ask)
+            #     stays as TWO QRs (preserves session-17 fix).
+            #   - FLB BUY-NO stays separate from LIP MM BUY-YES on the
+            #     same ticker (NEW — was broken).
+            #   - Two strategies with literally the same intent
+            #     (BUY-YES) still aggregate via _combine.
+            by_side_action: dict[tuple[str, str], list[Signal]] = {}
             for s in sigs:
-                key = getattr(s, "action", "buy")
-                by_action.setdefault(key, []).append(s)
-            for action, cohort_sigs in by_action.items():
-                # Use the dominant side from contributors (most-weight side).
-                # Stable tie-breaker: when counts are equal, the side that
-                # appears FIRST in the cohort wins (deterministic across
-                # process restarts, which Python's hash randomization
-                # would otherwise break for `set()` iteration order).
-                cohort_sides = [s.side for s in cohort_sigs]
-                from collections import Counter as _Counter
-                counts = _Counter(cohort_sides)
-                top_n = max(counts.values())
-                # First-occurrence-wins among the most-frequent sides
-                dom_side = next(s for s in cohort_sides if counts[s] == top_n)
+                key = (s.side, getattr(s, "action", "buy"))
+                by_side_action.setdefault(key, []).append(s)
+            for (side, action), cohort_sigs in by_side_action.items():
                 qr = self._combine(
-                    ticker, cohort_sigs, side=dom_side, action=action,
+                    ticker, cohort_sigs, side=side, action=action,
                 )
                 if qr is not None:
                     out.append(qr)

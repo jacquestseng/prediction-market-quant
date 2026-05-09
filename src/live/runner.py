@@ -1458,20 +1458,51 @@ class Runner:
                 f.fill_price * Decimal(f.quantity) - f.fee
             ) * (Decimal(-1) if f.action == "buy" else Decimal(1))
             m = self._markets.get(ticker)
-            if m is not None:
-                # Same yes-axis safety as paper path: NEVER fall back
-                # to raw fill_price for NO-side fills (that's the
-                # phantom-loss bug class). Derive yes-axis from
-                # (1 - fill_price) when no cached mid is available.
-                mid_for_as = self.risk._latest_mid.get(("kalshi", ticker))
-                if mid_for_as is None:
-                    mid_for_as = (
-                        (Decimal("1") - f.fill_price) if f.side == "no"
-                        else f.fill_price
+            if m is None:
+                # Audit P1.5 / live-deployment B6: a real-money fill on
+                # a market that fell out of _markets cache (watchlist
+                # refresh race) was previously skipped from
+                # risk.record_fill — invisible to risk ledger, kill
+                # switch, MTM, module attribution. Hydrate from REST
+                # so we ALWAYS book the fill against risk.
+                try:
+                    m = await self.client.get_market(ticker)
+                    self._markets[ticker] = m
+                    logger.info(
+                        "user_fill_market_rehydrated",
+                        extra={"ticker": ticker, "msg": "fetched from REST"},
                     )
-                self.risk.record_fill(
-                    fill=f, market=m, module_id=module_id, mid_at_fill=mid_for_as,
+                except Exception as exc:
+                    # Even if REST fails, we MUST still book the fill
+                    # against the kill switch via a synthetic Market.
+                    # Using a minimal Market with known ticker; risk
+                    # tracks per-(venue, ticker) so this works.
+                    logger.warning(
+                        "user_fill_market_rehydrate_failed",
+                        extra={"ticker": ticker, "error": str(exc),
+                               "msg": "fill will be booked with synthetic market"},
+                    )
+                    m = Market(
+                        ticker=ticker, event_ticker=ticker,
+                        series_ticker=ticker, status="unknown",
+                        yes_bid=None, yes_ask=None,
+                        no_bid=None, no_ask=None,
+                        last_price=None, volume=0, open_interest=0,
+                        fee_type="quadratic_with_maker_fees",
+                    )
+            # Same yes-axis safety as paper path: NEVER fall back
+            # to raw fill_price for NO-side fills (that's the
+            # phantom-loss bug class). Derive yes-axis from
+            # (1 - fill_price) when no cached mid is available.
+            mid_for_as = self.risk._latest_mid.get(("kalshi", ticker))
+            if mid_for_as is None:
+                mid_for_as = (
+                    (Decimal("1") - f.fill_price) if f.side == "no"
+                    else f.fill_price
                 )
+            self.risk.record_fill(
+                fill=f, market=m, module_id=module_id, mid_at_fill=mid_for_as,
+            )
             try:
                 db.insert_fill(
                     fill=f, mode=self.settings.mode, module_id=module_id,
@@ -1518,6 +1549,10 @@ class Runner:
         primary_module = (
             qr.contributing_module_ids[0] if qr.contributing_module_ids else "agg"
         )
+        # Audit P1.1: read action+side EARLY so cap sizing knows whether
+        # to use cash (BUY) or collateral (SELL) per-contract.
+        qr_side = getattr(qr, "side", "yes")
+        qr_action = getattr(qr, "action", "buy")
         # Cap-aware sizing per CLAUDE.md §E. Edge is computed live from
         # (signal_fair_value vs current_mid): the strategy already did
         # the calibrator work — pass the implied edge to Kelly so sizing
@@ -1536,7 +1571,8 @@ class Runner:
         kelly_edge = max(Decimal("0.005"), signal_edge)
         kelly_n = self.risk.kelly_size(edge=kelly_edge, price=qr.fair_value)
         max_n_by_cap = self._max_contracts_under_caps(
-            market=market, module_id=primary_module, price=qr.fair_value
+            market=market, module_id=primary_module, price=qr.fair_value,
+            action=qr_action,
         )
         size = max(1, min(kelly_n or 1, max_n_by_cap)) if max_n_by_cap > 0 else 0
         if size <= 0:
@@ -1552,13 +1588,8 @@ class Runner:
         # Per CLAUDE.md A5: bind every order to the runner's circuit-
         # breaker group so the server cancels all in-group orders if
         # the rolling 15s contract limit is exceeded.
-        # Session-17: QuoteRequest now carries the side+action that came
-        # from the contributing signals (LIP MM emits separate buy + sell
-        # cohorts; aggregator preserves them). Pre-fix, action was
-        # hardcoded to "buy" — silently swallowing the SELL half of every
-        # two-sided maker quote.
-        qr_side = getattr(qr, "side", "yes")
-        qr_action = getattr(qr, "action", "buy")
+        # qr_side and qr_action already extracted earlier so cap sizing
+        # could differentiate cash vs collateral per-contract.
         # Venue propagation (audit 2026-05-08): Order.venue defaults to
         # "kalshi" — for PM markets that means a future cross-venue
         # strategy emitting a PM signal would have its order routed to
@@ -1602,18 +1633,31 @@ class Runner:
             self._n_fills_last_60s += 1
 
     def _max_contracts_under_caps(
-        self, *, market: Market, module_id: str, price: Decimal
+        self, *, market: Market, module_id: str, price: Decimal,
+        action: str = "buy",
     ) -> int:
-        """Compute the largest contract count whose notional fits within
-        80% of remaining headroom across per-event, per-module, and
-        per-category caps. Returns 0 if any cap has no headroom.
+        """Compute the largest contract count whose CAPITAL-AT-RISK fits
+        within 80% of remaining headroom across per-event, per-module,
+        and per-category caps. Returns 0 if any cap has no headroom.
 
-        Per CLAUDE.md Section E. Without this clamp the runner can
-        request a size whose notional exceeds the cap, causing the
-        risk manager to reject the order at evaluate() time.
+        Audit P1.1 / strategy P0-3 / integration F1: pre-fix this
+        divided budget by raw `price` regardless of action. Phase 1.4
+        made evaluate()/_outstanding_order_notional collateral-aware
+        ((1-p)·qty for sells, p·qty for buys), but THIS function still
+        computed `n = int(budget / price)` — sizing assumed cash, eval
+        enforced collateral. Result on a SELL YES @ $0.05 with $50 cap
+        room: sized 1000 contracts (50 / 0.05) but evaluate sees $950
+        collateral → blocks every order. Same wrong-yardstick bug as
+        the 9.4 collateral audit but on the sizing path.
+
+        Now: per-contract capital at risk is `price` for BUYs and
+        `1-price` for SELLs (the collateral side); divide budget by
+        that. Symmetric with evaluate() and _outstanding_order_notional.
+
+        Per CLAUDE.md Section E.
         """
         SAFETY_FACTOR = Decimal("0.8")
-        if price <= Decimal("0"):
+        if price <= Decimal("0") or price >= Decimal("1"):
             return 0
         per_event = self.risk.per_event_cap()
         per_module = self.risk.per_module_cap()
@@ -1632,7 +1676,13 @@ class Runner:
         if room <= Decimal("0"):
             return 0
         budget = room * SAFETY_FACTOR
-        n = int(budget / price)
+        # Capital at risk per contract: SELL uses (1-p) collateral.
+        cap_at_risk_per_contract = (
+            (Decimal("1") - price) if action == "sell" else price
+        )
+        if cap_at_risk_per_contract <= Decimal("0"):
+            return 0
+        n = int(budget / cap_at_risk_per_contract)
         return max(0, n)
 
     # ---- Polymarket.US watcher ----------------------------------------

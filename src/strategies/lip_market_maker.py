@@ -418,12 +418,14 @@ class LIPMarketMaker(Strategy):
         # doesn't have time to work this close to expiry, and
         # settlement on a directional position can wipe out months of
         # rebate. See lip_mm_config.NEAR_EXPIRY_FLATTEN_SECONDS.
-        if (
-            market.expiration_time is not None
-            and self.position_fn is not None
-        ):
+        # Audit P1.6 / strategy P1-16: fall back to close_time when
+        # expiration_time is missing so the flatten gate doesn't go
+        # silent on data-quality regressions. If BOTH are missing,
+        # we can't decide — but we still want to flatten conservatively.
+        deadline = market.expiration_time or market.close_time
+        if deadline is not None and self.position_fn is not None:
             ttc_seconds = (
-                market.expiration_time - datetime.now(timezone.utc)
+                deadline - datetime.now(timezone.utc)
             ).total_seconds()
             if 0 < ttc_seconds < NEAR_EXPIRY_FLATTEN_SECONDS:
                 try:
@@ -859,11 +861,18 @@ class LIPMarketMaker(Strategy):
         if nat_bid is None or nat_ask is None:
             return ()
 
+        # Audit P1.7 / strategy P0-10: flatten the FULL position, not
+        # capped at inventory_cap. The inventory cap is for normal-mode
+        # building (limits how big LIP MM goes when filling); for an
+        # emergency near-expiry flatten we want to close ALL of it.
+        # Pre-fix qty_to_close = min(abs(qty_held), inventory_cap)
+        # left up to (qty_held - cap) contracts exposed to settlement
+        # — exactly the wipeout the flatten is supposed to prevent.
         if qty_held > 0:
             # Long YES — sell at the bid (cross spread)
             limit_price = nat_bid
             action: str = "sell"
-            qty_to_close = min(abs(qty_held), self.per_market_inventory_cap)
+            qty_to_close = abs(qty_held)
             rationale = (
                 f"LIP MM near-expiry flatten: long {qty_held} YES, "
                 f"{int(ttc_seconds/60)} min to expiry. SELL YES @ "
@@ -873,7 +882,7 @@ class LIPMarketMaker(Strategy):
             # Short YES — buy at the ask (cross spread)
             limit_price = nat_ask
             action = "buy"
-            qty_to_close = min(abs(qty_held), self.per_market_inventory_cap)
+            qty_to_close = abs(qty_held)
             rationale = (
                 f"LIP MM near-expiry flatten: short {abs(qty_held)} YES, "
                 f"{int(ttc_seconds/60)} min to expiry. BUY YES @ "

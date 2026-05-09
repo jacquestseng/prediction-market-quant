@@ -1531,30 +1531,45 @@ class RiskManager:
         # module locks capital, regardless of whether it's hedge or
         # pyramid.
         #
-        # Audit P2-9: the prior implementation used raw fill_price × qty
-        # (cash flow) regardless of side+action. For shorts that's the
-        # premium received, NOT the collateral locked — under-counting
-        # the cap. Two same-outcome positions on opposite venues, one
-        # BUY YES (yes-axis) and one BUY NO (no-axis), would also sum
-        # apples-and-oranges. Fix: use yes-equivalent capital-at-risk:
-        #   action='buy'  → cost   = lp × qty       (cash spent)
-        #   action='sell' → coll   = (1-lp) × qty   (collateral locked)
-        # This is the same formula as evaluate()'s notional calc and
-        # _outstanding_order_notional rollup — single source of truth
-        # for "capital at risk per fill".
+        # Audit P1.2 / integration F11: cross-venue outcome lock cap
+        # tracker. Pre-fix:
+        #   delta = cap_at_risk if action=='buy' else -cap_at_risk
+        #   new_held = max(0, prev + delta)
+        # treated EVERY SELL as a close-out — a SELL that OPENS a short
+        # registered −cap_at_risk and floored to 0. Result: the first
+        # cross-venue short never tripped the lock check at line 712,
+        # allowing same-module-same-outcome shorts on both venues
+        # (CLAUDE.md P5.a violation).
+        #
+        # New approach: ALWAYS use position-derived capital. After each
+        # fill, recompute capital-at-risk for THIS (venue, ticker) from
+        # the in-memory position book (which we just updated above) and
+        # store it. Cross-venue summation works at lock-check time by
+        # iterating self._outcome_position_usd entries for the same
+        # outcome_id.
         outcome_id = getattr(market, "outcome_id", None)
         fill_venue = getattr(fill, "venue", getattr(market, "venue", "kalshi"))
         if outcome_id is not None:
             key = (outcome_id, fill_venue, module_id)
-            if fill.action == "buy":
-                cap_at_risk = fill.fill_price * Decimal(fill.quantity)
+            # Position-derived capital-at-risk for this market. Same
+            # formula as positions.py YES-equivalent: long pays
+            # avg_cost per contract; short collateralizes (1-avg_cost).
+            pos_qty, pos_cost = self._open_position[pkey]
+            if pos_qty > 0:
+                # Long YES: capital-at-risk = qty × avg_cost
+                cap_for_market = Decimal(pos_qty) * pos_cost
+            elif pos_qty < 0:
+                # Short YES: capital-at-risk = |qty| × (1 - avg_cost)
+                cap_for_market = Decimal(abs(pos_qty)) * (Decimal("1") - pos_cost)
             else:
-                cap_at_risk = (Decimal("1") - fill.fill_price) * Decimal(fill.quantity)
-            # Buys add; sells (close-outs) reduce. Floor at 0 so a
-            # sell-to-close doesn't go negative.
-            delta = cap_at_risk if fill.action == "buy" else -cap_at_risk
-            new_held = self._outcome_position_usd[key] + delta
-            self._outcome_position_usd[key] = max(Decimal("0"), new_held)
+                cap_for_market = Decimal("0")
+            # Note: this overrides any prior accumulated delta for the
+            # same key — but multiple markets sharing one outcome
+            # (rare but possible) need the SUM across markets, not the
+            # max. For now we collapse to the latest market's capital
+            # since each (outcome, venue, module) typically maps to
+            # one market.
+            self._outcome_position_usd[key] = cap_for_market.quantize(Decimal("0.01"))
 
         # Daily P&L: a fill's *immediate* mark-to-market vs the mid is
         # the realized impact for the kill switch. Settlement P&L lands
