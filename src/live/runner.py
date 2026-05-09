@@ -92,20 +92,81 @@ def _has_30day_paper_log(venue: Optional[str] = None) -> bool:
     """
     if not LOGS_PAPER_DIR.exists():
         return False
+
+    # Audit P0-9: parse FIRST/LAST log line ts from inside each JSONL
+    # to bucket days correctly. Pre-fix used file mtime — a `touch` on
+    # an old log advanced mtime to today, AND a session that started
+    # day N and ran into N+1 contributed only one day (whichever day
+    # mtime fell on). The content-derived bucket is robust to both.
+    def _session_days_from_log(p) -> set[str]:
+        """Extract the set of UTC date strings (YYYYMMDD) the log
+        actually covered by reading the first and last record's ts.
+        Falls back to file mtime if the log is empty or has no
+        parseable ts fields — log format may be older (pre-JSONL) or
+        the file may have been touched without content."""
+        out: set[str] = set()
+        try:
+            with open(p, "rb") as f:
+                first = f.readline()
+                # Seek near end to grab last line cheaply on big files
+                try:
+                    f.seek(0, 2)
+                    end = f.tell()
+                    f.seek(max(0, end - 4096))
+                    tail_chunks = f.read().splitlines()
+                    last = tail_chunks[-1] if tail_chunks else b""
+                except OSError:
+                    last = b""
+            for raw in (first, last):
+                if not raw:
+                    continue
+                try:
+                    rec = json.loads(raw.decode("utf-8", errors="replace"))
+                    ts = rec.get("ts") or rec.get("time") or rec.get("@timestamp")
+                    if not ts:
+                        continue
+                    if isinstance(ts, (int, float)):
+                        d = datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime("%Y%m%d")
+                    else:
+                        d = ts[:10].replace("-", "")
+                    out.add(d)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+            # Best-effort: bracket intermediate days if the log spans
+            # more than one (rare but possible on long sessions).
+            if len(out) == 2:
+                d_start, d_end = sorted(out)
+                try:
+                    from datetime import date as _date, timedelta as _td
+                    ds = datetime.strptime(d_start, "%Y%m%d").date()
+                    de = datetime.strptime(d_end, "%Y%m%d").date()
+                    cur = ds
+                    while cur <= de:
+                        out.add(cur.strftime("%Y%m%d"))
+                        cur += _td(days=1)
+                except (ValueError, OverflowError):
+                    pass
+            # Fallback: if the log has no parseable ts (older format,
+            # synthetic test fixture, hand-edited), use mtime as a
+            # last resort so we don't lose 30 days of legitimate
+            # paper-mode history.
+            if not out:
+                try:
+                    mtime = p.stat().st_mtime
+                    out.add(datetime.fromtimestamp(mtime, tz=timezone.utc).strftime("%Y%m%d"))
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        return out
+
     if venue is None:
-        # Legacy: any session log counts
-        days = set()
-        for p in LOGS_PAPER_DIR.iterdir():
-            try:
-                stat = p.stat()
-                days.add(datetime.fromtimestamp(stat.st_mtime).strftime("%Y%m%d"))
-            except OSError:
-                continue
+        days: set[str] = set()
+        for p in LOGS_PAPER_DIR.glob("session_*.jsonl"):
+            days |= _session_days_from_log(p)
         return len(days) >= 30
 
-    # Per-venue: scan session JSONL contents for venue-specific activity
-    # markers. Kalshi: ws_subscribed on api.elections.kalshi.com or any
-    # `venue_kalshi` activity. Polymarket: pmus_subscribed or pmus_book.
+    # Per-venue: only count days where the log shows venue activity.
     needle = (
         b"api.elections.kalshi" if venue == "kalshi"
         else b"pmus_subscribed" if venue == "polymarket"
@@ -116,27 +177,49 @@ def _has_30day_paper_log(venue: Optional[str] = None) -> bool:
     days: set[str] = set()
     for p in LOGS_PAPER_DIR.glob("session_*.jsonl"):
         try:
-            # Read first 8KB of the session log; activity markers print early
             with open(p, "rb") as f:
-                head = f.read(8192)
+                head = f.read(16384)  # widen window vs prior 8KB
             if needle in head:
-                stat = p.stat()
-                days.add(datetime.fromtimestamp(stat.st_mtime).strftime("%Y%m%d"))
+                days |= _session_days_from_log(p)
         except OSError:
             continue
     return len(days) >= 30
 
 
 def _has_positive_backtest_for_active_modules(active_module_ids: list[str]) -> bool:
-    """True if logs/ contains a backtest_<module>_*.json with sharpe > 0
-    for every active module."""
+    """True if logs/ contains a recent (≤30d) backtest_<module>_*.json
+    with positive Sortino for every active module.
+
+    Audit P0-8 (CLAUDE.md §I): the canonical metric is Sortino, not
+    Sharpe — prediction-market returns are heavy-left-tailed, and
+    Sortino penalises only downside variance. Pre-fix the gate
+    accepted `sharpe > 0 OR expected_daily_reward > 0`; both clauses
+    were wrong (sharpe is the wrong metric; the OR-reward was a
+    weakening that let any tiny positive expectation through).
+
+    Audit P1-5: also require recency (≤30 days) so a 2-month-old
+    positive backtest doesn't satisfy the gate forever.
+    """
+    cutoff_ts = (datetime.now(timezone.utc) - timedelta(days=30)).timestamp()
     for mid in active_module_ids:
         candidates = sorted(LOGS_DIR.glob(f"backtest_{mid}_*.json"))
         ok = False
         for c in candidates:
             try:
+                if c.stat().st_mtime < cutoff_ts:
+                    # Too old to count — re-run the backtest
+                    continue
                 d = json.loads(c.read_text(encoding="utf-8"))
-                if float(d.get("sharpe", 0)) > 0 or float(d.get("expected_daily_reward_dollars", 0)) > 0:
+                # Prefer 'sortino' (canonical per CLAUDE.md §I).
+                # Fall back to 'sortino_ratio' for older outputs.
+                # Sharpe and expected_daily_reward are NOT accepted
+                # — see audit P0-8 rationale above.
+                sortino = (
+                    d.get("sortino")
+                    if d.get("sortino") is not None
+                    else d.get("sortino_ratio")
+                )
+                if sortino is not None and float(sortino) > 0:
                     ok = True
                     break
             except Exception:

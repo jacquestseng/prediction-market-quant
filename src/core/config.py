@@ -150,10 +150,17 @@ class Settings:
 
     @property
     def is_real_money(self) -> bool:
-        """True only when we are placing real-currency orders against prod.
-        'demo' uses fake money; 'paper' and 'backtest' never touch the
-        write API at all."""
-        return self.mode == "live"
+        """True when EITHER venue is in 'live' mode (placing real-currency
+        orders against prod). 'demo' uses fake money; 'paper' and
+        'backtest' never touch the write API at all.
+
+        Audit P2-2: pre-fix this only checked the Kalshi mode. A
+        Kalshi-paper / PM-live setup returned False — operator
+        displays would say 'no real money' while PM was placing live
+        orders. Now: OR across both venues so any live-money path
+        flips this to True.
+        """
+        return self.mode == "live" or self.polymarket_mode == "live"
 
     def summary(self) -> str:
         """Human-readable startup banner.

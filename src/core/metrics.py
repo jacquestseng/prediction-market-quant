@@ -161,17 +161,33 @@ def _sharpe(daily_pnl: pd.Series) -> Optional[float]:
 
 
 def _sortino(daily_pnl: pd.Series) -> Optional[float]:
+    """Canonical Sortino: mean / downside_deviation, where the
+    deviation is the lower-partial-moment about ZERO (not about the
+    mean of negatives). Audit P1-2: pre-fix this used
+    pandas.Series.std() over negative-only values, which computes
+    stdev about the mean of THOSE values — different from the canonical
+    formula. The kill-criterion in kill_criteria._weekly_sortinos
+    uses the canonical version, so the dashboard Sortino didn't match
+    the kill-criterion Sortino: kill could fire while dashboard
+    showed acceptable, or vice versa.
+
+    Single source of truth: this function and _weekly_sortinos must
+    produce identical numbers on the same series. See
+    notes/metrics_decision.md.
+    """
     if len(daily_pnl) < 2:
         return None
-    mean = daily_pnl.mean()
-    downside = daily_pnl[daily_pnl < 0]
-    if len(downside) < 1:
-        # No down days yet — Sortino undefined. Common at small N.
+    mean = float(daily_pnl.mean())
+    downside_vals = [float(v) for v in daily_pnl if v < 0]
+    if not downside_vals:
+        # No down days yet — Sortino undefined at small N.
         return None
-    std_down = downside.std(ddof=1) if len(downside) >= 2 else abs(downside.iloc[0])
-    if std_down == 0 or pd.isna(std_down):
+    # Lower-partial-moment about zero: RMS of negative-only days.
+    dvar = sum(v * v for v in downside_vals) / len(downside_vals)
+    dstd = math.sqrt(dvar)
+    if dstd == 0:
         return None
-    return float((mean / std_down) * math.sqrt(ANNUALIZATION_FACTOR))
+    return float((mean / dstd) * math.sqrt(ANNUALIZATION_FACTOR))
 
 
 def _max_drawdown(daily_pnl: pd.Series) -> float:
