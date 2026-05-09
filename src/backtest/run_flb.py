@@ -89,23 +89,31 @@ def _decide_flb_action(yes_price_cents: int) -> Optional[tuple[str, str, Decimal
     side/action are in our domain language (YES + buy/sell). fair_value
     is the Bürgi-implied YES fair value.
     """
+    # Audit-21 P6 / strategy P0-1+P0-2: this MUST match live FLB's
+    # canonical form (always BUY the favorite side; no SELL paths).
+    # Pre-fix the longshot branch returned ("yes", "sell", ...) which
+    # the live strategy never emits. P6.c gate validates a backtest
+    # of FICTIONAL code if this diverges from
+    # src/strategies/flb_residual.py.
     p = Decimal(yes_price_cents) / Decimal(100)
-    # Favorite buy: YES >= 0.85
+    # Favorite-buy YES branch: YES >= 0.85
     if p >= Decimal("0.85"):
         band = _favorite_band_for(p)
         wr = band.paper_win_rate if band else mz_implied_win_rate(p)
         if wr <= p + Decimal("0.005"):
             return None
         return ("yes", "buy", wr)
-    # Longshot sell-YES: YES <= 0.15 (equiv. buy NO at >= 0.85)
+    # Favorite-buy NO branch: YES <= 0.15 means NO is the favorite.
+    # Live FLB BUYS NO here (the favorite side). Pre-fix this returned
+    # SELL YES — equivalent in expected payout but the live strategy
+    # has no SELL path. We now emit BUY NO to match.
     if p <= Decimal("0.15"):
         no_p = Decimal("1") - p
         band = _favorite_band_for(no_p)
         wr_no = band.paper_win_rate if band else mz_implied_win_rate(no_p)
-        wr_yes = (Decimal("1") - wr_no).quantize(Decimal("0.0001"))
-        if p - wr_yes <= Decimal("0.005"):
+        if wr_no <= no_p + Decimal("0.005"):
             return None
-        return ("yes", "sell", wr_yes)
+        return ("no", "buy", wr_no)
     return None
 
 
@@ -116,9 +124,17 @@ def _settle_pnl(
 
     Buying YES at price P:  win = (1 - P), loss = -P
     Selling YES at price P: win = +P,    loss = -(1 - P)   (won when result=='no')
+    Buying NO at price P:   win = (1 - P), loss = -P       (won when result=='no')
+
+    Audit-21 P6: BUY NO branch added per the canonical-form fix above.
     """
     if action == "buy" and side == "yes":
         if result == "yes":
+            unit = Decimal("1") - fill_price
+        else:
+            unit = -fill_price
+    elif action == "buy" and side == "no":
+        if result == "no":
             unit = Decimal("1") - fill_price
         else:
             unit = -fill_price

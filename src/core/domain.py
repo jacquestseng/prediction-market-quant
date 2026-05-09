@@ -83,6 +83,42 @@ def to_decimal(x: str | int | float | Decimal) -> Decimal:
     return Decimal(str(x))
 
 
+def yes_equivalent_price(side: str, fill_price: Decimal) -> Decimal:
+    """Convert a fill's wire price into yes-axis units.
+
+    For YES fills: returns the price as-is.
+    For NO fills: returns 1 - price (the implied YES probability).
+
+    Audit-21 P7: consolidates the yes-eq logic that was duplicated in
+    `positions._yes_eq_price` (operates on dict rows) and inline in
+    `risk_manager.record_fill`. Centralised so future axis-confusion
+    bugs surface in one place. The sister bug `positions_yes_equivalent`
+    memory documented why this matters: BUY NO @ \$0.85 is yes-eq
+    SHORT YES @ \$0.15; using raw fill_price as yes-axis produces
+    bookkeeping errors that cascade into MTM, kill switch, dashboards.
+    """
+    return fill_price if side == "yes" else (ONE_DOLLAR - fill_price)
+
+
+def yes_equivalent_signed_qty(side: str, action: str, qty: int) -> int:
+    """Convert a fill's (side, action, qty) into signed YES contracts.
+
+    BUY YES → +qty (long YES)
+    SELL YES → -qty (short YES)
+    BUY NO  → -qty (long NO == short YES)
+    SELL NO → +qty (short NO == long YES)
+
+    Same convention as `positions._signed_qty`. Single source of truth
+    so future changes don't drift between callers.
+    """
+    signed = qty
+    if action == "sell":
+        signed = -signed
+    if side == "no":
+        signed = -signed
+    return signed
+
+
 def derive_yes_ask(best_no_bid: Decimal | None) -> Decimal | None:
     """yes_ask = $1.00 - best_no_bid. Per orderbook_responses.md, Kalshi's
     orderbook returns bids only and the asks must be derived this way.
@@ -395,6 +431,8 @@ __all__ = [
     "ZERO",
     "MIN_TICK",
     "to_decimal",
+    "yes_equivalent_price",
+    "yes_equivalent_signed_qty",
     "derive_yes_ask",
     "derive_no_ask",
     "Signal",

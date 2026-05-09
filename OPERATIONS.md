@@ -130,6 +130,51 @@ immediately without editing the profile.
 3. **Before live deployment**: `pmq violations` (no breaches), then
    `pmq morning` shows positive shadow-rebate trend, then `pmq promote`.
 
+## Pre-live GO/NO-GO checklist
+
+Run this checklist before flipping `KALSHI_MODE=live` for the first
+time. Each item is a hard gate. If ANY fails, do not flip.
+
+**Capital + auth**:
+- [ ] Kalshi RSA private key minted, file mode `0600`, path correct in `.env`.
+- [ ] Polymarket API key NOT yet relevant (PM live is blocked until B1 fix).
+- [ ] Actual Kalshi balance verified by `pmq health` ≥ 2× `KALSHI_BANKROLL_USD_LIVE`.
+- [ ] `KALSHI_MODE` in `.env` will be set to `live` (DO NOT set yet).
+
+**Validation**:
+- [ ] 30-day paper run completed: `_has_30day_paper_log(venue="kalshi")` returns True.
+- [ ] `pmq killcheck` clean (no breaches).
+- [ ] `pmq violations` empty (all caps respected).
+- [ ] `pmq morning` shows positive WTD P&L on paper for last 7 days.
+- [ ] `pmq promote flb_residual` returns ELIGIBLE (positive Sortino backtest).
+- [ ] `pmq promote lip_mm` returns ELIGIBLE (or skipped if Kalshi-only allocation=0).
+- [ ] `pmq disabled-modules` empty.
+
+**Safety**:
+- [ ] `pmq panic-stop` smoke-tested on paper today.
+- [ ] Phone receives `pmq alert-test` push (ntfy working).
+- [ ] Clock drift `pmq health | grep clock` < 30 seconds.
+- [ ] `notes/decisions.md` has a "promoted to live YYYY-MM-DD" entry
+  WRITTEN ABOVE the existing entries with rationale.
+
+**Operational**:
+- [ ] `pmq stop` then `pmq start` confirmed clean restart.
+- [ ] Single supervisor PID (no duplicate processes; `pmq status` shows ONE PID per process).
+- [ ] Disk has ≥5GB free for backups + session logs.
+- [ ] Backup runs daily (verify `backups/<today>/` populated tomorrow).
+
+**Initial live deployment**:
+- [ ] Set `KALSHI_BANKROLL_USD_LIVE` to a small amount (\$100–\$250) for first run.
+- [ ] Set `KALSHI_MODE=live` in `.env`.
+- [ ] `pmq stop && pmq start`.
+- [ ] Watch `pmq logs` for first 60 minutes.
+- [ ] First-live-order CRITICAL alert should fire on phone — confirms
+  the bot transitioned correctly.
+- [ ] Check `pmq morning` next day — should show first live fills.
+
+If at any point during the first 60 min something looks wrong:
+**`pmq panic-stop`** immediately. Cancels all orders + halts runner.
+
 ## Emergency procedures
 
 ### "I need to stop the bot RIGHT NOW with no orders left alive"

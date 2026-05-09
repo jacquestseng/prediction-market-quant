@@ -653,6 +653,39 @@ class RiskManager:
             Decimal("0.01")
         )
 
+    # Audit-21 P5 / live-deployment H6: per-position stop-loss bound.
+    # Without this, a single position can ride from $0.40 → $0.05
+    # without auto-flatten — the LIP MM near-expiry path triggers on
+    # TIME, not P&L. 3% of bankroll is the bound: a position deeply
+    # underwater past this gets a CRITICAL alert; the operator
+    # decides whether to manually flatten (no auto-flatten today;
+    # auto would race with strategy logic).
+    PER_POSITION_STOP_LOSS_PCT = 0.03
+
+    def positions_breaching_stop_loss(self) -> list[tuple[str, str, Decimal]]:
+        """Return [(venue, ticker, unrealised_loss_usd)] for positions
+        whose unrealised loss exceeds PER_POSITION_STOP_LOSS_PCT of
+        bankroll. The runner checks this hourly and emits a CRITICAL
+        alert for each — operator decides whether to act.
+        """
+        bound = (
+            self.dynamic_bankroll()
+            * Decimal(str(self.PER_POSITION_STOP_LOSS_PCT))
+        )
+        breaching: list[tuple[str, str, Decimal]] = []
+        for (venue, ticker), (qty, avg_cost) in self._open_position.items():
+            if qty == 0:
+                continue
+            mid = self._latest_mid.get((venue, ticker))
+            if mid is None:
+                mid = self._latest_mid.get(("kalshi", ticker))
+                if mid is None:
+                    continue
+            unreal = (mid - avg_cost) * Decimal(qty)
+            if unreal <= -bound:
+                breaching.append((venue, ticker, unreal))
+        return breaching
+
     def cross_venue_per_outcome_cap(self) -> Decimal:
         """Per CLAUDE.md P5 (revised): combined cross-venue notional
         cap on the same outcome from different modules. 7% of bankroll

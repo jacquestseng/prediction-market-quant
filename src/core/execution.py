@@ -691,6 +691,30 @@ class ExecutionLayer:
                 "client_order_id": order.client_order_id,
             },
         )
+        # Audit-21 P5 / live-deployment H10: first-live-order alert.
+        # Per-process flag — fires once when the bot crosses into
+        # real-money territory. Operator gets a phone push so they
+        # can confirm the runner correctly transitioned and watch
+        # the first fills land. Per-venue: Kalshi and PM each get
+        # their own first-order alert because they're independently
+        # gated.
+        attr = f"_first_live_order_alerted_{order_venue}"
+        if not getattr(self, attr, False):
+            try:
+                setattr(self, attr, True)
+                from src.live import alerts as _alerts
+                _alerts.critical(
+                    code=f"first_live_order_{order_venue}",
+                    message=(
+                        f"FIRST LIVE ORDER on {order_venue}: {order.action} "
+                        f"{order.side} {order.quantity}× {order.market_ticker} "
+                        f"@ ${order.limit_price}. Module: {module_id}. "
+                        f"Watch for fill in next 60s; cancel via "
+                        f"`pmq panic-stop` if anything looks wrong."
+                    ),
+                )
+            except Exception:
+                logger.exception("first_live_order_alert_failed")
         return None  # fills come back via WS user_fills
 
     # ---- public-trade hook (paper mode) -------------------------------

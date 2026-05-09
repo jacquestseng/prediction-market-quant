@@ -617,21 +617,45 @@ class Runner:
         try:
             actual_k = await self.client.get_balance()
             ratio = float(active_bankroll / actual_k) if actual_k > 0 else float("inf")
+            # Audit-21 P5 / live-deployment H8: cold-start synchronous
+            # seed of latest_live_balance_usd. Pre-fix the first 60s
+            # of trading used env-configured bankroll because
+            # latest_live_balance_usd was empty until the heartbeat
+            # loop's first write. With H8, also seed it now.
+            if self.settings.mode in ("live", "demo"):
+                try:
+                    db.insert_heartbeat(
+                        mode=str(self.settings.mode),
+                        balance_cents=int(actual_k * Decimal("100")),
+                        bankroll_util_pct=0.0,
+                        n_open_orders=0,
+                        ws_connected=False,
+                        n_msgs_last_60s=0,
+                    )
+                except Exception:
+                    logger.debug("cold_start_balance_seed_failed")
+            # Audit-21 P5 / live-deployment H9: ratio check escalates
+            # to ERROR + SystemExit on >=5× mismatch in live. Pre-fix
+            # was WARN-only; the runner started anyway with caps too
+            # large for the actual balance. Operator sees a fail-fast
+            # alert + must explicitly correct config before retry.
             if ratio >= 5.0 and self.settings.mode in ("live", "demo"):
-                logger.warning(
-                    "bankroll_vs_actual_balance_mismatch",
-                    extra={
-                        "configured_bankroll_usd": str(active_bankroll),
-                        "mode": self.settings.mode,
-                        "actual_balance_usd": str(actual_k),
-                        "ratio": round(ratio, 2),
-                        "implication": (
-                            f"daily_loss_cap=${self.risk.daily_loss_cap()} exceeds "
-                            f"actual balance ${actual_k} — caps may allow exposure "
-                            f"the account can't cover"
-                        ),
-                    },
+                msg = (
+                    f"bankroll_vs_actual_balance_mismatch: "
+                    f"configured ${active_bankroll} vs actual ${actual_k} "
+                    f"= {ratio:.2f}× over. daily_loss_cap=${self.risk.daily_loss_cap()} "
+                    f"exceeds actual balance — REFUSING to start in {self.settings.mode}. "
+                    f"Either fund the account, or lower KALSHI_BANKROLL_USD_LIVE "
+                    f"to <= {float(actual_k) * 1.2:.2f}."
                 )
+                logger.error("bankroll_vs_actual_balance_refusal", extra={
+                    "configured_bankroll_usd": str(active_bankroll),
+                    "actual_balance_usd": str(actual_k),
+                    "ratio": round(ratio, 2),
+                })
+                raise SystemExit(msg)
+        except SystemExit:
+            raise
         except Exception:
             pass
 
@@ -2217,6 +2241,39 @@ class Runner:
                     except Exception:
                         logger.exception("kill_switch_cancel_polymarket_failed")
                     self._stop.set()
+
+                # Audit-21 P5 / live-deployment H6: per-position stop-
+                # loss alert. If any open position is more than 3% of
+                # bankroll underwater, alert WARN (one per breach per
+                # process — sticky to avoid spamming ntfy on every
+                # heartbeat). Operator decides whether to manually
+                # flatten; we don't auto-flatten because that would
+                # race with strategy logic (LIP MM near-expiry, FLB
+                # direction guard, etc.).
+                try:
+                    breaches = self.risk.positions_breaching_stop_loss()
+                except Exception:
+                    breaches = []
+                if not hasattr(self, "_stop_loss_alerted_keys"):
+                    self._stop_loss_alerted_keys = set()
+                for venue, ticker, unreal in breaches:
+                    key = (venue, ticker)
+                    if key in self._stop_loss_alerted_keys:
+                        continue
+                    self._stop_loss_alerted_keys.add(key)
+                    try:
+                        from src.live import alerts as _alerts
+                        _alerts.warn(
+                            code="position_stop_loss_breach",
+                            message=(
+                                f"{venue} {ticker} unrealised "
+                                f"${unreal:.2f} exceeds 3% bankroll "
+                                f"stop-loss bound. Operator: review "
+                                f"and consider manual flatten."
+                            ),
+                        )
+                    except Exception:
+                        pass
             except Exception as exc:
                 logger.warning("risk_health_failed", extra={"error": str(exc)})
             # Per-venue balances. CLAUDE.md P5+P6 (revised): venues are
