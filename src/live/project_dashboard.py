@@ -1196,14 +1196,30 @@ def _clv_summary(
     n_winners = 0
     for r in rows:
         try:
+            # Audit-22b P0: CLV must be computed on a single axis.
+            # Pre-fix this compared raw fill_price (in side-axis) to
+            # settlement_value (always in YES axis), sign-flipping the
+            # edge for every NO-side fill. Verified via the
+            # MIAKSTOWERS28 trade: BUY NO @ $0.86 settled YES (NO
+            # losing) → real cash loss $0.86/contract, code computed
+            # +$0.14/contract. Convert to YES-equivalent axis at the
+            # boundary so every fill is comparable to settlement_value.
             fill_px = float(r["fill_price"])
             payout = float(r["settlement_value_cents"]) / 100.0
             qty = int(r["qty"])
             action = r["action"]
-            if action == "buy":
-                edge_per = payout - fill_px
+            side = r["side"]
+            yes_eq_fill = fill_px if side == "yes" else (1.0 - fill_px)
+            # YES-equivalent action: BUY YES = SELL NO (long YES);
+            # BUY NO = SELL YES (short YES).
+            yes_eq_action = (
+                action if side == "yes"
+                else ("sell" if action == "buy" else "buy")
+            )
+            if yes_eq_action == "buy":
+                edge_per = payout - yes_eq_fill
             else:
-                edge_per = fill_px - payout
+                edge_per = yes_eq_fill - payout
             cum_edge_dollars += edge_per * qty
             total_qty += qty
             n += 1
@@ -4388,7 +4404,13 @@ def _clv_scatter_html(clv_rows: list) -> str:
     realised > fill_price = profitable; for SELL fills, realised <
     fill_price = profitable. Per-module color so the operator can
     spot adverse-selection patterns by strategy."""
-    # Group by module for per-module dataset
+    # Audit-22b P0: convert (side, fill_price) to YES-equivalent so
+    # every dot lives on the same axis as `payout` (settlement is
+    # always YES-axis cents). Pre-fix BUY NO fills landed on the
+    # diagonal in side-axis but the diagonal interpretation was
+    # broken for them — a profitable BUY NO @ $0.30 settling NO ($0)
+    # showed at (0.30, 0.00) suggesting "below the line, BUY lost"
+    # when the trade actually won $0.70.
     by_mod: dict[str, list[dict]] = {}
     for r in clv_rows:
         try:
@@ -4397,10 +4419,21 @@ def _clv_scatter_html(clv_rows: list) -> str:
             if payout_cents is None:
                 continue
             payout = float(payout_cents) / 100.0
+            side = r["side"]
+            action = r["action"]
+            yes_eq_fill = fill_px if side == "yes" else (1.0 - fill_px)
+            yes_eq_action = (
+                action if side == "yes"
+                else ("sell" if action == "buy" else "buy")
+            )
             mod = r["module_id"] or "unknown"
             by_mod.setdefault(mod, []).append({
-                "x": fill_px, "y": payout,
-                "v": int(r["qty"]), "side": r["side"], "action": r["action"],
+                "x": yes_eq_fill, "y": payout,
+                "v": int(r["qty"]),
+                "side": "yes",  # always plotted in YES axis
+                "action": yes_eq_action,
+                # Tooltip-only: original side+price for debugging
+                "orig_side": side, "orig_price": fill_px,
             })
         except (TypeError, ValueError):
             continue
@@ -4449,14 +4482,14 @@ def _clv_scatter_html(clv_rows: list) -> str:
     return f'''
     <div class="chart-card">
       <div class="chart-card-header">
-        <div class="chart-card-title">CLV · fill price vs realised payout</div>
-        <div class="chart-card-caption">{len(clv_rows)} settled fills</div>
+        <div class="chart-card-title">CLV · YES-equivalent entry vs settlement</div>
+        <div class="chart-card-caption">{len(clv_rows)} settled fills (all axes converted to YES; NO-side fills shown as their YES-equivalent)</div>
       </div>
       <div style="height: 320px;">
         <canvas id="clv-scatter"></canvas>
       </div>
       <div class="chart-hint">
-        Diagonal y=x marks break-even. <strong>BUY</strong> fills above the line earned more than they cost; <strong>SELL</strong> fills below the line freed more cash than they returned at settlement.
+        Diagonal y=x marks break-even. Long-YES (BUY YES / SELL NO) fills above the line earned more than they cost; short-YES (BUY NO / SELL YES) fills below the line collected more cash than they paid out.
       </div>
       <script>
         (function() {{

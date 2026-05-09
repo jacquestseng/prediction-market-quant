@@ -237,6 +237,43 @@ EXCLUDED_SERIES_PREFIXES = (
     "KXBTC",   # Bitcoin hourly intraday — high vol, news-driven
     "KXETH",   # Ethereum hourly intraday — same
     "KXSPX",   # S&P 500 hourly intraday — index, news-driven
+    # ----------------------------------------------------------------
+    # Audit-22b P0: sports player props and in-play sports markets.
+    # These violate Bürgi's mean-reversion-on-favorites assumption:
+    # the YES probability is dominated by single-event variance (one
+    # HR / one goal / one ace flips price 0.14 → 0.99 in seconds).
+    # The "favorite" side at $0.86 is a mathematical favorite but
+    # microstructurally a lottery-ticket counterparty — selling it
+    # exposes the bot to the entire $0.86 collateral.
+    #
+    # User-flagged trade KXMLBHR-26MAY091610WSHMIA-MIAKSTOWERS28-1
+    # lost -590% MTM ($-91.90) on a BUY NO @ $0.86 that settled YES
+    # when the player hit a HR. The session-19 near-expiry filter
+    # (60-min minimum to close) catches the late-game case but not
+    # the mid-game entries that nevertheless fail catastrophically.
+    # ----------------------------------------------------------------
+    "KXMLBHR",       # MLB home runs by player
+    "KXMLBSPREAD",   # MLB run-line spread
+    "KXMLBTOTAL",    # MLB total runs
+    "KXMLBSO",       # MLB strikeouts by player
+    "KXMLBHITS",     # MLB hits by player
+    "KXNHLGOAL",     # NHL goals by player
+    "KXNBAREB",      # NBA rebounds by player
+    "KXNBAPTS",      # NBA points by player
+    "KXNBAAST",      # NBA assists by player
+    "KXNFLPASS",     # NFL passing yards by player
+    "KXNFLRUSH",     # NFL rushing yards by player
+    "KXNFLREC",      # NFL receiving yards by player
+    "KXNFLTD",       # NFL touchdowns by player
+    "KXPGAR1LEAD",   # PGA round-1 lead (single-event variance)
+    "KXPGAR2LEAD",   # PGA round-2 lead
+    "KXPGAR3LEAD",   # PGA round-3 lead
+    # In-play tennis matches — single-set-or-game shocks dominate:
+    "KXITFMATCH",
+    "KXITFWMATCH",
+    "KXATPMATCH",
+    "KXATPCHALLENGERMATCH",
+    "KXWTAMATCH",
 )
 
 

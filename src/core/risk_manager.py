@@ -252,6 +252,46 @@ class AdverseSelectionTracker:
         return len(self.history)
 
 
+# ---- helpers ---------------------------------------------------------------
+
+
+def _capital_at_risk_from_position(p) -> Decimal:
+    """Audit-22b P0: capital-at-risk for cap rollups.
+
+    The position object's `notional_usd` field is in YES-equivalent
+    dollars (cost basis × signed YES qty), which is the right metric
+    for MTM% display but the WRONG metric for risk caps because:
+      • For a long-YES position (BUY YES @ $p), cash spent = qty × p.
+        notional_usd = qty × p as well — they agree.
+      • For a long-NO / short-YES position (BUY NO @ $p), cash spent
+        = qty × p but notional_usd = qty × (1-p). At p=0.86 the
+        rollup under-counts by ~6×, defeating the per-event cap.
+
+    Capital at risk is the maximum loss if the contract settles
+    against the position. Formula:
+      net_yes > 0:  qty × avg_yes_eq_price          (long-YES cash)
+      net_yes < 0:  qty × (1 - avg_yes_eq_price)    (NO cash / YES collateral)
+
+    Where avg_yes_eq_price is the YES-equivalent entry price (the
+    same one positions.py exposes as Position.avg_fill_price).
+
+    Returns Decimal("0") on degenerate inputs so the caller never
+    crashes on missing data (cap rollups must not block evaluate()).
+    """
+    if p is None or p.net_yes == 0:
+        return Decimal("0")
+    avg = getattr(p, "avg_fill_price", None)
+    if avg is None or avg <= 0 or avg >= Decimal("1"):
+        # Fallback to abs(notional_usd) for safety; this is the legacy
+        # behavior, only triggered when avg_fill_price is unavailable.
+        return abs(p.notional_usd or Decimal("0"))
+    if p.net_yes > 0:
+        # Long YES: cash spent = qty × yes_eq_price
+        return (Decimal(p.net_yes) * avg).quantize(Decimal("0.01"))
+    # Short YES (long NO): cash spent = qty × (1 - yes_eq_price)
+    return (Decimal(-p.net_yes) * (Decimal("1") - avg)).quantize(Decimal("0.01"))
+
+
 # ---- position book ---------------------------------------------------------
 
 
@@ -506,7 +546,17 @@ class RiskManager:
         for p in list_positions(
             include_closed=False, mode_filter=str(self.settings.mode),
         ):
-            notional_abs = abs(p.notional_usd)
+            # Audit-22b P0: cap rollup MUST use capital-at-risk (cash
+            # spent for buy / collateral committed for sell), NOT the
+            # YES-equivalent notional from p.notional_usd. Pre-fix the
+            # MIAKSTOWERS28 trade slipped 4 fills past a $50 cap because
+            # BUY NO @ $0.86 contributes abs(notional_usd) =
+            # qty × yes_eq_price = qty × 0.14 ≈ $7 to the rollup, while
+            # _max_contracts_under_caps correctly sized against
+            # qty × 0.86 ≈ $43 cash. The two views disagreed by
+            # (1-p)/p ≈ 6× on high-favorite NO buys; the cap thought
+            # 13% used when actual was 86% used.
+            notional_abs = _capital_at_risk_from_position(p)
             # Per-event: derive event_ticker from market_ticker as
             # everything before the last hyphen-segment (Kalshi
             # convention: EVENT-DATE-STRIKE).
@@ -1085,7 +1135,10 @@ class RiskManager:
             # to the existing rollups (may be stale but non-zero).
             return
         for p in positions:
-            notional_abs = abs(p.notional_usd or Decimal("0"))
+            # Audit-22b P0: use capital-at-risk, not yes-eq notional.
+            # See _hydrate_exposure_from_db for the failure mode this
+            # closes (MIAKSTOWERS28 cap breach via 6× under-counting).
+            notional_abs = _capital_at_risk_from_position(p)
             if notional_abs <= 0:
                 continue
             parts = p.market_ticker.split("-")

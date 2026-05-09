@@ -417,6 +417,81 @@ def test_max_contracts_under_caps_collateral_aware_for_buys():
     assert n == 800, f"expected 800 contracts (cash-based), got {n}"
 
 
+def test_max_contracts_under_caps_yes_axis_oversizes_buy_no_6x():
+    """Audit-22b P0: confirms why the MIAKSTOWERS28 trade ballooned.
+
+    Pre-fix runner._handle_quote_request passed qr.fair_value (YES-axis
+    = $0.14 for a SELL YES signal) to _max_contracts_under_caps as
+    `price`. The cap function interprets `price` as cash cost, so it
+    sized contracts = budget / 0.14 instead of budget / 0.86 — 6×
+    over-size on every short-YES trade.
+
+    The runner fix converts qr.fair_value → cash_price = 1 - fair_value
+    on side='no' before calling. Below confirms the unit-mismatch
+    over-sizing factor matches the disaster's observed pattern.
+    """
+    from src.live.runner import Runner
+    r = Runner.__new__(Runner)
+    r.risk = RiskManager()
+    r.risk._exposure_usd.clear()
+    r.risk._module_exposure_usd.clear()
+    r.risk._category_exposure_usd.clear()
+    r.risk.per_event_cap = lambda: Decimal("50")  # type: ignore[method-assign]
+    r.risk.per_module_cap = lambda: Decimal("1000")  # type: ignore[method-assign]
+    r.risk.per_category_cap = lambda: Decimal("1000")  # type: ignore[method-assign]
+    market = _mk_market()
+    # Buggy axis (YES axis = $0.14 → cap thinks cash cost is $0.14)
+    buggy_n = r._max_contracts_under_caps(
+        market=market, module_id="flb_residual",
+        price=Decimal("0.14"), action="buy",
+    )
+    # Correct axis (cash price = $0.86 → matches actual collateral)
+    correct_n = r._max_contracts_under_caps(
+        market=market, module_id="flb_residual",
+        price=Decimal("0.86"), action="buy",
+    )
+    # Buggy sizing must be substantially larger (the disaster mode)
+    assert buggy_n > correct_n
+    # Order-of-magnitude check — multiplier ≈ 0.86/0.14 = 6.1×
+    ratio = buggy_n / max(1, correct_n)
+    assert ratio >= 5.0, (
+        f"expected ≥5× over-size from yes-axis call, got {ratio:.1f}× "
+        f"({buggy_n} vs {correct_n})"
+    )
+
+
+def test_capital_at_risk_matches_sizing_units_for_buy_no():
+    """Audit-22b P0: cap rollup must agree with sizing function on
+    units. Pre-fix the rollup used abs(p.notional_usd) (yes-equivalent
+    dollars) while _max_contracts_under_caps used cash. For BUY NO
+    @ $0.86 qty=50 the rollup credited $7 and sizing thought $43 was
+    free; 4 such fills walked through a $50 cap.
+
+    This test fixes the unit by checking _capital_at_risk_from_position
+    matches what cash actually moved.
+    """
+    from src.core.risk_manager import _capital_at_risk_from_position
+    from collections import namedtuple
+    PStub = namedtuple("PStub", ["net_yes", "avg_fill_price", "notional_usd"])
+    # BUY NO @ $0.86 qty=50: yes_eq_price = 0.14, net_yes = -50.
+    # Cash spent = 50 × $0.86 = $43.00; rollup must NOT report $7.00.
+    p = PStub(
+        net_yes=-50, avg_fill_price=Decimal("0.14"),
+        notional_usd=Decimal("-7.00"),
+    )
+    assert _capital_at_risk_from_position(p) == Decimal("43.00")
+    # BUY YES @ $0.30 qty=100: yes_eq_price = 0.30, net_yes = 100.
+    p = PStub(
+        net_yes=100, avg_fill_price=Decimal("0.30"),
+        notional_usd=Decimal("30.00"),
+    )
+    assert _capital_at_risk_from_position(p) == Decimal("30.00")
+    # Empty position
+    p = PStub(net_yes=0, avg_fill_price=Decimal("0.50"),
+              notional_usd=Decimal("0"))
+    assert _capital_at_risk_from_position(p) == Decimal("0")
+
+
 def test_max_contracts_under_caps_returns_zero_at_price_extremes():
     """Defensive: prices at exactly 0 or 1 produce undefined behaviour.
     Caller is expected to filter degenerate prices, but this is the

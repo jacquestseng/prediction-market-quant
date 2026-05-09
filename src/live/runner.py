@@ -1713,9 +1713,23 @@ class Runner:
             live_mid = qr.fair_value
         signal_edge = abs(qr.fair_value - live_mid)
         kelly_edge = max(Decimal("0.005"), signal_edge)
-        kelly_n = self.risk.kelly_size(edge=kelly_edge, price=qr.fair_value)
+        # Audit-22b P0: kelly_size_dollars + _max_contracts_under_caps
+        # both expect `price` to be the CASH cost per contract on the
+        # trading side, not the YES-axis fair_value. Pre-fix a SELL YES
+        # signal at fair_value=$0.14 sized contracts as
+        # `dollars / 0.14` instead of `dollars / 0.86` — 6× over-size
+        # on every short-YES trade. Same bug class as the cap rollup
+        # axis mismatch; same fix at the boundary.
+        if qr_side == "yes":
+            cash_price = qr.fair_value
+        else:  # side == "no"
+            cash_price = Decimal("1") - qr.fair_value
+        # Action sense is preserved: BUY at cash_price means we pay
+        # cash_price; SELL means collateral = (1 - cash_price). The
+        # downstream functions handle the action branch internally.
+        kelly_n = self.risk.kelly_size(edge=kelly_edge, price=cash_price)
         max_n_by_cap = self._max_contracts_under_caps(
-            market=market, module_id=primary_module, price=qr.fair_value,
+            market=market, module_id=primary_module, price=cash_price,
             action=qr_action,
         )
         size = max(1, min(kelly_n or 1, max_n_by_cap)) if max_n_by_cap > 0 else 0
