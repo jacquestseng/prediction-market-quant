@@ -156,12 +156,15 @@ if every check is OK or SKIP. Pair with the manual items below.
 - [ ] Actual Kalshi balance verified by `pmq health` ≥ 2× `KALSHI_BANKROLL_USD_LIVE`.
 - [ ] `KALSHI_MODE` in `.env` will be set to `live` (DO NOT set yet).
 
-**Validation**:
-- [ ] 30-day paper run completed: `_has_30day_paper_log(venue="kalshi")` returns True.
-      Note (audit-22): each counted day's session log must be ≥512
-      bytes AND contain at least one `signal_emit` / `fill_recorded` /
-      `paper_fill` / `public_trade` record. Empty/touched logs and
-      heartbeat-only logs no longer count.
+**Validation** (audit-22c: forward-test gate replaces calendar gate):
+- [ ] Forward-test gate passes: each active module on each venue has
+      ≥30 settled paper-mode fills AND positive average CLV per
+      contract. `pmq readiness --mode=live` shows
+      `forward_test_kalshi: OK` and (if PM-bound)
+      `forward_test_polymarket: OK`. The legacy 30-day calendar
+      check is now WARN-only — it remains useful as a sanity check
+      (a strategy that has 30 fills in 1 day but volatile CLV is
+      genuinely riskier than one with 30 fills over 2 weeks).
 - [ ] `pmq killcheck` clean (no breaches).
 - [ ] `pmq violations` empty (all caps respected).
 - [ ] `pmq morning` shows positive WTD P&L on paper for last 7 days.

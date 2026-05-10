@@ -270,6 +270,40 @@ decisions in `notes/decisions.md`.
 
 ## Changelog
 
+2026-05-10 (session 22c — Forward-test gate + dashboard correctness +
+DB cleanup):
+
+User-flagged dashboard regressions + a fundamental rethink of the
+live-promotion gate. Replaces the calendar-based 30-day gate with a
+**statistical+execution-edge gate** (n≥30 fills + positive CLV per
+active module per venue). 6 tasks, 446 tests passing.
+
+- **Forward-test gate** (`_has_forward_test_passed` in runner.py)
+  replaces `_has_30day_paper_log` as the load-bearing P6.c gate.
+  Per-venue independent. Calendar gate kept WARN-only as a sanity
+  check. CLI `pmq readiness` now reports both.
+- **Expired-position auto-close**: hourly settlement re-ingest +
+  `paper_autoclose_expired()` synthesizes 'manual_close' resolutions
+  for paper positions stuck on the open list >1h past close. New
+  precedence tier `paper_autoclose=5` so any real settlement
+  overrides. CLI: `pmq paper-autoclose --grace-minutes=N`.
+- **Stale-mid clarity**: `_persist_market_mids_now` always bumps
+  `ts` so the dashboard's "5 min stale" pill reflects WS health,
+  not market quietness.
+- **Re-quote/fill display**: column renamed "Fills / Posts"; format
+  is now "4 fills / 5,000 posts (1 in 1,250)". Pre-fix label
+  "re-quotes" misled the operator about maker-bot regime.
+- **`pmq db-compact`** + new `prune_stale_paper_orders`: targets
+  paper-mode 'submitted' rows that never got status-flipped (200k
+  rotting rows on user's DB). VACUUM after prune. Live-applied:
+  218 → 119 MB (46% reclaimed).
+- **Dashboard daily P&L** verified by hand against all four
+  side/action × settlement combos — formula is correct (one earlier
+  agent claim was wrong).
+
+Tests: 441 → 446 (+5 forward-test gate suite + 1 timezone-stable
+fix to a flaky test that broke around UTC midnight).
+
 2026-05-09 (session 22 — Pre-live audit cycle: 6 parallel agents +
 7-phase fix wave + B1 unblock):
 
