@@ -264,7 +264,14 @@ def test_risk_daily_pnl_axis_correct_for_buy_no():
     f = _mk_fill(side="no", action="buy", price="0.85", qty=10)
     rm.record_fill(fill=f, market=_mk_market(), module_id="m0",
                    mid_at_fill=Decimal("0.30"))
-    today = f.fill_time.date().isoformat()
+    # record_fill buckets by PT date (per audit P0-21). At UTC times near
+    # midnight the PT date can differ — use the same conversion the
+    # implementation uses so the assertion is timezone-stable.
+    try:
+        from zoneinfo import ZoneInfo
+        today = f.fill_time.astimezone(ZoneInfo("America/Los_Angeles")).date().isoformat()
+    except Exception:
+        today = f.fill_time.date().isoformat()
     pnl = rm._daily_pnl_usd[today]
     assert pnl == Decimal("-1.50"), (
         f"BUY NO @ 0.85 with NO mid 0.70 should show -$1.50 daily P&L, got {pnl}"

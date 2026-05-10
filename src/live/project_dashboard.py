@@ -5219,12 +5219,20 @@ def _time_to_resolve_html(p) -> str:
     d = p.days_to_expiry
     if d < 0:
         hours_past = int(-d * 24)
-        # Make it visually distinct so the user knows this isn't a
-        # normal "open position" — it's awaiting settlement.
+        # Audit-22c I2: supervisor's hourly settlement+autoclose loop
+        # should resolve expired paper positions within ~1h. If this
+        # row is showing >2h past expiry, either the supervisor is
+        # down OR the autoclose couldn't find a last-known mid.
+        # Tooltip explains so the operator can act.
+        title = (
+            f"market is {hours_past}h past scheduled expiration. "
+            f"Supervisor auto-closes paper positions hourly via "
+            f"paper_autoclose; if this stays open >2h, check "
+            f"`pmq doctor` for supervisor health and try "
+            f"`pmq ingest-settlements`."
+        )
         return (
-            f'<span class="pill bad" title="market is {hours_past}h past '
-            f'scheduled expiration but settlement row not yet ingested. '
-            f'Run `pmq ingest-settlements` to backfill from /v2/markets.result.">'
+            f'<span class="pill bad" title="{title}">'
             f'expired {hours_past}h ago</span>'
         )
     if d < 1:
@@ -5247,25 +5255,39 @@ def _ord_fill_html(p) -> str:
     operational noise. We show both with a clear separator and
     explanatory tooltip, but the fill count is what's tone-coloured.
     """
-    quote_label = f"{p.n_orders:,} quotes posted"
-    fill_label = f"{p.n_fills} fills"
+    # Audit-22c I4: clarified labels + explicit ratio. The user
+    # reported "huge or zero ratios — inconsistent." Pre-fix the column
+    # labelled "re-quotes" was actually "every order row in the DB"
+    # (every cancel-replace = 1 row). For a maker bot that's 100-5000
+    # rows per fill — looks like a bug if you read "re-quotes" as
+    # "trade attempts." For a taker (CME macro) it's ~1:1 because every
+    # signal hits the book. Now: explicit "fills / posts" with the
+    # implied efficiency, regardless of strategy type.
+    n_o = int(p.n_orders or 0)
+    n_f = int(p.n_fills or 0)
+    if n_o > 0 and n_f > 0:
+        per = n_o // max(1, n_f)
+        ratio_str = f" (1 in {per:,})" if per > 1 else ""
+    else:
+        ratio_str = ""
     tooltip = (
-        f"{p.n_orders:,} cancel-replace 'orders' (each is a 30s quote "
-        f"refresh, not a unique trade attempt) led to {p.n_fills} actual "
-        f"fills. The ratio is naturally 100-1000:1 for a maker bot — it "
-        f"is not a 'fill rate' in any meaningful sense."
+        f"{n_f} actual fill{'s' if n_f != 1 else ''} from {n_o:,} order "
+        f"events (every cancel-replace + repost = 1 event). For maker "
+        f"bots like LIP MM and FLB, the ratio is naturally 100-1000:1 "
+        f"— most posts are cancelled before they fill. For takers like "
+        f"CME macro the ratio is ~1:1."
     )
-    if p.n_fills > 0:
+    if n_f > 0:
         return (
             f'<span class="mono" title="{html.escape(tooltip)}">'
-            f'<span style="color:var(--fg-2); font-size:10px;">{p.n_orders:,} re-quotes →</span> '
-            f'<span class="good">{p.n_fills} fill{"s" if p.n_fills != 1 else ""}</span>'
+            f'<span class="good">{n_f} fill{"s" if n_f != 1 else ""}</span>'
+            f'<span style="color:var(--fg-2); font-size:10px;"> / {n_o:,} posts{ratio_str}</span>'
             f'</span>'
         )
     return (
         f'<span class="mono" title="{html.escape(tooltip)}">'
-        f'<span style="color:var(--fg-2); font-size:10px;">{p.n_orders:,} re-quotes →</span> '
-        f'<span style="color:var(--fg-2);">0 fills yet</span>'
+        f'<span style="color:var(--fg-2);">0 fills</span>'
+        f'<span style="color:var(--fg-2); font-size:10px;"> / {n_o:,} posts</span>'
         f'</span>'
     )
 
@@ -5858,7 +5880,7 @@ def _positions_open_section(open_pos: list, *, sort: str = "worst_mtm") -> str:
         rows,
         ["Ticker", "Venue", "Mode", "Module", "Entry",
          "Mid", "MTM", "Unrealised P&L", "Ann EV",
-         "Re-quotes → Fills", "Placed", "To Resolve"],
+         "Fills / Posts", "Placed", "To Resolve"],
         # numeric (right-aligned mono): Current, MTM, Unrealised, Ann EV, Ord/Fill
         num_cols={5, 6, 7, 8, 9},
     )
@@ -5882,7 +5904,7 @@ def _positions_closed_section(closed_pos: list, *, sort: str = "recent") -> str:
     return out + _table(
         rows,
         ["Ticker", "Venue", "Mode", "Module", "Result", "Entry",
-         "Settle Px", "Realised P&L", "Ann Return", "Re-quotes → Fills",
+         "Settle Px", "Realised P&L", "Ann Return", "Fills / Posts",
          "Placed", "Closed"],
         num_cols={6, 7, 8, 9},
     )

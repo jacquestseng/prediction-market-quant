@@ -240,6 +240,19 @@ def cmd_state(args) -> int:
     return 0
 
 
+def cmd_paper_autoclose(args) -> int:
+    """Audit-22c I2: synthesize 'manual_close' resolutions for paper
+    positions whose markets closed >grace_seconds ago without a real
+    settlement row landing. Use when expired positions are stuck on
+    the open list.
+    """
+    from src.core.settlements import paper_autoclose_expired
+    grace = getattr(args, "grace_minutes", 60) * 60
+    n = paper_autoclose_expired(grace_seconds=grace)
+    print(f"paper auto-close: {n} expired positions resolved")
+    return 0
+
+
 def cmd_ingest_settlements(args) -> int:
     from src.core.settlements import ingest_settlements_once_sync
     n = ingest_settlements_once_sync()
@@ -396,6 +409,54 @@ def cmd_doctor(args) -> int:
                 pass
     except Exception:
         pass
+    return 0
+
+
+def cmd_db_compact(args) -> int:
+    """Audit-22c I5: aggressive DB cleanup. Run when supervisor is
+    stopped (otherwise SQLite contention will block VACUUM).
+
+    Order of operations:
+      1. prune_old_signals(30d)
+      2. prune_old_orders(30d, resolved-only)
+      3. prune_orphan_resolutions
+      4. ANALYZE
+      5. VACUUM (rewrites the file, reclaims space — REQUIRES
+         exclusive lock so this is a "stop the supervisor first" op)
+    """
+    from pathlib import Path
+    from src.core import db
+    from src.core.config import LOGS_DIR
+    if (LOGS_DIR / "_supervisor.pid").exists():
+        print(
+            "supervisor is running — VACUUM requires exclusive lock.\n"
+            "stop it first: `pmq stop && pmq db-compact && pmq start`"
+        )
+        return 1
+    sz_before = db.DB_PATH.stat().st_size / (1024 * 1024)
+    print(f"db size before: {sz_before:.1f} MB")
+    n_sig = db.prune_old_signals(retention_days=30)
+    print(f"  pruned signals (>30d): {n_sig}")
+    n_ord = db.prune_old_orders(retention_days=30)
+    print(f"  pruned resolved orders (>30d): {n_ord}")
+    n_stale = db.prune_stale_paper_orders(retention_minutes=60)
+    print(f"  pruned stale paper-mode submitted orders (>1h): {n_stale}")
+    n_orph = db.prune_orphan_resolutions()
+    print(f"  pruned orphan resolutions: {n_orph}")
+    with db.cursor() as c:
+        c.execute("ANALYZE")
+    print(f"  ANALYZE complete")
+    # VACUUM cannot run inside a transaction. With autocommit
+    # (isolation_level=None) we can issue it directly.
+    try:
+        db.get_conn().execute("VACUUM")
+        print(f"  VACUUM complete")
+    except Exception as exc:
+        print(f"  VACUUM failed: {exc}")
+        return 1
+    sz_after = db.DB_PATH.stat().st_size / (1024 * 1024)
+    pct = (1 - sz_after / sz_before) * 100 if sz_before > 0 else 0
+    print(f"db size after: {sz_after:.1f} MB ({pct:.0f}% reclaimed)")
     return 0
 
 
@@ -868,6 +929,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="run /portfolio/settlements ingest now (also fires daily via supervisor)",
     ).set_defaults(func=cmd_ingest_settlements)
 
+    sp = sub.add_parser(
+        "paper-autoclose",
+        help="(audit-22c I2) synthesize 'manual_close' resolutions for "
+             "paper positions whose markets closed >grace ago without a "
+             "real settlement landing. Hourly via supervisor too.",
+    )
+    sp.add_argument(
+        "--grace-minutes", type=int, default=60,
+        help="how long past close_time before auto-closing (default 60)",
+    )
+    sp.set_defaults(func=cmd_paper_autoclose)
+
     sub.add_parser(
         "killcheck",
         help="evaluate kill criteria; auto-disables breached modules",
@@ -911,6 +984,13 @@ def build_parser() -> argparse.ArgumentParser:
              "supervisor pid, DB size, recent fills, disabled modules, "
              "latest alert, open positions",
     ).set_defaults(func=cmd_doctor)
+
+    sub.add_parser(
+        "db-compact",
+        help="(audit-22c I5) prune old rows + VACUUM the DB. "
+             "REQUIRES supervisor stopped (exclusive lock). Reclaims "
+             "disk after long paper runs.",
+    ).set_defaults(func=cmd_db_compact)
 
     sp = sub.add_parser(
         "predeploy",

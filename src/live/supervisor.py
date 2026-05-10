@@ -278,6 +278,11 @@ async def _runner_lifecycle() -> None:
     last_settlement_ingest: date | None = None
     last_no_fills_check: float = 0.0
     last_wal_checkpoint: float = 0.0
+    # Audit-22c I2: hourly settlement ingest cadence so expired positions
+    # don't sit on the open list waiting for the daily cron tick. Tracks
+    # monotonic seconds, not date — this is independent of the once-per-
+    # day daily_snapshot bucket.
+    last_hourly_settlement: float = 0.0
     # Audit-22 C6: streak counter lives on _SUPERVISOR_RUNTIME_STATE so
     # the inner coroutine can read+write across iterations. Reset here
     # so a fresh supervisor startup begins with a clean slate.
@@ -390,6 +395,41 @@ async def _runner_lifecycle() -> None:
                     except Exception as exc:
                         print(f"[supervisor] no-fills check failed: {exc}", flush=True)
                 today = datetime.now(timezone.utc).date()
+                # Audit-22c I2: HOURLY settlement ingest + paper-mode
+                # auto-close so expired positions don't get stuck on
+                # the open list waiting for the daily cron. Cheap —
+                # the REST ingest uses since=max(settled_ts)-24h so
+                # it only fetches deltas after the first run.
+                if (time.monotonic() - last_hourly_settlement) > 3600:
+                    try:
+                        from src.core.settlements import ingest_settlements_once_sync
+                        n_h = ingest_settlements_once_sync()
+                        if n_h:
+                            print(
+                                f"[supervisor] hourly settlement ingest: "
+                                f"{n_h} rows changed", flush=True,
+                            )
+                        # Paper-mode auto-close: any open paper position
+                        # whose market closed >1h ago AND still has no
+                        # resolution gets a synthetic close at last
+                        # known mid. Without this, paper positions
+                        # accumulate forever on the dashboard's open
+                        # list — the user sees "expired Nh ago" but
+                        # the row never moves to /positions closed.
+                        from src.core.settlements import paper_autoclose_expired
+                        n_ac = paper_autoclose_expired()
+                        if n_ac:
+                            print(
+                                f"[supervisor] paper auto-close: "
+                                f"{n_ac} expired positions resolved",
+                                flush=True,
+                            )
+                    except Exception as exc:
+                        print(
+                            f"[supervisor] hourly settlement ingest failed: {exc}",
+                            flush=True,
+                        )
+                    last_hourly_settlement = time.monotonic()
                 # Settlement ingest runs FIRST (non-blocking on failure)
                 # so today's daily snapshot reads enriched data when
                 # available. Per session-4 plan A.5.
@@ -478,6 +518,7 @@ async def _runner_lifecycle() -> None:
                         from src.core.db import (
                             prune_old_signals, prune_old_orders,
                             prune_orphan_resolutions,
+                            prune_stale_paper_orders,
                         )
                         loop = asyncio.get_running_loop()
                         n_sig = await asyncio.wait_for(
@@ -492,17 +533,29 @@ async def _runner_lifecycle() -> None:
                             ),
                             timeout=30.0,
                         )
+                        # Audit-22c I5: paper-mode stale-submitted prune.
+                        # Catches the rotting-orders bloat that
+                        # prune_old_orders misses (200k 'submitted' rows
+                        # on a 3-day paper run, observed pre-fix).
+                        n_stale = await asyncio.wait_for(
+                            loop.run_in_executor(
+                                None, lambda: prune_stale_paper_orders(
+                                    retention_minutes=60),
+                            ),
+                            timeout=30.0,
+                        )
                         n_orph = await asyncio.wait_for(
                             loop.run_in_executor(
                                 None, prune_orphan_resolutions,
                             ),
                             timeout=60.0,  # cross-table EXISTS check is slower
                         )
-                        if n_sig or n_ord or n_orph:
+                        if n_sig or n_ord or n_stale or n_orph:
                             print(
                                 f"[supervisor] db prune: signals={n_sig} "
                                 f"resolved_orders={n_ord} "
-                                f"orphan_resolutions={n_orph} (>30d / orphan)",
+                                f"stale_paper_orders={n_stale} "
+                                f"orphan_resolutions={n_orph}",
                                 flush=True,
                             )
                     except asyncio.TimeoutError:

@@ -217,6 +217,130 @@ def _has_30day_paper_log(venue: Optional[str] = None) -> bool:
     return len(days) >= 30
 
 
+# Audit-22c I1: forward-test gate parameters. Replaces the calendar-only
+# 30-day gate with a STATISTICAL + EXECUTION-EDGE gate that's the
+# actual test of whether a strategy is worth real money:
+#   - n_fills >= MIN_FORWARD_FILLS:    enough sample to estimate edge
+#   - CLV per contract > 0:            execution edge present
+# A strategy with 30 calendar days of paper but 4 fills has not been
+# forward-tested. A strategy with 200 fills but consistent negative CLV
+# is being bled by adverse selection — flipping it to live is malpractice.
+# These thresholds replace, not augment, the calendar gate.
+MIN_FORWARD_FILLS_PER_MODULE = 30
+MIN_FORWARD_CLV_USD_PER_CONTRACT = 0.0
+
+
+def _forward_test_summary(
+    *, venue: str, module_id: Optional[str] = None,
+) -> dict:
+    """Audit-22c I1: compute forward-testing stats for a venue + module.
+
+    Returns:
+      n_fills_settled: count of paper-mode settled fills
+      avg_clv_per_contract: average YES-equivalent edge per contract
+                            (positive = good execution, negative = bled)
+      total_clv_dollars: sum of (yes_eq_edge × qty) across fills
+      meets_threshold: True if both n_fills and CLV thresholds pass
+
+    All math in YES-equivalent axis (consistent with positions.py
+    convention). NO-side fills are converted at the boundary so the
+    sign is correct — same fix as the audit-22b CLV-axis bug.
+    """
+    where = (
+        "WHERE f.mode = 'paper' "
+        "  AND f.venue = ? "
+        "  AND r.settlement_value_cents IS NOT NULL"
+    )
+    params: list = [venue]
+    if module_id:
+        where += " AND f.module_id = ?"
+        params.append(module_id)
+    try:
+        from src.core import db
+        with db.cursor() as c:
+            c.execute(
+                "SELECT f.fill_price, f.qty, f.action, f.side, "
+                "       r.settlement_value_cents "
+                "  FROM fills f "
+                "  JOIN market_resolutions r "
+                "    ON r.market_ticker = f.market_ticker "
+                f" {where}",
+                params,
+            )
+            rows = list(c.fetchall())
+    except Exception:
+        return {
+            "n_fills_settled": 0, "total_clv_dollars": 0.0,
+            "avg_clv_per_contract": 0.0, "meets_threshold": False,
+        }
+    if not rows:
+        return {
+            "n_fills_settled": 0, "total_clv_dollars": 0.0,
+            "avg_clv_per_contract": 0.0, "meets_threshold": False,
+        }
+    n = 0
+    total_qty = 0
+    cum_clv = 0.0
+    for r in rows:
+        try:
+            fill_px = float(r["fill_price"])
+            payout = float(r["settlement_value_cents"]) / 100.0
+            qty = int(r["qty"])
+            side = r["side"]
+            action = r["action"]
+            yes_eq_fill = fill_px if side == "yes" else (1.0 - fill_px)
+            yes_eq_action = (
+                action if side == "yes"
+                else ("sell" if action == "buy" else "buy")
+            )
+            edge = (
+                payout - yes_eq_fill if yes_eq_action == "buy"
+                else yes_eq_fill - payout
+            )
+            cum_clv += edge * qty
+            total_qty += qty
+            n += 1
+        except (TypeError, ValueError):
+            continue
+    if total_qty == 0:
+        avg = 0.0
+    else:
+        avg = cum_clv / total_qty
+    meets = (
+        n >= MIN_FORWARD_FILLS_PER_MODULE
+        and avg > MIN_FORWARD_CLV_USD_PER_CONTRACT
+    )
+    return {
+        "n_fills_settled": n,
+        "total_clv_dollars": cum_clv,
+        "avg_clv_per_contract": avg,
+        "meets_threshold": meets,
+    }
+
+
+def _has_forward_test_passed(
+    *, venue: str, modules: list[str],
+) -> tuple[bool, str]:
+    """Audit-22c I1: per-module forward-test gate (replaces 30-day cal).
+
+    Returns (passed, reason). `passed` is True only if every module
+    in `modules` has n_fills >= threshold AND avg_clv > 0 on `venue`.
+    `reason` is a human-readable summary of which modules failed.
+    """
+    failures: list[str] = []
+    for mid in modules:
+        s = _forward_test_summary(venue=venue, module_id=mid)
+        if not s["meets_threshold"]:
+            failures.append(
+                f"{mid}: {s['n_fills_settled']} fills, "
+                f"avg_clv=${s['avg_clv_per_contract']:+.4f}/ct "
+                f"(need n≥{MIN_FORWARD_FILLS_PER_MODULE} AND avg_clv>0)"
+            )
+    if failures:
+        return False, " | ".join(failures)
+    return True, f"all {len(modules)} modules cleared n≥{MIN_FORWARD_FILLS_PER_MODULE} + positive CLV"
+
+
 def _has_positive_backtest_for_active_modules(active_module_ids: list[str]) -> bool:
     """True if logs/ contains a recent (≤30d) backtest_<module>_*.json
     with positive Sortino for every active module.
@@ -267,18 +391,24 @@ def assert_kalshi_live_gating(*, active_module_ids: list[str]) -> None:
     Splitting matters: a Kalshi-only operator can promote Kalshi without
     needing PM paper history, and vice versa.
     """
-    if not _has_30day_paper_log(venue="kalshi"):
-        # Audit-22 P0: rc=86 = "operator action required"; supervisor
-        # halts immediately rather than restart-looping for an hour.
+    # Audit-22c I1: forward-test gate — n≥30 fills + positive CLV per
+    # active Kalshi module. Replaces the 30-day calendar gate which
+    # said nothing about whether the strategy actually worked. The
+    # legacy _has_30day_paper_log is preserved for reference / migration
+    # but no longer load-bearing.
+    kalshi_modules = [m for m in active_module_ids if not m.startswith("cross_venue_")]
+    passed, reason = _has_forward_test_passed(
+        venue="kalshi", modules=kalshi_modules,
+    )
+    if not passed:
         sys.stderr.write(
-            "kalshi live mode refused: no 30-day Kalshi-active paper-mode "
-            "session log found in logs/paper/. Run paper mode against Kalshi "
-            "for 30 days first (CLAUDE.md P6.c).\n"
+            f"kalshi live mode refused: forward-test gate failed.\n"
+            f"  {reason}\n"
+            f"Promotion requires ≥{MIN_FORWARD_FILLS_PER_MODULE} settled "
+            f"paper-mode fills per active module AND positive average CLV "
+            f"per contract on those fills (the actual test of execution edge).\n"
         )
         raise SystemExit(86)
-    # Filter active modules to Kalshi-relevant ones (skip cross_venue_*
-    # which require both venues paper-validated, handled by PM gate).
-    kalshi_modules = [m for m in active_module_ids if not m.startswith("cross_venue_")]
     if not _has_positive_backtest_for_active_modules(kalshi_modules):
         sys.stderr.write(
             "kalshi live mode refused: missing positive-Sortino backtest report "
@@ -327,15 +457,6 @@ def assert_polymarket_live_gating(*, active_module_ids: list[str]) -> None:
         )
         raise SystemExit(86)
 
-    if not _has_30day_paper_log(venue="polymarket"):
-        sys.stderr.write(
-            "polymarket live mode refused: no 30-day Polymarket-active "
-            "paper-mode session log found in logs/paper/. Run paper mode "
-            "with POLYMARKET_API_KEY_ID set for 30 days first "
-            "(CLAUDE.md P6.c). Note: PM .com Becker data does NOT count "
-            "as .US calibration.\n"
-        )
-        raise SystemExit(86)
     # PM-relevant active modules: any cross_venue_* (uses PM execution)
     # plus FLB residual (venue-agnostic, runs on PM if mappings populated)
     # plus IFF (venue-agnostic). Module 0 lip_mm is Kalshi-only and is
@@ -344,6 +465,22 @@ def assert_polymarket_live_gating(*, active_module_ids: list[str]) -> None:
         m for m in active_module_ids
         if m.startswith("cross_venue_") or m in ("flb_residual", "informed_flow_fader")
     ]
+    # Audit-22c I1: same forward-test gate for PM (n≥30 + +CLV per
+    # PM-relevant module on the PM venue specifically).
+    if pm_relevant:
+        passed, reason = _has_forward_test_passed(
+            venue="polymarket", modules=pm_relevant,
+        )
+        if not passed:
+            sys.stderr.write(
+                f"polymarket live mode refused: forward-test gate failed.\n"
+                f"  {reason}\n"
+                f"Promotion requires ≥{MIN_FORWARD_FILLS_PER_MODULE} settled "
+                f"paper-mode fills per PM-relevant module on PM AND positive "
+                f"average CLV per contract.\n"
+                f"  (PM .com Becker data does NOT count as .US calibration.)\n"
+            )
+            raise SystemExit(86)
     if pm_relevant and not _has_positive_backtest_for_active_modules(pm_relevant):
         sys.stderr.write(
             "polymarket live mode refused: missing positive-Sortino backtest "
@@ -2686,7 +2823,16 @@ class Runner:
         market RIGHT NOW. Called once at startup (so the dashboard
         doesn't show "—" for the first 60s) and again on each loop
         cycle. Returns count of rows written. Errors are swallowed
-        per-ticker so one bad market doesn't drop the whole batch."""
+        per-ticker so one bad market doesn't drop the whole batch.
+
+        Audit-22c I3: the upsert ALWAYS bumps `ts` even if mid is
+        unchanged. The dashboard's stale-pill (5 min threshold)
+        previously fired on quiet markets where the WS subscription
+        was healthy but no book updates were arriving — the operator
+        couldn't distinguish "WS dropped" from "market is sleepy."
+        Now: subscription-health drives freshness; mid value tracks
+        actual book moves separately.
+        """
         try:
             # Race-safe snapshot: copy the dict first, THEN iterate.
             # `list(self._markets.items())` raised

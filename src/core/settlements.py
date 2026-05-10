@@ -319,9 +319,120 @@ def apply_lifecycle_settlement(payload: dict) -> bool:
     )
 
 
+def paper_autoclose_expired(*, grace_seconds: int = 3600) -> int:
+    """Audit-22c I2: synthesize a 'manual_close' resolution for any
+    paper-mode position whose underlying market closed more than
+    `grace_seconds` ago AND still has no real resolution.
+
+    Why: paper-mode positions on real Kalshi markets never receive
+    real settlements (the bot didn't place a real order, so
+    /portfolio/settlements has no row for it). The supervisor's
+    daily REST ingest catches markets where SOMEONE traded, but
+    even WS lifecycle has gaps. Without an auto-close, expired
+    paper positions sit on /positions open list indefinitely,
+    making the dashboard accumulate dead rows.
+
+    Strategy: for each open paper-mode position whose market_mids
+    history shows close_time < now - grace AND no market_resolutions
+    row exists, write a synthetic resolution sourced as
+    `paper_autoclose` using the LAST KNOWN MID as settlement value.
+    The mid is a fair "where the market thought it was going" proxy
+    — for a true settlement we'd need 0/100 cents but in paper this
+    is the cleanest defensible approach.
+
+    Returns count of resolutions added. Idempotent — won't overwrite
+    a real resolution if one arrives later (REST/WS sources take
+    precedence per source_precedence in upsert_market_resolution).
+    """
+    from src.core.positions import list_positions
+    n_added = 0
+    try:
+        # Read open paper positions
+        positions = list_positions(include_closed=False, mode_filter="paper")
+    except Exception as exc:
+        logger.warning("autoclose_list_positions_failed",
+                       extra={"error": str(exc)})
+        return 0
+    now = datetime.now(timezone.utc)
+    for p in positions:
+        ticker = p.market_ticker
+        # Pull the close_time from market_mids (recorded each refresh)
+        close_ts = None
+        last_mid = None
+        try:
+            with db.cursor() as c:
+                c.execute(
+                    "SELECT expires_ts, yes_mid_cents FROM market_mids "
+                    " WHERE market_ticker = ? "
+                    " ORDER BY ts DESC LIMIT 1",
+                    (ticker,),
+                )
+                row = c.fetchone()
+                if row:
+                    close_ts = row["expires_ts"]
+                    last_mid = row["yes_mid_cents"]
+        except Exception:
+            continue
+        if not close_ts:
+            continue
+        try:
+            close_dt = datetime.fromisoformat(close_ts.replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            continue
+        if (now - close_dt).total_seconds() < grace_seconds:
+            continue
+        # Already resolved? Skip.
+        try:
+            with db.cursor() as c:
+                c.execute(
+                    "SELECT 1 FROM market_resolutions "
+                    " WHERE market_ticker = ? LIMIT 1",
+                    (ticker,),
+                )
+                if c.fetchone():
+                    continue
+        except Exception:
+            continue
+        # Synthesize. yes_mid_cents → settlement_value_cents (we use
+        # the last seen mid as a proxy for actual settlement). Tag
+        # source=paper_autoclose so it's never confused with real
+        # REST/WS sources — and the upsert precedence allows real
+        # data to overwrite this later.
+        cents = int(last_mid) if last_mid is not None else 50
+        cents = max(0, min(100, cents))
+        result = "yes" if cents >= 50 else "no"
+        try:
+            changed = db.upsert_market_resolution(
+                market_ticker=ticker,
+                event_ticker=None,
+                market_result=result,
+                settlement_value_cents=cents,
+                settled_ts=close_ts,
+                determined_ts=close_ts,
+                source="paper_autoclose",
+                raw={"note": "synthetic from last mid for stuck paper position"},
+            )
+            if changed:
+                n_added += 1
+                logger.info(
+                    "paper_position_autoclosed",
+                    extra={"ticker": ticker, "settle_cents": cents,
+                           "from_mid": last_mid,
+                           "expired_hours_ago": round(
+                               (now - close_dt).total_seconds() / 3600, 1)},
+                )
+        except Exception as exc:
+            logger.warning(
+                "paper_autoclose_failed",
+                extra={"ticker": ticker, "error": str(exc)},
+            )
+    return n_added
+
+
 __all__ = [
     "ingest_settlements",
     "ingest_settlements_loop",
     "ingest_settlements_once_sync",
+    "paper_autoclose_expired",
     "apply_lifecycle_settlement",
 ]

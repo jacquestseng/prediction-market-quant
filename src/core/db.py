@@ -355,6 +355,15 @@ RESOLUTION_SOURCE_PRECEDENCE = {
     # it overwrites the synthetic.
     "paper_market_finalized": 15,
     "backtest": 10,            # backtest writebacks — least authoritative
+    # Audit-22c I2: paper-mode auto-close for stuck expired positions.
+    # Lowest precedence — gets overwritten by ANY real source. Used
+    # only as a defense against the dashboard accumulating dead rows
+    # when Kalshi takes a long time to publish settlement.
+    "paper_autoclose": 5,
+    # Test-only source for unit tests that need to seed resolution
+    # rows without going through the real ingest paths. Bottom of
+    # the precedence ladder so it can never override real data.
+    "test": 1,
     # Audit P3-8: gaps (10/15/20/30) leave room for future sources to
     # slot in (e.g., a 25-precedence "manual_correction" if Kalshi
     # disputes a settlement and the operator hand-records it).
@@ -618,6 +627,39 @@ def prune_old_signals(*, retention_days: int = 30) -> int:
     try:
         with cursor() as c:
             c.execute("DELETE FROM signals WHERE ts < ?", (cutoff,))
+            return c.rowcount or 0
+    except Exception:
+        return 0
+
+
+def prune_stale_paper_orders(*, retention_minutes: int = 60) -> int:
+    """Audit-22c I5: aggressively prune paper-mode orders past the
+    order TTL window. Paper-mode 'submitted' orders that are >1 hour
+    old never went anywhere — the paper sim either filled them within
+    the TTL (in which case status becomes 'filled') or the runner
+    moved on to the next quote refresh (leaving status as 'submitted'
+    indefinitely).
+
+    Distinct from `prune_old_orders` which only touches NON-submitted
+    rows and uses a 30-day cutoff. This catches the rotting-orders
+    bloat that `prune_old_orders` misses (200k 'submitted' rows on a
+    3-day paper run, observed in audit-22c).
+
+    LIVE/demo orders are NEVER pruned by this — those reflect real
+    state on the venue and the cap rollup needs them. Paper-mode
+    only.
+
+    Returns count deleted.
+    """
+    from datetime import timedelta as _td
+    cutoff = (datetime.now(timezone.utc) - _td(minutes=retention_minutes)).isoformat()
+    try:
+        with cursor() as c:
+            c.execute(
+                "DELETE FROM orders "
+                " WHERE ts < ? AND mode = 'paper' AND status = 'submitted'",
+                (cutoff,),
+            )
             return c.rowcount or 0
     except Exception:
         return 0

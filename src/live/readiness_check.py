@@ -112,16 +112,52 @@ def _check_pm_key(*, want_live: bool) -> CheckResult:
 
 
 def _check_paper_log(*, venue: str, want_live: bool) -> CheckResult:
+    """Audit-22c I1: legacy 30-day calendar gate kept as INFO check
+    only — the new gate is forward-test (n≥30 fills + +CLV per
+    module) which lives in _check_forward_test below."""
     if not want_live:
         return CheckResult(f"paper_log_{venue}", "SKIP",
                            f"{venue} not promoting to live")
     from src.live.runner import _has_30day_paper_log
     if _has_30day_paper_log(venue=venue):
         return CheckResult(f"paper_log_{venue}", "OK",
-                           f"≥30 distinct days with engagement records")
-    return CheckResult(f"paper_log_{venue}", "FAIL",
-                       f"need 30 distinct days of {venue}-active paper "
-                       f"sessions (CLAUDE.md P6.c)")
+                           f"≥30 distinct days with engagement records (legacy)")
+    return CheckResult(f"paper_log_{venue}", "WARN",
+                       f"<30 distinct days of {venue}-active paper sessions "
+                       f"(legacy gate; the load-bearing test is forward-test)")
+
+
+def _check_forward_test(*, venue: str, modules: list[str], want_live: bool) -> CheckResult:
+    """Audit-22c I1: forward-test gate replaces the calendar gate.
+    Requires ≥30 settled paper fills per active module on this venue
+    AND positive average CLV per contract (= execution edge actually
+    present, not just "we ran for a while")."""
+    if not want_live:
+        return CheckResult(f"forward_test_{venue}", "SKIP",
+                           f"{venue} not promoting to live")
+    if not modules:
+        return CheckResult(f"forward_test_{venue}", "SKIP",
+                           f"no active modules for {venue}")
+    from src.live.runner import (
+        _has_forward_test_passed, MIN_FORWARD_FILLS_PER_MODULE,
+        _forward_test_summary,
+    )
+    passed, reason = _has_forward_test_passed(venue=venue, modules=modules)
+    if passed:
+        per_mod = []
+        for m in modules:
+            s = _forward_test_summary(venue=venue, module_id=m)
+            per_mod.append(
+                f"{m} n={s['n_fills_settled']} avg_clv=${s['avg_clv_per_contract']:+.4f}"
+            )
+        return CheckResult(
+            f"forward_test_{venue}", "OK",
+            "; ".join(per_mod),
+        )
+    return CheckResult(
+        f"forward_test_{venue}", "FAIL",
+        f"forward-test gate failed: {reason}",
+    )
 
 
 def _check_backtest(*, active_modules: list[str]) -> CheckResult:
@@ -273,9 +309,17 @@ async def run_readiness_checks(*, target_mode: str = "live") -> list[CheckResult
     checks.append(_check_db_writable())
     checks.append(_check_kalshi_key())
     checks.append(_check_pm_key(want_live=pm_live))
+    # Audit-22c I1: forward-test (n + CLV) is the load-bearing gate.
+    # Paper-log calendar check is now WARN-only (legacy).
     checks.append(_check_paper_log(venue="kalshi", want_live=want_live))
+    checks.append(_check_forward_test(
+        venue="kalshi", modules=kalshi_modules, want_live=want_live,
+    ))
     if pm_live:
         checks.append(_check_paper_log(venue="polymarket", want_live=True))
+        checks.append(_check_forward_test(
+            venue="polymarket", modules=pm_modules, want_live=True,
+        ))
     checks.append(_check_backtest(active_modules=kalshi_modules))
     if pm_live:
         checks.append(_check_backtest(active_modules=pm_modules))
