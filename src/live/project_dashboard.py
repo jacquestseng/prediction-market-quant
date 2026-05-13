@@ -3297,10 +3297,18 @@ def _page_now(query: dict | None = None) -> str:
     bankroll = float(_bankroll_dynamic_usd(mode=flt_mode))
     cum_realised = bankroll - bankroll_static
     # Unrealised MTM from list_positions for this mode.
-    from src.core.positions import list_positions, positions_summary
-    open_positions = list_positions(
-        include_closed=False, mode_filter=flt_mode,
+    # Audit-23.18 follow-up F5: consolidate per-(ticker, venue, mode)
+    # rows BEFORE computing the KPIs. The cross-module case
+    # (flb_residual +8 + manual_flatten -4 on KXWTI = +4 net) would
+    # otherwise count as 2 opens with double-counted collateral. Same
+    # fix applied to /positions; this keeps Overview's headline cards
+    # in sync.
+    from src.core.positions import (
+        list_positions, positions_summary, consolidated_view,
     )
+    open_positions = consolidated_view(list_positions(
+        include_closed=False, mode_filter=flt_mode,
+    ))
     unreal_total = sum(
         (float(p.unrealised_pnl_usd or 0) for p in open_positions), 0.0,
     )
@@ -8245,7 +8253,6 @@ def _page_positions(query: dict | None = None) -> str:
             p for p in positions
             if fee_lookup.get((p.venue, p.market_ticker), "quadratic") == flt_fee_tier
         ]
-    summary = positions_summary(positions)
     # Audit-23.18 follow-up: consolidate cross-module rows for display
     # so the open table shows one row per Kalshi position (was: one row
     # per (ticker, module) which split KXWTI flb+manual_flatten + KXAPRPOTUS
@@ -8258,6 +8265,13 @@ def _page_positions(query: dict | None = None) -> str:
         [p for p in positions if p.market_result is None]
     )
     closed_pos = [p for p in positions if p.market_result is not None]
+    # Summary is computed from the CONSOLIDATED open list + per-module
+    # closed list. Pre-23.18-follow-up the cards summed per-module open
+    # rows so a KXWTI flb +8 / manual −4 net +4 position was counted as
+    # TWO opens with double-counted cap_at_risk ($7.52 + $3.72 = $11.24
+    # instead of $3.75). Notional + open_count + by_venue counts now
+    # match the dashboard's table 1:1.
+    summary = positions_summary(open_pos + closed_pos)
 
     # Audit-23.14: filter bar simplified to a single inline form —
     # module + sort + fee + ticker + event are all uniform compact
