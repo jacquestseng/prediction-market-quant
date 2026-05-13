@@ -32,6 +32,160 @@ RECONCILE_INTERVAL_SECONDS = 6 * 3600
 _PERSIST_STATE: dict[str, int] = {}
 
 
+def _backfill_missing_fills(rest_fills: list[dict]) -> int:
+    """Audit-23.18: insert Kalshi REST fills not already in local DB.
+
+    Dedupe key is `trade_id` (the canonical Kalshi per-execution id).
+    For each REST fill whose trade_id isn't already in `fills.trade_id`
+    AND that has a matching (kalshi_order_id, qty) heuristic miss too,
+    insert a new fill row.
+
+    Side+action translation rule (from
+    research/kalshi_docs/websockets/user_fills.md vs REST observation):
+    Kalshi REST reports ask-side fills (user's SELL YES) as
+    `action=sell side=no`, while WS reports them as
+    `action=sell side=yes`. We normalise to the WS / user-intent
+    convention so `_signed_qty` math stays consistent:
+      REST 'sell no'  -> stored as side=yes action=sell fill_price=yes_px
+      REST 'buy yes'  -> stored as side=yes action=buy  fill_price=yes_px (no change)
+      REST 'buy no'   -> stored as side=no  action=buy  fill_price=no_px
+      REST 'sell yes' -> stored as side=no  action=sell fill_price=no_px (by symmetry)
+
+    Module attribution: lookup by (kalshi_order_id) -> orders table;
+    fall back to client_order_id prefix heuristic; final fallback
+    "unknown".
+
+    Returns count of new rows inserted.
+    """
+    from decimal import ROUND_HALF_UP as _RHU
+    n_new = 0
+    for f in rest_fills:
+        trade_id = f.get("trade_id") or f.get("fill_id")
+        if not trade_id:
+            continue
+        # Skip if already present (dedupe by trade_id).
+        with db.cursor() as c:
+            c.execute(
+                "SELECT 1 FROM fills WHERE trade_id = ? LIMIT 1",
+                (str(trade_id),),
+            )
+            if c.fetchone() is not None:
+                continue
+        # Also skip if same kalshi_order_id + qty already in DB and
+        # trade_id was missing in the legacy row. The legacy row was
+        # populated via WS before the audit-23.18 column landed; the
+        # uq_fills_trade_id partial index protects forward but doesn't
+        # block here.
+        kid = f.get("order_id")
+        qty_dec = Decimal(str(f.get("count_fp", 0)))
+        if qty_dec <= 0:
+            continue
+        qty = int(qty_dec.quantize(Decimal("1"), rounding=_RHU))
+        with db.cursor() as c:
+            c.execute(
+                "SELECT 1 FROM fills WHERE kalshi_order_id = ? AND qty = ? "
+                "AND trade_id IS NULL LIMIT 1",
+                (kid, qty),
+            )
+            if c.fetchone() is not None:
+                # Legacy row likely covers it — don't double-insert.
+                continue
+        # Translate REST -> user-intent side+price.
+        rest_side = (f.get("side") or "yes").lower()
+        rest_action = (f.get("action") or "buy").lower()
+        if rest_action == "sell":
+            user_side = "yes" if rest_side == "no" else "no"
+        else:
+            user_side = rest_side
+        if user_side == "yes":
+            fill_price = str(f.get("yes_price_dollars", "0"))
+        else:
+            fill_price = str(f.get("no_price_dollars", "0"))
+        ts = f.get("created_time") or datetime.now(timezone.utc).isoformat()
+        ticker = f.get("ticker") or f.get("market_ticker")
+        cli = f.get("client_order_id")
+        fee = str(f.get("fee_cost", "0"))
+        # Module attribution: orders table is authoritative.
+        module_id = "unknown"
+        try:
+            with db.cursor() as c:
+                if kid:
+                    c.execute(
+                        "SELECT module_id FROM orders "
+                        " WHERE kalshi_order_id = ? LIMIT 1",
+                        (str(kid),),
+                    )
+                    row = c.fetchone()
+                    if row and row["module_id"]:
+                        module_id = str(row["module_id"])
+                if module_id == "unknown" and cli:
+                    c.execute(
+                        "SELECT module_id FROM orders "
+                        " WHERE client_order_id = ? LIMIT 1",
+                        (str(cli),),
+                    )
+                    row = c.fetchone()
+                    if row and row["module_id"]:
+                        module_id = str(row["module_id"])
+        except Exception:
+            pass
+        try:
+            with db.cursor() as c:
+                c.execute(
+                    """INSERT INTO fills
+                    (ts, mode, module_id, market_ticker, side, action, qty,
+                     fill_price, fee, simulated, client_order_id, kalshi_order_id,
+                     fee_type, fee_model_version, venue, event_ticker,
+                     raw_json, trade_id)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        ts,
+                        "live",
+                        module_id,
+                        ticker,
+                        user_side,
+                        rest_action,
+                        qty,
+                        fill_price,
+                        fee,
+                        0,
+                        cli,
+                        kid,
+                        None,
+                        "centicent_2026_02",
+                        "kalshi",
+                        None,
+                        '{"source":"reconcile_fills_backfill"}',
+                        str(trade_id),
+                    ),
+                )
+                n_new += 1
+                # Flip the parent order to filled (matches WS path).
+                if cli:
+                    try:
+                        c.execute(
+                            "UPDATE orders SET status='filled' "
+                            "WHERE client_order_id = ?",
+                            (str(cli),),
+                        )
+                    except Exception:
+                        pass
+        except Exception as exc:
+            logger.warning(
+                "reconcile_fills_backfill_insert_failed",
+                extra={"trade_id": str(trade_id), "error": str(exc)},
+            )
+    if n_new > 0:
+        alerts.warn(
+            "reconciliation_fill_backfilled",
+            f"REST poll backfilled {n_new} fill(s) missing from WS path. "
+            f"Check WS user_fills delivery — repeated occurrences indicate "
+            f"a real subscription gap.",
+            n_backfilled=n_new,
+        )
+    return n_new
+
+
 async def reconcile_balance(client: KalshiClient, *, internal_balance: Optional[Decimal]) -> None:
     """Compare Kalshi-reported balance vs our internal expectation.
 
@@ -104,6 +258,37 @@ async def reconcile_balance(client: KalshiClient, *, internal_balance: Optional[
         )
 
 
+async def reconcile_fills_fast(client: KalshiClient) -> int:
+    """Audit-23.18 follow-up: 5-minute cadence REST fill backfill.
+
+    The full `reconcile_fills` runs at the 6h reconcile interval and
+    fires count-drift alerts; for the high-frequency safety net we
+    only need the backfill itself (cheap: 1 REST call + small DB
+    writes per missing fill). The operator-stated goal is "missed
+    fills surface within minutes, not hours" — the 6h gap from
+    audit-23.18 was the post-deploy operator's first concern.
+
+    Returns the number of newly-ingested fills. Caller can swallow.
+    """
+    # Pull a short window — last 15 min of fills should cover the
+    # 5-min cadence plus generous slack. Smaller window = faster
+    # REST response and lower DB cost.
+    now_dt = datetime.now(timezone.utc)
+    min_ts = int((now_dt - timedelta(minutes=15)).timestamp())
+    try:
+        data = await client.get(
+            "/portfolio/fills",
+            params={"limit": 500, "min_ts": min_ts},
+        )
+    except Exception as exc:
+        logger.warning(
+            "reconcile_fills_fast_fetch_failed", extra={"error": str(exc)}
+        )
+        return 0
+    fills = data.get("fills", []) or []
+    return _backfill_missing_fills(fills)
+
+
 async def reconcile_fills(client: KalshiClient) -> None:
     """Compare last 6h of Kalshi-reported fills vs our internal fill log.
 
@@ -114,6 +299,15 @@ async def reconcile_fills(client: KalshiClient) -> None:
     bot with 22 lifetime fills + 9 in last 6h showed phantom
     drift=13 = 22-9. The persistent-drift escalation in line 150
     then flipped on after two cycles and raised a spurious CRITICAL.
+
+    Audit-23.18: on top of the count-and-alert path, ACTIVELY
+    BACKFILL any Kalshi-side fill missing from our local DB. The
+    KXWTI-T94.99 / KXTOPMONTHLY-JUS / KXAAAGASM-5.00 incidents
+    (2026-05-13) had the bot's WS user_fills handler miss real
+    fills — the orders went out, filled on Kalshi, but the runner's
+    `_n_fills_last_60s`, `_cum_pnl_usd`, risk ledger, position book,
+    and dashboard all stayed blind to them. A safety-net REST poll
+    closes that gap without changing any WS plumbing.
     """
     now_ts = int(datetime.now(timezone.utc).timestamp())
     cutoff_dt = (
@@ -131,7 +325,16 @@ async def reconcile_fills(client: KalshiClient) -> None:
     fills = data.get("fills", []) or []
     n_kalshi = len(fills)
 
-    # Count internal fills in same 6h window
+    # Audit-23.18: backfill missing fills (trade_id-based dedupe). Any
+    # Kalshi fill whose trade_id is not in the local fills table is a
+    # WS gap we can recover from. Uses the same translation rule as the
+    # audit-23.18 repair script: REST 'sell no' = user-intent SELL YES
+    # (the Kalshi REST convention reports ask-side closes as sell-no
+    # even when the actual user intent was sell-yes). See
+    # scripts/audit_23_18_repair.py for the rationale.
+    n_backfilled = _backfill_missing_fills(fills)
+
+    # Count internal fills in same 6h window (after backfill)
     with db.cursor() as c:
         c.execute(
             "SELECT COUNT(*) AS n FROM fills WHERE ts >= ? AND mode IN ('live','demo')",
@@ -253,6 +456,17 @@ async def reconcile_positions(
     # Determine which tickers the bot has ever traded on Kalshi-live.
     # Used to partition Kalshi-side positions into bot-tracked vs
     # manual (operator iOS / web trades that the bot never placed).
+    #
+    # Audit-23.18: ALSO include tickers the bot has ever placed an
+    # ORDER on, even if no fill was recorded locally. The KXWTI-T94.99
+    # incident (2026-05-13) had the bot place a BUY YES 4 @ $0.94
+    # order that filled on Kalshi but never had a WS user_fill
+    # delivered. Without the orders-side join here, reconcile saw
+    # Kalshi position=+4, bot position=0, and classified KXWTI as
+    # "manual-only" — no CRITICAL alert despite a real attribution
+    # gap. Including orders.market_ticker means: if the bot has any
+    # write intent on a ticker, ANY position-side mismatch is treated
+    # as a bot-tracked drift (and fires CRITICAL).
     bot_known_tickers: set[str] = set()
     try:
         with db.cursor() as c:
@@ -262,6 +476,12 @@ async def reconcile_positions(
                 "  AND COALESCE(venue, 'kalshi') = 'kalshi'"
             )
             bot_known_tickers = {r["market_ticker"] for r in c.fetchall()}
+            c.execute(
+                "SELECT DISTINCT market_ticker FROM orders "
+                "WHERE mode IN ('live','demo') "
+                "  AND COALESCE(venue, 'kalshi') = 'kalshi'"
+            )
+            bot_known_tickers |= {r["market_ticker"] for r in c.fetchall()}
     except Exception:
         bot_known_tickers = set(bot_positions.keys())
 
@@ -356,8 +576,17 @@ async def reconcile_orders(client: KalshiClient) -> None:
         oid = o.get("order_id")
         if cid and oid:
             kalshi_by_client_id[cid] = oid
+    # Audit-23.18: distinguish FILLED from CANCELLED before marking
+    # zombie. The pre-23.18 reconcile_orders marked any 'submitted' row
+    # missing from Kalshi resting as 'cancelled' after 5min — but an
+    # order that FILLED (and so left the resting book) was also marked
+    # cancelled, hiding real fill divergence. Now: check the local
+    # fills table first; if a fill exists for the order's
+    # kalshi_order_id, mark filled. Otherwise mark cancelled (as
+    # before).
     backfilled = 0
     cancelled = 0
+    marked_filled = 0
     cutoff = (
         datetime.now(timezone.utc) - timedelta(minutes=5)
     ).isoformat()
@@ -380,9 +609,31 @@ async def reconcile_orders(client: KalshiClient) -> None:
                     )
                     backfilled += 1
                 continue
-            # Not in Kalshi's resting list. If it's older than the
-            # cutoff, treat as zombie.
-            if ts and ts < cutoff:
+            # Not in Kalshi's resting list. Two options:
+            #   (a) The order was FILLED — local fills table should
+            #       have a row keyed by kalshi_order_id. The audit-23.18
+            #       _backfill_missing_fills path will have already
+            #       ingested any REST fill we missed, so a missing local
+            #       fill here means the order genuinely didn't fill.
+            #   (b) The order was CANCELLED (server-side group
+            #       eviction, rate-limit reject, etc.).
+            ts_old_enough = ts and ts < cutoff
+            if not ts_old_enough:
+                continue
+            fill_present = False
+            if kid:
+                c.execute(
+                    "SELECT 1 FROM fills WHERE kalshi_order_id = ? LIMIT 1",
+                    (str(kid),),
+                )
+                fill_present = c.fetchone() is not None
+            if fill_present:
+                c.execute(
+                    "UPDATE orders SET status = 'filled' WHERE id = ?",
+                    (r["id"],),
+                )
+                marked_filled += 1
+            else:
                 c.execute(
                     "UPDATE orders SET status = 'cancelled' WHERE id = ?",
                     (r["id"],),
@@ -418,15 +669,16 @@ async def reconcile_orders(client: KalshiClient) -> None:
         bot_value=str(len(rows)),
         drift=str(true_drift),
         note=(
-            f"backfilled {backfilled}, cancelled {cancelled}, "
-            f"unresolved {true_drift}"
+            f"backfilled {backfilled}, filled {marked_filled}, "
+            f"cancelled {cancelled}, unresolved {true_drift}"
         ),
     )
-    if backfilled or cancelled:
+    if backfilled or cancelled or marked_filled:
         logger.info(
             "reconcile_orders_swept",
             extra={
                 "backfilled": backfilled,
+                "marked_filled": marked_filled,
                 "cancelled": cancelled,
                 "unresolved": true_drift,
                 "kalshi_resting": len(resting),
@@ -618,15 +870,26 @@ async def reconcile_loop(client: KalshiClient, stop_event: asyncio.Event,
     # needs to be quick — if the bot accumulates excess resting
     # orders, sub-10-min sweep cancels the OTM tail before market
     # moves trigger a cascade.
-    CAP_ENFORCEMENT_INTERVAL = 5 * 60  # 5 minutes
+    #
+    # Audit-23.18 follow-up: the FAST inner cadence ALSO runs:
+    #   * reconcile_fills_fast — REST backfill of WS-missed fills
+    #     (the 6h gap was operator-rejected post-deploy; "minutes,
+    #     not hours")
+    #   * reconcile_orders      — flips zombie 'submitted' rows to
+    #     filled/cancelled within 5 min instead of up to 6h
+    #   * reconcile_positions   — fires CRITICAL drift within 5 min
+    # The 6h full cycle still runs reconcile_balance + the
+    # count-and-alert reconcile_fills (which would spam at 5min
+    # cadence — drift counts are noisy over short windows).
+    FAST_RECONCILE_INTERVAL = 5 * 60  # 5 minutes
     last_full_recon = 0.0
-    last_cap_sweep = 0.0
+    last_fast = 0.0
     import time as _time
     while not stop_event.is_set():
         try:
             now = _time.monotonic()
             do_full = (now - last_full_recon) >= RECONCILE_INTERVAL_SECONDS
-            do_cap = (now - last_cap_sweep) >= CAP_ENFORCEMENT_INTERVAL
+            do_fast = (now - last_fast) >= FAST_RECONCILE_INTERVAL
             if do_full:
                 internal_balance: Optional[Decimal] = None
                 if balance_fn is not None:
@@ -637,7 +900,24 @@ async def reconcile_loop(client: KalshiClient, stop_event: asyncio.Event,
                                        extra={"error": str(exc)})
                 await reconcile_balance(client, internal_balance=internal_balance)
                 await reconcile_fills(client)
-                await reconcile_orders(client)
+                last_full_recon = now
+            if do_fast:
+                # Audit-23.18: backfill any WS-missed fills first
+                # (closes the position-tracking gap), THEN reconcile
+                # orders (which checks the now-up-to-date fills table
+                # to distinguish filled-vs-cancelled zombies), THEN
+                # reconcile positions (which uses the now-up-to-date
+                # position book).
+                try:
+                    await reconcile_fills_fast(client)
+                except Exception as exc:
+                    logger.warning("reconcile_fills_fast_error",
+                                   extra={"error": str(exc)})
+                try:
+                    await reconcile_orders(client)
+                except Exception as exc:
+                    logger.warning("reconcile_orders_fast_error",
+                                   extra={"error": str(exc)})
                 if position_book_fn is not None:
                     try:
                         await reconcile_positions(
@@ -646,27 +926,26 @@ async def reconcile_loop(client: KalshiClient, stop_event: asyncio.Event,
                     except Exception as exc:
                         logger.warning("reconcile_positions_loop_error",
                                        extra={"error": str(exc)})
-                last_full_recon = now
-            if do_cap:
                 try:
                     await enforce_caps(client)
                 except Exception as exc:
                     logger.warning("enforce_caps_error",
                                    extra={"error": str(exc)})
-                last_cap_sweep = now
+                last_fast = now
         except Exception as exc:
             logger.warning("reconcile_loop_error", extra={"error": str(exc)})
-        # Wake up at least every CAP_ENFORCEMENT_INTERVAL so the cap
-        # sweep doesn't miss its slot.
+        # Wake up at least every FAST_RECONCILE_INTERVAL so the fast
+        # cycle doesn't miss its slot.
         try:
             await asyncio.wait_for(
-                stop_event.wait(), timeout=CAP_ENFORCEMENT_INTERVAL
+                stop_event.wait(), timeout=FAST_RECONCILE_INTERVAL
             )
         except asyncio.TimeoutError:
             continue
 
 
 __all__ = [
-    "reconcile_balance", "reconcile_fills", "reconcile_positions",
-    "reconcile_orders", "enforce_caps", "reconcile_loop",
+    "reconcile_balance", "reconcile_fills", "reconcile_fills_fast",
+    "reconcile_positions", "reconcile_orders", "enforce_caps",
+    "reconcile_loop",
 ]

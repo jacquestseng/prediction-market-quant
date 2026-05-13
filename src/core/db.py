@@ -498,6 +498,19 @@ def _ensure_schema_columns(conn: sqlite3.Connection) -> None:
         # market_mids row for the ticker; staleness is bounded by
         # the WS broadcast cadence (real-time on liquid markets).
         ("market_resolutions", "closing_mid", "TEXT"),
+        # Audit-23.18: fills.trade_id captures Kalshi WS user_fills'
+        # canonical per-execution identifier (per
+        # research/kalshi_docs/websockets/user_fills.md the trade_id
+        # field is REQUIRED and unique per matched fill). Used as the
+        # primary dedupe key on the new uq_fills_trade_id index — the
+        # legacy uq_fills_dedupe(mode,ticker,cli,ts,qty,fill_price) was
+        # ts-sensitive, so a WS retransmission 37s later inserted a
+        # second row for the same actual execution. The KXAPRPOTUS
+        # manflatten 2026-05-13 incident (608/609 duplicate at +37s
+        # offset) traced to this. Also fed by the REST /portfolio/fills
+        # backfill path so a missed WS event still dedupes correctly
+        # against a later REST pull. Legacy rows are NULL.
+        ("fills", "trade_id", "TEXT"),
     ]
     import logging as _logging
     _migration_logger = _logging.getLogger(__name__)
@@ -540,6 +553,25 @@ def _ensure_schema_columns(conn: sqlite3.Connection) -> None:
         )
     except sqlite3.OperationalError:
         pass
+    # Audit-23.18: partial UNIQUE index on fills(venue, trade_id) where
+    # trade_id is non-null. Kalshi WS user_fills + REST /portfolio/fills
+    # both expose a unique per-execution trade_id (see
+    # research/kalshi_docs/websockets/user_fills.md). Using trade_id as
+    # the primary dedupe key closes the WS-retransmission case the old
+    # uq_fills_dedupe missed (608/609 duplicate at +37s offset; same
+    # kalshi_order_id, same qty, same fill_price, different ts).
+    # Partial index = no constraint on legacy rows where trade_id IS
+    # NULL (paper sim, backtest, pre-23.18 rows).
+    try:
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_fills_trade_id "
+            "ON fills(venue, trade_id) WHERE trade_id IS NOT NULL"
+        )
+    except sqlite3.OperationalError as exc:
+        _migration_logger.warning(
+            "schema_migration_failed",
+            extra={"table": "fills", "index": "uq_fills_trade_id", "error": str(exc)},
+        )
 
 
 def close_conn() -> None:
@@ -583,7 +615,14 @@ def insert_fill(
     fee_model_version: Optional[str] = None,
     event_ticker: Optional[str] = None,
     raw: Optional[dict] = None,
+    trade_id: Optional[str] = None,
 ) -> None:
+    """Insert a fill row. Audit-23.18: `trade_id` is the Kalshi per-
+    execution identifier (from WS user_fills.trade_id or REST
+    /portfolio/fills.trade_id). When provided, the
+    uq_fills_trade_id(venue, trade_id) partial index dedupes against
+    WS retransmissions and any later REST backfill of the same fill.
+    None for paper-sim and backtest fills (no venue trade)."""
     venue = getattr(fill, "venue", "kalshi") or "kalshi"
     with cursor() as c:
         try:
@@ -591,8 +630,8 @@ def insert_fill(
                 """INSERT INTO fills
                 (ts, mode, module_id, market_ticker, side, action, qty,
                  fill_price, fee, simulated, client_order_id, kalshi_order_id,
-                 fee_type, fee_model_version, venue, event_ticker, raw_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                 fee_type, fee_model_version, venue, event_ticker, raw_json, trade_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     fill.fill_time.isoformat(),
                     mode,
@@ -611,10 +650,12 @@ def insert_fill(
                     venue,
                     event_ticker,
                     json.dumps(raw or {}),
+                    trade_id,
                 ),
             )
         except sqlite3.IntegrityError:
             # uniqueness collision = already inserted via JSONL backfill
+            # or duplicate WS delivery (uq_fills_trade_id partial index).
             pass
 
 

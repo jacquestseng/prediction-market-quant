@@ -361,6 +361,17 @@ LIP_EXCLUDED_SERIES_PREFIXES: tuple = (
     "KXWTIM",         # WTI oil monthly
     "KXBRENT",        # Brent crude (any cadence)
     "KXALBUMEQUIV",   # music album equivalents
+    # Audit-23.18: daily POTUS approval reading with 0.2%-wide strikes.
+    # Operator-flagged after KXAPRPOTUS-26MAY15-40.3 ran lip_mm to a
+    # 23 ct net-NO position (~$17 deployed) and required manual
+    # flatten. The original config comment said POTUS approval was OK
+    # for LIP MM — that assumed weekly/monthly approval markets with
+    # wide strikes (>=5%). Daily readings with 0.2% strikes are
+    # news/event-driven (any single press conference moves mid by
+    # multiple strikes); same adverse-selection class as KXAAAGASD.
+    # Weekly POTUS approval and other politics markets at wider
+    # strikes remain eligible.
+    "KXAPRPOTUS",     # daily POTUS approval rating, 0.2% strikes
     # ----------------------------------------------------------------
     # Audit-23.13: esports — single-team-fight loss flips a $0.85
     # favorite to $0.30 in seconds. Same gamma class as MLB props.

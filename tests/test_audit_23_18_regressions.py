@@ -1,0 +1,575 @@
+"""Audit-23.18 regressions — fill-pipeline data integrity.
+
+Triggered by the 2026-05-13 incident where three distinct drift modes
+coexisted on the live bot:
+
+  1. **Duplicate fills**: WS user_fills delivered the same fill twice
+     ~37s apart (KXAPRPOTUS manflatten id=608/609). The
+     uq_fills_dedupe index keyed on ts so the second delivery slipped
+     past the partial-index check.
+
+  2. **Missed fills**: bot placed BUY YES 4 @ $0.94 on KXWTI-T94.99;
+     order filled on Kalshi but the WS user_fill event never arrived.
+     Bot's risk ledger, dashboard, fill counters, and position book
+     all stayed blind. Order sat with status='submitted' indefinitely.
+
+  3. **Reconcile blind spot**: KXWTI ended up with kalshi=+4, bot=0.
+     reconcile_positions partitioned the drift into "manual-only"
+     because the bot had no fills on KXWTI — even though it had
+     placed an order — so no CRITICAL alert fired.
+
+Plus REST-side conventions:
+
+  4. **REST sell-no translation**: Kalshi REST /portfolio/fills
+     reports a user's SELL YES as `side=no action=sell`, while WS
+     user_fills reports the same fill as `side=yes action=sell`.
+     The audit-23.18 backfill normalises REST to user-intent so
+     `_signed_qty` math stays consistent.
+
+  5. **LIP MM exclusion**: KXAPRPOTUS daily POTUS-approval narrow
+     strikes are added to LIP_EXCLUDED_SERIES_PREFIXES.
+
+See CLAUDE.md changelog audit-23.18 and
+scripts/audit_23_18_repair.py for the operator forensic tool.
+"""
+from __future__ import annotations
+
+import sqlite3
+from datetime import datetime, timezone
+from decimal import Decimal
+
+import pytest
+
+from src.core import db
+
+
+# ---- 1. trade_id dedupe (uq_fills_trade_id partial index) -----------
+
+
+def _make_fill_dict(**kw) -> dict:
+    base = dict(
+        ts=datetime.now(timezone.utc).isoformat(),
+        mode="live",
+        module_id="lip_mm",
+        market_ticker="KXTEST-A",
+        side="yes",
+        action="buy",
+        qty=10,
+        fill_price="0.30",
+        fee="0.01",
+        simulated=0,
+        client_order_id="pmq-test-1",
+        kalshi_order_id="kal-test-1",
+        fee_type=None,
+        fee_model_version="centicent_2026_02",
+        venue="kalshi",
+        event_ticker=None,
+        raw_json="{}",
+        trade_id="trade-A",
+    )
+    base.update(kw)
+    return base
+
+
+def _insert_raw(d: dict) -> int:
+    """Raw insert that bypasses db.insert_fill so we can verify the
+    UNIQUE index itself, not the wrapper's try/except."""
+    cols = ",".join(d.keys())
+    qs = ",".join(["?"] * len(d))
+    with db.cursor() as c:
+        c.execute(
+            f"INSERT INTO fills ({cols}) VALUES ({qs})",
+            tuple(d.values()),
+        )
+        return int(c.lastrowid)
+
+
+def test_trade_id_dedupe_blocks_ws_retransmission(monkeypatch):
+    """Same trade_id, same venue → second insert must raise
+    IntegrityError. This is the KXAPRPOTUS 608/609 case: WS
+    redelivered the same fill 37s later; the old uq_fills_dedupe was
+    ts-sensitive and missed it."""
+    f1 = _make_fill_dict(ts="2026-05-13T21:35:00.851+00:00", trade_id="trade-x")
+    _insert_raw(f1)
+    f2 = _make_fill_dict(
+        ts="2026-05-13T21:35:37.832+00:00",  # +37s, like the real incident
+        trade_id="trade-x",
+        client_order_id="pmq-test-DIFFERENT",
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert_raw(f2)
+
+
+def test_trade_id_dedupe_allows_legitimate_partials(monkeypatch):
+    """Different trade_ids on the same order_id must both succeed.
+    The post-repair KXAPRPOTUS 608/619 pair (11.42 + 11.00 partials of
+    the same parent order) is the canonical case."""
+    f1 = _make_fill_dict(
+        ts="2026-05-13T21:35:00.851+00:00", trade_id="trade-partial-1",
+    )
+    _insert_raw(f1)
+    f2 = _make_fill_dict(
+        ts="2026-05-13T21:35:37.832+00:00",
+        trade_id="trade-partial-2",
+        client_order_id="pmq-test-2",
+    )
+    id2 = _insert_raw(f2)
+    assert id2 > 0
+
+
+def test_trade_id_null_falls_through_to_legacy_dedupe(monkeypatch):
+    """Paper / backtest fills with trade_id=NULL must still be allowed
+    in (uq_fills_trade_id is partial). Legacy uq_fills_dedupe takes
+    over for those."""
+    f1 = _make_fill_dict(
+        trade_id=None, client_order_id="pmq-paper-1", mode="paper",
+        ts="2026-05-13T20:00:00+00:00", qty=5, fill_price="0.40",
+    )
+    _insert_raw(f1)
+    f2 = _make_fill_dict(
+        trade_id=None, client_order_id="pmq-paper-2", mode="paper",
+        ts="2026-05-13T20:01:00+00:00", qty=5, fill_price="0.40",
+    )
+    id2 = _insert_raw(f2)
+    assert id2 > 0
+
+
+# ---- 2. _backfill_missing_fills (REST -> local DB) ------------------
+
+
+def _seed_order(client_order_id: str, kalshi_order_id: str, *,
+                module_id: str = "lip_mm",
+                ticker: str = "KXTEST-A",
+                action: str = "buy", side: str = "yes",
+                qty: int = 10, limit_price: str = "0.30") -> None:
+    with db.cursor() as c:
+        c.execute(
+            """INSERT INTO orders
+            (ts, mode, module_id, market_ticker, side, action, qty,
+             limit_price, client_order_id, status, kalshi_order_id,
+             order_group_id, raw_json, venue)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                datetime.now(timezone.utc).isoformat(),
+                "live",
+                module_id,
+                ticker,
+                side,
+                action,
+                qty,
+                limit_price,
+                client_order_id,
+                "submitted",
+                kalshi_order_id,
+                "grp-test",
+                "{}",
+                "kalshi",
+            ),
+        )
+
+
+def test_backfill_missing_fills_inserts_with_module_attribution():
+    """A Kalshi REST fill with no matching local row should be
+    ingested, and the module_id should be resolved from the
+    orders table via kalshi_order_id."""
+    from src.core.reconcile import _backfill_missing_fills
+
+    _seed_order(
+        client_order_id="pmq-flb-bf-1",
+        kalshi_order_id="kal-bf-1",
+        module_id="flb_residual",
+        ticker="KXBF-1",
+    )
+    rest = [{
+        "trade_id": "trade-bf-1",
+        "order_id": "kal-bf-1",
+        "client_order_id": "pmq-flb-bf-1",
+        "ticker": "KXBF-1",
+        "market_ticker": "KXBF-1",
+        "side": "yes",
+        "action": "buy",
+        "count_fp": "4.00",
+        "yes_price_dollars": "0.9400",
+        "no_price_dollars": "0.0600",
+        "fee_cost": "0.020",
+        "created_time": "2026-05-13T21:28:11.911692Z",
+    }]
+    n = _backfill_missing_fills(rest)
+    assert n == 1
+    with db.cursor() as c:
+        c.execute(
+            "SELECT module_id, side, action, qty, fill_price, trade_id "
+            " FROM fills WHERE trade_id = ?",
+            ("trade-bf-1",),
+        )
+        row = c.fetchone()
+    assert row is not None
+    assert row["module_id"] == "flb_residual"
+    assert row["side"] == "yes"
+    assert row["action"] == "buy"
+    assert int(row["qty"]) == 4
+    assert Decimal(row["fill_price"]) == Decimal("0.9400")
+
+
+def test_backfill_translates_rest_sell_no_to_user_intent_sell_yes():
+    """REST reports a user's SELL YES as `action=sell side=no`. The
+    audit-23.18 backfill normalises to user-intent (side=yes,
+    fill_price=yes_price_dollars) so _signed_qty math matches the
+    rest of the bot."""
+    from src.core.reconcile import _backfill_missing_fills
+
+    rest = [{
+        "trade_id": "trade-flip-1",
+        "order_id": "kal-flip-1",
+        "client_order_id": None,
+        "ticker": "KXFLIP-1",
+        "market_ticker": "KXFLIP-1",
+        "side": "no",      # REST convention
+        "action": "sell",  # REST convention for user's SELL YES
+        "count_fp": "4.00",
+        "yes_price_dollars": "0.9300",
+        "no_price_dollars": "0.0700",
+        "fee_cost": "0.020",
+        "created_time": "2026-05-13T21:48:06.137873Z",
+    }]
+    _backfill_missing_fills(rest)
+    with db.cursor() as c:
+        c.execute(
+            "SELECT side, action, fill_price FROM fills WHERE trade_id = ?",
+            ("trade-flip-1",),
+        )
+        row = c.fetchone()
+    assert row is not None
+    # Translated to user-intent.
+    assert row["side"] == "yes"
+    assert row["action"] == "sell"
+    assert Decimal(row["fill_price"]) == Decimal("0.9300")
+
+
+def test_backfill_idempotent_on_existing_trade_id():
+    """Calling backfill twice with the same REST fill should not
+    insert a duplicate (trade_id dedupe)."""
+    from src.core.reconcile import _backfill_missing_fills
+
+    _seed_order(
+        client_order_id="pmq-idem-1",
+        kalshi_order_id="kal-idem-1",
+        ticker="KXIDEM-1",
+    )
+    rest = [{
+        "trade_id": "trade-idem-1",
+        "order_id": "kal-idem-1",
+        "client_order_id": "pmq-idem-1",
+        "ticker": "KXIDEM-1",
+        "market_ticker": "KXIDEM-1",
+        "side": "yes",
+        "action": "buy",
+        "count_fp": "2.00",
+        "yes_price_dollars": "0.50",
+        "no_price_dollars": "0.50",
+        "fee_cost": "0.005",
+        "created_time": "2026-05-13T20:00:00Z",
+    }]
+    n1 = _backfill_missing_fills(rest)
+    n2 = _backfill_missing_fills(rest)
+    assert n1 == 1
+    assert n2 == 0
+
+
+# ---- 3. Reconcile blind spot (orders-only tickers) ------------------
+
+
+def test_reconcile_positions_treats_orders_only_ticker_as_bot_tracked(
+        monkeypatch):
+    """KXWTI incident: bot placed an order but had no fills locally
+    (WS missed). Kalshi reports +4 position. Pre-fix this classified
+    as 'manual-only' and skipped the CRITICAL alert.
+
+    Post-fix: any ticker in the orders table is bot-tracked, so the
+    drift must surface as a bot_drift (CRITICAL)."""
+    from src.core import reconcile as rec
+
+    # Seed an order with no fill — like the KXWTI case.
+    _seed_order(
+        client_order_id="pmq-blind-1",
+        kalshi_order_id="kal-blind-1",
+        ticker="KXBLIND-1",
+        action="buy", side="yes", qty=4, limit_price="0.94",
+    )
+
+    # Stub the KalshiClient: return positions that DIFFER from bot view.
+    class _FakeClient:
+        async def get(self, path, params=None):
+            assert path == "/portfolio/positions"
+            return {
+                "market_positions": [
+                    {"ticker": "KXBLIND-1", "position_fp": "4.00"},
+                ]
+            }
+
+    # Capture alerts
+    fired: list[tuple[str, str]] = []
+
+    def _critical(code, msg, **kw):
+        fired.append((code, msg))
+
+    monkeypatch.setattr("src.live.alerts.critical", _critical)
+
+    import asyncio
+    asyncio.run(rec.reconcile_positions(
+        _FakeClient(),
+        bot_positions={},  # bot has 0 — no fills
+    ))
+    # Pre-fix this would have been silent (manual-only). Post-fix it
+    # must fire CRITICAL because the bot has an order on KXBLIND-1.
+    assert any(c == "reconciliation_position_drift" for c, _ in fired), (
+        "Expected CRITICAL drift alert for orders-only ticker, "
+        f"got: {fired}"
+    )
+
+
+# ---- 4. Reconcile orders: filled vs cancelled distinction -----------
+
+
+def test_reconcile_orders_marks_filled_when_local_fill_present(
+        monkeypatch):
+    """KXWTI submitted order, missing from Kalshi resting, BUT a local
+    fill exists for its kalshi_order_id (e.g. from REST backfill).
+    Should mark FILLED, not cancelled."""
+    from src.core import reconcile as rec
+
+    # Old order, missing from Kalshi resting, has a local fill.
+    old_ts = "2026-05-13T08:00:00+00:00"
+    _seed_order(
+        client_order_id="pmq-filled-1",
+        kalshi_order_id="kal-filled-1",
+        ticker="KXFILLED-1",
+    )
+    with db.cursor() as c:
+        # Backdate the order so it's older than the 5-min cutoff
+        c.execute(
+            "UPDATE orders SET ts = ? WHERE client_order_id = ?",
+            (old_ts, "pmq-filled-1"),
+        )
+        # Seed a fill row keyed by kalshi_order_id
+        c.execute(
+            """INSERT INTO fills
+            (ts, mode, module_id, market_ticker, side, action, qty,
+             fill_price, fee, simulated, client_order_id, kalshi_order_id,
+             venue, trade_id)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                old_ts, "live", "lip_mm", "KXFILLED-1", "yes", "buy",
+                10, "0.30", "0.01", 0,
+                "pmq-filled-1", "kal-filled-1", "kalshi",
+                "trade-filled-1",
+            ),
+        )
+
+    class _FakeClient:
+        async def get(self, path, params=None):
+            return {"orders": []}  # nothing resting
+
+    import asyncio
+    asyncio.run(rec.reconcile_orders(_FakeClient()))
+    with db.cursor() as c:
+        c.execute(
+            "SELECT status FROM orders WHERE client_order_id = ?",
+            ("pmq-filled-1",),
+        )
+        row = c.fetchone()
+    assert row is not None
+    # Pre-fix this would have been 'cancelled'. Post-fix: 'filled'.
+    assert row["status"] == "filled"
+
+
+def test_reconcile_orders_marks_cancelled_when_no_local_fill(monkeypatch):
+    """Symmetric case: old submitted, not in Kalshi resting, NO local
+    fill → cancelled."""
+    from src.core import reconcile as rec
+    old_ts = "2026-05-13T08:00:00+00:00"
+    _seed_order(
+        client_order_id="pmq-zombie-1",
+        kalshi_order_id="kal-zombie-1",
+        ticker="KXZOMBIE-1",
+    )
+    with db.cursor() as c:
+        c.execute(
+            "UPDATE orders SET ts = ? WHERE client_order_id = ?",
+            (old_ts, "pmq-zombie-1"),
+        )
+
+    class _FakeClient:
+        async def get(self, path, params=None):
+            return {"orders": []}
+
+    import asyncio
+    asyncio.run(rec.reconcile_orders(_FakeClient()))
+    with db.cursor() as c:
+        c.execute(
+            "SELECT status FROM orders WHERE client_order_id = ?",
+            ("pmq-zombie-1",),
+        )
+        row = c.fetchone()
+    assert row is not None
+    assert row["status"] == "cancelled"
+
+
+# ---- 5. LIP exclusion of KXAPRPOTUS ---------------------------------
+
+
+def test_kxaprpotus_is_lip_excluded():
+    """Audit-23.18: daily POTUS-approval narrow-strike series joins
+    the gas/oil series in LIP_EXCLUDED_SERIES_PREFIXES. Operator-
+    flagged after the lip_mm position ran to 23 ct net-NO on
+    KXAPRPOTUS-26MAY15-40.3 and required manual flatten."""
+    from src.strategies.lip_mm_config import is_lip_excluded
+
+    assert is_lip_excluded("KXAPRPOTUS-26MAY15-40.3") is True
+    assert is_lip_excluded("KXAPRPOTUS-26MAY15-39.5") is True
+    # Weekly POTUS approval (different prefix) remains eligible
+    assert is_lip_excluded("KXPOTUSWEEKLY-26MAY15-45") is False
+
+
+# ---- 6. Startup-repair pre-flight ----------------------------------
+
+
+class _FakeKalshiClient:
+    """Stub KalshiClient that returns canned responses and records the
+    cancel_order calls. Used by startup_repair tests so we don't hit
+    the live Kalshi API."""
+
+    def __init__(
+        self,
+        *,
+        resting: Optional[list[dict]] = None,
+        fills: Optional[list[dict]] = None,
+        positions: Optional[list[dict]] = None,
+    ):
+        self._resting = resting or []
+        self._fills = fills or []
+        self._positions = positions or []
+        self.cancelled_ids: list[str] = []
+
+    async def get(self, path: str, params: Optional[dict] = None):
+        if path == "/portfolio/orders":
+            return {"orders": self._resting}
+        if path == "/portfolio/fills":
+            return {"fills": self._fills}
+        if path == "/portfolio/positions":
+            return {"market_positions": self._positions}
+        raise AssertionError(f"Unexpected client.get path: {path}")
+
+    async def cancel_order(self, order_id: str) -> None:
+        self.cancelled_ids.append(order_id)
+
+
+from typing import Optional  # noqa: E402  (placed late so the stub above declares it once)
+
+
+def test_startup_repair_cancels_resting_orders():
+    """Pre-flight must cancel every Kalshi resting order — they're
+    from the previous session and the new runner can't manage them at
+    fresh prices."""
+    import asyncio
+    from src.core.startup_repair import run_startup_repair
+
+    client = _FakeKalshiClient(
+        resting=[
+            {"order_id": "kal-A", "ticker": "KXSR-1", "client_order_id": "pmq-x-1"},
+            {"order_id": "kal-B", "ticker": "KXSR-2", "client_order_id": "pmq-x-2"},
+            {"order_id": "kal-C", "ticker": "KXSR-3"},  # no client_order_id
+        ],
+        fills=[],
+        positions=[],
+    )
+    summary = asyncio.run(run_startup_repair(client))
+    assert summary["cancelled"] == 3
+    assert set(client.cancelled_ids) == {"kal-A", "kal-B", "kal-C"}
+    assert summary["cancel_failures"] == 0
+
+
+def test_startup_repair_ingests_missing_fills():
+    """Pre-flight must backfill fills that landed while the bot was
+    down (WS missed them). Uses the same trade_id-dedup helper as the
+    5-min fast cadence."""
+    import asyncio
+    from src.core.startup_repair import run_startup_repair
+
+    client = _FakeKalshiClient(
+        resting=[],
+        fills=[{
+            "trade_id": "trade-startup-1",
+            "order_id": "kal-startup-1",
+            "client_order_id": None,
+            "ticker": "KXSTARTUP-1",
+            "market_ticker": "KXSTARTUP-1",
+            "side": "yes",
+            "action": "buy",
+            "count_fp": "3.00",
+            "yes_price_dollars": "0.50",
+            "no_price_dollars": "0.50",
+            "fee_cost": "0.010",
+            "created_time": "2026-05-13T20:00:00Z",
+        }],
+        positions=[],
+    )
+    summary = asyncio.run(run_startup_repair(client))
+    assert summary["ingested_fills"] == 1
+    # Re-running is a no-op (trade_id dedupe)
+    client._fills_cache_warmed = True  # not strictly needed
+    summary2 = asyncio.run(run_startup_repair(client))
+    assert summary2["ingested_fills"] == 0
+
+
+def test_startup_repair_refuses_on_unrecoverable_drift():
+    """If post-repair drift remains > 0, summary['ok']=False so the
+    supervisor refuses to spawn the runner. The KXWTI-class blind-spot
+    case from audit-23.18: Kalshi reports +2 but bot has no fills.
+    Pre-flight ingests if a REST fill exists; if NOT, drift stays."""
+    import asyncio
+    from src.core.startup_repair import run_startup_repair
+
+    client = _FakeKalshiClient(
+        resting=[],
+        fills=[],
+        positions=[
+            {"ticker": "KXUNRECOVERED-1", "position_fp": "2.00"},
+        ],
+    )
+    summary = asyncio.run(run_startup_repair(client))
+    assert summary["position_drift_rows"] >= 1
+    assert summary["ok"] is False
+    assert "KXUNRECOVERED-1" in summary["sample_drift"]
+
+
+def test_startup_repair_zero_drift_after_ingest():
+    """When REST has the fill AND positions match after ingest, the
+    pre-flight returns ok=True. End-to-end happy path."""
+    import asyncio
+    from src.core.startup_repair import run_startup_repair
+
+    client = _FakeKalshiClient(
+        resting=[],
+        fills=[{
+            "trade_id": "trade-happy-1",
+            "order_id": "kal-happy-1",
+            "client_order_id": None,
+            "ticker": "KXHAPPY-1",
+            "market_ticker": "KXHAPPY-1",
+            "side": "yes",
+            "action": "buy",
+            "count_fp": "5.00",
+            "yes_price_dollars": "0.40",
+            "no_price_dollars": "0.60",
+            "fee_cost": "0.010",
+            "created_time": "2026-05-13T20:00:00Z",
+        }],
+        positions=[
+            {"ticker": "KXHAPPY-1", "position_fp": "5.00"},
+        ],
+    )
+    summary = asyncio.run(run_startup_repair(client))
+    assert summary["ingested_fills"] == 1
+    assert summary["position_drift_rows"] == 0
+    assert summary["ok"] is True

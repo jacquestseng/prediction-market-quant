@@ -2064,6 +2064,13 @@ class Runner:
                 fill_time = datetime.now(timezone.utc)
             client_order_id = msg.get("client_order_id")
             order_id = msg.get("order_id")
+            # Audit-23.18: capture trade_id (canonical per-execution
+            # identifier from Kalshi WS user_fills, per
+            # research/kalshi_docs/websockets/user_fills.md). Used as
+            # primary dedupe key by the uq_fills_trade_id index — closes
+            # the WS-retransmission case (KXAPRPOTUS 2026-05-13 dup
+            # incident). Fall back to fill_id for forward-compat.
+            trade_id = msg.get("trade_id") or msg.get("fill_id")
 
             # Attribute to module by looking up the originating order.
             module_id = "unknown"
@@ -2154,6 +2161,11 @@ class Runner:
                     fill=f, mode=self.settings.mode, module_id=module_id,
                     fee_type=(m.fee_type if m is not None else "standard"),
                     event_ticker=getattr(m, "event_ticker", None) if m is not None else None,
+                    # Audit-23.18: persist raw WS msg + trade_id so any
+                    # later forensic + a REST-side dedupe can pivot on
+                    # trade_id without re-querying Kalshi.
+                    raw=msg,
+                    trade_id=str(trade_id) if trade_id else None,
                 )
             except Exception:
                 logger.warning(

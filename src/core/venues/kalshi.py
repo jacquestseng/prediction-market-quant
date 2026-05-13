@@ -152,8 +152,23 @@ def parse_market(payload: dict) -> Market:
         fee_overrides=payload.get("fee_overrides", {}) or {},
         category=payload.get("category"),
         close_time=_opt_dt(payload.get("close_time")),
+        # Audit-23.18 follow-up: prefer the HARD `expiration_time` over
+        # `expected_expiration_time`. Kalshi exposes both:
+        #   * `expiration_time`         = the contract's hard deadline.
+        #     If no resolution by then, the market auto-settles NO.
+        #   * `expected_expiration_time` = when Kalshi *expects* it
+        #     might resolve (e.g., the next scheduled event date).
+        #     Often EARLIER than the hard deadline.
+        # Pre-fix preferred `expected_*` which made the dashboard's
+        # "Pending settlement / expired Xd ago" label fire prematurely
+        # on still-active markets — KXGTATRAILER-26MAY-26JUN showed
+        # "expired 12d 8h ago" while the actual expiration is
+        # 2026-06-08, with the market still trading. The hard
+        # `expiration_time` is the right field for the "is this past
+        # its deadline" check; lip_mm's MAX_HORIZON_DAYS and FLB's
+        # MAX_TTR_DAYS still bound how far out we'll quote.
         expiration_time=_opt_dt(
-            payload.get("expected_expiration_time") or payload.get("expiration_time")
+            payload.get("expiration_time") or payload.get("expected_expiration_time")
         ),
         raw=payload,
     )

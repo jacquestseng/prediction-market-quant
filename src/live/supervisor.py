@@ -1062,6 +1062,81 @@ def main() -> int:
         # sees a stale banner — annoying but not unsafe.
         pass
 
+    # Audit-23.18 follow-up: startup integrity repair pre-flight.
+    # `pmq start`, `pmq watch`, supervisor restart, computer reboot —
+    # every entry path must reconcile the bot's DB against Kalshi REST
+    # canonical state BEFORE the runner spawns. Without this, restart
+    # can leave the bot blind to: zombie resting orders from the prior
+    # session, fills that landed while the bot was down, position drift
+    # from a partially-flushed previous shutdown. See
+    # src/core/startup_repair.py for the full repair contract.
+    #
+    # Skipped in paper mode (no real Kalshi state to repair). Failures
+    # log a warning but don't block startup unless drift remains after
+    # the repair completes (in which case the supervisor refuses to
+    # spawn the runner — operator must investigate via
+    # scripts/audit_23_18_repair.py).
+    try:
+        from src.core.config import get_settings as _get_settings
+        _settings = _get_settings()
+        if _settings.mode in ("live", "demo"):
+            print(
+                "[supervisor] running startup-repair pre-flight "
+                "(audit-23.18) …",
+                flush=True,
+            )
+            from src.core.startup_repair import run_startup_repair as _ssr
+            from src.core.kalshi_api import KalshiClient as _Kc
+
+            async def _preflight() -> dict:
+                async with _Kc() as _c:
+                    return await _ssr(_c)
+            _summary = asyncio.run(_preflight())
+            print(
+                f"[supervisor] startup-repair: cancelled={_summary['cancelled']} "
+                f"ingested_fills={_summary['ingested_fills']} "
+                f"orders_resolved={_summary['orders_resolved']} "
+                f"drift_rows={_summary['position_drift_rows']} "
+                f"ok={_summary['ok']}",
+                flush=True,
+            )
+            if not _summary["ok"]:
+                _stop = PROJECT_ROOT / "STOP_FOR_USER.md"
+                try:
+                    _stop.write_text(
+                        f"# Startup-repair refused to proceed\n\n"
+                        f"Post-repair position drift remains: "
+                        f"{_summary['position_drift_rows']} ticker(s). "
+                        f"Sample: {_summary['sample_drift']}\n\n"
+                        f"The supervisor will not start the runner until "
+                        f"this is resolved. Investigate via:\n\n"
+                        f"  venv/Scripts/python.exe "
+                        f"scripts/audit_23_18_repair.py\n\n"
+                        f"Apply the recommended fix, then `pmq start` "
+                        f"again.\n",
+                        encoding="utf-8",
+                    )
+                except Exception:
+                    pass
+                _release_supervisor_lock()
+                return 86  # operator-action-required exit code
+        else:
+            print(
+                f"[supervisor] startup-repair skipped (mode={_settings.mode}, "
+                f"no real Kalshi state)",
+                flush=True,
+            )
+    except Exception as _exc:
+        # Repair failures must not silently block a desperate restart.
+        # Log + continue; the 5-min reconcile cycle is the runtime
+        # safety net.
+        print(
+            f"[supervisor] startup-repair FAILED: "
+            f"{type(_exc).__name__}: {_exc}. Continuing — runtime "
+            f"reconcile_loop will catch drift within ~5min.",
+            flush=True,
+        )
+
     # Signal handling: SIGINT (Ctrl-C) and SIGTERM (systemd / pkill /
     # Task Scheduler stop) both should cleanly terminate the runner
     # subprocess before exiting. Without this, a SIGTERM would tear

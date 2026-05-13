@@ -139,10 +139,10 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 
 ## Section B — Project state
 
-The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of audit-23.16 (2026-05-13):
+The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of audit-23.18 (2026-05-13):
 
 - **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq`. Polymarket added as second venue per revised P5.
-- **~28,000 LOC src + 10,000 LOC tests, 498 tests (all passing).** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~50s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
+- **~28,000 LOC src + 10,000 LOC tests, 512 tests (all passing).** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~55s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
 - **Modules** (current optimized config — see `flb_config.py` + `lip_mm_config.py` for tuned constants):
   - **Module 0 lip_mm** — Kalshi-only market maker. Post-at-inside with AS-derived ceiling + skew floor (NOT canonical Avellaneda-Stoikov — see `lip_mm_canonical_form` memory). Cap=15 per market, hard ceiling 2×cap, aggregate 100. **Audit-23.15 EV gates**: two-sided rebate gate (single-sided fills back off to no-rebate score), cross-strike correlation guard (`event_position_fn`), annualized-return gate `MIN_LIP_ANNUALIZED_RETURN_PCT=2%`, realistic `LIP_QUALIFYING_FRACTION=0.65` discount on rebate accrual, hard horizon `MAX_HORIZON_DAYS=45`. Excluded series: sports player props (KXMLBHR/HIT/KS/etc), in-play (KXNHLFIRSTGOAL, KXNBASPREAD), intraday crypto/index, news-driven (KXLLM*, KXALBUMEQUIV), and all daily/weekly/monthly oil+gas (KXAAAGASD/M, KXWTID/M, KXBRENT*).
   - **Module 5 flb_residual** — favorite-longshot residual; **session-19 canonical form: always BUY the favorite side** (no SELL paths). Tuned: favorite band `[0.78, 0.97]`, longshot `[0.01, 0.22]`, max TTR 30d, Kelly 0.25, edge floor $0.003, min annualized EV 5%, min TTR 60min. Per-ticker cap 12, aggregate 200. **Audit-23.16**: per-Bürgi-band realised win rate tracking via `analytics.flb_band_breakdown` — surfaces band-specific underperformance before aggregate kill criterion trips.
@@ -153,7 +153,7 @@ The project is a working multi-module Kalshi + Polymarket.US quant trading syste
 - **Venues** at `src/core/venues/` — common `VenueClient` ABC; concrete `kalshi.py` (RSA-PSS REST + WS at `api.elections.kalshi.com`); `polymarket.py` targets **Polymarket.US** specifically (CFTC DCM #49571, QCX LLC) — Ed25519 signed REST + WS at `api.polymarket.us`, USD fiat, no crypto/wallet. **Not polymarket.com.** Session-19 PM watchlist raised 15 → 50 (PM has ~277 liquid markets out of 500 open). KalshiClient hydrates per-event category and per-series fee_type from the parent endpoints (Kalshi's market.category and market.fee_type are always None).
 - **Runner** at `src/live/runner.py` wires WS + REST + strategies + RiskManager + ExecutionLayer + heartbeats. Cap-aware sizing (clamps Kelly contracts to remaining per-event/module/category headroom). Universe selector diversifies by `event_ticker`. Startup guard fails fast on impossibly tight caps. **Audit-23.16**: LIP universe probe sorted by `period_reward` descending (highest-pool first), same 200-probe budget but ~3-10× more EV-dense coverage. Position-held tickers stay subscribed across watchlist refreshes; FLB ranker tiebreak prefers low-fee tiers. Paper + live maker fills on LIP-eligible markets credit shadow rebate via `credit_maker_fill_lip_shadow` (no longer LIP-MM-only).
 - **Supervisor** at `src/live/supervisor.py` runs the runner with restart-on-failure and refreshes `STATE.md` every 5 minutes.
-- **Persistence**: SQLite at `db/pmq.sqlite` with 16 tables (fills, signals, orders, heartbeats, market_mids, risk_blocks, reconciliation, config_snapshots, alerts, daily_pnl, market_resolutions [audit-23.16 adds `closing_mid` column], backtest_fills, pm_trades, **lip_estimates** [session-19 shadow rebate], daily_pnl_kill_switch). WAL mode + `synchronous=NORMAL` + 10s busy_timeout.
+- **Persistence**: SQLite at `db/pmq.sqlite` with 16 tables (fills [audit-23.18 adds `trade_id` column + `uq_fills_trade_id(venue, trade_id) WHERE trade_id IS NOT NULL` partial unique index], signals, orders, heartbeats, market_mids, risk_blocks, reconciliation, config_snapshots, alerts, daily_pnl, market_resolutions [audit-23.16 adds `closing_mid` column], backtest_fills, pm_trades, **lip_estimates** [session-19 shadow rebate], daily_pnl_kill_switch). WAL mode + `synchronous=NORMAL` + 10s busy_timeout.
 - **Settlements pipeline**: REST `/portfolio/settlements` daily ingest + WS `market_lifecycle_v2` real-time. REST is canonical. Audit-23.16: settlement-upsert captures `closing_mid` from the latest `market_mids` row (kept for future CLV-with-recency-filter enhancement; current `/analyze` CLV is settlement-based since the stored mid is stale for markets unsubscribed before settlement — see [[clv_tracking]]).
 - **Backtests**: `src/backtest/run_flb.py` (with `--queue-priority` for realistic θ=0.60 fill rates per Bürgi 2026 p.36), `run_lip_mm.py`, `run_cme_macro.py`. FLB output reports `ann_return_on_locked_capital_pct` (the actual kill-criterion metric per Section I).
 - **Bayesian calibrator** at `src/core/bayesian_calibration.py` — Bürgi/Deng/Whelan 2026 prior + Le 2026 domain α intercepts. Powers FLB sizing via CI-lower edge. **Audit-23.16**: `compute_empirical_alphas_from_fills` + `apply_empirical_alphas` helpers compute per-Le-domain empirical α from settled fills (N≥30) and bound to ±0.20 from Le's prior. **NOT auto-applied** — operator decides, since current dataset is biased toward FLB's narrow favorite-band entry.
@@ -161,7 +161,7 @@ The project is a working multi-module Kalshi + Polymarket.US quant trading syste
 - **Dashboard** at `src/live/project_dashboard.py` — dark institutional theme, Tailwind + Chart.js via CDN. 4-bucket nav (Trade / Diagnose / Configure / Ops). CLV chart on /performance, LIP shadow rebate section, ticker/event/sort/fee_tier filters on /positions, PT-formatted timestamps everywhere, MTM display with per-contract $ alongside %. **Landing tab: URL `/now`, display label "Overview"** (US spelling throughout; the `/overview` alias keeps legacy bookmarks working). **Audit-23.16 NEW**: `/analyze` tab (US spelling) — strategy breakdowns from settled fills.
 - **CLI** at `src/cli.py` (audit-23.8 prune — 22 commands): `morning`, `doctor`, `readiness`, `predeploy`, `violations`, `status`, `trace`, `universe`, `metrics`, `report`, `backtest`, `alert-test`, `killcheck`, `enable-module`, `disabled-modules`, `panic-stop`, `stop`, `flatten`, `db-compact`, `ingest-settlements`, `resolutions`, `reconcile`.
 - **Fees** at `src/core/fees.py` — Session-19 rewrite: Kalshi `fee_type` (one of 'quadratic'|'quadratic_with_maker_fees'|'flat') lives on the SERIES not the market; `quadratic` (most series) has ZERO maker fee. Polymarket.US uses uniform Θ×C×p×(1−p) banker's-rounded to $0.01 (Θ=+0.05 taker, −0.0125 maker rebate).
-- **Reconcile** at `src/core/reconcile.py` — Audit-23.16 critical fix: reads `position_fp` (V2 fixed-point string) from `/portfolio/positions`, NOT the deprecated `position` integer. Pre-fix every reconcile saw K=0 vs bot holdings → CRITICAL false-positive drift alerts.
+- **Reconcile** at `src/core/reconcile.py` — Audit-23.16 critical fix: reads `position_fp` (V2 fixed-point string) from `/portfolio/positions`, NOT the deprecated `position` integer. Audit-23.18 additions: (a) `_backfill_missing_fills` ingests REST fills missing from local DB on every cycle (closes WS-gap class), (b) `bot_known_tickers` unions fills+orders tables so an orders-only ticker drift fires CRITICAL (KXWTI blind-spot), (c) `reconcile_orders` distinguishes filled-vs-cancelled via local fill lookup (no more zombie orders silently marked cancelled when they actually filled), (d) REST `/portfolio/fills` `action+side` convention is normalised to user-intent (REST `sell no` → bot stores `side=yes action=sell fill_price=yes_price_dollars`).
 - **News killswitch** at `src/live/news_killswitch.py` — Audit-23.16 tuning: `MIN_KEYWORD_MATCHES=2` (was 1) + 300s per-market alert cooldown. Cuts spurious cross-topic matches from ~55/hr to ~1-3/hr while preserving Mitts-Ofir target.
 - **Risk** at `src/core/risk_manager.py` — Session-19 collateral-aware caps: shorts use (1−p)·qty for capital-at-risk. Exposure rollups refresh from `positions.list_positions()`. Cap check includes outstanding-order overhang within the order TTL.
 - **Operator UX**: `STATE.md` (auto-refreshed), `OPERATIONS.md` (runbook), `notes/decisions.md` (promotion/suspension log), `notes/polymarket_setup.md` (Polymarket.US API-key minting checklist — NO wallet/USDC), `scripts/profile.ps1` (PowerShell `pmq` dispatcher), `scripts/install-autostart.ps1` (Windows Task Scheduler).
@@ -490,6 +490,202 @@ visible from both code and docs.
   threshold (legacy single-match preserved as an explicit override).
 
 491 tests passing (was 491 going in). Surgical changes — no regressions.
+
+
+2026-05-13 (session 23.18 — fill-ingestion data-integrity audit:
+trade_id dedupe, REST fill backfill, reconcile blind-spot fix):
+
+Operator-driven audit after the first multi-day live run surfaced
+three coexisting drift modes on real Kalshi trades. **508 tests
+passing** (was 498, +10 new regressions).
+
+### The incident
+Operator paused the bot after dashboard showed duplicate "unknown"
+positions on tickers that the lip_mm/flb_residual modules also held.
+Forensic dump revealed three distinct failure modes:
+
+1. **Duplicate fills** — KXAPRPOTUS manflatten 22ct order had two
+   local fill rows (id 608/609) for the same kalshi_order_id at +37s
+   offset. WS user_fills redelivered the same event; the legacy
+   `uq_fills_dedupe(mode, ticker, cli, ts, qty, fill_price)` index
+   keyed on `ts` so the second copy slipped through.
+
+2. **Missed fills** — flb_residual placed BUY YES 4 @ $0.94 on
+   KXWTI-T94.99 at 08:48; order filled on Kalshi at 21:28 but the
+   WS user_fill event never arrived. Bot stayed blind: risk ledger,
+   `_n_fills_last_60s`, dashboard, position book all missed it.
+   Order sat with status='submitted' indefinitely. Similar gap on
+   KXTOPMONTHLY-JUS and 3 KXAAAGASM-5.00 maker fills (4 + 2 + 1 ct
+   at ~$0.20 each over 11:52-14:16 UTC).
+
+3. **Reconcile blind spot** — `reconcile_positions` partitioned
+   Kalshi-side positions into bot-tracked vs manual-only using the
+   `fills` table to derive `bot_known_tickers`. KXWTI had no local
+   fills (because of #2) so the +4 Kalshi position got classified
+   as manual-only and skipped the CRITICAL alert — even though the
+   bot had explicitly placed an order on that ticker.
+
+### What shipped
+
+**Forensic + repair tool** at
+`scripts/audit_23_18_repair.py` — dry-run by default; `--apply`
+flag runs the actual repair. Pulls Kalshi REST canonical state,
+classifies each local 'submitted' row, ingests missing fills,
+cancels still-resting orders, deletes false-positive dups. Used
+once on 2026-05-13 to cancel 23 zombie orders, ingest 6 missed
+fills, and reconcile bot↔Kalshi positions back to 0 drift. The
+script also discovered a Kalshi REST vs WS convention difference:
+REST `/portfolio/fills` reports ask-side fills (user's SELL YES)
+as `action=sell side=no`, while WS user_fills reports them as
+`action=sell side=yes`. The translation rule is encoded in
+`reconcile._backfill_missing_fills`.
+
+**Schema migration**: `fills.trade_id` column + partial unique
+index `uq_fills_trade_id(venue, trade_id) WHERE trade_id IS NOT
+NULL`. Closes the WS-retransmission case (#1) — same trade_id =
+hard IntegrityError, second insert silently swallowed by
+`db.insert_fill`'s try/except. Distinct trade_ids on the same
+parent order (legitimate partials) both insert cleanly. Legacy
+NULL-trade_id rows fall through to the old `uq_fills_dedupe`.
+
+**WS user_fills handler** (`runner._on_fill`): now captures
+`trade_id` from the msg + persists `raw_json` (was always empty —
+WS handler skipped the `raw=` kwarg). Forward-attack on the
+KXAPRPOTUS-class data loss.
+
+**REST fill backfill** (`reconcile._backfill_missing_fills`):
+runs on every `reconcile_fills` cycle (6h). Walks Kalshi REST
+`/portfolio/fills` last 6h, dedupes by trade_id, inserts any new
+rows with proper REST→user-intent side+price translation and
+module attribution from the orders table. Fires
+`reconciliation_fill_backfilled` warning so the operator notices
+if WS gaps become recurrent. Closes #2.
+
+**Reconcile positions blind-spot fix**
+(`reconcile.reconcile_positions`): `bot_known_tickers` now
+unions `fills.market_ticker` AND `orders.market_ticker`. The
+KXWTI case now fires CRITICAL `reconciliation_position_drift`
+because the bot had an order on the ticker even if no fill was
+recorded locally. Closes #3.
+
+**Filled-vs-cancelled distinction** (`reconcile.reconcile_orders`):
+when an old 'submitted' row is missing from Kalshi resting, check
+the local fills table for a matching `kalshi_order_id`. If a fill
+exists, mark `status='filled'`; else mark `status='cancelled'`.
+Pre-fix every such order got marked cancelled, hiding real fill
+divergence.
+
+**KXAPRPOTUS exclusion**
+(`strategies/lip_mm_config.LIP_EXCLUDED_SERIES_PREFIXES`): the
+daily POTUS-approval narrow-strike series (0.2% buckets) is now
+excluded — same news/event-driven adverse-selection class as the
+already-excluded daily/weekly/monthly gas series. The original
+config comment about POTUS approval being OK applied to weekly
+markets with wider strikes; daily 0.2% buckets are a different
+microstructure.
+
+### Files touched
+- `src/core/db.py` — `fills.trade_id` migration +
+  `uq_fills_trade_id` partial index; `insert_fill` takes
+  `trade_id=` kwarg.
+- `src/core/reconcile.py` — `_backfill_missing_fills` helper;
+  `reconcile_fills` calls it; `reconcile_positions` includes
+  orders-side tickers in `bot_known_tickers`; `reconcile_orders`
+  distinguishes filled-vs-cancelled.
+- `src/live/runner.py` — `_on_fill` captures trade_id + persists
+  raw_json.
+- `src/strategies/lip_mm_config.py` — KXAPRPOTUS prefix.
+- `scripts/audit_23_18_repair.py` — NEW forensic + repair tool.
+- `tests/test_audit_23_18_regressions.py` — NEW (10 tests).
+
+### Known caveats (not fixed this audit)
+- Order objects calling `create_order` with a stale
+  `order_group_id` get bare 400 'invalid parameters' from Kalshi.
+  Out-of-session manual flatten via raw POST should call
+  `create_order_group()` first to obtain a fresh group_id. The
+  bot's normal-operation write path stays correct (its group_id
+  refreshes at runner startup).
+
+### audit-23.18 follow-up (2026-05-13 +N hours after first deploy)
+
+Operator-driven post-deploy review surfaced three further concerns
+that audit-23.18 didn't cover. All addressed in the same session:
+
+**Follow-up F1 — Fast reconcile cadence**
+The 6h reconcile cycle was operator-rejected: "missed fills should
+surface within minutes, not hours". Decoupled `_backfill_missing_fills`
+into a new `reconcile_fills_fast()` (15-min REST window, no count/
+alert overhead) and ran it at the existing 5-min cadence alongside
+`reconcile_orders` + `reconcile_positions`. The full 6h cycle keeps
+the heavier `reconcile_balance` + count-and-alert
+`reconcile_fills` (which would spam at 5min).
+
+  * Files: `src/core/reconcile.py` (new `reconcile_fills_fast`,
+    `reconcile_loop` cadence split: 5min fast / 6h full).
+
+**Follow-up F2 — expiration_time field preference**
+`parse_market` preferred Kalshi's `expected_expiration_time` (when
+they THOUGHT the market might resolve early) over `expiration_time`
+(the hard deadline). On markets like KXGTATRAILER-26MAY-26JUN
+("before June 2026") the cached `expires_ts` was 2026-05-01 while
+the actual deadline is 2026-06-08, causing the dashboard's
+"Pending settlement / expired Xd ago" banner to fire prematurely.
+
+  * Files: `src/core/venues/kalshi.py:155` (prefer `expiration_time`).
+  * One-shot SQL re-set the cached `expires_ts` on all open-position
+    tickers.
+
+**Follow-up F3 — Startup integrity pre-flight**
+Every `pmq start`, `pmq watch`, supervisor restart, or post-reboot
+launch now runs `src.core.startup_repair.run_startup_repair(client)`
+BEFORE spawning the runner. Steps:
+
+  A. Pull canonical Kalshi REST state (resting + 48h fills + positions)
+  B. Cancel ALL still-resting orders (previous session's quotes are
+     at stale prices; new runner will re-quote at fresh prices)
+  C. Backfill any fills missing locally (same helper as the 5-min
+     fast cadence — single source of truth)
+  D. Reconcile order statuses (flip zombies to filled/cancelled)
+  E. Verify post-repair position drift. If drift > 0, the supervisor
+     writes STOP_FOR_USER.md and exits rc=86 — operator must
+     investigate via `scripts/audit_23_18_repair.py`.
+
+  Paper mode skips the pre-flight (no real Kalshi state to repair).
+
+  * Files: `src/core/startup_repair.py` (NEW),
+    `src/live/supervisor.py:main` (pre-flight invocation before
+    `_go()`).
+  * 4 new tests in `tests/test_audit_23_18_regressions.py` cover
+    cancel-resting, ingest-missing, refuse-on-drift, happy-path.
+
+**Follow-up F4 — Existing `unknown` row re-attribution**
+The 8 pre-existing `module_id='unknown'` fills (from manflatten
++ orphan maker fills) were re-attributed via one-shot SQL update:
+
+  * 5 rows with `cli LIKE 'pmq-{manflatten|dbg|gasflat}-*'` →
+    `module_id='manual_flatten'` (operator manual activity).
+  * 3 rows with `cli=None` BUT `kalshi_order_id` matching a
+    cancelled `lip_mm` order (audit script missed the kid lookup
+    in Phase C.5) → `module_id='lip_mm'`.
+
+  Production `_backfill_missing_fills` (reconcile_fills_fast path)
+  DOES do the kid lookup correctly; the gap was only in the one-
+  shot historical script.
+
+### Restart resilience contract (new in audit-23.18 follow-up)
+
+Operator promise: **`pmq start`, `pmq stop`, computer crash, power
+loss — any entry path always reconciles to Kalshi REST canonical
+state before placing a new order.**
+
+  * Supervisor's startup pre-flight is the cold-start safety net.
+  * 5-min `reconcile_loop` is the runtime safety net.
+  * 6h `reconcile_fills` + `reconcile_balance` is the long-cycle
+    drift detector (count + critical alert).
+  * `scripts/audit_23_18_repair.py` is the operator forensic tool
+    (dry-run by default; `--apply` to repair manually).
+
+  512 tests passing (was 508 pre-followup, +4 startup_repair).
 
 
 2026-05-13 (session 23.17 — mode-env pollution defense, LIP net-edge

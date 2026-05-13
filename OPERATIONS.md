@@ -365,13 +365,35 @@ Three ways to launch — pick by what you need to see:
 
 The supervisor is the canonical way to run. It will:
 
-1. Launch `python -m src.live.runner` as a subprocess.
-2. Catch crashes, log the traceback, wait 30s, relaunch.
-3. Cap at 10 restarts per hour. If exceeded, write
+1. **Pre-flight integrity repair (audit-23.18, every start in live/demo)**
+   — see `src/core/startup_repair.py`. Pulls Kalshi REST canonical
+   state, cancels every still-resting order (previous session's
+   quotes are at stale prices), backfills any missing fills, resolves
+   zombie 'submitted' rows, verifies post-repair position drift = 0.
+   If drift remains, writes `STOP_FOR_USER.md` and exits **rc=86**.
+   Operator must investigate via `scripts/audit_23_18_repair.py`
+   before the runner will start. Paper mode skips the pre-flight.
+2. Launch `python -m src.live.runner` as a subprocess.
+3. Catch crashes, log the traceback, wait 30s, relaunch.
+4. Cap at 10 restarts per hour. If exceeded, write
    `STOP_FOR_USER.md` and halt.
-4. Refresh `STATE.md` every 5 minutes.
-5. Roll up `daily_pnl` once per UTC day.
-6. Write `health.json` every 60s.
+5. Refresh `STATE.md` every 5 minutes.
+6. Roll up `daily_pnl` once per UTC day.
+7. Write `health.json` every 60s.
+
+### Restart resilience contract (audit-23.18)
+
+`pmq start | pmq stop | computer crash | power loss` — every entry
+path **always reconciles to Kalshi REST canonical state before
+placing a new order**. Three safety nets, in increasing latency:
+
+| Safety net | Cadence | What it catches |
+|---|---|---|
+| Startup pre-flight (`src/core/startup_repair.py`) | every `pmq start` | Resting orders from previous session, fills missed during downtime, zombie 'submitted' rows, position drift |
+| `reconcile_fills_fast` + `reconcile_orders` + `reconcile_positions` | **5 min** | WS-dropped fills, intra-session zombie orders, real-time position drift (CRITICAL alert) |
+| `reconcile_balance` + count-and-alert `reconcile_fills` | 6 h | Long-cycle balance drift + sustained fill-count divergence |
+
+Operator forensic tool: `venv/Scripts/python.exe scripts/audit_23_18_repair.py` (dry-run by default; `--apply` to repair).
 
 ```powershell
 # Start (default = paper mode against prod data)
