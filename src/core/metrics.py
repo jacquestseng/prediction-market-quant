@@ -69,7 +69,12 @@ class MetricResult:
     mean_capital_deployed_dollars: Optional[float]
 
     # Maker quality
-    mean_clv_pct: Optional[float]
+    # Audit-23.10: `mean_clv_pct` was declared, never populated, never
+    # displayed — dead field. Removed. CLV lives at the dashboard layer
+    # via _clv_summary (FLB only) and at the runner layer via
+    # _forward_test_summary (per-module dispatch). The maker-equivalent
+    # is _maker_forward_test_summary's `avg_realised_only_per_ct` and
+    # `avg_with_rebate_per_ct`.
     mean_adverse_selection_dollars: Optional[float]
 
     # LIP
@@ -381,7 +386,6 @@ def compute_metrics(
         ann_return_on_locked_capital_pct=ann_ret,
         mean_holding_days=mean_days,
         mean_capital_deployed_dollars=mean_cap,
-        mean_clv_pct=None,         # populated by metrics_io if CLV table present
         mean_adverse_selection_dollars=None,
         n_daily_obs=len(daily),
     )

@@ -1,6 +1,0 @@
-signals total: 309,336
-signals >30d old: 0
-signals range: 2026-05-07T08:14:24.105914+00:00 -> 2026-05-09T23:30:38.242416+00:00
-orders filled: 2
-orders submitted: 200,677
-resolutions total: 103,267

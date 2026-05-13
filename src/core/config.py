@@ -228,13 +228,21 @@ def load_settings(*, override_mode: Optional[RunMode] = None) -> Settings:
     The runner uses get_settings() (cached).
 
     Env-pollution defense per kalshi-flb's Hard Rule #1
-    (notes/kalshi_flb_deep_audit.md row 7): a shell-set KALSHI_ENV would
-    silently override the .env value and route prod traffic to demo or
-    vice versa. We pop the shell-set values before load_dotenv() so .env
-    is the only source of truth for environment selection.
+    (notes/kalshi_flb_deep_audit.md row 7) and CLAUDE.md P6.d ("mode
+    confusion has caused real losses on real bots — make it impossible
+    to be unsure which mode is on"). python-dotenv's load_dotenv() does
+    NOT override existing env vars, so a shell-set KALSHI_MODE=paper
+    silently wins over KALSHI_MODE=live in .env. For safety-critical
+    mode/env vars we pop the shell-set values before load_dotenv() so
+    .env is the unambiguous source of truth. KALSHI_ENV got this
+    defense in the original audit; KALSHI_MODE + POLYMARKET_MODE
+    deserve the same — both gate real-money writes per P6.
+    Pytest is exempted: conftest stubs load_dotenv to a no-op and
+    relies on monkeypatched env vars as the test source of truth.
     """
-    for k in ("KALSHI_ENV",):
-        os.environ.pop(k, None)
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        for k in ("KALSHI_ENV", "KALSHI_MODE", "POLYMARKET_MODE"):
+            os.environ.pop(k, None)
     load_dotenv()
 
     env_name = os.environ.get("KALSHI_ENV", "prod").lower()

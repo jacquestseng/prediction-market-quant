@@ -9,13 +9,12 @@ the env-var flip).
 Coverage parallels the OPERATIONS.md GO/NO-GO checklist:
 - env-var consistency (modes, bankrolls, key paths)
 - private-key file readable + parseable
-- 30-day paper log present per active venue
-- positive backtest per active module
-- bankroll matches actual balance within 5×
+- forward-test gate per venue (n>=30 settled paper fills + positive CLV
+  per active module — the SOLE P6.c gate as of audit-23.8)
+- bankroll matches actual balance within 5x (live config vs venue API)
 - no kill-criterion-disabled modules
 - clock drift below the venue threshold
-- DB writable + non-degenerate (recent fills, non-zero balance)
-- WS reachability (TCP connect + signed handshake roundtrip)
+- DB writable + non-degenerate
 - B1 ack flag set for PM live
 
 Each check is idempotent and read-only; running this never modifies
@@ -111,22 +110,6 @@ def _check_pm_key(*, want_live: bool) -> CheckResult:
                        f"PM key + secret present, parseable")
 
 
-def _check_paper_log(*, venue: str, want_live: bool) -> CheckResult:
-    """Audit-22c I1: legacy 30-day calendar gate kept as INFO check
-    only — the new gate is forward-test (n≥30 fills + +CLV per
-    module) which lives in _check_forward_test below."""
-    if not want_live:
-        return CheckResult(f"paper_log_{venue}", "SKIP",
-                           f"{venue} not promoting to live")
-    from src.live.runner import _has_30day_paper_log
-    if _has_30day_paper_log(venue=venue):
-        return CheckResult(f"paper_log_{venue}", "OK",
-                           f"≥30 distinct days with engagement records (legacy)")
-    return CheckResult(f"paper_log_{venue}", "WARN",
-                       f"<30 distinct days of {venue}-active paper sessions "
-                       f"(legacy gate; the load-bearing test is forward-test)")
-
-
 def _check_forward_test(*, venue: str, modules: list[str], want_live: bool) -> CheckResult:
     """Audit-22c I1: forward-test gate replaces the calendar gate.
     Requires ≥30 settled paper fills per active module on this venue
@@ -140,16 +123,51 @@ def _check_forward_test(*, venue: str, modules: list[str], want_live: bool) -> C
                            f"no active modules for {venue}")
     from src.live.runner import (
         _has_forward_test_passed, MIN_FORWARD_FILLS_PER_MODULE,
-        _forward_test_summary,
+        _forward_test_summary, _get_gate_override_modules,
     )
-    passed, reason = _has_forward_test_passed(venue=venue, modules=modules)
+    overrides = _get_gate_override_modules()
+    passed, reason, bypassed = _has_forward_test_passed(
+        venue=venue, modules=modules, override_module_ids=overrides,
+    )
+    if bypassed and passed:
+        # Audit-23.13: all non-bypassed modules cleared — surface the
+        # override info in the OK message (status WARN to flag the bypass
+        # is in effect even though everything passes).
+        return CheckResult(
+            f"forward_test_{venue}", "WARN",
+            f"BYPASSED: {'; '.join(bypassed)} · "
+            f"non-bypassed modules cleared the gate",
+        )
+    if bypassed and not passed:
+        # Bypass active for some modules AND real failures on others —
+        # surface BOTH so the operator sees the full picture. Pre-fix
+        # the bypass message overwrote the real-failure reason.
+        return CheckResult(
+            f"forward_test_{venue}", "FAIL",
+            f"FAILED: {reason} · "
+            f"ALSO BYPASSED: {'; '.join(bypassed)} (override env-var)",
+        )
     if passed:
+        # Audit-23.10: label by metric type. Pre-fix every module
+        # printed `avg_clv=$X` even when the metric was maker_net_edge
+        # (which lumps in shadow rebate and counts round-trips not
+        # fills). Now we print "n=N fills clv=$X" for directional and
+        # "rt=N net=$X (real-only $Y)" for makers.
         per_mod = []
         for m in modules:
             s = _forward_test_summary(venue=venue, module_id=m)
-            per_mod.append(
-                f"{m} n={s['n_fills_settled']} avg_clv=${s['avg_clv_per_contract']:+.4f}"
-            )
+            metric = s.get("metric", "clv")
+            if metric == "maker_net_edge":
+                per_mod.append(
+                    f"{m}[maker] rt={s['n_round_trips']} "
+                    f"net=${s['avg_clv_per_contract']:+.4f}/ct "
+                    f"(real-only ${s.get('avg_realised_only_per_ct', 0):+.4f})"
+                )
+            else:
+                per_mod.append(
+                    f"{m} n={s['n_fills_settled']} "
+                    f"avg_clv=${s['avg_clv_per_contract']:+.4f}/ct"
+                )
         return CheckResult(
             f"forward_test_{venue}", "OK",
             "; ".join(per_mod),
@@ -158,19 +176,6 @@ def _check_forward_test(*, venue: str, modules: list[str], want_live: bool) -> C
         f"forward_test_{venue}", "FAIL",
         f"forward-test gate failed: {reason}",
     )
-
-
-def _check_backtest(*, active_modules: list[str]) -> CheckResult:
-    from src.live.runner import _has_positive_backtest_for_active_modules
-    if not active_modules:
-        return CheckResult("backtest", "SKIP", "no active modules")
-    if _has_positive_backtest_for_active_modules(active_modules):
-        return CheckResult("backtest", "OK",
-                           f"recent (≤30d) +Sortino backtest for: "
-                           f"{', '.join(active_modules)}")
-    return CheckResult("backtest", "FAIL",
-                       f"missing recent +Sortino backtest for one or "
-                       f"more of: {', '.join(active_modules)}")
 
 
 def _check_disabled_modules() -> CheckResult:
@@ -197,8 +202,14 @@ async def _check_clock_drift(*, want_live: bool) -> CheckResult:
         from src.core.venues.kalshi import KalshiClient
         async with KalshiClient() as c:
             # Kalshi REST returns Date header on every response.
+            # KalshiClient configures `base_url` on its internal
+            # httpx.AsyncClient (not on the wrapper itself), so a
+            # relative path is the right way to issue the request.
+            # Pre-audit-23 this used `f"{c.base_url}/..."` which
+            # AttributeError'd and downgraded the gate to WARN
+            # silently, hiding any real clock-drift issue.
             r = await c._client.get(
-                f"{c.base_url}/exchange/status", timeout=5.0,
+                "/exchange/status", timeout=5.0,
             )
             server_date = r.headers.get("Date")
             if not server_date:
@@ -239,16 +250,27 @@ def _check_db_writable() -> CheckResult:
 
 
 def _check_bankroll_vs_balance(*, want_live: bool) -> CheckResult:
+    """Audit-23.8: compare the LIVE bankroll config to the live balance,
+    not the current-mode config. Pre-fix, `s.bankroll_for(s.mode)` read
+    paper-mode notional ($1000 fixture) when the operator was running
+    `pmq readiness --mode=live` from a paper-mode runner — every paper
+    operator hit a phantom 175x mismatch FAIL with $5.7 of real money.
+    Now we ask "given you're about to flip to live, does YOUR LIVE
+    config match what's actually on the venue."
+    """
     if not want_live:
         return CheckResult("bankroll_balance", "SKIP", "not live mode")
     from src.core.config import load_settings
     s = load_settings()
-    cfg = s.bankroll_for(s.mode)
+    cfg = s.bankroll_for("live")
     try:
         from src.core import db
-        actual_cents = db.latest_live_balance_usd()
-        actual = (Decimal(actual_cents) / Decimal("100")
-                  if actual_cents is not None else None)
+        # Audit-23.8: latest_live_balance_usd() already returns Decimal
+        # USD (it divides cents/100 internally — see db.py:1263). The
+        # pre-fix code divided AGAIN by 100, producing a 100x phantom
+        # mismatch. Verified: real Kalshi balance $500 was reported as
+        # $5.7 by readiness. Now used as-is.
+        actual = db.latest_live_balance_usd()
     except Exception as exc:
         return CheckResult("bankroll_balance", "WARN",
                            f"could not read latest_live_balance_usd: {exc}")
@@ -259,14 +281,16 @@ def _check_bankroll_vs_balance(*, want_live: bool) -> CheckResult:
     ratio = float(cfg / actual) if actual > 0 else float("inf")
     if ratio >= 5.0:
         return CheckResult("bankroll_balance", "FAIL",
-                           f"configured ${cfg} = {ratio:.2f}× actual ${actual}; "
-                           f"runner will refuse to start (rc=86)")
+                           f"live-config ${cfg} = {ratio:.2f}x actual ${actual}; "
+                           f"runner will refuse to start (rc=86). Lower "
+                           f"KALSHI_BANKROLL_USD_LIVE in .env or fund the "
+                           f"venue.")
     if ratio >= 2.0:
         return CheckResult("bankroll_balance", "WARN",
-                           f"configured ${cfg} = {ratio:.2f}× actual ${actual}; "
+                           f"live-config ${cfg} = {ratio:.2f}x actual ${actual}; "
                            f"daily-loss cap may be unreachable in normal trading")
     return CheckResult("bankroll_balance", "OK",
-                       f"configured ${cfg} vs actual ${actual} ({ratio:.2f}×)")
+                       f"live-config ${cfg} vs actual ${actual} ({ratio:.2f}x)")
 
 
 def _check_pm_b1_flag(*, pm_live: bool) -> CheckResult:
@@ -289,15 +313,18 @@ async def run_readiness_checks(*, target_mode: str = "live") -> list[CheckResult
     """
     want_live = target_mode in ("live", "demo")
     pm_live = os.environ.get("POLYMARKET_MODE") == "live" and want_live
-    # Module set: read enabled-modules from settings if available.
-    try:
-        from src.core.config import load_settings
-        s = load_settings()
-        active_modules = list(s.active_modules) if hasattr(s, "active_modules") else [
-            "lip_mm", "flb_residual", "informed_flow_fader",
-        ]
-    except Exception:
-        active_modules = ["lip_mm", "flb_residual"]
+    # Audit-23.9: only gate the modules that are ACTUALLY trading.
+    # Pre-fix the readiness check included informed_flow_fader (which
+    # is instantiated with capital_allocation=0.0 and never trades) +
+    # cross-venue scaffolds (enabled=False), all returning "0 fills"
+    # and FAILing promotion forever even when the live-money-trading
+    # modules passed. The two real Kalshi modules right now are
+    # lip_mm (maker, gated on round-trips + net edge) and flb_residual
+    # (directional, gated on settled fills + CLV). cme_macro has
+    # capital_allocation=0.15 but the Yahoo FedWatch path produces
+    # FOMC-event-dependent signals; it is gated by the standalone
+    # 5-FOMC-miss criterion in CLAUDE.md §I, not the forward-test gate.
+    active_modules = ["lip_mm", "flb_residual"]
     # Filter Kalshi-only / PM-only as needed
     kalshi_modules = [m for m in active_modules if not m.startswith("cross_venue_")]
     pm_modules = [
@@ -309,20 +336,18 @@ async def run_readiness_checks(*, target_mode: str = "live") -> list[CheckResult
     checks.append(_check_db_writable())
     checks.append(_check_kalshi_key())
     checks.append(_check_pm_key(want_live=pm_live))
-    # Audit-22c I1: forward-test (n + CLV) is the load-bearing gate.
-    # Paper-log calendar check is now WARN-only (legacy).
-    checks.append(_check_paper_log(venue="kalshi", want_live=want_live))
+    # Audit-23.8: forward-test gate (n>=30 settled paper fills + positive
+    # CLV per active module per venue) is the SOLE P6.c criterion.
+    # The 30-day calendar gate and the recent-Sortino-backtest gate
+    # were both removed — neither said anything meaningful about whether
+    # the strategy actually has execution edge.
     checks.append(_check_forward_test(
         venue="kalshi", modules=kalshi_modules, want_live=want_live,
     ))
     if pm_live:
-        checks.append(_check_paper_log(venue="polymarket", want_live=True))
         checks.append(_check_forward_test(
             venue="polymarket", modules=pm_modules, want_live=True,
         ))
-    checks.append(_check_backtest(active_modules=kalshi_modules))
-    if pm_live:
-        checks.append(_check_backtest(active_modules=pm_modules))
     checks.append(_check_disabled_modules())
     checks.append(await _check_clock_drift(want_live=want_live))
     checks.append(_check_bankroll_vs_balance(want_live=want_live))

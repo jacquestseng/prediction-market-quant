@@ -180,6 +180,156 @@ def test_lip_inventory_penalty_zero_for_flattening_side():
             )
 
 
+# ---- Audit-23.13 hard ceiling regression -------------------------------
+
+
+def test_lip_hard_ceiling_suppresses_worsening_buy_above_2x_cap():
+    """Audit-23.13: at q_signed >= 2×cap, the BUY side is suppressed
+    REGARDLESS of LIP rebate score. Pre-fix the soft penalty allowed
+    KXAAAGASW-4.540 to accumulate net_yes=-167 vs cap=15 (11×) because
+    the ticker's rebate per snapshot was large enough to outrun the
+    inventory cost. The hard ceiling provides a non-negotiable cap.
+    """
+    cap = 50
+    lip = LIPMarketMaker(
+        module_id="lip_mm",
+        per_market_inventory_cap=cap,
+        position_fn=lambda t: 2 * cap + 5,  # past hard ceiling on long side
+        bankroll_usd=Decimal("1000"),
+        # MASSIVE rebate that would otherwise let buy-side pass even
+        # past the soft cap (per audit-9.8). The hard ceiling must
+        # override this.
+        incentive_fn=lambda t: {
+            "period_reward": 10_000_000,  # cents = $100k
+            "target_size_fp": "100",
+            "start_date": "2026-05-08T00:00:00Z",
+            "end_date": "2026-05-08T00:01:00Z",
+        },
+    )
+    market = _mk_lip_market()
+    snap = _mk_snap()
+    sigs = list(asyncio.run(lip.on_orderbook(snap, market)))
+    actions = sorted(s.action for s in sigs)
+    # Long beyond hard ceiling: buy is suppressed; sell flattens.
+    assert "buy" not in actions, (
+        f"hard ceiling should suppress buy at q=+{2 * cap + 5} "
+        f"(2×cap + 5); got actions={actions}"
+    )
+
+
+def test_lip_hard_ceiling_suppresses_worsening_sell_below_minus_2x_cap():
+    """Symmetric to the long case: at q_signed <= -2×cap, SELL is
+    suppressed regardless of rebate score. This is the case that
+    actually fired in production — KXAAAGASW-4.540 at net_yes=-167.
+    """
+    cap = 50
+    lip = LIPMarketMaker(
+        module_id="lip_mm",
+        per_market_inventory_cap=cap,
+        position_fn=lambda t: -(2 * cap + 5),  # past hard ceiling, short
+        bankroll_usd=Decimal("1000"),
+        incentive_fn=lambda t: {
+            "period_reward": 10_000_000,
+            "target_size_fp": "100",
+            "start_date": "2026-05-08T00:00:00Z",
+            "end_date": "2026-05-08T00:01:00Z",
+        },
+    )
+    market = _mk_lip_market()
+    snap = _mk_snap()
+    sigs = list(asyncio.run(lip.on_orderbook(snap, market)))
+    actions = sorted(s.action for s in sigs)
+    assert "sell" not in actions, (
+        f"hard ceiling should suppress sell at q=-{2 * cap + 5} "
+        f"(below -2×cap); got actions={actions}"
+    )
+
+
+def test_lip_aggregate_ceiling_suppresses_both_sides():
+    """Audit-23.13: when total |net_yes| across all LIP-owned tickers
+    exceeds max_aggregate_contracts, BOTH sides are suppressed. Per-
+    market caps don't help if exposure is spread across many tickers.
+    Massive rebate doesn't override (unlike per-market hard ceiling
+    which only suppresses worsening side).
+    """
+    aggregate_ceiling = 100
+    lip = LIPMarketMaker(
+        module_id="lip_mm",
+        per_market_inventory_cap=50,
+        max_aggregate_contracts=aggregate_ceiling,
+        # Per-ticker net is 0 (no per-market cap pressure).
+        position_fn=lambda t: 0,
+        # Aggregate is at the ceiling.
+        aggregate_position_fn=lambda: aggregate_ceiling,
+        bankroll_usd=Decimal("1000"),
+        # Massive rebate that would otherwise flow through.
+        incentive_fn=lambda t: {
+            "period_reward": 10_000_000,
+            "target_size_fp": "100",
+            "start_date": "2026-05-08T00:00:00Z",
+            "end_date": "2026-05-08T00:01:00Z",
+        },
+    )
+    market = _mk_lip_market()
+    snap = _mk_snap()
+    sigs = list(asyncio.run(lip.on_orderbook(snap, market)))
+    actions = sorted(s.action for s in sigs)
+    assert actions == [], (
+        f"aggregate ceiling should suppress BOTH sides at "
+        f"agg={aggregate_ceiling}: got {actions}"
+    )
+
+    # Just under the ceiling — both sides emit.
+    lip2 = LIPMarketMaker(
+        module_id="lip_mm",
+        per_market_inventory_cap=50,
+        max_aggregate_contracts=aggregate_ceiling,
+        position_fn=lambda t: 0,
+        aggregate_position_fn=lambda: aggregate_ceiling - 1,
+        bankroll_usd=Decimal("1000"),
+        incentive_fn=lambda t: {
+            "period_reward": 10_000_000,
+            "target_size_fp": "100",
+            "start_date": "2026-05-08T00:00:00Z",
+            "end_date": "2026-05-08T00:01:00Z",
+        },
+    )
+    sigs2 = list(asyncio.run(lip2.on_orderbook(snap, market)))
+    actions2 = sorted(s.action for s in sigs2)
+    assert "buy" in actions2 and "sell" in actions2, (
+        f"under aggregate ceiling, both sides should emit: got {actions2}"
+    )
+
+
+def test_lip_within_hard_ceiling_preserves_audit_9_8_behavior():
+    """Between soft cap and hard ceiling, audit-9.8 behavior is
+    preserved: at +cap with massive rebate, BOTH sides still emit.
+    The hard ceiling only kicks in at 2×cap.
+    """
+    cap = 50
+    lip = LIPMarketMaker(
+        module_id="lip_mm",
+        per_market_inventory_cap=cap,
+        # Halfway between soft cap and hard ceiling (cap + cap/2).
+        position_fn=lambda t: cap + cap // 2,
+        bankroll_usd=Decimal("1000"),
+        incentive_fn=lambda t: {
+            "period_reward": 10_000_000,
+            "target_size_fp": "100",
+            "start_date": "2026-05-08T00:00:00Z",
+            "end_date": "2026-05-08T00:01:00Z",
+        },
+    )
+    market = _mk_lip_market()
+    snap = _mk_snap()
+    sigs = list(asyncio.run(lip.on_orderbook(snap, market)))
+    actions = sorted(s.action for s in sigs)
+    assert "buy" in actions and "sell" in actions, (
+        f"between soft cap and hard ceiling, audit-9.8 design says "
+        f"both sides emit when rebate covers; got actions={actions}"
+    )
+
+
 # ---- PM Bürgi widener regression ---------------------------------------
 
 

@@ -76,7 +76,7 @@ def test_forward_test_fails_when_too_few_fills():
         assert s["n_fills_settled"] == 5
         assert s["avg_clv_per_contract"] > 0
         assert not s["meets_threshold"]  # 5 < 30
-        passed, reason = _has_forward_test_passed(
+        passed, reason, _bypassed = _has_forward_test_passed(
             venue="kalshi", modules=["flb_residual"],
         )
         assert not passed
@@ -99,7 +99,7 @@ def test_forward_test_fails_when_clv_negative():
                 side="no", action="buy", qty=10, fill_price="0.86",
                 settled_yes=True, n_fills=1,
             )
-        passed, reason = _has_forward_test_passed(
+        passed, reason, _bypassed = _has_forward_test_passed(
             venue="kalshi", modules=["flb_residual"],
         )
         assert not passed
@@ -121,7 +121,7 @@ def test_forward_test_passes_with_n_and_positive_clv():
                 side="yes", action="buy", qty=10, fill_price="0.30",
                 settled_yes=True, n_fills=1,
             )
-        passed, reason = _has_forward_test_passed(
+        passed, reason, _bypassed = _has_forward_test_passed(
             venue="kalshi", modules=["flb_residual"],
         )
         assert passed, f"expected pass, got: {reason}"
@@ -148,7 +148,7 @@ def test_forward_test_per_module_independence():
                 side="yes", action="buy", qty=10, fill_price="0.30",
                 settled_yes=True, n_fills=1,
             )
-        passed, reason = _has_forward_test_passed(
+        passed, reason, _bypassed = _has_forward_test_passed(
             venue="kalshi", modules=["flb_residual", "lip_mm"],
         )
         assert not passed
@@ -157,6 +157,143 @@ def test_forward_test_per_module_independence():
         assert "flb_residual" not in reason
     finally:
         _wipe("FT-MIX-")
+
+
+def test_forward_test_n_counts_distinct_trades_not_partial_fills():
+    """Audit-23.12: n counts DISTINCT trade decisions, not fill rows.
+
+    A limit order that fills in 5 partial executions should count as
+    1 trade, not 5. Previously `n` incremented per row — a strategy
+    that placed 6 orders each filling in 5 partial legs (30 fill
+    rows total) would falsely pass n>=30 despite only 6 actual
+    trade decisions.
+    """
+    from src.live.runner import _forward_test_summary
+    _wipe("FT-PART-")
+    try:
+        # 6 trade decisions, each filling in 5 partials = 30 fill rows
+        # but only 6 distinct client_order_id values.
+        from datetime import timedelta
+        with db.cursor() as c:
+            base = datetime.now(timezone.utc)
+            for trade_idx in range(6):
+                ticker = f"FT-PART-{trade_idx}"
+                coid = f"co-shared-{trade_idx}"  # SAME across 5 partials
+                for partial in range(5):
+                    # Vary ts across partials so the UNIQUE constraint
+                    # (mode, ticker, coid, ts, qty, fill_price) is
+                    # satisfied. In real fills the venue assigns
+                    # distinct timestamps to partial legs.
+                    pts = (base + timedelta(seconds=partial)).isoformat()
+                    c.execute(
+                        """INSERT INTO fills
+                           (ts, market_ticker, side, action, qty,
+                            fill_price, fee, mode, simulated, venue,
+                            module_id, client_order_id)
+                           VALUES (?, ?, 'yes', 'buy', 10, '0.30', '0',
+                                   'paper', 1, 'kalshi',
+                                   'flb_residual', ?)""",
+                        (pts, ticker, coid),
+                    )
+                ts = base.isoformat()
+                c.execute(
+                    """INSERT OR REPLACE INTO market_resolutions
+                       (market_ticker, settlement_value_cents, settled_ts,
+                        source, market_result, ingested_ts, raw_json)
+                       VALUES (?, 100, ?, 'test', 'yes', ?, '{}')""",
+                    (ticker, ts, ts),
+                )
+        s = _forward_test_summary(venue="kalshi", module_id="flb_residual")
+        # 30 fill rows but only 6 distinct trades.
+        assert s["n_fills_settled"] == 6, (
+            f"expected 6 distinct trades, got {s['n_fills_settled']}"
+        )
+        # CLV math is still volume-weighted, so it should be unchanged
+        # vs. a 6-fill version — +$0.70 edge regardless of slicing.
+        assert abs(s["avg_clv_per_contract"] - 0.70) < 1e-9
+    finally:
+        _wipe("FT-PART-")
+
+
+def test_forward_test_override_bypasses_specified_module():
+    """Audit-23.13: PMQ_FORWARD_TEST_GATE_OVERRIDE bypasses listed
+    modules but still gates the others. The override mechanism is the
+    documented operator-action escape hatch for first-live deploys at
+    small bankroll where the real safety net is the bankroll cap +
+    daily-loss kill switch, not the forward-test sample size."""
+    from src.live.runner import (
+        _has_forward_test_passed, _get_gate_override_modules,
+    )
+    _wipe("FT-OVR-")
+    try:
+        # FLB: 50 winning fills (gate passes)
+        for i in range(50):
+            _seed_paper_fills(
+                ticker=f"FT-OVR-A-{i}", module_id="flb_residual",
+                side="yes", action="buy", qty=10, fill_price="0.30",
+                settled_yes=True, n_fills=1,
+            )
+        # LIP MM: 5 fills (gate fails)
+        for i in range(5):
+            _seed_paper_fills(
+                ticker=f"FT-OVR-B-{i}", module_id="lip_mm",
+                side="yes", action="buy", qty=10, fill_price="0.30",
+                settled_yes=True, n_fills=1,
+            )
+        # Without override → fails (lip_mm at 5 round-trips)
+        passed, reason, bypassed = _has_forward_test_passed(
+            venue="kalshi", modules=["flb_residual", "lip_mm"],
+        )
+        assert not passed
+        assert bypassed == []
+        # With override on lip_mm → passes
+        passed, reason, bypassed = _has_forward_test_passed(
+            venue="kalshi", modules=["flb_residual", "lip_mm"],
+            override_module_ids={"lip_mm"},
+        )
+        assert passed, f"expected pass with override, got: {reason}"
+        assert any("lip_mm" in b for b in bypassed)
+        # Override on lip_mm does NOT bypass FLB. If FLB fails, gate
+        # still fails — verifies the override is per-module not global.
+        _wipe("FT-OVR-A-")  # remove FLB winning fills
+        for i in range(5):  # add 5 losing FLB fills
+            _seed_paper_fills(
+                ticker=f"FT-OVR-A2-{i}", module_id="flb_residual",
+                side="yes", action="buy", qty=10, fill_price="0.30",
+                settled_yes=True, n_fills=1,
+            )
+        passed, reason, bypassed = _has_forward_test_passed(
+            venue="kalshi", modules=["flb_residual", "lip_mm"],
+            override_module_ids={"lip_mm"},
+        )
+        assert not passed, "FLB still gated when only lip_mm overridden"
+        assert "flb_residual" in reason
+        _wipe("FT-OVR-A2-")
+    finally:
+        _wipe("FT-OVR-")
+
+
+def test_gate_override_env_parsing():
+    """Audit-23.13: PMQ_FORWARD_TEST_GATE_OVERRIDE env parsing handles
+    empty / single / comma-list / whitespace."""
+    from src.live.runner import _get_gate_override_modules
+    saved = os.environ.get("PMQ_FORWARD_TEST_GATE_OVERRIDE")
+    try:
+        os.environ.pop("PMQ_FORWARD_TEST_GATE_OVERRIDE", None)
+        assert _get_gate_override_modules() == set()
+        os.environ["PMQ_FORWARD_TEST_GATE_OVERRIDE"] = ""
+        assert _get_gate_override_modules() == set()
+        os.environ["PMQ_FORWARD_TEST_GATE_OVERRIDE"] = "lip_mm"
+        assert _get_gate_override_modules() == {"lip_mm"}
+        os.environ["PMQ_FORWARD_TEST_GATE_OVERRIDE"] = "lip_mm, flb_residual"
+        assert _get_gate_override_modules() == {"lip_mm", "flb_residual"}
+        os.environ["PMQ_FORWARD_TEST_GATE_OVERRIDE"] = "  "
+        assert _get_gate_override_modules() == set()
+    finally:
+        if saved is None:
+            os.environ.pop("PMQ_FORWARD_TEST_GATE_OVERRIDE", None)
+        else:
+            os.environ["PMQ_FORWARD_TEST_GATE_OVERRIDE"] = saved
 
 
 def test_forward_test_venue_filtering():
@@ -175,12 +312,12 @@ def test_forward_test_venue_filtering():
             )
         # 0 PM fills
         # Kalshi gate: passes
-        passed_k, _ = _has_forward_test_passed(
+        passed_k, _, _bk = _has_forward_test_passed(
             venue="kalshi", modules=["flb_residual"],
         )
         assert passed_k
         # PM gate: fails (0 fills on PM)
-        passed_p, reason = _has_forward_test_passed(
+        passed_p, reason, _bp = _has_forward_test_passed(
             venue="polymarket", modules=["flb_residual"],
         )
         assert not passed_p

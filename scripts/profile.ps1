@@ -38,7 +38,7 @@ function pmq {
             if (Test-Path $pidFile) {
                 $stored = (Get-Content $pidFile -Raw -ErrorAction SilentlyContinue).Trim()
                 if ($stored -match '^\d+$') {
-                    $proc = Get-Process -Id [int]$stored -ErrorAction SilentlyContinue
+                    $proc = Get-Process -Id ([int]$stored) -ErrorAction SilentlyContinue
                     if ($proc) { $existingPid = $stored }
                 }
             }
@@ -151,7 +151,15 @@ function pmq {
             }
         }
         "dashboard" {
-            $existing = Get-WmiObject Win32_Process | Where-Object { $_.CommandLine -like "*src.live.project_dashboard*" }
+            # Audit-23.13: was Get-WmiObject (deprecated in pwsh 7, removed
+            # in Win11 24H2 builds). Silently returned $null even with
+            # running processes, so the kill loop did nothing and `pmq
+            # dashboard` would spawn a DUPLICATE instead of restarting.
+            # Symptom: dashboard "looks unchanged after code edits"
+            # because the OLD dashboard kept serving while the new one
+            # failed to bind port 8765. Use Get-CimInstance to match
+            # `pmq start` which already handled this correctly.
+            $existing = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.project_dashboard*" }
             if ($existing) {
                 $procIds = ($existing | ForEach-Object { $_.ProcessId }) -join ', '
                 $existing | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
@@ -181,6 +189,16 @@ function pmq {
             if (-not $latest) { Write-Host "No paper session log yet. Try: pmq start" -ForegroundColor Yellow }
             else { Get-Content $latest.FullName -Tail 50 -Wait }
         }
+        "watch"   {
+            # Audit-23.13: explicit FOREGROUND supervisor for the first
+            # live deploy or any time the operator wants to see startup
+            # banners + live logs. Ctrl+C stops cleanly. NOT detached.
+            Write-Host "Starting supervisor in FOREGROUND. Ctrl+C to stop." -ForegroundColor Cyan
+            Write-Host "(Use `pmq start` for background / detached.)" -ForegroundColor DarkGray
+            Push-Location $proj
+            & $py -m src.live.supervisor
+            Pop-Location
+        }
         "alerts"  { Get-Content "$proj\ALERTS.md" -Tail 30 -Wait }
         "health"  { if (Test-Path "$proj\health.json") { Get-Content "$proj\health.json" } else { Write-Host "No health.json — supervisor not running." -ForegroundColor Yellow } }
         "test"    { Push-Location $proj; & $py -m pytest tests/ -q; Pop-Location }
@@ -193,13 +211,29 @@ function pmq {
         "cd"      { Set-Location $proj }
         "open"    { Start-Process "http://localhost:8765" }
         "help"    {
-            Write-Host "pmq [start|stop|status|dashboard|state|logs|alerts|health|test|drift|report|py|cd|open|help]"
-            Write-Host "  Any other word is forwarded to the CLI: pmq <cli-subcommand> ..."
-            Write-Host "  Example:  pmq trace KXSEN-26-DEM"
-            Write-Host "            pmq metrics flb_residual --days 30"
-            Write-Host "            pmq promote flb_residual"
-            Write-Host "            pmq ingest-settlements"
-            Write-Host "            pmq resolutions --limit 50"
+            Write-Host "pmq PowerShell wrappers (this profile):" -ForegroundColor Cyan
+            Write-Host "  start         background supervisor (detached; close shell ok)"
+            Write-Host "  watch         FOREGROUND supervisor (Ctrl+C to stop; see logs live)"
+            Write-Host "  restart       stop then start"
+            Write-Host "  stop          graceful shutdown via sentinel"
+            Write-Host "  status        supervisor + runner process status"
+            Write-Host "  dashboard     start dashboard (kills duplicates first)"
+            Write-Host "  logs          tail latest session log"
+            Write-Host "  alerts        tail ALERTS.md"
+            Write-Host "  test          run pytest"
+            Write-Host "  report d|w    regenerate daily/weekly report"
+            Write-Host "  py            REPL inside venv"
+            Write-Host "  cd            cd to project root"
+            Write-Host "  open          open dashboard in browser"
+            Write-Host ""
+            Write-Host "Other word → forwarded to `python -m src.cli`. Examples:"
+            Write-Host "  pmq doctor                                — health snapshot"
+            Write-Host "  pmq morning                               — daily summary"
+            Write-Host "  pmq readiness --mode=live                 — live-promotion gate"
+            Write-Host "  pmq trace KXNBA1HWINNER-26MAY10SASMIN-TIE — trace a ticker"
+            Write-Host "  pmq violations                            — cap-breaching positions"
+            Write-Host "  pmq panic-stop                            — cancel all + halt"
+            Write-Host "  pmq flatten <TICKER>                      — close one position"
             Write-Host ""
             Write-Host "Live CLI subcommands (auto-discovered):" -ForegroundColor Cyan
             Push-Location $proj

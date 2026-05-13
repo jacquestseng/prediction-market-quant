@@ -37,7 +37,9 @@ def test_now_renders_under_each_toggle_state():
     import src.live.project_dashboard as dash
     for mode in ("", "paper", "live", "all"):
         html = dash._page_now({"mode": mode})
-        assert "<main>" in html
+        # Audit-23.14: <main> tag now carries id="pmq-main" for the
+        # JS soft-refresh swap target. Accept either form.
+        assert '<main id="pmq-main">' in html or "<main>" in html
         if mode == "live":
             # Strictly LIVE — must NOT contain a Paper P&L block.
             assert "LIVE MODE" in html
@@ -52,11 +54,18 @@ def test_now_renders_under_each_toggle_state():
 
 
 def test_normalise_mode_whitelists_values():
-    """Unsafe mode strings must not propagate as SQL filters."""
+    """Unsafe mode strings must not propagate as SQL filters.
+
+    Audit-23.13: None/empty defaults to bot's mode (paper in tests via
+    conftest fixture) instead of empty. Explicit `all` still maps to
+    empty (the power-user opt-in for cross-mode views). The change
+    unifies route defaults so /now, /positions, /performance, /risk
+    all default to the same mode.
+    """
     from src.live.project_dashboard import _normalise_mode
-    assert _normalise_mode(None) == ""
-    assert _normalise_mode("") == ""
-    assert _normalise_mode("all") == ""
+    assert _normalise_mode(None) == "paper"
+    assert _normalise_mode("") == "paper"
+    assert _normalise_mode("all") == ""  # explicit all
     assert _normalise_mode("paper") == "paper"
     assert _normalise_mode("live") == "live"
     assert _normalise_mode("demo") == "demo"
@@ -112,8 +121,13 @@ def test_ann_return_suppressed_when_window_too_short(monkeypatch):
         },
     )
     html = dash._page_performance_drill("flb_residual", mode_filter="paper")
-    # Ann return should be suppressed
-    assert "36000" not in html
+    # Audit-23.13: anchor on the rendered format ("36000.00%") not the
+    # bare digit substring. After the TZ-cookie addition, "36000" appears
+    # in the cookie max-age (31536000 = 1 year in seconds) — the test's
+    # original loose substring check broke incidentally without any
+    # ann-return regression.
+    assert "36000.00%" not in html
+    assert "36000.0%" not in html
     # ... and explained
     assert "need ≥7d mean holding" in html or "need" in html
     # n_settled column should still render (no gate on it)
@@ -223,12 +237,20 @@ def test_overview_toggle_respected_via_dispatcher():
 
 
 def test_risk_page_respects_mode_filter_through_dispatch():
-    """/risk?mode=paper renders different content than /risk
-    (default = all). Audit-10.1 made the page mode-aware via
-    flt_mode = _normalise_mode(query['mode'])."""
+    """/risk respects ?mode= query.
+
+    Audit-23.13: default-mode-filter changed from "all" to settings.mode
+    (paper in tests). So /risk and /risk?mode=paper now render the
+    SAME HTML — both filter to paper. The mode-filter is still
+    respected; differentiate against live or all instead.
+    """
     html_default = _dispatch("/risk")
     html_paper = _dispatch("/risk?mode=paper")
-    assert html_default != html_paper
+    html_all = _dispatch("/risk?mode=all")
+    # Default == paper (settings.mode in tests)
+    assert html_default == html_paper
+    # Explicit all-modes differs from paper-only
+    assert html_default != html_all
 
 
 # ---- Dynamic bankroll (audit-10.4) -------------------------------------
@@ -351,9 +373,14 @@ def test_settings_bankroll_for_mode_separation(monkeypatch):
 def test_settings_bankroll_for_falls_back_to_legacy(monkeypatch):
     """If only the legacy KALSHI_BANKROLL_USD is set, both paper and
     live read it (back-compat — operators with only a legacy env should
-    still see consistent caps under either mode)."""
-    monkeypatch.delenv("KALSHI_BANKROLL_USD_PAPER", raising=False)
-    monkeypatch.delenv("KALSHI_BANKROLL_USD_LIVE", raising=False)
+    still see consistent caps under either mode).
+
+    Audit-23.10: setenv to empty string (not delenv) so a developer's
+    .env file with KALSHI_BANKROLL_USD_PAPER set doesn't bleed into
+    the test via load_dotenv. load_dotenv() doesn't override
+    pre-existing env vars, so an empty string here wins."""
+    monkeypatch.setenv("KALSHI_BANKROLL_USD_PAPER", "")
+    monkeypatch.setenv("KALSHI_BANKROLL_USD_LIVE", "")
     monkeypatch.setenv("KALSHI_BANKROLL_USD", "1234")
     from src.core.config import load_settings
     s = load_settings()

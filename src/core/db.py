@@ -162,6 +162,11 @@ CREATE TABLE IF NOT EXISTS market_mids (
     -- snapshots mids; lets the dashboard show real "time to resolve"
     -- on open positions (session-18). Nullable for backward-compat.
     expires_ts TEXT,
+    -- Audit-23.14.1: last_traded price (in YES-axis fixed-point
+    -- dollars). Used as a more-stable MTM mark on illiquid markets
+    -- where bid/ask spread is wider than a few cents and the
+    -- midpoint diverges from the actual transaction price.
+    last_price TEXT,
     ts TEXT NOT NULL,
     ingested_ts TEXT NOT NULL,
     raw_json TEXT,
@@ -455,6 +460,14 @@ def _ensure_schema_columns(conn: sqlite3.Connection) -> None:
         # which pm_reconcile treats as 'kalshi' (the only venue when
         # those rows were written).
         ("fills", "venue", "TEXT"),
+        # Audit-23 P0: cache the parent Market.event_ticker on every
+        # fill so the per-event cap rollup keys correctly without
+        # needing a string-split heuristic on market_ticker (which
+        # fails for any Kalshi player-prop / scalar market deeper than
+        # 2 dash-segments — entire MLB/NHL/NBA-prop universe). Legacy
+        # rows are NULL; positions.list_positions() falls back to a
+        # safe heuristic for those.
+        ("fills", "event_ticker", "TEXT"),
         # Per session-14 S2: rename kalshi_value -> venue_value because
         # the reconciliation table is now multi-venue (Kalshi + PM).
         # We add the new column and backfill from the legacy one;
@@ -468,6 +481,23 @@ def _ensure_schema_columns(conn: sqlite3.Connection) -> None:
         # Session-18: market_mids gains expires_ts so dashboard shows
         # real "time to resolve" for open positions.
         ("market_mids", "expires_ts", "TEXT"),
+        # Audit-23.14.1: market_mids gains last_price. On illiquid
+        # markets the bid/ask midpoint is meaningless (e.g.,
+        # KXNHLFIRSTGOAL with bid $0.02 / ask $0.49 → mid $0.255,
+        # but last trade $0.95). Kalshi UI's "Positions" mark uses
+        # last_traded price; positions.py MTM now prefers it.
+        ("market_mids", "last_price", "TEXT"),
+        # Audit-23.16: market_resolutions gains closing_mid. The
+        # Bürgi 2026 closing-line value (CLV) is the per-Bürgi
+        # canonical execution-edge metric: fill_price vs the
+        # consensus closing-line probability (the last good mid
+        # before settlement). It's a far tighter edge measure than
+        # realised P&L on small N — variance is bounded by the
+        # mid-vs-truth gap rather than by p(1-p) settlement noise.
+        # Captured at settlement-upsert time from the latest
+        # market_mids row for the ticker; staleness is bounded by
+        # the WS broadcast cadence (real-time on liquid markets).
+        ("market_resolutions", "closing_mid", "TEXT"),
     ]
     import logging as _logging
     _migration_logger = _logging.getLogger(__name__)
@@ -551,6 +581,7 @@ def insert_fill(
     *, fill: Fill, mode: str, module_id: Optional[str],
     fee_type: Optional[str] = None,
     fee_model_version: Optional[str] = None,
+    event_ticker: Optional[str] = None,
     raw: Optional[dict] = None,
 ) -> None:
     venue = getattr(fill, "venue", "kalshi") or "kalshi"
@@ -560,8 +591,8 @@ def insert_fill(
                 """INSERT INTO fills
                 (ts, mode, module_id, market_ticker, side, action, qty,
                  fill_price, fee, simulated, client_order_id, kalshi_order_id,
-                 fee_type, fee_model_version, venue, raw_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                 fee_type, fee_model_version, venue, event_ticker, raw_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     fill.fill_time.isoformat(),
                     mode,
@@ -578,6 +609,7 @@ def insert_fill(
                     fee_type,
                     fee_model_version or FEE_MODEL_VERSION_CURRENT,
                     venue,
+                    event_ticker,
                     json.dumps(raw or {}),
                 ),
             )
@@ -632,18 +664,29 @@ def prune_old_signals(*, retention_days: int = 30) -> int:
         return 0
 
 
-def prune_stale_paper_orders(*, retention_minutes: int = 60) -> int:
+def prune_stale_paper_orders(*, retention_minutes: int = 1440) -> int:
     """Audit-22c I5: aggressively prune paper-mode orders past the
-    order TTL window. Paper-mode 'submitted' orders that are >1 hour
+    order TTL window. Paper-mode 'submitted' orders that are >24h
     old never went anywhere — the paper sim either filled them within
     the TTL (in which case status becomes 'filled') or the runner
-    moved on to the next quote refresh (leaving status as 'submitted'
-    indefinitely).
+    moved on to the next quote refresh (which now flips them to
+    'cancelled' per audit-23 P1).
 
     Distinct from `prune_old_orders` which only touches NON-submitted
-    rows and uses a 30-day cutoff. This catches the rotting-orders
-    bloat that `prune_old_orders` misses (200k 'submitted' rows on a
-    3-day paper run, observed in audit-22c).
+    rows and uses a 30-day cutoff. This catches truly-orphaned
+    'submitted' rows (e.g., from a runner crash mid-quote) without
+    nuking the recent post history the dashboard's "Fills / Posts"
+    column needs to display the operator's quote-refresh footprint.
+
+    Audit-23 P1: bumped retention from 60min → 24h. Pre-fix, every
+    paper order over 60 min old was deleted regardless of whether
+    it had been status-flipped — but eviction at re-quote time
+    didn't update the DB row. Result: even FILLED orders disappeared
+    from the orders table within 60 min if their status flip
+    raced with the prune. Now: re-quote eviction flips status to
+    'cancelled' (preserved for 30 days by `prune_old_orders`) so
+    the only orders this prune deletes are genuinely orphaned ones
+    where the runner crashed before status flipped.
 
     LIVE/demo orders are NEVER pruned by this — those reflect real
     state on the venue and the cap rollup needs them. Paper-mode
@@ -655,9 +698,17 @@ def prune_stale_paper_orders(*, retention_minutes: int = 60) -> int:
     cutoff = (datetime.now(timezone.utc) - _td(minutes=retention_minutes)).isoformat()
     try:
         with cursor() as c:
+            # Audit-23.7: defense in depth — never prune an order row
+            # that has a matching fill, even if the status flip was
+            # missed. Stops "fills > posts" recurring if any new code
+            # path forgets to call update_order_status().
             c.execute(
                 "DELETE FROM orders "
-                " WHERE ts < ? AND mode = 'paper' AND status = 'submitted'",
+                " WHERE ts < ? AND mode = 'paper' AND status = 'submitted' "
+                "   AND NOT EXISTS ("
+                "     SELECT 1 FROM fills "
+                "      WHERE fills.client_order_id = orders.client_order_id"
+                "   )",
                 (cutoff,),
             )
             return c.rowcount or 0
@@ -995,6 +1046,7 @@ def upsert_market_mid(
     yes_ask: Optional[Decimal] = None,
     mid: Optional[Decimal] = None,
     expires_ts: Optional[str] = None,
+    last_price: Optional[Decimal] = None,
     ts: Optional[str] = None,
     raw: Optional[dict] = None,
 ) -> None:
@@ -1020,13 +1072,17 @@ def upsert_market_mid(
         c.execute(
             """INSERT INTO market_mids
                (market_ticker, venue, yes_bid, yes_ask, mid, expires_ts,
-                ts, ingested_ts, raw_json)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                last_price, ts, ingested_ts, raw_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(market_ticker, venue) DO UPDATE SET
                    yes_bid = excluded.yes_bid,
                    yes_ask = excluded.yes_ask,
                    mid = excluded.mid,
                    expires_ts = excluded.expires_ts,
+                   -- Preserve last_price across updates that don't carry
+                   -- a fresh trade tick (book updates fire more often
+                   -- than trade prints).
+                   last_price = COALESCE(excluded.last_price, last_price),
                    ts = excluded.ts,
                    ingested_ts = excluded.ingested_ts,
                    raw_json = excluded.raw_json""",
@@ -1037,6 +1093,7 @@ def upsert_market_mid(
                 None if yes_ask is None else str(yes_ask),
                 None if mid is None else str(mid),
                 expires_ts,
+                None if last_price is None else str(last_price),
                 ts_value,
                 now,
                 json.dumps(raw or {}),
@@ -1063,6 +1120,27 @@ def upsert_market_resolution(
     if source not in RESOLUTION_SOURCE_PRECEDENCE:
         raise ValueError(f"unknown source: {source!r}")
     new_prec = RESOLUTION_SOURCE_PRECEDENCE[source]
+    # Audit-23.16: capture the closing-line mid for CLV computation.
+    # Pull the most-recent market_mids row for this ticker at or
+    # before settlement. WS continues to broadcast post-settlement
+    # state but we want the LAST live-market mid. Best-effort: if no
+    # mid history exists (market settled before the bot ever scanned
+    # it), closing_mid stays NULL and the CLV-vs-closing-line metric
+    # falls back to settlement-based CLV.
+    closing_mid_str: Optional[str] = None
+    with cursor() as c:
+        try:
+            c.execute(
+                "SELECT mid FROM market_mids "
+                " WHERE market_ticker = ? AND mid IS NOT NULL "
+                " ORDER BY ts DESC LIMIT 1",
+                (market_ticker,),
+            )
+            row = c.fetchone()
+            if row and row["mid"] is not None:
+                closing_mid_str = str(row["mid"])
+        except Exception:
+            closing_mid_str = None
     with cursor() as c:
         c.execute(
             "SELECT source, market_result, settlement_value_cents "
@@ -1106,12 +1184,13 @@ def upsert_market_resolution(
                 """UPDATE market_resolutions SET
                        event_ticker=?, market_result=?, settlement_value_cents=?,
                        settled_ts=?, determined_ts=COALESCE(?, determined_ts),
-                       source=?, ingested_ts=?, raw_json=?
+                       source=?, ingested_ts=?, raw_json=?,
+                       closing_mid=COALESCE(closing_mid, ?)
                      WHERE market_ticker=?""",
                 (
                     event_ticker, market_result, settlement_value_cents,
                     settled_ts, determined_ts, source, _ts_now(),
-                    json.dumps(raw or {}), market_ticker,
+                    json.dumps(raw or {}), closing_mid_str, market_ticker,
                 ),
             )
         else:
@@ -1119,12 +1198,13 @@ def upsert_market_resolution(
                 """INSERT INTO market_resolutions
                    (market_ticker, event_ticker, market_result,
                     settlement_value_cents, settled_ts, determined_ts,
-                    source, ingested_ts, raw_json)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    source, ingested_ts, raw_json, closing_mid)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     market_ticker, event_ticker, market_result,
                     settlement_value_cents, settled_ts, determined_ts,
                     source, _ts_now(), json.dumps(raw or {}),
+                    closing_mid_str,
                 ),
             )
         return True

@@ -67,7 +67,14 @@ MAX_HALF_SPREAD_DOLLARS: Decimal = Decimal("0.02")
 # only when ticks are infinitesimal. On Kalshi binary contracts the
 # formula degenerates to sub-tick noise; this floor restores the
 # directional pressure the formula was meant to provide.
-MAX_SKEW_TICKS: int = 2
+# Audit-23.10: 2 -> 3. With 484 net-short YES contracts accumulated
+# in the 30-day audit window, the skew floor at 2¢ wasn't biting hard
+# enough to deter directionally-biased fills. Raising to 3¢ shifts
+# bid+ask 3¢ in the favourable direction at full inventory, increasing
+# the cost of further adverse-selected sells while making opposite-side
+# fills more attractive. Yang 2026 §3.2 supports stronger skew at high
+# inventory.
+MAX_SKEW_TICKS: int = 3
 
 
 # ---- Inventory penalty (beyond cap) ---------------------------------------
@@ -85,6 +92,59 @@ MAX_SKEW_TICKS: int = 2
 INV_RISK_PER_EXTRA_CONTRACT_TICKS: int = 4
 
 
+# ---- Hard inventory ceiling (audit-23.13) ---------------------------------
+
+# Multiplicative wrapper on PER_MARKET_INVENTORY_CAP. At
+# |q_signed| >= cap * HARD_INVENTORY_CEILING_MULTIPLE, the worsening
+# side is suppressed REGARDLESS of LIP rebate score. The flattening
+# side keeps quoting one-sided so natural fills bring inventory back
+# under the soft cap.
+#
+# Rationale: the soft-cap penalty (INV_RISK_PER_EXTRA_CONTRACT_TICKS)
+# was intended as a graduated brake, but in production paper mode
+# KXAAAGASW-26MAY11-4.540 accumulated net_yes=-167 vs cap=15 (≈11×)
+# because the ticker's LIP rebate per snapshot was large enough to
+# outrun the inventory cost. At -167 contracts a single market's
+# settlement variance is p(1-p) × 167 ≈ $42 of P&L variance — which
+# blows past the per-event 5% bankroll exposure cap on a $100 live
+# bankroll ($5 cap → 8× breach).
+#
+# Choice of 2: caps single-position settlement variance at
+# p(1-p) × 2 × cap = max ~$15 on a $100 live bankroll (cap=15, p=0.5),
+# which keeps any one ticker's contribution to bankroll variance
+# inside the per-event 5% rule. Higher multiples re-introduce the
+# rebate-runaway tail; lower multiples (e.g. 1.5) leave too little
+# room for one bad sub-cap fill to push us over.
+#
+# DESIGN CHOICE (not from research): no paper studies the
+# rebate-runaway tail directly. This is a defense against a
+# production-observed failure mode, calibrated to the per-event
+# exposure cap in CLAUDE.md §E.
+HARD_INVENTORY_CEILING_MULTIPLE: int = 2
+
+
+# ---- Aggregate inventory ceiling (audit-23.13) ----------------------------
+
+# Sum-of-absolute-net-yes across ALL LIP-owned tickers. The per-market
+# soft cap (PER_MARKET_INVENTORY_CAP) and hard ceiling
+# (PER_MARKET_INVENTORY_CAP × HARD_INVENTORY_CEILING_MULTIPLE) bound
+# any one ticker's exposure, but say nothing about exposure spread
+# across many tickers. With ~10-15 LIP-eligible markets active at a
+# time, a fully-loaded book at 30 contracts × 15 tickers = 450
+# contracts could blow past the runner's module cap.
+#
+# 100 contracts = ~$50 of capital at risk at $0.50 mid (the LIP
+# universe peak). On a $100 live bankroll with module cap 20% = $20,
+# the runner cap binds at ~40 contracts BEFORE this aggregate
+# ceiling. So the aggregate ceiling is pure defense-in-depth —
+# never binds in normal operation but catches a runner cap-rollup
+# regression before it cascades. On a $1k paper bankroll the runner
+# cap is $200 ≈ 400 contracts, so aggregate=100 binds first there
+# (intentional: paper is for protocol learning, not max-throughput
+# trading).
+MAX_AGGREGATE_CONTRACTS: int = 100
+
+
 # ---- Quote refresh cadence ------------------------------------------------
 
 # Re-quote (cancel + replace) at most every N seconds OR when the best
@@ -98,7 +158,14 @@ INV_RISK_PER_EXTRA_CONTRACT_TICKS: int = 4
 # rate-limit + DB write churn vs the original 5s setting.
 #
 # Per research/kalshi_docs/incentive_programs/kalshi_lip_scoring_formula.md.
-QUOTE_REFRESH_SECONDS: int = 30
+# Audit-23.10: 30s -> 15s. Faster refresh halves the slow-drift
+# adverse-selection window (2-3¢ moves over a 30s window currently
+# leave us mispriced for 30 quote-samples). The cost is rate-limit
+# pressure: at 50 markets × 4 refreshes/min × 2 sides = 400 transactions/min,
+# well within Kalshi Basic-tier rolling 1500/min budget. The fast-move
+# guard already catches >10% spikes; this catches the 1-3% drift case
+# the σ window doesn't react fast enough to.
+QUOTE_REFRESH_SECONDS: int = 15
 MIN_TICK_BOOK_CHANGE: int = 2  # cents
 
 # Outstanding-order TTL — how long after submission an order is still
@@ -132,7 +199,23 @@ OUTSTANDING_ORDER_TTL_SECONDS: int = 3 * QUOTE_REFRESH_SECONDS  # 90s
 #   contract count.
 # Once we have 30 days of validated profitability in live mode, this
 # can ratchet back up gradually.
-PER_MARKET_INVENTORY_CAP: int = 20
+# Audit-23.9 (2026-05-10): tightened 20 -> 12.
+# Audit-23.10 (2026-05-10): tightened 12 -> 8.
+# Audit-23.11 (2026-05-10): RAISED 8 -> 15. The 8-cap was over-
+# correcting — LIP rebate income is proportional to size on a single
+# market (per kalshi_lip_scoring_formula.md: your_size / total_qualifying
+# determines pool share), so artificially capping size below the
+# per-event cap leaves rebate on the table. The right binding constraint
+# is the per-event cap (5% bankroll), which is bankroll-aware:
+#   - paper $1000 × 5% = $50 cap, $50 / $0.50 mid = 100 contracts available
+#   - live  $100  × 5% = $5  cap,  $5 / $0.50 mid =  10 contracts available
+# Setting cap = 15 lets paper accumulate decent depth (with per-event
+# diversifying across markets) while letting per-event bind first at
+# live (10 contracts). Direction-of-travel: as bankroll grows, the
+# per-event cap grows linearly and this hard cap is never the binding
+# constraint, which is the right behavior for an EV-maximizing maker.
+# User directive: "things aren't too safe — need volume to compound edge."
+PER_MARKET_INVENTORY_CAP: int = 15
 
 
 # ---- Score floor ---------------------------------------------------------
@@ -162,6 +245,15 @@ MIN_SCORE_MARGIN_DOLLARS: Decimal = Decimal("0.001")
 # stable range before we re-engage.
 FAST_MOVE_WINDOW_SECONDS: int = 180
 FAST_MOVE_PCT: float = 0.10
+# Audit-23.13: relative-only is structurally asymmetric. At p=$0.10
+# mid, 10% = 1¢ (one tick — single book update can trigger). At
+# p=$0.85 mid, 10% = 8.5¢ ($0.85 → $0.78 sustained drift earns zero
+# suppression — exactly the slow-leak adverse-selection case). Add
+# absolute threshold OR-combined with relative: trip on EITHER 10%
+# relative OR 3¢ absolute. 3¢ ≈ MAX_HALF_SPREAD_DOLLARS + MIN_TICK,
+# the size at which a single drift exceeds rebate recovery per
+# refresh window.
+FAST_MOVE_DOLLARS_ABSOLUTE: float = 0.03
 FAST_MOVE_SUPPRESSION_SECONDS: int = 300
 
 
@@ -205,19 +297,93 @@ LIP_EXCLUDED_SERIES_PREFIXES: tuple = (
     "KXMLBHRR",     # MLB home runs (alt)
     "KXMLBHIT",     # MLB hits
     "KXMLBTB",      # MLB total bases
+    "KXMLBSO",      # MLB strikeouts (SO shorthand)
+    "KXMLBKS",      # MLB strikeouts (K shorthand — audit-23.13 sync)
+    "KXMLBHITS",    # MLB hits (alt spelling)
+    "KXMLBRBI",     # MLB RBI
+    "KXMLBSB",      # MLB stolen bases
+    "KXMLBBB",      # MLB walks
+    "KXMLBR",       # MLB runs scored
+    "KXMLB1B",      # MLB singles
+    "KXMLB2B",      # MLB doubles
+    "KXMLB3B",      # MLB triples
     "KXNFLREB",     # NFL rebounds (futures)
     "KXNHLREB",     # NHL rebounds
     "KXNBAREB",     # NBA rebounds
     "KXNHLPTS",     # NHL points
     "KXNBAPTS",     # NBA points
+    "KXNBAAST",     # NBA assists
+    "KXNHLGOAL",    # NHL goals by player
     "KXNFLREC",     # NFL receptions
+    "KXNFLPASS",    # NFL passing yards
+    "KXNFLRUSH",    # NFL rushing yards
+    "KXNFLTD",      # NFL touchdowns
+    "KXPGAR1LEAD",  # PGA round-1 lead
+    "KXPGAR2LEAD",
+    "KXPGAR3LEAD",
     # In-game team lines
     "KXMLBSPREAD",  # MLB run spreads
     "KXMLBTOTAL",   # MLB total runs
+    # In-play tennis (session 22b H2 — same gamma class as MLB)
+    "KXITFMATCH",
+    "KXITFWMATCH",
+    "KXATPMATCH",
+    "KXATPCHALLENGERMATCH",
+    "KXWTAMATCH",
     # Intraday crypto/index (defense-in-depth — also excluded for FLB)
     "KXBTC",
     "KXETH",
     "KXSPX",
+    # ----------------------------------------------------------------
+    # Audit-23.13: news-driven series. LIP MM was running on
+    # KXAAAGASW (avg gas weekly) and accumulated -167 contracts
+    # against cap=15 in session 23.12 because per-snapshot rebate
+    # exceeded the 4¢/extra-contract soft penalty. The hard ceiling
+    # now caps that at 2× cap, but the bot still bleeds adverse
+    # selection on every fill of news-driven series — the rebate-
+    # vs-AS tradeoff is negative.
+    # ----------------------------------------------------------------
+    "KXLLM1",         # LLM eval (news-driven)
+    "KXLLM2",
+    "KXLLM3",
+    "KXAAAGASW",      # avg gas weekly (the runaway case)
+    # Audit-23.15: same adverse-selection class as the weekly variant
+    # — news-driven oil/gas mids don't mean-revert on intraday/multi-day
+    # scales, so a maker quoting both sides accumulates one-directional
+    # inventory whenever the macro print or pipeline outage hits. The
+    # MAY-31 monthly accumulation (KXAAAGASM-26MAY31-5.00 NO + -5.10
+    # YES) was the trigger. Capture all daily/weekly/monthly cadences.
+    "KXAAAGASD",      # avg gas daily
+    "KXAAAGASM",      # avg gas monthly
+    "KXAAAGAS",       # any other AAA gas series (safety net for new tags)
+    "KXWTIW",         # WTI oil weekly
+    "KXWTID",         # WTI oil daily
+    "KXWTIM",         # WTI oil monthly
+    "KXBRENT",        # Brent crude (any cadence)
+    "KXALBUMEQUIV",   # music album equivalents
+    # ----------------------------------------------------------------
+    # Audit-23.13: esports — single-team-fight loss flips a $0.85
+    # favorite to $0.30 in seconds. Same gamma class as MLB props.
+    # ----------------------------------------------------------------
+    "KXDOTA2",
+    "KXLOL",
+    "KXCSGO",
+    "KXCS2",
+    "KXVALORANT",
+    "KXVAL",
+    "KXOVERWATCH",
+    "KXR6",
+    "KXROCKETLEAGUE",
+    "KXSTARCRAFT",
+    "KXFORTNITE",
+    "KXAPEX",
+    # In-play MMA/UFC and soccer goals — single-event variance
+    "KXUFCFIGHT",
+    "KXMMAFIGHT",
+    "KXBELLATOR",
+    "KXSOCCERGOAL",
+    "KXEPLGOAL",
+    "KXMLSGOAL",
 )
 
 
@@ -269,3 +435,89 @@ NEAR_EXPIRY_FLATTEN_SECONDS: int = 60 * 60  # 60 minutes
 # $0.50 mid; close it for $0.03 in spread/fees rather than risk
 # the $1.50 settlement.
 NEAR_EXPIRY_FLATTEN_MIN_CONTRACTS: int = 3
+
+
+# ---- Rebate qualifying fraction (audit-23.15) ---------------------------
+
+# Empirical fraction of quote-seconds that ACTUALLY qualify for LIP
+# rebate. Pre-fix the bot assumed 100% — every QUOTE_REFRESH_SECONDS
+# of resting time counted toward expected rebate. Reality is lower for
+# three reasons:
+#   1. Cancel-replace creates a brief gap (~100ms-1s) per refresh where
+#      the order is not live for the full snapshot second.
+#   2. Two-sided TargetSize qualification (per
+#      research/kalshi_docs/incentive_programs/kalshi_lip_scoring_formula.md
+#      § Validity) requires BOTH yes and no books to meet target — many
+#      seconds fail this even on a healthy book.
+#   3. DiscountFactor decay — at 1¢ inside we're at BBO but if a tighter
+#      maker arrives we drop off reference price and earn fractional.
+#
+# 0.65 is conservative; the audit-23.14.1 shadow-vs-real comparison
+# (when the operator does a manual cross-check) will inform a future
+# calibration. Better to under-credit shadow rebate than to over-credit
+# and have the operator size up on phantom income.
+#
+# DESIGN CHOICE (not from research): no paper directly measures this
+# fraction on Kalshi LIP. Calibrated against the
+# kalshi_lip_scoring_formula.md mechanics.
+LIP_QUALIFYING_FRACTION: float = 0.65
+
+
+# ---- Annualized return gate (audit-23.15) -------------------------------
+
+# Minimum annualized return on locked capital for a LIP MM emission to
+# be allowed. Mirrors FLB's TUNED_MIN_ANNUALIZED_EV_PCT (5%) but tuned
+# lower because LIP MM's primary revenue (rebate) accrues PRE-FILL on
+# resting orders — capital is only locked AFTER a fill, so the
+# annualized math is conservative when applied to a quote that may
+# never fill.
+#
+# The gate keeps far-out markets from being preferred over near-term
+# ones on rebate alone. A market 60 days out with a $0.01 rebate /
+# fill at $0.50 entry earns 0.01 / 0.50 × (365/60) ≈ 12.2% ann — fine.
+# A market 200 days out with the same fill: 0.01 / 0.50 × (365/200) =
+# 3.65% ann — passes but at the margin. A market 360 days out: 1%
+# ann — fails this gate.
+#
+# This complements the MAX_HORIZON_DAYS hard filter (45) above:
+# horizon hard-rejects beyond 45 days; this rate-gates within those
+# 45 days based on actual EV-per-day.
+#
+# DESIGN CHOICE (not from research): same family as the FLB hurdle
+# but scaled for LIP MM's revenue mix. Kept low (2%) to preserve
+# existing emit behavior on legitimate LIP markets while catching
+# the marginal capital-trap class.
+MIN_LIP_ANNUALIZED_RETURN_PCT: float = 0.02
+
+
+# ---- Max horizon to expiry (audit-23.14) --------------------------------
+
+# Markets whose expiration is more than this many days away are NOT
+# quoted by LIP MM. Pre-fix LIP MM had no upper horizon: a quote that
+# eventually filled on a market resolving 8-9 months out locked the
+# fill's capital for that entire window, well past any reasonable
+# rebate-recovery horizon.
+#
+# Math: a LIP rebate of $0.01-0.05/day × N quote-seconds on a single
+# market caps at ~$15-50/month even on the top pool. Settlement
+# variance at p(1-p) × notional is dollar-magnitude immediate. On a
+# market 8 months out at $0.20 entry, expected rebate income (~$200
+# best case if held the full window) is dominated by settlement
+# variance ~$80-160 — and pmq's bankroll-per-event cap means we
+# can't accumulate the volume needed to make the rebate term
+# dominant. CLAUDE.md P5 says capital lockup is the dominant cost on
+# prediction markets; this constant enforces P5 on the quote side
+# rather than relying on the (post-fill) per-event risk cap.
+#
+# Choice of 45: covers most weekly/monthly Kalshi markets (FOMC at
+# 45d, monthly weather, recurring policy questions) without forking
+# into the long-tail futures-style markets that resolve in Q2/Q3
+# next year. Operators with long-running positions like POTUS
+# approval Q3-2027 markets can raise this manually; the default
+# stays conservative.
+#
+# DESIGN CHOICE (not from research): same kill-criterion logic as
+# FLB's TUNED_MAX_TTR_DAYS=30 but slightly looser because LIP MM's
+# quote TTL is short (90s evict) so it accumulates fewer units per
+# market than FLB.
+MAX_HORIZON_DAYS: float = 45.0

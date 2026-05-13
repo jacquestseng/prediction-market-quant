@@ -83,8 +83,10 @@ backups/
 health.json
 STATE.md
 ALERTS.md
+STOP_FOR_USER.md
 reports/daily/
 reports/weekly/
+reports/backtests/
 
 # kalshi-flb has its own venv and cache — don't track if vendored
 kalshi-flb/venv/
@@ -95,3 +97,4 @@ research/datasets/becker/.venv/.claude/scheduled_tasks.lock
 
 # Claude Code harness state (per-machine)
 .claude/scheduled_tasks.lock
+.claude/settings.local.json

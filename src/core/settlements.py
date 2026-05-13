@@ -356,13 +356,21 @@ def paper_autoclose_expired(*, grace_seconds: int = 3600) -> int:
     now = datetime.now(timezone.utc)
     for p in positions:
         ticker = p.market_ticker
-        # Pull the close_time from market_mids (recorded each refresh)
+        # Pull the close_time from market_mids (recorded each refresh).
+        # market_mids stores `mid` as a Decimal string in dollars (e.g.
+        # "0.8050"), NOT a cents column. Pre-2026-05-10 this query
+        # selected `yes_mid_cents` which doesn't exist; the silent
+        # OperationalError fell through to the `except Exception:
+        # continue` and EVERY expired paper position lingered on the
+        # open list indefinitely. (User flagged "expired 1h/2h ago"
+        # positions in MIAKSTOWERS28-class MLB markets that should
+        # have auto-closed.)
         close_ts = None
-        last_mid = None
+        last_mid_dollars: Optional[Decimal] = None
         try:
             with db.cursor() as c:
                 c.execute(
-                    "SELECT expires_ts, yes_mid_cents FROM market_mids "
+                    "SELECT expires_ts, mid FROM market_mids "
                     " WHERE market_ticker = ? "
                     " ORDER BY ts DESC LIMIT 1",
                     (ticker,),
@@ -370,8 +378,15 @@ def paper_autoclose_expired(*, grace_seconds: int = 3600) -> int:
                 row = c.fetchone()
                 if row:
                     close_ts = row["expires_ts"]
-                    last_mid = row["yes_mid_cents"]
-        except Exception:
+                    raw_mid = row["mid"]
+                    if raw_mid is not None:
+                        try:
+                            last_mid_dollars = Decimal(str(raw_mid))
+                        except (ArithmeticError, ValueError):
+                            last_mid_dollars = None
+        except Exception as exc:
+            logger.warning("autoclose_mid_query_failed",
+                           extra={"ticker": ticker, "error": str(exc)})
             continue
         if not close_ts:
             continue
@@ -393,12 +408,15 @@ def paper_autoclose_expired(*, grace_seconds: int = 3600) -> int:
                     continue
         except Exception:
             continue
-        # Synthesize. yes_mid_cents → settlement_value_cents (we use
-        # the last seen mid as a proxy for actual settlement). Tag
-        # source=paper_autoclose so it's never confused with real
+        # Synthesize. last seen mid (dollars) → settlement_value_cents
+        # (we use the last seen mid as a proxy for actual settlement).
+        # Tag source=paper_autoclose so it's never confused with real
         # REST/WS sources — and the upsert precedence allows real
         # data to overwrite this later.
-        cents = int(last_mid) if last_mid is not None else 50
+        if last_mid_dollars is not None:
+            cents = int((last_mid_dollars * Decimal("100")).quantize(Decimal("1")))
+        else:
+            cents = 50
         cents = max(0, min(100, cents))
         result = "yes" if cents >= 50 else "no"
         try:

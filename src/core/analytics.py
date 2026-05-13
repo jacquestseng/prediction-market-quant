@@ -1,0 +1,846 @@
+"""Analytics helpers — settled-fill breakdowns for the Analyze dashboard tab.
+
+Each function returns a dict structure intended for direct dashboard
+consumption: small payload, JSON-friendly types, ready to render.
+
+Computations operate on the live DB (`fills` JOIN `market_resolutions`).
+All breakdowns honour an optional `mode` filter (paper / live / demo)
+and a window (`days`) to bound query cost.
+
+Audit-23.16: introduced as the data backbone for the new /analyze
+dashboard tab. Centralises the analyses that previously lived inline
+in project_dashboard.py so the same data can power the dashboard,
+``pmq report``, and any future CLI tools.
+
+References:
+- research/papers/burgi_deng_whelan_2025_makers_takers_kalshi.pdf Table 4
+- research/papers/le_2026_decomposing_crowd_wisdom.pdf §3
+- CLAUDE.md P1 (CLV is the canonical edge metric), §I (kill criteria)
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from datetime import datetime, timezone, timedelta
+from decimal import Decimal
+from typing import Optional
+
+from src.core import db
+
+
+# ---- Helpers --------------------------------------------------------------
+
+
+def _yes_eq(fill_price: float, side: str, action: str) -> tuple[float, str]:
+    """Convert a fill (side-axis price, side-axis action) into YES-equivalent.
+
+    YES-equivalent fill_price: what the YES leg would have cost (so we
+    can compare to settlement_value in cents).
+    YES-equivalent action: BUY YES = long YES; BUY NO = short YES.
+    """
+    yes_eq_fill = fill_price if side == "yes" else (1.0 - fill_price)
+    yes_eq_action = (
+        action if side == "yes"
+        else ("sell" if action == "buy" else "buy")
+    )
+    return yes_eq_fill, yes_eq_action
+
+
+def _fill_won(
+    *, yes_eq_action: str, settlement_value_cents: int,
+) -> Optional[bool]:
+    """Did this fill end up on the winning side?
+
+    YES action wins iff settlement_value_cents == 100.
+    SELL YES (short) wins iff settlement_value_cents == 0.
+    Returns None on void (50¢ settlement) — those don't count.
+    """
+    if settlement_value_cents == 100:
+        return yes_eq_action == "buy"
+    if settlement_value_cents == 0:
+        return yes_eq_action == "sell"
+    return None  # void / midpoint
+
+
+# ---- FLB per-band breakdown -----------------------------------------------
+
+
+def flb_band_breakdown(
+    *,
+    mode: Optional[str] = None,
+    days: int = 30,
+) -> list[dict]:
+    """Per-Bürgi-band realised win rate from settled FLB fills.
+
+    Returns a list of dicts, one per band:
+        {band_lo, band_hi, target_wr, n_fills, n_won, n_void,
+         realised_wr, delta_vs_target, contracts}
+
+    Bands per Bürgi/Deng/Whelan 2026 Table 4 col 1 (also defined as
+    `BAND_TARGETS` in `src/strategies/flb_config.py`). A band where
+    `realised_wr` underperforms `target_wr` is what the FLB kill
+    criterion in CLAUDE.md §I watches for — but per-band granularity
+    lets the operator see *which* band is dragging before the
+    aggregate metric trips.
+
+    Sample sizes will be very small (<30 per band) until the bot has
+    settled ~200 trades. Below n=10 per band, the realised_wr is
+    noise-dominated; surface it but caveat in the UI.
+    """
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    where_parts = [
+        "f.module_id = 'flb_residual'",
+        "r.settlement_value_cents IS NOT NULL",
+        "f.ts >= ?",
+    ]
+    params: list = [cutoff]
+    if mode:
+        where_parts.append("f.mode = ?")
+        params.append(mode)
+    where_sql = " AND ".join(where_parts)
+
+    rows: list[dict] = []
+    try:
+        with db.cursor() as c:
+            c.execute(
+                f"""SELECT f.fill_price, f.qty, f.action, f.side,
+                           r.settlement_value_cents
+                      FROM fills f
+                      JOIN market_resolutions r
+                        ON r.market_ticker = f.market_ticker
+                     WHERE {where_sql}
+                     LIMIT 50000""",
+                params,
+            )
+            rows = [dict(r) for r in c.fetchall()]
+    except Exception:
+        return []
+
+    # Bürgi favorite-side bands. FLB always BUYS the favorite side per
+    # P2 + flb_residual canonical form, so the relevant axis is the
+    # FAVORITE price (not the YES-axis price). Convert each fill to its
+    # favorite-side price.
+    from src.strategies.flb_config import BAND_TARGETS
+    bands: list[dict] = [
+        {"lo": lo, "hi": hi, "target": tgt, "n": 0, "won": 0,
+         "void": 0, "contracts": 0}
+        for lo, hi, tgt in BAND_TARGETS
+    ]
+
+    def _band_of(fav_price: float) -> Optional[int]:
+        for i, (lo, hi, _t) in enumerate(BAND_TARGETS):
+            # Top band inclusive of 1.0 to capture 0.95-0.99 fills.
+            if hi >= 0.99 and lo <= fav_price <= hi:
+                return i
+            if lo <= fav_price < hi:
+                return i
+        return None
+
+    for r in rows:
+        try:
+            fill_px = float(r["fill_price"])
+            qty = int(r["qty"])
+            action = r["action"]
+            side = r["side"]
+            sv = int(r["settlement_value_cents"])
+        except (TypeError, ValueError):
+            continue
+        yes_eq_fill, yes_eq_action = _yes_eq(fill_px, side, action)
+        # Favorite-side price: for a BUY YES fill, the YES is the
+        # favorite (high YES price). For a BUY NO fill (action=sell on
+        # YES axis), the NO is the favorite — favorite price = 1 - YES.
+        if yes_eq_action == "buy":
+            fav_price = yes_eq_fill
+        else:
+            fav_price = 1.0 - yes_eq_fill
+        band_idx = _band_of(fav_price)
+        if band_idx is None:
+            continue  # below 0.70 — not in FLB's documented bands
+        won = _fill_won(
+            yes_eq_action=yes_eq_action,
+            settlement_value_cents=sv,
+        )
+        bands[band_idx]["n"] += 1
+        bands[band_idx]["contracts"] += qty
+        if won is None:
+            bands[band_idx]["void"] += 1
+        elif won:
+            bands[band_idx]["won"] += 1
+
+    out: list[dict] = []
+    for b in bands:
+        countable = b["n"] - b["void"]
+        wr = (b["won"] / countable) if countable > 0 else None
+        out.append({
+            "band_lo": b["lo"],
+            "band_hi": b["hi"],
+            "target_wr": b["target"],
+            "n_fills": b["n"],
+            "n_won": b["won"],
+            "n_void": b["void"],
+            "realised_wr": wr,
+            "delta_vs_target": (wr - b["target"]) if wr is not None else None,
+            "contracts": b["contracts"],
+        })
+    return out
+
+
+# ---- Per-category breakdown -----------------------------------------------
+
+
+def category_breakdown(
+    *,
+    module_id: Optional[str] = None,
+    mode: Optional[str] = None,
+    days: int = 30,
+) -> list[dict]:
+    """Realised P&L + win rate by Le-2026 domain (politics / sports /
+    macro / crypto / weather / entertainment / other).
+
+    Returns a list of dicts:
+        {domain, n_settled, n_won, win_rate, total_contracts,
+         realised_pnl_dollars, avg_realised_per_contract}
+    """
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    where_parts = ["r.settlement_value_cents IS NOT NULL", "f.ts >= ?"]
+    params: list = [cutoff]
+    if module_id:
+        where_parts.append("f.module_id = ?")
+        params.append(module_id)
+    if mode:
+        where_parts.append("f.mode = ?")
+        params.append(mode)
+    where_sql = " AND ".join(where_parts)
+
+    rows: list[dict] = []
+    try:
+        with db.cursor() as c:
+            c.execute(
+                f"""SELECT f.market_ticker, f.fill_price, f.qty, f.action,
+                           f.side, f.fee, r.settlement_value_cents
+                      FROM fills f
+                      JOIN market_resolutions r
+                        ON r.market_ticker = f.market_ticker
+                     WHERE {where_sql}
+                     LIMIT 50000""",
+                params,
+            )
+            rows = [dict(r) for r in c.fetchall()]
+    except Exception:
+        return []
+
+    # Ticker-prefix → Le domain heuristic (same as bayesian_calibration's
+    # internal helper; kept independent so analytics doesn't depend on
+    # the calibrator's private function).
+    def _domain_of(ticker: str) -> str:
+        t = ticker or ""
+        if any(p in t for p in ("PRES", "POTUS", "SEN", "TRUMP", "TRUEV",
+                                "ELECT", "CONG", "SCOTUS", "GOVERN",
+                                "APRPOTUS", "BALANCEPOWER", "AMENDCASE")):
+            return "politics"
+        if any(p in t for p in ("NFL", "NBA", "NHL", "MLB", "ATP", "WTA",
+                                "PGA", "ITF", "UFC", "DOTA", "LOL", "CSGO",
+                                "EPL", "MLS", "SOCCER", "GOLF", "TENNIS")):
+            return "sports"
+        if any(p in t for p in ("FED", "CPI", "GDP", "RATE", "INFL",
+                                "JOBS", "WTI", "BRENT", "GAS", "OIL",
+                                "SILVER", "GOLD", "STOCK", "SPX")):
+            return "macro"
+        if any(p in t for p in ("BTC", "ETH", "BITCOIN", "CRYPTO")):
+            return "crypto"
+        if any(p in t for p in ("WEATHER", "TEMP", "HURRICANE", "RAIN",
+                                "SNOW", "CLIMATE")):
+            return "weather"
+        if any(p in t for p in ("OSCAR", "ALBUM", "MUSIC", "CELEB",
+                                "EMMY", "GRAMMY", "MOVIE", "TV",
+                                "STREAM", "AAGRAMMY")):
+            return "entertainment"
+        return "other"
+
+    agg: dict[str, dict] = defaultdict(lambda: {
+        "n_settled": 0, "n_won": 0, "n_void": 0, "contracts": 0,
+        "pnl_dollars": 0.0,
+    })
+    for r in rows:
+        try:
+            ticker = r["market_ticker"]
+            fill_px = float(r["fill_price"])
+            qty = int(r["qty"])
+            action = r["action"]
+            side = r["side"]
+            sv = int(r["settlement_value_cents"])
+            fee = float(r["fee"] or 0.0)
+        except (TypeError, ValueError):
+            continue
+        yes_eq_fill, yes_eq_action = _yes_eq(fill_px, side, action)
+        payout = sv / 100.0  # YES axis
+        # Realised P&L on this single fill (YES-equivalent math).
+        if yes_eq_action == "buy":
+            pnl = (payout - yes_eq_fill) * qty - fee
+        else:
+            pnl = (yes_eq_fill - payout) * qty - fee
+        won = _fill_won(
+            yes_eq_action=yes_eq_action, settlement_value_cents=sv,
+        )
+        d = _domain_of(ticker)
+        agg[d]["n_settled"] += 1
+        agg[d]["contracts"] += qty
+        agg[d]["pnl_dollars"] += pnl
+        if won is None:
+            agg[d]["n_void"] += 1
+        elif won:
+            agg[d]["n_won"] += 1
+
+    out: list[dict] = []
+    for d, info in agg.items():
+        countable = info["n_settled"] - info["n_void"]
+        wr = (info["n_won"] / countable) if countable > 0 else None
+        avg = (
+            info["pnl_dollars"] / info["contracts"]
+            if info["contracts"] > 0 else 0.0
+        )
+        out.append({
+            "domain": d,
+            "n_settled": info["n_settled"],
+            "n_won": info["n_won"],
+            "n_void": info["n_void"],
+            "win_rate": wr,
+            "total_contracts": info["contracts"],
+            "realised_pnl_dollars": round(info["pnl_dollars"], 2),
+            "avg_realised_per_contract": round(avg, 4),
+        })
+    out.sort(key=lambda x: -x["realised_pnl_dollars"])
+    return out
+
+
+# ---- Per-fee-type breakdown ----------------------------------------------
+
+
+def fee_type_breakdown(
+    *,
+    module_id: Optional[str] = None,
+    mode: Optional[str] = None,
+    days: int = 30,
+) -> list[dict]:
+    """Realised P&L by Kalshi fee_type (quadratic / quadratic_with_maker_fees /
+    flat / no_fee / standard / unknown).
+
+    Settled fills only. Reveals whether the bot is profitable in the
+    expensive-fee tier (where maker pays 25% × taker) vs the no-maker-fee
+    tier (most markets, post-session-19 fee model).
+    """
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    where_parts = ["r.settlement_value_cents IS NOT NULL", "f.ts >= ?"]
+    params: list = [cutoff]
+    if module_id:
+        where_parts.append("f.module_id = ?")
+        params.append(module_id)
+    if mode:
+        where_parts.append("f.mode = ?")
+        params.append(mode)
+    where_sql = " AND ".join(where_parts)
+
+    rows: list[dict] = []
+    try:
+        with db.cursor() as c:
+            c.execute(
+                f"""SELECT f.fee_type, f.fill_price, f.qty, f.action, f.side,
+                           f.fee, r.settlement_value_cents
+                      FROM fills f
+                      JOIN market_resolutions r
+                        ON r.market_ticker = f.market_ticker
+                     WHERE {where_sql}
+                     LIMIT 50000""",
+                params,
+            )
+            rows = [dict(r) for r in c.fetchall()]
+    except Exception:
+        return []
+
+    agg: dict[str, dict] = defaultdict(lambda: {
+        "n_settled": 0, "n_won": 0, "n_void": 0, "contracts": 0,
+        "pnl_dollars": 0.0, "fees_paid": 0.0,
+    })
+    for r in rows:
+        try:
+            fee_type = r["fee_type"] or "unknown"
+            fill_px = float(r["fill_price"])
+            qty = int(r["qty"])
+            action = r["action"]
+            side = r["side"]
+            sv = int(r["settlement_value_cents"])
+            fee = float(r["fee"] or 0.0)
+        except (TypeError, ValueError):
+            continue
+        yes_eq_fill, yes_eq_action = _yes_eq(fill_px, side, action)
+        payout = sv / 100.0
+        if yes_eq_action == "buy":
+            pnl = (payout - yes_eq_fill) * qty - fee
+        else:
+            pnl = (yes_eq_fill - payout) * qty - fee
+        won = _fill_won(
+            yes_eq_action=yes_eq_action, settlement_value_cents=sv,
+        )
+        agg[fee_type]["n_settled"] += 1
+        agg[fee_type]["contracts"] += qty
+        agg[fee_type]["pnl_dollars"] += pnl
+        agg[fee_type]["fees_paid"] += fee
+        if won is None:
+            agg[fee_type]["n_void"] += 1
+        elif won:
+            agg[fee_type]["n_won"] += 1
+
+    out: list[dict] = []
+    for ft, info in agg.items():
+        countable = info["n_settled"] - info["n_void"]
+        wr = (info["n_won"] / countable) if countable > 0 else None
+        out.append({
+            "fee_type": ft,
+            "n_settled": info["n_settled"],
+            "n_won": info["n_won"],
+            "win_rate": wr,
+            "total_contracts": info["contracts"],
+            "realised_pnl_dollars": round(info["pnl_dollars"], 2),
+            "fees_paid": round(info["fees_paid"], 3),
+        })
+    out.sort(key=lambda x: -x["n_settled"])
+    return out
+
+
+# ---- Per-TTC bucket breakdown --------------------------------------------
+
+
+_TTC_BUCKETS: tuple[tuple[float, float, str], ...] = (
+    (0.0, 1.0, "<1d"),
+    (1.0, 3.0, "1-3d"),
+    (3.0, 7.0, "3-7d"),
+    (7.0, 30.0, "7-30d"),
+    (30.0, 1e9, ">30d"),
+)
+
+
+def ttc_bucket_breakdown(
+    *,
+    module_id: Optional[str] = None,
+    mode: Optional[str] = None,
+    days: int = 90,
+) -> list[dict]:
+    """Realised P&L by time-to-close bucket at fill time.
+
+    Buckets: <1d, 1-3d, 3-7d, 7-30d, >30d.
+
+    Per CLAUDE.md P5 + audit-23.15 capital-lockup framing — longer TTC
+    locks capital longer, so a strategy that's only profitable on
+    sub-3-day fills tells a different story than one that's profitable
+    across the horizon. Helps decide whether to widen/tighten the
+    LIP MM `MAX_HORIZON_DAYS=45` cap.
+    """
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    where_parts = ["r.settlement_value_cents IS NOT NULL", "f.ts >= ?"]
+    params: list = [cutoff]
+    if module_id:
+        where_parts.append("f.module_id = ?")
+        params.append(module_id)
+    if mode:
+        where_parts.append("f.mode = ?")
+        params.append(mode)
+    where_sql = " AND ".join(where_parts)
+
+    rows: list[dict] = []
+    try:
+        with db.cursor() as c:
+            c.execute(
+                f"""SELECT f.ts, f.fill_price, f.qty, f.action, f.side,
+                           f.fee, r.settlement_value_cents, r.settled_ts
+                      FROM fills f
+                      JOIN market_resolutions r
+                        ON r.market_ticker = f.market_ticker
+                     WHERE {where_sql}
+                     LIMIT 50000""",
+                params,
+            )
+            rows = [dict(r) for r in c.fetchall()]
+    except Exception:
+        return []
+
+    bucket_agg: dict[str, dict] = {
+        label: {"n_settled": 0, "n_won": 0, "n_void": 0,
+                "contracts": 0, "pnl_dollars": 0.0}
+        for _lo, _hi, label in _TTC_BUCKETS
+    }
+    for r in rows:
+        try:
+            fill_ts = datetime.fromisoformat(
+                str(r["ts"]).replace("Z", "+00:00")
+            )
+            settled_ts = datetime.fromisoformat(
+                str(r["settled_ts"]).replace("Z", "+00:00")
+            )
+            ttc_days = (settled_ts - fill_ts).total_seconds() / 86400.0
+            if ttc_days < 0:
+                continue
+            fill_px = float(r["fill_price"])
+            qty = int(r["qty"])
+            action = r["action"]
+            side = r["side"]
+            sv = int(r["settlement_value_cents"])
+            fee = float(r["fee"] or 0.0)
+        except (TypeError, ValueError):
+            continue
+        # Assign bucket
+        label = None
+        for lo, hi, lab in _TTC_BUCKETS:
+            if lo <= ttc_days < hi:
+                label = lab
+                break
+        if label is None:
+            continue
+        yes_eq_fill, yes_eq_action = _yes_eq(fill_px, side, action)
+        payout = sv / 100.0
+        if yes_eq_action == "buy":
+            pnl = (payout - yes_eq_fill) * qty - fee
+        else:
+            pnl = (yes_eq_fill - payout) * qty - fee
+        won = _fill_won(
+            yes_eq_action=yes_eq_action, settlement_value_cents=sv,
+        )
+        ba = bucket_agg[label]
+        ba["n_settled"] += 1
+        ba["contracts"] += qty
+        ba["pnl_dollars"] += pnl
+        if won is None:
+            ba["n_void"] += 1
+        elif won:
+            ba["n_won"] += 1
+
+    out: list[dict] = []
+    for _lo, _hi, label in _TTC_BUCKETS:
+        info = bucket_agg[label]
+        countable = info["n_settled"] - info["n_void"]
+        wr = (info["n_won"] / countable) if countable > 0 else None
+        out.append({
+            "bucket": label,
+            "n_settled": info["n_settled"],
+            "n_won": info["n_won"],
+            "win_rate": wr,
+            "total_contracts": info["contracts"],
+            "realised_pnl_dollars": round(info["pnl_dollars"], 2),
+        })
+    return out
+
+
+# ---- CLV (closing-line value) summary -------------------------------------
+
+
+def clv_summary(
+    *,
+    mode: Optional[str] = None,
+    module_id: Optional[str] = None,
+    days: int = 30,
+) -> Optional[dict]:
+    """Settlement-based CLV (closing-line value). Per Bürgi/Deng/Whelan
+    2026 §4 the canonical edge measure on binary contracts is
+    fill_price vs the closing-line. At settlement (t=T) the closing
+    line collapses to {0, 1} (or 0.5 for void) which is exactly
+    `settlement_value_cents / 100`. That's the metric we compute here.
+
+    Why we don't use the `closing_mid` column directly: the column was
+    introduced in audit-23.16 to store the LAST observed mid before
+    settlement, but `market_mids` only keeps ONE row per
+    (ticker, venue) — overwritten on every update. For markets where
+    the bot unsubscribes hours before settlement (typical: short-lived
+    sports events the bot exits before the event starts), the stored
+    mid is whatever was last recorded, NOT the consensus probability
+    near settlement. Empirically this produced misleading negative-CLV
+    readings for trades that won big (KXTRUMPMENTION-HEAL: bot bought
+    YES @ 0.89, market settled YES, but closing_mid stuck at 0.835 →
+    spurious −5.5¢ "CLV" on a +11¢ win). Settlement-based CLV has
+    p(1−p) variance but is always accurate.
+
+    A future enhancement would capture a per-fill mid snapshot at
+    settled_ts (or within a recency window) to get the true Bürgi-
+    canonical CLV. Until then, settlement-based is the right metric
+    to surface.
+
+    Returns dict with keys:
+        n_fills, total_qty, avg_clv_per_contract, total_clv_dollars,
+        win_rate.
+    Or None if no settled fills exist in the window.
+    """
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    where_parts = [
+        "r.settlement_value_cents IS NOT NULL",
+        "f.ts >= ?",
+    ]
+    params: list = [cutoff]
+    if mode:
+        where_parts.append("f.mode = ?")
+        params.append(mode)
+    if module_id:
+        where_parts.append("f.module_id = ?")
+        params.append(module_id)
+    where_sql = " AND ".join(where_parts)
+    rows: list[dict] = []
+    try:
+        with db.cursor() as c:
+            c.execute(
+                f"""SELECT f.fill_price, f.qty, f.action, f.side,
+                           r.settlement_value_cents
+                      FROM fills f
+                      JOIN market_resolutions r
+                        ON r.market_ticker = f.market_ticker
+                     WHERE {where_sql}
+                     LIMIT 50000""",
+                params,
+            )
+            rows = [dict(r) for r in c.fetchall()]
+    except Exception:
+        return None
+    if not rows:
+        return None
+    n = 0
+    total_qty = 0
+    cum_edge = 0.0
+    n_winners = 0
+    for r in rows:
+        try:
+            fill_px = float(r["fill_price"])
+            qty = int(r["qty"])
+            action = r["action"]
+            side = r["side"]
+            payout = float(r["settlement_value_cents"]) / 100.0  # ∈ {0, 0.5, 1}
+        except (TypeError, ValueError):
+            continue
+        yes_eq_fill, yes_eq_action = _yes_eq(fill_px, side, action)
+        # CLV on YES axis: positive for a BUY YES that wins, negative
+        # for a BUY YES that loses. Symmetric for SELL YES (short).
+        if yes_eq_action == "buy":
+            edge_per = payout - yes_eq_fill
+        else:
+            edge_per = yes_eq_fill - payout
+        cum_edge += edge_per * qty
+        total_qty += qty
+        n += 1
+        if edge_per > 0:
+            n_winners += 1
+    if n == 0 or total_qty == 0:
+        return None
+    return {
+        "n_fills": n,
+        "total_qty": total_qty,
+        "avg_clv_per_contract": cum_edge / total_qty,
+        "total_clv_dollars": cum_edge,
+        "win_rate": n_winners / n,
+    }
+
+
+# Backwards-compat alias — `clv_vs_closing_line_summary` was briefly
+# wired to closing_mid (audit-23.16 first pass) but produced misleading
+# numbers due to stale mids. The alias keeps the same call sites
+# working while delegating to the settlement-based metric. Once no
+# callers reference the old name, this can be removed.
+clv_vs_closing_line_summary = clv_summary
+
+
+# ---- LIP MM net edge summary --------------------------------------------
+
+
+def lip_net_edge_summary(
+    *,
+    mode: Optional[str] = None,
+    days: int = 30,
+) -> Optional[dict]:
+    """LIP MM realised net edge from settled fills + shadow rebate accrual.
+
+    A market maker's edge is spread capture + rebate income, NOT CLV.
+    CLV measures "did I buy something that closed higher" — the
+    directional-trader thesis. A LIP round-trip (buy at bid, sell at
+    ask) earns the spread regardless of where the contract eventually
+    settles, so CLV systematically understates MM economics. This
+    helper surfaces the maker-appropriate metrics instead.
+
+    Formula (per contract, over the filter window):
+        net_edge = realised_pnl_per_contract + shadow_rebate_per_contract
+
+    Where:
+      * realised_pnl_per_contract — settled-fill P&L net of fees.
+        For BUY: (payout − fill_px)·qty − fee. For SELL: reversed.
+        Already incorporates maker-fee savings (low fee → high P&L).
+        Implicit adverse-selection capture too: if the mid drifted
+        against the fill, we settled at the worse outcome.
+      * shadow_rebate_per_contract — `lip_estimates.estimated_rebate_usd`
+        summed over the window, divided by total LIP MM contracts.
+        Real Kalshi pays this as batch settlements; in paper mode the
+        shadow accumulator (`credit_maker_fill_lip_shadow`) closes the
+        visibility gap.
+
+    Returns dict with:
+        n_fills, total_qty, realised_pnl_dollars, rebate_dollars,
+        realised_pnl_per_contract, rebate_per_contract,
+        net_edge_per_contract, total_net_edge_dollars, fees_paid,
+        win_rate (fraction of settled fills with positive realised P&L).
+    Or None if no settled LIP MM fills in window.
+
+    Per CLAUDE.md P4 (LIP rebates are first-class income, not a bonus)
+    + session-19 maker-economics framing.
+    """
+    cutoff_dt = datetime.now(timezone.utc) - timedelta(days=days)
+    cutoff = cutoff_dt.isoformat()
+    where_parts = [
+        "f.module_id = 'lip_mm'",
+        "r.settlement_value_cents IS NOT NULL",
+        "f.ts >= ?",
+    ]
+    params: list = [cutoff]
+    if mode:
+        where_parts.append("f.mode = ?")
+        params.append(mode)
+    where_sql = " AND ".join(where_parts)
+
+    rows: list[dict] = []
+    try:
+        with db.cursor() as c:
+            c.execute(
+                f"""SELECT f.fill_price, f.qty, f.action, f.side, f.fee,
+                           r.settlement_value_cents
+                      FROM fills f
+                      JOIN market_resolutions r
+                        ON r.market_ticker = f.market_ticker
+                     WHERE {where_sql}
+                     LIMIT 50000""",
+                params,
+            )
+            rows = [dict(r) for r in c.fetchall()]
+    except Exception:
+        return None
+    if not rows:
+        return None
+
+    n = 0
+    total_qty = 0
+    total_pnl = 0.0
+    total_fees = 0.0
+    n_winners = 0
+    for r in rows:
+        try:
+            fill_px = float(r["fill_price"])
+            qty = int(r["qty"])
+            action = r["action"]
+            side = r["side"]
+            sv = int(r["settlement_value_cents"])
+            fee = float(r["fee"] or 0.0)
+        except (TypeError, ValueError):
+            continue
+        yes_eq_fill, yes_eq_action = _yes_eq(fill_px, side, action)
+        payout = sv / 100.0
+        if yes_eq_action == "buy":
+            pnl = (payout - yes_eq_fill) * qty - fee
+        else:
+            pnl = (yes_eq_fill - payout) * qty - fee
+        n += 1
+        total_qty += qty
+        total_pnl += pnl
+        total_fees += fee
+        if pnl > 0:
+            n_winners += 1
+    if n == 0 or total_qty == 0:
+        return None
+
+    # Sum shadow rebate accrual over the same window + mode filter.
+    # lip_estimates is keyed by date (YYYY-MM-DD UTC) so we use the
+    # cutoff's UTC date as the lower bound — slight over-inclusion at
+    # the boundary day is acceptable; the alternative (filtering by
+    # last_updated_ts) misses rebate accrued mid-day that hasn't been
+    # touched since the cutoff.
+    rebate_total = 0.0
+    try:
+        with db.cursor() as c:
+            params2: list = [cutoff_dt.strftime("%Y-%m-%d")]
+            where2 = ["date >= ?"]
+            if mode:
+                where2.append("mode = ?")
+                params2.append(mode)
+            c.execute(
+                f"""SELECT SUM(CAST(estimated_rebate_usd AS REAL)) AS r
+                      FROM lip_estimates
+                     WHERE {' AND '.join(where2)}""",
+                params2,
+            )
+            row = c.fetchone()
+            if row and row["r"] is not None:
+                rebate_total = float(row["r"])
+    except Exception:
+        rebate_total = 0.0
+
+    pnl_per = total_pnl / total_qty
+    reb_per = rebate_total / total_qty
+    net_per = pnl_per + reb_per
+    return {
+        "n_fills": n,
+        "total_qty": total_qty,
+        "realised_pnl_dollars": round(total_pnl, 4),
+        "rebate_dollars": round(rebate_total, 4),
+        "fees_paid": round(total_fees, 4),
+        "realised_pnl_per_contract": round(pnl_per, 4),
+        "rebate_per_contract": round(reb_per, 4),
+        "net_edge_per_contract": round(net_per, 4),
+        "total_net_edge_dollars": round(total_pnl + rebate_total, 4),
+        "win_rate": n_winners / n,
+    }
+
+
+# ---- Universe-scan stats -------------------------------------------------
+
+
+def universe_scan_summary(*, days: int = 1) -> dict:
+    """Recent universe-scan + signal stats.
+
+    Reads `signals` and `risk_blocks` to surface:
+      - signals/min by module
+      - top blocked tickers (risk_blocks)
+      - top blocking reasons
+    """
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    out: dict = {"window_days": days, "by_module": [], "top_blocks": [],
+                 "top_block_tickers": []}
+    try:
+        with db.cursor() as c:
+            c.execute(
+                """SELECT module_id, COUNT(*) AS n,
+                          SUM(was_acted_on) AS acted
+                     FROM signals WHERE ts >= ?
+                    GROUP BY module_id
+                    ORDER BY n DESC""",
+                (cutoff,),
+            )
+            out["by_module"] = [dict(r) for r in c.fetchall()]
+            c.execute(
+                """SELECT primary_code, module_id, mode, COUNT(*) AS n
+                     FROM risk_blocks WHERE ts >= ?
+                    GROUP BY primary_code, module_id, mode
+                    ORDER BY n DESC LIMIT 10""",
+                (cutoff,),
+            )
+            out["top_blocks"] = [dict(r) for r in c.fetchall()]
+            c.execute(
+                """SELECT market_ticker, primary_code, COUNT(*) AS n
+                     FROM risk_blocks WHERE ts >= ?
+                    GROUP BY market_ticker, primary_code
+                    ORDER BY n DESC LIMIT 10""",
+                (cutoff,),
+            )
+            out["top_block_tickers"] = [dict(r) for r in c.fetchall()]
+    except Exception:
+        pass
+    return out
+
+
+__all__ = [
+    "flb_band_breakdown",
+    "category_breakdown",
+    "fee_type_breakdown",
+    "ttc_bucket_breakdown",
+    "clv_summary",
+    "clv_vs_closing_line_summary",  # back-compat alias for clv_summary
+    "lip_net_edge_summary",
+    "universe_scan_summary",
+]

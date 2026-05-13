@@ -50,10 +50,41 @@ def _isolate_db(tmp_path_factory):
 
 @pytest.fixture(autouse=True)
 def _reset_env(monkeypatch):
-    """Strip mode env-vars between tests so KALSHI_MODE leakage from a
-    real .env file doesn't change behaviour mid-run."""
-    for key in ("KALSHI_MODE", "POLYMARKET_MODE"):
-        monkeypatch.delenv(key, raising=False)
+    """Strip mode + risk-cap env-vars between tests so leakage from a
+    real .env file doesn't change behaviour mid-run.
+
+    Audit-23.13: `.env` may now define KALSHI_CAP_*_PCT and
+    KALSHI_DAILY_LOSS_PCT for operator-specific risk-tightening.
+    Tests assert against canonical defaults (5% event, 25% category,
+    20% module, 5% daily-loss) — leaking the operator's overrides
+    would break tests that calibrate to those defaults.
+    """
+    monkeypatch.delenv("PMQ_FORWARD_TEST_GATE_OVERRIDE", raising=False)
+    # Mode + risk-cap env vars: explicitly pin to canonical defaults so
+    # tests are insulated from operator overrides in .env.
+    monkeypatch.setenv("KALSHI_MODE", "paper")
+    monkeypatch.setenv("POLYMARKET_MODE", "paper")
+    monkeypatch.setenv("KALSHI_CAP_EVENT_PCT", "0.05")
+    monkeypatch.setenv("KALSHI_CAP_CATEGORY_PCT", "0.25")
+    monkeypatch.setenv("KALSHI_CAP_MODULE_PCT", "0.20")
+    monkeypatch.setenv("KALSHI_DAILY_LOSS_PCT", "0.05")
+    # Audit-23.13: the dashboard's _normalise_mode and _per_venue_modes
+    # call load_dotenv(override=True) on every request to pick up
+    # operator .env changes mid-session. In TESTS, this overrides
+    # our monkeypatch with whatever the operator's real .env contains
+    # (e.g. KALSHI_MODE=live after first live deploy). Stub out
+    # load_dotenv at the module level so tests see only our setenv.
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: False)
+    # Audit-23.13: redirect ALERTS_FILE to a tmp path so test runs
+    # don't pollute the operator's real ALERTS.md. Pre-fix the
+    # `first_live_order_kalshi` alert fired by ExecutionLayer in
+    # tests using mode='live' wrote to the production ALERTS.md
+    # — operators saw alerts like "FIRST LIVE ORDER on kalshi:
+    # buy yes 10× KX-T @ $0.55" referencing the test fixture
+    # ticker, not a real Kalshi market.
+    import tempfile, pathlib as _pl
+    _tmp_alerts = _pl.Path(tempfile.gettempdir()) / "pmq_test_alerts.md"
+    monkeypatch.setattr("src.live.alerts.ALERTS_FILE", _tmp_alerts)
 
 
 @pytest.fixture(autouse=True)
@@ -70,8 +101,14 @@ def _clean_volatile_tables():
     are also state-bearing (cap rollups read them).
     """
     from src.core import db as _db
+    # Audit-23.15: include heartbeats + reconciliation in the cleanup.
+    # A test that calls db.insert_heartbeat (e.g., to exercise the
+    # live-bankroll path) was leaking rows into subsequent tests, where
+    # _bankroll_static_usd(mode='live') would then clamp to the leaked
+    # balance instead of the env-configured cap.
     tables = ("daily_pnl_kill_switch", "orders", "fills",
-              "market_resolutions", "signals", "alerts")
+              "market_resolutions", "signals", "alerts",
+              "heartbeats", "reconciliation")
     for tbl in tables:
         try:
             with _db.cursor() as c:

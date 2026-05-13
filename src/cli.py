@@ -6,18 +6,16 @@ Invoked as `pmq <subcommand>` via scripts/profile.ps1, or directly via
 Run via:
     python -m src.cli <subcommand> [args]
 
-Subcommands:
-- status              — print STATE.md (regenerated fresh)
-- trace TICKER        — every signal / order / fill on a market
-- universe            — current universe selector output
-- promote MODULE      — runs P6.c eligibility check + prints result
-- alert-test          — fires a test alert through the alerts pipeline
-- report daily        — regenerate today's daily report
-- report weekly       — regenerate this week's weekly report
-- backtest MODULE     — re-run a module's backtest
-- drift               — run tools/drift_check.py
-- health              — print health.json
-- metrics MODULE      — print full metric suite for one module
+22 subcommands (per audit-23.8 prune):
+  morning, doctor, readiness, predeploy, violations, status, trace,
+  universe, metrics, report, backtest, alert-test, killcheck,
+  enable-module, disabled-modules, panic-stop, stop, flatten,
+  db-compact, ingest-settlements, resolutions, reconcile.
+
+Removed in audit-23.8: promote (broken — used legacy gates),
+drift (stale patterns), health (folded into doctor), state (folded
+into status), paper-autoclose (5-min via supervisor), mappings
+review (cross-venue inert).
 
 The CLI is faster than a dashboard for quick checks. Every command
 should complete in <2 seconds (with the obvious exception of
@@ -76,6 +74,157 @@ def cmd_status(args) -> int:
     except UnicodeEncodeError:
         sys.stdout.buffer.write(text.encode("utf-8", errors="replace") + b"\n")
         sys.stdout.flush()
+    return 0
+
+
+def cmd_why(args) -> int:
+    """Audit-23.13: 'why isn't my bot filling on this ticker?' — show
+    the last 24h of rejected_cap orders + risk_blocks for the ticker,
+    grouped by reason, plus current cap-cooldown state if active.
+
+    Use case: operator sees a market that should be tradeable but
+    the bot isn't placing orders on it. `pmq why <TICKER>` surfaces
+    whether the strategy is signaling (or not), and if signaling,
+    why every signal is being rejected.
+    """
+    from src.core import db
+    from datetime import datetime, timezone, timedelta
+    ticker = args.ticker
+    now = datetime.now(timezone.utc)
+    cutoff = (now - timedelta(hours=24)).isoformat()
+    print(f"=== Why isn't {ticker} filling? (last 24h) ===\n")
+    with db.cursor() as c:
+        # 1. Signals on this ticker
+        c.execute(
+            "SELECT COUNT(*) AS n, module_id FROM signals "
+            "WHERE market_ticker = ? AND ts > ? GROUP BY module_id",
+            (ticker, cutoff),
+        )
+        sigs = list(c.fetchall())
+        print("Signals by module:")
+        if not sigs:
+            print("  NONE — no strategy is signaling this market.")
+            print("  Check: is the ticker in your watchlist? See `pmq universe`.")
+            print("  Check: is the series in EXCLUDED_SERIES_PREFIXES?")
+        for r in sigs:
+            print(f"  {r['module_id']}: {r['n']} signals")
+
+        # 2. Orders by status — segmented by mode so paper rejections
+        # from earlier don't look like current live problems.
+        print()
+        c.execute(
+            "SELECT mode, status, COUNT(*) AS n FROM orders "
+            "WHERE market_ticker = ? AND ts > ? GROUP BY mode, status "
+            "ORDER BY mode, n DESC",
+            (ticker, cutoff),
+        )
+        rows = list(c.fetchall())
+        print("Orders by mode/status:")
+        if not rows:
+            print("  NONE — signals never reached the order layer.")
+        for r in rows:
+            print(f"  {r['mode']:<6} {r['status']}: {r['n']}")
+
+        # 3. Latest rejected_cap detail (qty + price)
+        c.execute(
+            "SELECT ts, action, side, qty, limit_price, module_id "
+            "FROM orders WHERE market_ticker = ? AND status='rejected_cap' "
+            "AND ts > ? ORDER BY id DESC LIMIT 5",
+            (ticker, cutoff),
+        )
+        rrows = list(c.fetchall())
+        if rrows:
+            print()
+            print("Latest 5 rejected_cap orders:")
+            for r in rrows:
+                # Audit-23.13: ACTION-based collateral calc, not side.
+                #   buy   → cash paid          = qty × limit_price
+                #   sell  → collateral locked  = qty × (1 − limit_price)
+                # Pre-fix used side-axis which under-counted SELL YES @
+                # low prices ($0.28 sell → real collateral = $0.72/ct,
+                # not $0.28/ct shown).
+                if r["action"] == "sell":
+                    cap = (1 - float(r["limit_price"])) * int(r["qty"])
+                else:
+                    cap = float(r["limit_price"]) * int(r["qty"])
+                print(
+                    f"  {r['ts']}  {r['action']} {r['side']} {r['qty']} "
+                    f"@ ${r['limit_price']} (cap-at-risk=${cap:.2f})  "
+                    f"module={r['module_id']}"
+                )
+
+        # 4. Fills (successful)
+        c.execute(
+            "SELECT ts, action, side, qty, fill_price, mode "
+            "FROM fills WHERE market_ticker = ? AND ts > ? ORDER BY id DESC LIMIT 5",
+            (ticker, cutoff),
+        )
+        frows = list(c.fetchall())
+        print()
+        print("Recent fills:")
+        if not frows:
+            print("  NONE — no fills landed for this ticker in last 24h.")
+        for r in frows:
+            print(
+                f"  {r['ts']}  {r['mode']} {r['action']} {r['side']} {r['qty']} "
+                f"@ ${r['fill_price']}"
+            )
+
+        # 5. Current resolution state
+        c.execute(
+            "SELECT market_result, settlement_value_cents, settled_ts "
+            "FROM market_resolutions WHERE market_ticker = ?",
+            (ticker,),
+        )
+        res = c.fetchone()
+        print()
+        if res:
+            print(
+                f"Settlement: {res['market_result']} at "
+                f"${(res['settlement_value_cents'] or 0)/100:.2f} "
+                f"({res['settled_ts']})"
+            )
+            print("  → Market is SETTLED; no further orders can be placed.")
+        else:
+            print("Settlement: not yet settled.")
+    return 0
+
+
+def cmd_prune_logs(args) -> int:
+    """Audit-23.13: delete session logs older than --days.
+
+    `logs/` accumulates session JSONL logs at ~1-5 MB/day. After a
+    few weeks the directory can be 150+ MB. This command prunes
+    anything older than the retention window. Default 7 days.
+    """
+    import pathlib, time
+    days = max(1, int(getattr(args, "days", 7) or 7))
+    cutoff = time.time() - (days * 86400)
+    logs_dir = pathlib.Path("logs")
+    if not logs_dir.exists():
+        print(f"logs/ directory not found")
+        return 1
+    deleted = 0
+    bytes_freed = 0
+    # Only delete session_*.jsonl and *.log files; preserve state
+    # files like adverse_selection_window.json + disabled_modules.json
+    for p in logs_dir.iterdir():
+        if not p.is_file():
+            continue
+        if not (p.name.startswith("session_") or p.suffix == ".log"):
+            continue
+        try:
+            mtime = p.stat().st_mtime
+            if mtime < cutoff:
+                bytes_freed += p.stat().st_size
+                p.unlink()
+                deleted += 1
+        except OSError as e:
+            print(f"  failed to delete {p}: {e}")
+    print(
+        f"Deleted {deleted} log files older than {days} days "
+        f"({bytes_freed/1024/1024:.1f} MB reclaimed)"
+    )
     return 0
 
 
@@ -152,21 +301,6 @@ def cmd_universe(args) -> int:
     return 0
 
 
-def cmd_promote(args) -> int:
-    from src.live.runner import _has_30day_paper_log, _has_positive_backtest_for_active_modules
-    mid = args.module
-    days_ok = _has_30day_paper_log()
-    bt_ok = _has_positive_backtest_for_active_modules([mid])
-    print(f"Module: {mid}")
-    print(f"  30-day paper log:    {'PASS' if days_ok else 'FAIL'}")
-    print(f"  positive backtest:   {'PASS' if bt_ok else 'FAIL'}")
-    if days_ok and bt_ok:
-        print("  ELIGIBLE for live promotion (set KALSHI_MODE=live to enable).")
-        return 0
-    print("  NOT ELIGIBLE.")
-    return 2
-
-
 def cmd_alert_test(args) -> int:
     from src.live import alerts
     alerts.info("cli_alert_test", "smoke alert from CLI")
@@ -205,20 +339,6 @@ def cmd_backtest(args) -> int:
     return subprocess.call(cmd_map[mid])
 
 
-def cmd_drift(args) -> int:
-    import subprocess
-    return subprocess.call([sys.executable, str(PROJECT_ROOT / "tools" / "drift_check.py")])
-
-
-def cmd_health(args) -> int:
-    p = PROJECT_ROOT / "health.json"
-    if not p.exists():
-        print("(no health.json — supervisor not running)")
-        return 1
-    print(p.read_text(encoding="utf-8"))
-    return 0
-
-
 def cmd_metrics(args) -> int:
     from src.core.metrics import compute_metrics
     from src.core.metrics_io import fills_dataframe
@@ -230,26 +350,6 @@ def cmd_metrics(args) -> int:
     m = compute_metrics(df, module_id=args.module, bankroll_usd=args.bankroll)
     from dataclasses import asdict
     print(json.dumps(asdict(m), indent=2, default=str))
-    return 0
-
-
-def cmd_state(args) -> int:
-    from src.live.state_writer import write_state
-    out = write_state()
-    print(f"wrote {out}")
-    return 0
-
-
-def cmd_paper_autoclose(args) -> int:
-    """Audit-22c I2: synthesize 'manual_close' resolutions for paper
-    positions whose markets closed >grace_seconds ago without a real
-    settlement row landing. Use when expired positions are stuck on
-    the open list.
-    """
-    from src.core.settlements import paper_autoclose_expired
-    grace = getattr(args, "grace_minutes", 60) * 60
-    n = paper_autoclose_expired(grace_seconds=grace)
-    print(f"paper auto-close: {n} expired positions resolved")
     return 0
 
 
@@ -339,7 +439,11 @@ def cmd_doctor(args) -> int:
     if lock.exists():
         try:
             pid = int(lock.read_text().strip())
-            print(f"  supervisor pid: {pid} (lockfile present)")
+            from src.live.supervisor import _pid_alive
+            if _pid_alive(pid):
+                print(f"  supervisor pid: {pid} (alive)")
+            else:
+                print(f"  supervisor pid: {pid} (STALE — process dead)")
         except Exception:
             print(f"  supervisor lockfile: present but unreadable")
     else:
@@ -353,6 +457,32 @@ def cmd_doctor(args) -> int:
         print(f"  health.json: updated {int(age)}s ago")
     else:
         print(f"  health.json: missing")
+    # Audit-23.17: STATE.md freshness check. The supervisor is supposed
+    # to refresh STATE.md every STATE_REFRESH_SECONDS (5 min). If the
+    # file is missing or > 10 min stale, the heartbeat loop's state-
+    # refresh path is wedged — surface it here AND force-refresh as a
+    # side effect so the operator gets a fresh view from this command
+    # even if the background path is broken.
+    state_md = Path("STATE.md")
+    if state_md.exists():
+        s_age = (
+            datetime.now(timezone.utc).timestamp() - state_md.stat().st_mtime
+        )
+        if s_age > 600:
+            print(
+                f"  STATE.md: STALE ({int(s_age)}s old; supervisor "
+                f"refresh is broken — will force-refresh now)"
+            )
+            try:
+                from src.live.state_writer import write_state
+                write_state()
+                print("    forced refresh OK")
+            except Exception as exc:
+                print(f"    forced refresh failed: {exc}")
+        else:
+            print(f"  STATE.md: fresh ({int(s_age)}s old)")
+    else:
+        print(f"  STATE.md: missing")
     # DB size — avoid emoji on Windows console (cp1252 chokes).
     try:
         sz = db.DB_PATH.stat().st_size / (1024 * 1024)
@@ -397,18 +527,128 @@ def cmd_doctor(args) -> int:
                 print(f"  latest alert: [{r['severity']}] {r['code']} at {r['ts']}")
     except Exception:
         pass
-    # Open positions count (paper + live)
+    # Open positions count (paper + live).
+    # Audit-23.13: always print BOTH lines even when 0. Pre-fix the
+    # `if p:` truthiness check skipped empty lists, so operators in
+    # live mode with 0 open positions saw NO line at all and could
+    # not tell whether the bot was tracking 0 positions or whether
+    # the query had failed. Explicit "0" is clearer than absence.
     try:
         from src.core.positions import list_positions
         for mf in ("paper", "live"):
             try:
                 p = list_positions(include_closed=False, mode_filter=mf)
-                if p:
-                    print(f"  open positions ({mf}): {len(p)}")
+                # Filter to truly-open (net_yes != 0, not yet settled)
+                open_n = sum(
+                    1 for x in p
+                    if (x.net_yes or 0) != 0 and x.market_result is None
+                )
+                print(f"  open positions ({mf}): {open_n}")
             except Exception:
-                pass
+                print(f"  open positions ({mf}): (query failed)")
     except Exception:
         pass
+
+    # Audit-23.17: legacy-position audit. When a series gets added to
+    # LIP_EXCLUDED_SERIES_PREFIXES or FLB's EXCLUDED_SERIES_PREFIXES
+    # (typical motion during tuning audits, e.g. audit-23.15 added
+    # KXAAAGASM after the May-11 gas-ladder positions), pre-existing
+    # positions still occupy capital + carry their original directional
+    # exposure. The bot won't add to them (the exclusion check blocks
+    # new quotes) but won't actively flatten until LIP MM's near-expiry
+    # (30 min before close) crosses spread. Surface them here so the
+    # operator can decide whether to manually exit.
+    try:
+        from src.strategies.lip_mm_config import is_lip_excluded
+        from src.strategies.flb_config import is_excluded_series
+        from src.core.positions import list_positions as _lp
+
+        legacy: list[tuple[str, str, str, int]] = []
+        # Cross-strike same-event clusters (the gas-ladder pattern):
+        # two LIP MM positions on different strikes of the same event.
+        # Tracks (event_ticker, mode) → list of (ticker, net_yes).
+        cluster: dict[tuple[str, str], list[tuple[str, int]]] = {}
+        for x in _lp(include_closed=False):
+            if x.market_result is not None or (x.net_yes or 0) == 0:
+                continue
+            mod = x.module_id or ""
+            tk = x.market_ticker
+            qty = int(x.net_yes or 0)
+            if mod == "lip_mm" and is_lip_excluded(tk):
+                legacy.append((tk, mod, x.mode, qty))
+            elif mod == "flb_residual" and is_excluded_series(tk):
+                legacy.append((tk, mod, x.mode, qty))
+            # Same-event LIP MM cluster tracking (only for LIP MM since
+            # the cross-strike correlation guard is LIP-specific).
+            if mod == "lip_mm" and x.event_ticker:
+                cluster.setdefault((x.event_ticker, x.mode), []).append(
+                    (tk, qty),
+                )
+        if legacy:
+            print(
+                f"\n  WARN legacy positions on now-excluded series "
+                f"({len(legacy)}):"
+            )
+            for tk, mod, mode_, qty in legacy:
+                print(
+                    f"      [{mod}/{mode_}] {tk:<35} net_yes={qty:+d}"
+                )
+            print(
+                "    Exclusion blocks new quotes; near-expiry flatten "
+                "is the only auto-exit. Consider `pmq flatten` for "
+                "tickers you don't want to hold to settlement."
+            )
+        multi = {k: v for k, v in cluster.items() if len(v) >= 2}
+        if multi:
+            print(
+                f"\n  WARN LIP MM cross-strike clusters ({len(multi)} event(s)):"
+            )
+            for (evt, mode_), positions in multi.items():
+                detail = ", ".join(
+                    f"{tk.rsplit('-', 1)[-1]}={qty:+d}"
+                    for tk, qty in positions
+                )
+                print(f"      [{mode_}] {evt}  →  {detail}")
+            print(
+                "    Multiple strikes on the same event can be "
+                "logically inconsistent (e.g., KXAAAGASM gas ladder)."
+                " Cross-strike guard prevents NEW such opens "
+                "(audit-23.15); pre-existing clusters sit until "
+                "settlement."
+            )
+    except Exception as exc:
+        print(f"  legacy-position audit: skipped ({exc})")
+
+    # Audit-23.17: Windows autostart check. If the Task Scheduler entry
+    # registered by scripts/install-autostart.ps1 is missing, a Windows
+    # restart (planned or crash-recovery) leaves the supervisor down
+    # until the operator manually runs `pmq start`. This was a real
+    # gap: the install-autostart script existed but the operator may
+    # never have run it. Surface the status here so it's noticed.
+    import sys as _sys
+    if _sys.platform.startswith("win"):
+        try:
+            import subprocess as _sp
+            # `schtasks /query` is faster + cleaner than Get-ScheduledTask
+            # for a one-shot existence check. Suppress stderr — task-not-
+            # found returns a nonzero rc which we use as the signal.
+            r = _sp.run(
+                ["schtasks", "/Query", "/TN", "pmq supervisor"],
+                capture_output=True, timeout=5,
+            )
+            if r.returncode == 0:
+                print(f"  autostart task: registered ('pmq supervisor')")
+            else:
+                print(
+                    "  autostart task: NOT REGISTERED — supervisor will "
+                    "NOT auto-start on Windows logon. Install once with:"
+                )
+                print(
+                    "      pwsh -ExecutionPolicy Bypass -File "
+                    "scripts/install-autostart.ps1"
+                )
+        except Exception:
+            pass
     return 0
 
 
@@ -427,20 +667,44 @@ def cmd_db_compact(args) -> int:
     from pathlib import Path
     from src.core import db
     from src.core.config import LOGS_DIR
-    if (LOGS_DIR / "_supervisor.pid").exists():
-        print(
-            "supervisor is running — VACUUM requires exclusive lock.\n"
-            "stop it first: `pmq stop && pmq db-compact && pmq start`"
-        )
-        return 1
+    # Audit-23.13: file-existence check was too crude. A crashed
+    # supervisor leaves a stale lockfile but no live process; the
+    # check would refuse VACUUM forever until the operator manually
+    # rm'd the file. Read the PID + verify it's alive (matching the
+    # supervisor's own _acquire_supervisor_lock logic).
+    pid_path = LOGS_DIR / "_supervisor.pid"
+    if pid_path.exists():
+        from src.live.supervisor import _pid_alive
+        try:
+            pid = int((pid_path.read_text() or "0").strip())
+        except (ValueError, OSError):
+            pid = 0
+        if pid and _pid_alive(pid):
+            print(
+                "supervisor is running — VACUUM requires exclusive lock.\n"
+                "stop it first: `pmq stop && pmq db-compact && pmq start`"
+            )
+            return 1
+        # Stale lockfile — clean it up so subsequent `pmq start` doesn't
+        # see two contenders.
+        try:
+            pid_path.unlink()
+            print(f"  removed stale lockfile (pid={pid} not alive)")
+        except OSError:
+            pass
     sz_before = db.DB_PATH.stat().st_size / (1024 * 1024)
     print(f"db size before: {sz_before:.1f} MB")
-    n_sig = db.prune_old_signals(retention_days=30)
-    print(f"  pruned signals (>30d): {n_sig}")
-    n_ord = db.prune_old_orders(retention_days=30)
-    print(f"  pruned resolved orders (>30d): {n_ord}")
-    n_stale = db.prune_stale_paper_orders(retention_minutes=60)
-    print(f"  pruned stale paper-mode submitted orders (>1h): {n_stale}")
+    # Audit-23.13: signals retention 30d → 3d, orders 30d → 7d. The
+    # bot generates ~100k signals/day; 30-day retention held 3M rows
+    # (~500MB). Operator forensics (trace, per-module drilldown) only
+    # need a few days. Resolved orders retention shortened too —
+    # the same operator-forensic scope applies.
+    n_sig = db.prune_old_signals(retention_days=3)
+    print(f"  pruned signals (>3d): {n_sig}")
+    n_ord = db.prune_old_orders(retention_days=7)
+    print(f"  pruned resolved orders (>7d): {n_ord}")
+    n_stale = db.prune_stale_paper_orders(retention_minutes=1440)
+    print(f"  pruned stale paper-mode submitted orders (>24h): {n_stale}")
     n_orph = db.prune_orphan_resolutions()
     print(f"  pruned orphan resolutions: {n_orph}")
     with db.cursor() as c:
@@ -482,7 +746,16 @@ def cmd_predeploy(args) -> int:
     print(f"pmq predeploy — pre-{target} validation")
     print("=" * 60)
     # Detect running supervisor — DB-mutation steps will contend.
-    supervisor_running = (LOGS_DIR / "_supervisor.pid").exists()
+    # Audit-23.13: liveness-check the PID, not just file existence.
+    supervisor_running = False
+    pid_path = LOGS_DIR / "_supervisor.pid"
+    if pid_path.exists():
+        from src.live.supervisor import _pid_alive
+        try:
+            pid = int((pid_path.read_text() or "0").strip())
+        except (ValueError, OSError):
+            pid = 0
+        supervisor_running = bool(pid and _pid_alive(pid))
     if supervisor_running:
         print(
             "\n  NOTE: supervisor is running. DB-mutation steps will "
@@ -535,11 +808,13 @@ def cmd_predeploy(args) -> int:
     print("\n" + "=" * 60)
     if n_fail:
         print(f"PREDEPLOY: NOT READY — {n_fail} FAIL items in readiness check above.")
-        if any(c.name == "backtest" and c.status == "FAIL" for c in checks):
+        if any(c.name.startswith("forward_test_") and c.status == "FAIL" for c in checks):
             print(
-                "\nTo address 'backtest' FAIL: run `pmq backtest <module>` "
-                "for each active module. Backtests must be ≤30 days old "
-                "AND have positive Sortino. See logs/backtest_*.json."
+                "\nTo address 'forward_test_*' FAIL: keep paper running "
+                "until each active module has >=30 settled fills with "
+                "positive avg CLV per contract. This is a STATISTICAL "
+                "gate, not a calendar one — running for 30 days with "
+                "few fills doesn't pass."
             )
         return 1
     print(f"PREDEPLOY: GO — readiness passed; cleanup done.")
@@ -739,144 +1014,6 @@ def cmd_reconcile(args) -> int:
     return 0
 
 
-def cmd_mappings_review(args) -> int:
-    """Walk unverified entries in config/outcome_mappings.yaml.
-
-    For each entry tagged `verified: false`, surface the K + PM tickers
-    + open them in the operator's browser. Operator answers y / n / s
-    (skip). 'y' rewrites the entry as `verified: true`; 'n' deletes it;
-    's' leaves it for next time.
-
-    Idempotent across runs.
-    """
-    import re
-    import webbrowser
-    from src.core.config import PROJECT_ROOT
-
-    target = PROJECT_ROOT / "config" / "outcome_mappings.yaml"
-    if not target.exists():
-        print(f"no mappings file at {target}")
-        return 1
-    text = target.read_text(encoding="utf-8")
-
-    # Parse into block-list. Each entry begins with `  - outcome_id:` and
-    # extends until the next entry or end of mappings: section. We use
-    # a deliberately simple parser since the schema is small.
-    lines = text.splitlines()
-    # Find mappings start (first `- outcome_id:` line)
-    blocks: list[list[str]] = []
-    pre_lines: list[str] = []
-    post_lines: list[str] = []
-    i = 0
-    while i < len(lines) and not lines[i].lstrip().startswith("- outcome_id:"):
-        pre_lines.append(lines[i])
-        i += 1
-    if i == len(lines):
-        print("no mapping entries found")
-        return 0
-    cur_block: list[str] = []
-    while i < len(lines):
-        line = lines[i]
-        stripped = line.lstrip()
-        # Boundaries: end of mappings (line starts with non-indent + non-blank
-        # and is NOT another entry; e.g., a comment block or new top-level key).
-        is_entry_start = stripped.startswith("- outcome_id:")
-        is_indented_continuation = (
-            line.startswith("    ") or line.startswith("  - ") or line.strip() == ""
-        )
-        if is_entry_start:
-            if cur_block:
-                blocks.append(cur_block)
-            cur_block = [line]
-        elif is_indented_continuation:
-            cur_block.append(line)
-        else:
-            # Top-level non-entry line — mappings section ended.
-            if cur_block:
-                blocks.append(cur_block)
-                cur_block = []
-            post_lines.append(line)
-        i += 1
-    if cur_block:
-        blocks.append(cur_block)
-
-    # Filter spurious empty / non-entry blocks (e.g., trailing blank lines).
-    blocks = [b for b in blocks if any("- outcome_id:" in ln for ln in b)]
-
-    if not blocks:
-        print("no mapping entries found")
-        return 0
-
-    print(f"loaded {len(blocks)} mapping entries")
-    n_unverified = sum(1 for b in blocks if any("verified: false" in ln for ln in b))
-    print(f"{n_unverified} unverified — entering review loop")
-    if n_unverified == 0:
-        print("nothing to do.")
-        return 0
-
-    out_blocks: list[list[str]] = []
-    n_verified_now = n_deleted = n_skipped = 0
-    for idx, blk in enumerate(blocks):
-        if not any("verified: false" in ln for ln in blk):
-            out_blocks.append(blk)
-            continue
-        block_text = "\n".join(blk)
-        # Extract kalshi + polymarket tickers from the block via regex
-        k_match = re.search(r"kalshi:\s*(\S+)", block_text)
-        p_match = re.search(r"polymarket:\s*(\S+)", block_text)
-        oid_match = re.search(r"outcome_id:\s*(\S+)", block_text)
-        sim_match = re.search(r"similarity:\s*([0-9.]+)", block_text)
-        k_ticker = k_match.group(1) if k_match else "?"
-        p_ticker = p_match.group(1) if p_match else "?"
-        oid = oid_match.group(1) if oid_match else "?"
-        sim = sim_match.group(1) if sim_match else "?"
-
-        print()
-        print("=" * 70)
-        print(f"[{idx+1}/{len(blocks)}] {oid}")
-        print(f"  similarity: {sim}")
-        print(f"  Kalshi:     {k_ticker}")
-        print(f"  Polymarket: {p_ticker}")
-        if not getattr(args, "no_browser", False):
-            k_url = f"https://kalshi.com/markets/{k_ticker}"
-            p_url = f"https://polymarket.us/market/{p_ticker}"
-            print(f"  opening: {k_url}")
-            print(f"  opening: {p_url}")
-            try:
-                webbrowser.open(k_url, new=2)
-                webbrowser.open(p_url, new=2)
-            except Exception as exc:
-                print(f"  (browser open failed: {exc})")
-        ans = input("  verify? [y/n/s/q] (y=verified, n=delete, s=skip, q=save+quit): ").strip().lower()
-        if ans == "q":
-            out_blocks.append(blk)
-            # append remaining blocks unchanged
-            out_blocks.extend(blocks[idx + 1:])
-            break
-        if ans == "y":
-            new_blk = [ln.replace("verified: false", "verified: true") for ln in blk]
-            out_blocks.append(new_blk)
-            n_verified_now += 1
-        elif ans == "n":
-            n_deleted += 1
-            # don't append — block deleted
-        else:
-            out_blocks.append(blk)
-            n_skipped += 1
-
-    # Reassemble file
-    new_lines = list(pre_lines)
-    for blk in out_blocks:
-        new_lines.extend(blk)
-    new_lines.extend(post_lines)
-    target.write_text("\n".join(new_lines) + ("\n" if not text.endswith("\n") else ""),
-                       encoding="utf-8")
-    print()
-    print(f"verified: {n_verified_now}  |deleted: {n_deleted}  |skipped: {n_skipped}")
-    print(f"wrote {target}")
-    return 0
-
-
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="pmq", description="prediction-market-quant CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -897,11 +1034,22 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("ticker")
     sp.set_defaults(func=cmd_trace)
 
-    sub.add_parser("universe", help="latest universe selector snapshot").set_defaults(func=cmd_universe)
+    sp = sub.add_parser(
+        "why",
+        help="why isn't this ticker filling — last 24h rejected signals "
+             "grouped by reason, plus cap-cooldown state",
+    )
+    sp.add_argument("ticker")
+    sp.set_defaults(func=cmd_why)
 
-    sp = sub.add_parser("promote", help="check P6.c eligibility for a module")
-    sp.add_argument("module")
-    sp.set_defaults(func=cmd_promote)
+    sp = sub.add_parser(
+        "prune-logs",
+        help="delete session logs older than N days (default 7)",
+    )
+    sp.add_argument("--days", type=int, default=7)
+    sp.set_defaults(func=cmd_prune_logs)
+
+    sub.add_parser("universe", help="latest universe selector snapshot").set_defaults(func=cmd_universe)
 
     sub.add_parser("alert-test", help="fire a smoke alert").set_defaults(func=cmd_alert_test)
 
@@ -913,33 +1061,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("module", choices=["lip_mm", "flb_residual", "cme_macro"])
     sp.set_defaults(func=cmd_backtest)
 
-    sub.add_parser("drift", help="research-drift check").set_defaults(func=cmd_drift)
-    sub.add_parser("health", help="print supervisor health.json").set_defaults(func=cmd_health)
-
     sp = sub.add_parser("metrics", help="full metric suite for one module")
     sp.add_argument("module")
     sp.add_argument("--days", type=int, default=30)
     sp.add_argument("--bankroll", type=float, default=1000.0)
     sp.set_defaults(func=cmd_metrics)
 
-    sub.add_parser("state", help="rewrite STATE.md").set_defaults(func=cmd_state)
-
     sub.add_parser(
         "ingest-settlements",
         help="run /portfolio/settlements ingest now (also fires daily via supervisor)",
     ).set_defaults(func=cmd_ingest_settlements)
-
-    sp = sub.add_parser(
-        "paper-autoclose",
-        help="(audit-22c I2) synthesize 'manual_close' resolutions for "
-             "paper positions whose markets closed >grace ago without a "
-             "real settlement landing. Hourly via supervisor too.",
-    )
-    sp.add_argument(
-        "--grace-minutes", type=int, default=60,
-        help="how long past close_time before auto-closing (default 60)",
-    )
-    sp.set_defaults(func=cmd_paper_autoclose)
 
     sub.add_parser(
         "killcheck",
@@ -969,8 +1100,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser(
         "readiness",
-        help="(audit-22 F1) run live-mode self-test: env, key, paper "
-             "log, backtest, bankroll, clock drift, B1 ack",
+        help="run live-mode self-test: env, key, forward-test gate "
+             "(n>=30 settled fills + +CLV per module), bankroll, clock "
+             "drift, B1 ack",
     )
     sp.add_argument(
         "--mode", choices=("live", "demo", "paper"), default="live",
@@ -1006,21 +1138,6 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("resolutions", help="list recent market resolutions")
     sp.add_argument("--limit", type=int, default=20)
     sp.set_defaults(func=cmd_resolutions)
-
-    sp = sub.add_parser(
-        "mappings",
-        help="cross-venue outcome mappings: review unverified entries",
-    )
-    mappings_sub = sp.add_subparsers(dest="mappings_cmd", required=True)
-    mp_review = mappings_sub.add_parser(
-        "review",
-        help="walk unverified entries; y/n/s/q to verify, delete, skip, quit",
-    )
-    mp_review.add_argument(
-        "--no-browser", action="store_true",
-        help="skip opening K + PM URLs in the default browser",
-    )
-    mp_review.set_defaults(func=cmd_mappings_review)
 
     sub.add_parser(
         "reconcile",
@@ -1063,7 +1180,82 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sp.set_defaults(func=cmd_flatten)
 
+    # Audit-23.13: `pmq runner` (and `pmq start`) — fallback path for
+    # operators not using the PowerShell profile.ps1 wrapper. The
+    # wrapper handles `start/stop/status/restart/dashboard` itself
+    # and only falls through to Python CLI for unknown subcommands.
+    # Without these aliases, `pmq runner` fails with "invalid choice"
+    # on shells that don't have profile.ps1 sourced.
+    sp = sub.add_parser(
+        "runner",
+        help="start the supervisor in FOREGROUND (attached to this "
+             "shell, Ctrl+C to stop). Use this for the first live "
+             "deploy or any time you want to watch startup banners "
+             "live. For BACKGROUND launch use the PowerShell "
+             "`pmq start` wrapper (profile.ps1) which spawns hidden.",
+    )
+    sp.set_defaults(func=cmd_run_supervisor)
+    # Audit-23.13: `pmq watch` is the explicit foreground alias so
+    # operators don't have to remember which shell they're in.
+    # `pmq start` in PowerShell-profile-loaded shells → background.
+    # `pmq watch` from ANY shell → foreground attached.
+    sp = sub.add_parser(
+        "watch",
+        help="alias for `pmq runner` — supervisor in FOREGROUND, "
+             "watch logs live, Ctrl+C stops cleanly. Use for first "
+             "live deploy.",
+    )
+    sp.set_defaults(func=cmd_run_supervisor)
+    sp = sub.add_parser(
+        "start",
+        help="alias for `pmq runner` (foreground). NOTE: PowerShell "
+             "users with profile.ps1 loaded get the BACKGROUND "
+             "wrapper instead — same name, different behavior.",
+    )
+    sp.set_defaults(func=cmd_run_supervisor)
+
     return p
+
+
+def cmd_run_supervisor(args) -> int:
+    """Spawn the supervisor (which then spawns the runner). Returns
+    0 on clean shutdown, the supervisor's exit code otherwise.
+
+    Audit-23.13: this exists so `pmq runner` and `pmq start` work
+    from any shell, not just PowerShell with profile.ps1 sourced.
+    The PowerShell wrapper still handles its own `start` (with
+    background-process semantics + PID lock); this CLI version runs
+    the supervisor in the foreground attached to the current shell.
+
+    Audit-23.13 fix: also LOAD .env before printing the launch
+    banner. Pre-fix the banner read `os.environ.get('KALSHI_MODE')`
+    which reflected only the SHELL — operators with KALSHI_MODE in
+    .env (not exported in the shell) saw a misleading
+    `KALSHI_MODE=paper` banner while the spawned subprocess
+    correctly read .env and ran in live mode.
+    """
+    try:
+        from pathlib import Path as _P
+        from dotenv import load_dotenv as _load_dotenv
+        _env_path = _P(__file__).resolve().parents[1] / ".env"
+        if _env_path.exists():
+            _load_dotenv(_env_path, override=False)
+    except Exception:
+        pass
+    import subprocess as _sub
+    cmd = [sys.executable, "-m", "src.live.supervisor"]
+    print(
+        f"starting supervisor in foreground "
+        f"(KALSHI_MODE={os.environ.get('KALSHI_MODE','paper')}, "
+        f"POLYMARKET_MODE={os.environ.get('POLYMARKET_MODE','paper')}). "
+        f"Ctrl+C to stop.",
+        flush=True,
+    )
+    try:
+        rc = _sub.call(cmd)
+    except KeyboardInterrupt:
+        return 0
+    return rc
 
 
 def cmd_violations(args) -> int:
@@ -1088,24 +1280,78 @@ def cmd_violations(args) -> int:
 
     reset_settings_cache()
     s = get_settings()
-    bankroll_paper = float(s.bankroll_for("paper"))
-    per_event_cap = bankroll_paper * float(s.per_event_cap_pct)
-    per_module_cap = bankroll_paper * float(s.per_module_cap_pct)
-    per_category_cap = bankroll_paper * float(s.per_category_cap_pct)
+    # Audit-23.9: scope to the venue's CURRENT mode, not always paper.
+    # If the operator is running KALSHI_MODE=live they want to see
+    # *live* breaches, not paper notional.
+    mode_used = s.mode  # 'paper' | 'live' | 'demo'
+    bankroll = float(s.bankroll_for(mode_used))
+    per_event_cap = bankroll * float(s.per_event_cap_pct)
+    per_module_cap = bankroll * float(s.per_module_cap_pct)
+    per_category_cap = bankroll * float(s.per_category_cap_pct)
 
-    positions = list_positions(include_closed=False, mode_filter="paper")
+    positions = list_positions(include_closed=False, mode_filter=mode_used)
     if not positions:
-        print("No open positions. Nothing to flatten.")
+        print(f"No open {mode_used} positions. Nothing to flatten.")
         return 0
+
+    # Audit-23.9: stale-position annotations. Pre-fix the report listed
+    # positions whose markets had closed but resolution hadn't landed,
+    # AND positions the bot hadn't touched in days, with no flag — the
+    # operator couldn't tell which ones were the bot's "current book"
+    # vs leftovers from auto-close stragglers.
+    from datetime import datetime as _dt, timezone as _tz
+    now_utc = _dt.now(_tz.utc)
+    STALE_HOURS = 6
+    CLOSING_SOON_HOURS = 24
+
+    def _staleness_flag(p) -> str:
+        flags = []
+        # Last-fill staleness (no quote/fill activity recently)
+        if getattr(p, "last_fill_ts", None):
+            try:
+                lft = _dt.fromisoformat(
+                    p.last_fill_ts.replace("Z", "+00:00")
+                )
+                if lft.tzinfo is None:
+                    lft = lft.replace(tzinfo=_tz.utc)
+                age_h = (now_utc - lft).total_seconds() / 3600
+                if age_h >= STALE_HOURS:
+                    flags.append(f"STALE {age_h:.0f}h")
+            except (TypeError, ValueError):
+                pass
+        # Close-time / expiry proximity
+        for attr in ("expires_ts", "close_time"):
+            ct_raw = getattr(p, attr, None)
+            if not ct_raw:
+                continue
+            try:
+                ct = _dt.fromisoformat(ct_raw.replace("Z", "+00:00"))
+                if ct.tzinfo is None:
+                    ct = ct.replace(tzinfo=_tz.utc)
+                hrs_left = (ct - now_utc).total_seconds() / 3600
+                if hrs_left < 0:
+                    flags.append("EXPIRED — autoclose pending")
+                elif hrs_left < CLOSING_SOON_HOURS:
+                    flags.append(f"CLOSES IN {hrs_left:.1f}h")
+                break
+            except (TypeError, ValueError):
+                continue
+        return " · ".join(flags)
 
     out: list[str] = []
     out.append("=" * 70)
     out.append(
         f"  pmq violations | {_now_pt('%Y-%m-%d %H:%M PT')}"
     )
+    bankroll_label = (
+        "venue API · real money" if mode_used in ("live", "demo")
+        else "paper notional + realised P&L · sim only"
+    )
     out.append(
-        f"  bankroll(paper)=${bankroll_paper:,.2f}  "
-        f"caps: event=${per_event_cap:,.0f}  module=${per_module_cap:,.0f}  "
+        f"  bankroll({mode_used})=${bankroll:,.2f}  ({bankroll_label})"
+    )
+    out.append(
+        f"  caps: event=${per_event_cap:,.0f}  module=${per_module_cap:,.0f}  "
         f"category=${per_category_cap:,.0f}"
     )
     out.append("=" * 70)
@@ -1141,9 +1387,11 @@ def cmd_violations(args) -> int:
         for p in plist_sorted[:5]:
             n = abs(float(p.notional_usd or 0))
             direction = "LONG" if p.net_yes > 0 else "SHORT"
+            flag = _staleness_flag(p)
+            flag_str = f"  [{flag}]" if flag else ""
             out.append(
                 f"      ↳ {p.module_id:14s} {p.market_ticker[:40]:42s} "
-                f"{direction:5s} {abs(p.net_yes):>4d}  ${n:>6.2f}"
+                f"{direction:5s} {abs(p.net_yes):>4d}  ${n:>6.2f}{flag_str}"
             )
 
     # 2. Per-module breach
@@ -1186,10 +1434,12 @@ def cmd_violations(args) -> int:
     if not short_collateral_breaches:
         out.append("    none")
     for p, collateral in short_collateral_breaches:
+        flag = _staleness_flag(p)
+        flag_str = f"  [{flag}]" if flag else ""
         out.append(
             f"    {p.module_id:14s} {p.market_ticker[:42]:44s} "
             f"SHORT {abs(p.net_yes):>4d} @ ${float(p.avg_fill_price):.4f}  "
-            f"collateral=${collateral:>6.2f}"
+            f"collateral=${collateral:>6.2f}{flag_str}"
         )
 
     out.append("")
@@ -1231,10 +1481,13 @@ def cmd_flatten(args) -> int:
     positions belongs on the Kalshi UI where the operator can see
     slippage in real time.
 
-    `target` matches in two ways:
+    `target` matches in three ways (audit-23.13):
       1. Exact market_ticker (close one strike)
       2. Event prefix — anything before the last hyphen segment
          (close all strikes of an event, e.g. KXAAAGASW-26MAY11)
+      3. Series prefix — bare series name with no hyphen
+         (close ALL events of a series, e.g. KXAAAGASW closes
+         every KXAAAGASW-* across dates)
 
     Implementation: synthesizes a Fill at the current mid_price and
     inserts via db.insert_fill with simulated=True. The mid is
@@ -1269,12 +1522,21 @@ def cmd_flatten(args) -> int:
     def _matches(p) -> bool:
         if module_filter and p.module_id != module_filter:
             return False
+        # 1. Exact ticker
         if p.market_ticker == target:
             return True
-        # Event-prefix match: target is everything before the last segment.
+        # 2. Event prefix (everything before last segment)
         parts = p.market_ticker.split("-")
         event = "-".join(parts[:-1]) if len(parts) > 1 else p.market_ticker
-        return event == target
+        if event == target:
+            return True
+        # 3. Audit-23.13: series-prefix match. If target has no hyphen
+        # treat it as a series name; match any ticker that starts with
+        # `target-`. Lets `pmq flatten KXAAAGASW` close all KXAAAGASW
+        # strikes across all event dates.
+        if "-" not in target and p.market_ticker.startswith(target + "-"):
+            return True
+        return False
 
     matched = [p for p in positions if _matches(p) and p.net_yes != 0]
     if not matched:
@@ -1357,9 +1619,16 @@ def cmd_morning(args) -> int:
     from datetime import datetime, timedelta, timezone
     import json as _json
     s = get_settings()
-    today_start = datetime.now(timezone.utc).replace(
-        hour=0, minute=0, second=0, microsecond=0,
-    )
+    # Audit-23 P1: PT-align "today/week/month" boundaries. Pre-fix the
+    # briefing rolled at 00:00 UTC (= 17:00 PT), so a settlement at 16:30
+    # PT was tagged "yesterday" while the operator was still on their
+    # PT-day. Aligned to the same PT-midnight boundary the kill-switch
+    # reset and dashboard timestamps use.
+    from zoneinfo import ZoneInfo
+    pt = ZoneInfo("America/Los_Angeles")
+    now_pt = datetime.now(pt)
+    today_start_pt = now_pt.replace(hour=0, minute=0, second=0, microsecond=0)
+    today_start = today_start_pt.astimezone(timezone.utc)
     week_start = today_start - timedelta(days=today_start.weekday())
     month_start = today_start.replace(day=1)
 
@@ -1383,6 +1652,11 @@ def cmd_morning(args) -> int:
     # risk_manager._cumulative_realised_pnl. fills DOES have a mode
     # column.
     def _sum_realized(mode: str, since: datetime) -> tuple[float, int]:
+        # Audit-23 P1: compare on f.ts ISO directly (not date(f.ts))
+        # so PT-aligned boundaries don't include UTC-day-edge fills
+        # from "yesterday PT". `date(f.ts)` truncates to UTC date and
+        # would over-include a fill at 23:00 PT yesterday (= 06:00 UTC
+        # today) when the cutoff is PT-midnight today (= 07:00 UTC).
         try:
             with db.cursor() as c:
                 c.execute(
@@ -1393,10 +1667,10 @@ def cmd_morning(args) -> int:
                       JOIN market_resolutions r
                             ON r.market_ticker = f.market_ticker
                      WHERE f.mode = ?
-                       AND date(f.ts) >= ?
+                       AND f.ts >= ?
                        AND r.settlement_value_cents IS NOT NULL
                     """,
-                    (mode, since.strftime("%Y-%m-%d")),
+                    (mode, since.isoformat()),
                 )
                 total_pnl = 0.0
                 n_fills = 0
@@ -1459,16 +1733,23 @@ def cmd_morning(args) -> int:
                 f"${float(p.notional_usd or 0):,.2f}"
             )
 
-    # --- Execution edge: CLV ------------------------------------------
+    # --- Execution edge: CLV (FLB only) -------------------------------
+    # Audit-23.7: CLV must be computed on a single axis (YES-equivalent)
+    # per the audit-22b P0 fix in dashboard._clv_summary.
+    # Audit-23.10: filter to flb_residual fills only. CLV is structurally
+    # meaningless for a market maker (lip_mm) — its income is round-trip
+    # P&L + LIP rebate, not directional edge. Pre-fix the headline CLV
+    # mixed both modules and was dragged around by lip_mm fills.
     try:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
         with db.cursor() as c:
             c.execute(
-                "SELECT f.fill_price, f.qty, f.action, "
+                "SELECT f.fill_price, f.qty, f.action, f.side, "
                 "       r.settlement_value_cents "
                 "  FROM fills f JOIN market_resolutions r "
                 "    ON r.market_ticker = f.market_ticker "
-                " WHERE f.ts >= ? AND r.settlement_value_cents IS NOT NULL",
+                " WHERE f.ts >= ? AND r.settlement_value_cents IS NOT NULL "
+                "   AND f.module_id = 'flb_residual'",
                 (cutoff,),
             )
             rows = list(c.fetchall())
@@ -1483,7 +1764,17 @@ def cmd_morning(args) -> int:
             fp = float(r["fill_price"])
             payout = float(r["settlement_value_cents"]) / 100.0
             q = int(r["qty"])
-            edge = (payout - fp) if r["action"] == "buy" else (fp - payout)
+            side = r["side"]
+            action = r["action"]
+            yes_eq_fill = fp if side == "yes" else (1.0 - fp)
+            yes_eq_action = (
+                action if side == "yes"
+                else ("sell" if action == "buy" else "buy")
+            )
+            if yes_eq_action == "buy":
+                edge = payout - yes_eq_fill
+            else:
+                edge = yes_eq_fill - payout
             cum_edge += edge * q
             qty_sum += q
             n_set += 1
@@ -1492,9 +1783,10 @@ def cmd_morning(args) -> int:
         except (TypeError, ValueError):
             continue
     out.append("")
-    out.append("  Execution edge  (CLV  |last 30d settled fills)")
+    out.append("  Execution edge  (FLB CLV | last 30d settled fills)")
     if n_set == 0:
-        out.append("    no settled fills yet -- CLV pending")
+        avg = 0.0
+        out.append("    no settled FLB fills yet -- CLV pending")
     else:
         avg = cum_edge / qty_sum
         wr = n_win / n_set * 100
@@ -1502,6 +1794,29 @@ def cmd_morning(args) -> int:
         out.append(
             f"    [{flag}]  ${avg:+.4f}/contract  |win {wr:.0f}%  |"
             f"n={n_set} settled  |total ${cum_edge:+,.2f}"
+        )
+
+    # Audit-23.10: maker (lip_mm) net edge per contract — different
+    # metric, displayed alongside CLV so the operator sees both
+    # strategies' profitability on their respective load-bearing tests.
+    try:
+        from src.live.runner import _forward_test_summary as _fwd
+        lip_s = _fwd(venue="kalshi", module_id="lip_mm")
+    except Exception:
+        lip_s = None
+    if lip_s and lip_s.get("n_round_trips", 0) > 0:
+        rt = lip_s["n_round_trips"]
+        with_reb = lip_s.get("avg_with_rebate_per_ct", 0.0)
+        real_only = lip_s.get("avg_realised_only_per_ct", 0.0)
+        flag = "GOOD" if with_reb > 0 else "BAD"
+        out.append(
+            f"  LIP MM net edge  (per-contract  |{rt} closed round-trips)"
+        )
+        out.append(
+            f"    [{flag}]  with rebate ${with_reb:+.4f}/ct  |"
+            f"realised-only ${real_only:+.4f}/ct  "
+            f"(rebate ${lip_s.get('lip_rebate_estimate_usd', 0):+.2f} is "
+            f"paper estimate)"
         )
 
     # --- LIP shadow rebate (paper-mode visibility) -------------------
@@ -1590,6 +1905,12 @@ def cmd_morning(args) -> int:
     ws_state = "?"
     fills_today = 0
     try:
+        from zoneinfo import ZoneInfo
+        from datetime import datetime as _dt
+        pt = ZoneInfo("America/Los_Angeles")
+        now_pt = _dt.now(pt)
+        midnight_pt = now_pt.replace(hour=0, minute=0, second=0, microsecond=0)
+        midnight_utc = midnight_pt.astimezone(ZoneInfo("UTC"))
         with db.cursor() as c:
             c.execute(
                 "SELECT ws_connected FROM heartbeats "
@@ -1599,8 +1920,8 @@ def cmd_morning(args) -> int:
             if r:
                 ws_state = "up" if r["ws_connected"] else "DOWN"
             c.execute(
-                "SELECT COUNT(*) AS n FROM fills "
-                " WHERE ts >= datetime('now', 'start of day')"
+                "SELECT COUNT(*) AS n FROM fills WHERE ts >= ?",
+                (midnight_utc.isoformat(),),
             )
             fills_today = c.fetchone()["n"] or 0
     except Exception:
@@ -1771,6 +2092,24 @@ def _force_kill_supervisor_runner() -> int:
 
 
 def main() -> int:
+    # Audit-23 P0: force UTF-8 stdout/stderr on Windows so Unicode
+    # characters used in readiness output (≥, ·, →, etc) don't crash
+    # cp1252 with a UnicodeEncodeError. Without this, `pmq readiness`
+    # — the live-promotion gate — was unreachable on the user's
+    # Windows box. Equivalent to setting PYTHONIOENCODING=utf-8 but
+    # baked into the entry point so every operator gets the right
+    # behaviour without env-var setup.
+    try:
+        if sys.stdout.encoding and sys.stdout.encoding.lower() not in ("utf-8", "utf8"):
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        if sys.stderr.encoding and sys.stderr.encoding.lower() not in ("utf-8", "utf8"):
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError):
+        # Pre-3.7 streams or non-tty redirected output — silently
+        # fall back to the default. We use errors='replace' anyway
+        # so a stray non-encodable char becomes "?" instead of a
+        # crash.
+        pass
     parser = build_parser()
     args = parser.parse_args()
     return args.func(args) or 0

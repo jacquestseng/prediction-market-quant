@@ -46,11 +46,28 @@ class Position:
     avg_fill_price: Decimal
     notional_usd: Decimal  # cost basis (signed by net_yes direction)
     fees_paid: Decimal     # cumulative fees (positive=paid, negative=rebate)
+    # Audit-23 P0: parent Kalshi event_ticker (or PM equivalent), pulled
+    # from fills.event_ticker. Used by RiskManager._refresh_exposure_rollups
+    # to key per-event exposure correctly. None on legacy fills (pre-
+    # audit-23 schema), in which case the rollup falls back to its
+    # heuristic.
+    event_ticker: Optional[str] = None
     # Settlement / closure (None if still open)
     settled_ts: Optional[str] = None
     settlement_value_cents: Optional[int] = None
     market_result: Optional[str] = None  # 'yes' | 'no' | 'void' | None
     realised_pnl_usd: Optional[Decimal] = None  # set on settlement
+    # Audit-23.14: P&L on the closed leg of a still-open position. FIFO
+    # matches close-side fills against earlier open-side fills; the
+    # difference × matched qty (minus close-fill fees) is realised cash
+    # that has ALREADY hit venue cash but won't appear in
+    # realised_pnl_usd until full settlement. Without this, the
+    # dashboard's compounding bankroll is wrong by exactly the partial-
+    # close P&L (KXAPRPOTUS bought 8 @ $0.26, sold 2 @ $0.25 — bot
+    # showed bankroll $101.92 vs Kalshi's effective $101.90). On a
+    # fully-closed position this stays None; the settlement formula
+    # takes over via realised_pnl_usd.
+    partial_realised_pnl_usd: Optional[Decimal] = None
     # Mark-to-market (None if no recent mid)
     mtm_mid: Optional[Decimal] = None
     mtm_ts: Optional[str] = None
@@ -76,6 +93,12 @@ class Position:
     # annualized projection. Formula: realised_pnl / |notional| × 100.
     # Always set when realised_pnl is set; doesn't depend on days_held.
     realised_return_pct: Optional[float] = None
+    # Audit-23.14.2: sum of |qty| across all fills. A market-maker
+    # position with 19 separate fill events can net to 6 contracts if
+    # 8 buys + 14 sells. Display this so "19 fills · 27 ct traded →
+    # net 6" is unambiguous; raw "19 fills" alone reads as "19
+    # contracts" to the eye.
+    n_contracts_traded: int = 0
 
 
 def _row_decimal(row: dict, key: str, default: str = "0") -> Decimal:
@@ -142,6 +165,7 @@ def list_positions(
             f.id, f.ts, f.mode, f.module_id, f.market_ticker,
             f.side, f.action, f.qty, f.fill_price, f.fee,
             COALESCE(f.venue, 'kalshi') AS venue,
+            f.event_ticker AS event_ticker,
             r.market_result, r.settlement_value_cents, r.settled_ts
           FROM fills f
           LEFT JOIN market_resolutions r ON r.market_ticker = f.market_ticker
@@ -164,12 +188,23 @@ def list_positions(
         )
         grouped.setdefault(key, []).append(dict(r))
 
-    # Pull mids in one shot
+    # Pull mids in one shot.
+    # Audit-23.13: filter to recent mids only. Pre-fix this pulled
+    # ALL rows including week-old entries from markets long since
+    # de-watchlisted, then MTM was computed against those stale prices.
+    # The `stale` pill warned the operator but the unrealised P&L number
+    # itself was already wrong. Keep a generous 1-hour window — for any
+    # ticker with current activity the runner writes every 60s; if
+    # we're missing a fresher row, the position is genuinely stale and
+    # we'd rather show "no mid" than a wrong mid.
     mids: dict[tuple[str, str], dict] = {}
     try:
         with db.cursor() as c:
             c.execute(
-                "SELECT market_ticker, venue, mid, expires_ts, ts FROM market_mids",
+                "SELECT market_ticker, venue, mid, yes_bid, yes_ask, "
+                "       last_price, expires_ts, ts "
+                "FROM market_mids "
+                "WHERE ts >= datetime('now', '-1 hour')",
             )
             for m in c.fetchall():
                 mids[(m["market_ticker"], m["venue"])] = dict(m)
@@ -221,6 +256,7 @@ def list_positions(
     for (ticker, venue, module_id, mode), fill_rows in grouped.items():
         net_yes = sum(_signed_qty(r) for r in fill_rows)
         n_fills = len(fill_rows)
+        n_contracts_traded = sum(int(r["qty"]) for r in fill_rows)
         if n_fills == 0:
             continue
         # Cost basis in YES-EQUIVALENT signed dollars.
@@ -275,15 +311,92 @@ def list_positions(
         # shouldn't exist (Order constructor rejects qty<=0) but if
         # data is hand-edited or restored from a partial backup, fall
         # back to the first row's price rather than crash.
+        # Audit-23.13: FIFO cost basis for avg_fill_price. Pre-fix used
+        # weighted-avg across ALL fills (including offsetting closes),
+        # which produced wrong cost basis on mixed-direction positions.
+        # User-flagged KXAPRPOTUS-26MAY15-40.3: 8 BUY YES @ $0.26 +
+        # 2 SELL YES @ $0.25 = net long 6 ct. Bot showed avg $0.258
+        # (= weighted avg of all 10 ABSOLUTE fills); Kalshi showed
+        # avg $0.26 (= cost basis of the 6 unclosed buys via FIFO).
+        # Fix: walk fills chronologically, treat fills in the dominant
+        # direction as "opens" and the offset direction as "closes"
+        # that remove from the oldest open lot (FIFO).
+        from collections import deque
+        net_signed = sum(_signed_qty(r) for r in fill_rows)
         total_qty = sum(int(r["qty"]) for r in fill_rows)
+        # Audit-23.14: partial-close P&L accumulator. Each FIFO match
+        # contributes dom_sign × (close_px − open_px) × matched_qty
+        # in YES-equivalent dollars. Subtract a proportional slice of
+        # the close fill's fee.
+        partial_realised_pnl = Decimal("0")
         if total_qty <= 0:
             avg_fill = _yes_eq_price(fill_rows[0]).quantize(Decimal("0.0001"))
-        else:
+        elif net_signed == 0:
+            # Fully offset — fall back to plain weighted avg for display
             avg_fill = (
                 sum(_yes_eq_price(r) * Decimal(int(r["qty"]))
                     for r in fill_rows)
                 / Decimal(total_qty)
             ).quantize(Decimal("0.0001"))
+        else:
+            sorted_fills = sorted(fill_rows, key=lambda r: r["ts"])
+            # Dominant direction: positive (long YES) or negative (short YES).
+            # "Open" fills add to the dominant signed_qty; "close" fills offset.
+            dom_sign = 1 if net_signed > 0 else -1
+            open_lots: deque = deque()  # [(qty_signed_positive, yes_eq_price), ...]
+            for r in sorted_fills:
+                sq = _signed_qty(r)
+                px = _yes_eq_price(r)
+                if sq == 0:
+                    continue
+                if (sq > 0) == (dom_sign > 0):
+                    # Same direction as the net → it's an opening lot
+                    open_lots.append([abs(sq), px])
+                else:
+                    # Offset direction → close FIFO from oldest open lot
+                    to_close = abs(sq)
+                    while to_close > 0 and open_lots:
+                        lot_qty, lot_px = open_lots[0]
+                        take = min(lot_qty, to_close)
+                        # Audit-23.14 (revised 23.14.1): realised P&L on
+                        # the closed slice = gross price difference only.
+                        # dom_sign = +1 (long): profit when close_px > lot_px.
+                        # dom_sign = −1 (short): profit when close_px < lot_px.
+                        # Fees are NOT subtracted here — Kalshi treats
+                        # open-position fees as part of the position's
+                        # cost basis, not as realised P&L. Verified live:
+                        # KXAAAGASM round-trip at same price ($0.20→$0.20)
+                        # showed Kalshi cash gain of exactly $0 (= our
+                        # price diff) despite $0.01 close fee paid;
+                        # subtracting the fee here caused a $0.01 phantom
+                        # divergence between bot bankroll and Kalshi cash.
+                        # Settlement-based realised_pnl (terminal − notional
+                        # − fees_paid) still nets all fees on full close.
+                        partial_realised_pnl += (
+                            Decimal(dom_sign) * (px - lot_px) * Decimal(take)
+                        )
+                        open_lots[0][0] -= take
+                        to_close -= take
+                        if open_lots[0][0] == 0:
+                            open_lots.popleft()
+                    # If to_close > 0 after exhausting opens, that's a
+                    # direction flip mid-position — fall through; the
+                    # remaining close fills now become opens in the
+                    # opposite direction. We don't track that here
+                    # (rare; the simple weighted-avg fallback handles
+                    # the flat-then-flipped case via net_signed sign).
+                    if to_close > 0:
+                        open_lots.append([to_close, px])
+            remaining_qty = sum(lot[0] for lot in open_lots)
+            if remaining_qty <= 0:
+                avg_fill = _yes_eq_price(fill_rows[0]).quantize(Decimal("0.0001"))
+            else:
+                remaining_cost = sum(
+                    Decimal(lot[0]) * lot[1] for lot in open_lots
+                )
+                avg_fill = (
+                    remaining_cost / Decimal(remaining_qty)
+                ).quantize(Decimal("0.0001"))
         first = min(fill_rows, key=lambda r: r["ts"])
         last = max(fill_rows, key=lambda r: r["ts"])
 
@@ -319,7 +432,17 @@ def list_positions(
                 Decimal("0.01")
             )
 
-        # Mark-to-market for open positions
+        # Mark-to-market for open positions.
+        # Audit-23.14.1: prefer last_traded price as the MTM mark when
+        # the bid/ask spread is wider than 5 cents. On illiquid markets
+        # the midpoint is misleading — e.g., KXNHLFIRSTGOAL had
+        # bid $0.02 / ask $0.49 → mid $0.255, but the last actual trade
+        # printed at $0.95. Kalshi UI uses last_traded for its
+        # "Positions" mark; matching it here keeps the dashboard's
+        # unrealised P&L aligned with what the operator sees on the
+        # exchange. Falls back to mid when last_price is missing or the
+        # spread is tight enough that mid is reliable.
+        WIDE_SPREAD_THRESHOLD = Decimal("0.05")
         mtm_mid: Optional[Decimal] = None
         mtm_ts: Optional[str] = None
         unrealised: Optional[Decimal] = None
@@ -327,7 +450,28 @@ def list_positions(
             m = mids.get((ticker, venue))
             if m and m.get("mid") is not None:
                 try:
-                    mtm_mid = Decimal(str(m["mid"]))
+                    mid_dec = Decimal(str(m["mid"]))
+                    bid_raw = m.get("yes_bid")
+                    ask_raw = m.get("yes_ask")
+                    lp_raw = m.get("last_price")
+                    spread = None
+                    if bid_raw is not None and ask_raw is not None:
+                        try:
+                            spread = Decimal(str(ask_raw)) - Decimal(str(bid_raw))
+                        except (ArithmeticError, TypeError, ValueError):
+                            spread = None
+                    use_last = (
+                        lp_raw is not None
+                        and spread is not None
+                        and spread > WIDE_SPREAD_THRESHOLD
+                    )
+                    if use_last:
+                        try:
+                            mtm_mid = Decimal(str(lp_raw))
+                        except (ArithmeticError, TypeError, ValueError):
+                            mtm_mid = mid_dec
+                    else:
+                        mtm_mid = mid_dec
                     mtm_ts = m.get("ts")
                     terminal = Decimal(net_yes) * mtm_mid
                     unrealised = (terminal - notional - fees_paid).quantize(
@@ -395,7 +539,28 @@ def list_positions(
             and abs(notional) > Decimal("0.01")
         ):
             try:
-                base = abs(float(notional))
+                # Audit-23.13: collateral-aware denominator. The OLD
+                # denominator was abs(yes-equivalent notional), which
+                # for a BUY NO at $0.78 (yes-eq $0.22) equals
+                # qty × $0.22 — but the operator actually risked qty
+                # × $0.78 (NO premium paid). Result: a 52-contract
+                # BUY NO that lost $40.56 displayed −354.5% instead
+                # of −100%. The same fix that risk_manager applied
+                # to caps (qty × (1−p) for shorts) needs to apply to
+                # the per-position return %.
+                signed_qty = float(net_yes) if net_yes is not None else 0.0
+                yes_eq_px = float(avg_fill) if avg_fill is not None else 0.0
+                qty_abs = abs(signed_qty)
+                if signed_qty >= 0:
+                    # Long YES: capital paid = qty × yes_eq_price
+                    cap_at_risk = qty_abs * yes_eq_px
+                else:
+                    # Short YES = Long NO: capital paid = qty × (1 − yes_eq_price)
+                    # = qty × NO_premium.
+                    cap_at_risk = qty_abs * (1.0 - yes_eq_px)
+                # Fallback to abs(notional) if cap_at_risk degenerates
+                # (zero-qty edge case).
+                base = cap_at_risk if cap_at_risk > 1e-9 else abs(float(notional))
                 rate = float(realised_pnl) / base
                 realised_return_pct = rate * 100.0
                 if days_held is not None and days_held >= SHORT_WINDOW_DAYS:
@@ -406,6 +571,29 @@ def list_positions(
 
         n_orders = orders_count.get((ticker, venue, module_id, mode), 0)
 
+        # Pull the parent event_ticker from any fill row that has it
+        # populated. Legacy rows (pre-audit-23 schema) are NULL — we
+        # leave Position.event_ticker as None and let the rollup fall
+        # back to its safe heuristic for those.
+        position_event_ticker: Optional[str] = None
+        for r in fill_rows:
+            ev = r.get("event_ticker")
+            if ev:
+                position_event_ticker = str(ev)
+                break
+
+        # Audit-23.14: only surface partial_realised on still-open
+        # positions. Once a position settles, realised_pnl already
+        # captures the full cash trajectory via terminal − notional −
+        # fees_paid — adding partial on top would double-count.
+        partial_to_emit: Optional[Decimal] = None
+        if (
+            result is None
+            and net_yes != 0
+            and partial_realised_pnl != 0
+        ):
+            partial_to_emit = partial_realised_pnl.quantize(Decimal("0.01"))
+
         positions.append(Position(
             market_ticker=ticker,
             venue=venue,
@@ -415,6 +603,7 @@ def list_positions(
             open_ts=first["ts"],
             last_fill_ts=last["ts"],
             n_fills=n_fills,
+            n_contracts_traded=n_contracts_traded,
             avg_fill_price=avg_fill,
             notional_usd=notional.quantize(Decimal("0.01")),
             fees_paid=fees_paid.quantize(Decimal("0.0001")),
@@ -422,6 +611,7 @@ def list_positions(
             settlement_value_cents=settle_cents,
             market_result=result,
             realised_pnl_usd=realised_pnl,
+            partial_realised_pnl_usd=partial_to_emit,
             mtm_mid=mtm_mid,
             mtm_ts=mtm_ts,
             unrealised_pnl_usd=unrealised,
@@ -431,6 +621,7 @@ def list_positions(
             days_held=days_held,
             annualized_return_pct=annualized_return_pct,
             realised_return_pct=realised_return_pct,
+            event_ticker=position_event_ticker,
         ))
 
     # Three buckets:
@@ -482,6 +673,7 @@ def list_positions(
             days_held=p.days_held,
             annualized_return_pct=manual_ann,
             realised_return_pct=manual_realised_ret,
+            event_ticker=p.event_ticker,
         ))
     manual_pos = rebuilt_manual
     open_pos.sort(key=lambda p: p.last_fill_ts, reverse=True)
@@ -504,8 +696,24 @@ def positions_summary(positions: list[Position]) -> dict:
     and /now KPI strips."""
     open_count = sum(1 for p in positions if p.market_result is None)
     closed_count = len(positions) - open_count
+    # Audit-23.13: collateral-aware notional. Pre-fix this summed
+    # abs(yes_eq_notional) which for a BUY NO 20 ct @ $0.95 produced
+    # $1.00 (= 20 × $0.05 yes_eq) — the operator's mental model is
+    # "$19 of cash deployed" (the NO premium paid). Same axis bug
+    # session-19 fixed for risk caps; the dashboard summary missed it.
+    #   LONG YES  (net_yes >= 0): qty × yes_eq_price        (cash paid)
+    #   SHORT YES (net_yes < 0):  qty × (1 - yes_eq_price)  (NO premium)
+    def _cap_at_risk(_p: Position) -> Decimal:
+        try:
+            qty_abs = abs(int(_p.net_yes or 0))
+            px = Decimal(str(_p.avg_fill_price or 0))
+            if int(_p.net_yes or 0) >= 0:
+                return Decimal(qty_abs) * px
+            return Decimal(qty_abs) * (Decimal("1") - px)
+        except (TypeError, ValueError):
+            return abs(_p.notional_usd or Decimal("0"))
     total_notional = sum(
-        (abs(p.notional_usd) for p in positions if p.market_result is None),
+        (_cap_at_risk(p) for p in positions if p.market_result is None),
         Decimal("0"),
     )
     total_fees = sum(
@@ -554,7 +762,17 @@ def positions_summary(positions: list[Position]) -> dict:
         days_h = p.days_held or 0.0
         if days_h <= 0:
             continue
-        notional_abs = abs(float(p.notional_usd))
+        # Audit-23.13: collateral-aware. Pre-fix used abs(notional_usd)
+        # which for BUY NO @ $0.95 (yes-eq notional = qty × $0.05) is
+        # ~5% of the actual capital locked (qty × $0.95). The
+        # weighted_annualized_return_pct downstream divides by this
+        # capital_dollar_days, so an under-counted denominator
+        # inflated the displayed ann return ~20× on $0.95 short
+        # positions. Same axis-leak class as the per-position fix
+        # at lines 424-433 — survived in the aggregator until now.
+        notional_abs = float(_cap_at_risk(p))
+        if notional_abs <= 0:
+            notional_abs = abs(float(p.notional_usd))
         if notional_abs <= 0:
             continue
         realised_total += float(p.realised_pnl_usd)

@@ -93,16 +93,22 @@ from src.core.fees import maker_fee_per_contract, taker_fee_per_contract
 from src.core.logging import get_logger
 from src.strategies.base import Strategy
 from src.strategies.lip_mm_config import (
+    FAST_MOVE_DOLLARS_ABSOLUTE,
     FAST_MOVE_PCT,
     FAST_MOVE_SUPPRESSION_SECONDS,
     FAST_MOVE_WINDOW_SECONDS,
     GAMMA_DEFAULT,
+    HARD_INVENTORY_CEILING_MULTIPLE,
     INV_RISK_PER_EXTRA_CONTRACT_TICKS,
     LIP_MAX_MID,
+    LIP_QUALIFYING_FRACTION,
+    MAX_AGGREGATE_CONTRACTS as CFG_MAX_AGGREGATE_CONTRACTS,
     LIP_MAX_SPREAD_CENTS,
     LIP_MIN_MID,
     MAX_HALF_SPREAD_DOLLARS as CFG_MAX_HALF_SPREAD_DOLLARS,
+    MAX_HORIZON_DAYS as CFG_MAX_HORIZON_DAYS,
     MAX_SKEW_TICKS,
+    MIN_LIP_ANNUALIZED_RETURN_PCT,
     MIN_SCORE_MARGIN_DOLLARS,
     MIN_TICK_BOOK_CHANGE as CFG_MIN_TICK_BOOK_CHANGE,
     NEAR_EXPIRY_FLATTEN_MIN_CONTRACTS,
@@ -137,6 +143,104 @@ def estimate_lip_reward_per_contract_per_second(
         return Decimal("0")
     share = your_size / total_qualifying_size
     return (share * pool_size_dollars / Decimal(seconds_in_period)).quantize(Decimal("0.000001"))
+
+
+# ---- Maker-fill LIP shadow accumulator (audit-23.15) ----------------------
+
+# Conservative estimate of how long a non-LIP-MM maker order rested at BBO
+# before being filled. FLB places at fav_bid+1¢ and the order sits until a
+# taker crosses it; empirical paper-mode mean-time-to-fill is ~5 min for
+# 0.85-favorite quotes. We use 60s as a CONSERVATIVE lower bound — better
+# to under-credit than over-credit shadow rebate the operator might
+# interpret as actual income. Kalshi LIP samples once per second with
+# both-sides target_size requirement; this constant approximates the
+# qualifying-sample count for a typical pre-fill rest window.
+MAKER_FILL_REST_SECONDS_ESTIMATE: int = 60
+
+
+def credit_maker_fill_lip_shadow(
+    *,
+    mode: str,
+    market_ticker: str,
+    fill_qty: int,
+    lip_incentive: Optional[dict],
+    fallback_pool_dollars: Decimal = Decimal("100"),
+    fallback_target: Decimal = Decimal("500"),
+    fallback_period_seconds: int = 86400,
+) -> None:
+    """Credit a one-shot shadow LIP rebate estimate for a maker fill on a
+    LIP-eligible market. Called from the runner's fill recording path
+    when ANY maker fill (LIP MM, FLB, future modules) lands on a market
+    tagged LIP-eligible.
+
+    Why this exists (audit-23.15): real Kalshi LIP rebate accrues to ANY
+    maker order resting at BBO on a LIP-eligible market with two-sided
+    target_size — not just orders from LIP MM. FLB is maker-only by
+    P2; when an FLB order fills on a LIP-eligible market it earns real
+    Kalshi rebate that lands at period-end batch settlement. Pre-fix
+    the `lip_estimates` shadow table only captured LIP MM emissions,
+    so the operator's "today (est) rebate" KPI underreported any FLB-
+    driven LIP income.
+
+    The fill-event-based estimate is intentionally conservative:
+    MAKER_FILL_REST_SECONDS_ESTIMATE × per-second-formula × fill_qty.
+    Real rebate depends on actual time at BBO + two-sided target
+    qualification, neither of which we measure deterministically. A
+    conservative under-credit is safer than an over-credit the
+    operator might mistake for verified income.
+
+    Per research/kalshi_docs/incentive_programs/kalshi_lip_scoring_formula.md.
+    """
+    pool_dollars = fallback_pool_dollars
+    target = fallback_target
+    period_seconds = fallback_period_seconds
+    if lip_incentive:
+        pr = lip_incentive.get("period_reward")
+        if pr is not None:
+            try:
+                pool_dollars = Decimal(pr) / Decimal(100)
+            except (TypeError, ArithmeticError):
+                pass
+        ts_fp = lip_incentive.get("target_size_fp")
+        if ts_fp is not None:
+            try:
+                target = Decimal(str(ts_fp))
+            except (TypeError, ArithmeticError):
+                pass
+        sd = lip_incentive.get("start_date")
+        ed = lip_incentive.get("end_date")
+        if sd and ed:
+            try:
+                s = datetime.fromisoformat(str(sd).replace("Z", "+00:00"))
+                e = datetime.fromisoformat(str(ed).replace("Z", "+00:00"))
+                period_seconds = max(60, int((e - s).total_seconds()))
+            except (ValueError, TypeError):
+                pass
+    e_per_sec = estimate_lip_reward_per_contract_per_second(
+        pool_size_dollars=pool_dollars,
+        your_size=Decimal(fill_qty),
+        total_qualifying_size=target,
+        seconds_in_period=period_seconds,
+    )
+    if e_per_sec <= 0:
+        return
+    rebate = e_per_sec * Decimal(MAKER_FILL_REST_SECONDS_ESTIMATE)
+    try:
+        from src.core import db as _db
+        _db.upsert_lip_estimate(
+            mode=mode,
+            market_ticker=market_ticker,
+            estimated_rebate_usd=rebate,
+            n_quote_seconds=MAKER_FILL_REST_SECONDS_ESTIMATE,
+        )
+    except Exception as exc:
+        logger.debug(
+            "lip_shadow_maker_fill_persist_failed",
+            extra={
+                "ticker": market_ticker,
+                "error": f"{type(exc).__name__}: {exc}",
+            },
+        )
 
 
 # ---- Volatility estimator -------------------------------------------------
@@ -267,8 +371,11 @@ class LIPMarketMaker(Strategy):
         target_qualifying_size: Decimal = Decimal("500"),
         adverse_estimate_fn: Optional[Callable[[], Decimal]] = None,
         position_fn: Optional[Callable[[str], int]] = None,
+        aggregate_position_fn: Optional[Callable[[], int]] = None,
+        event_position_fn: Optional[Callable[[str], int]] = None,
         incentive_fn: Optional[Callable[[str], Optional[dict]]] = None,
         min_score_margin_dollars: Decimal = MIN_SCORE_MARGIN_DOLLARS,
+        max_aggregate_contracts: int = CFG_MAX_AGGREGATE_CONTRACTS,
     ) -> None:
         """`adverse_estimate_fn` is a zero-arg callable returning the
         current realised adverse-selection in $/contract (typically
@@ -306,6 +413,27 @@ class LIPMarketMaker(Strategy):
         # this hook, LIP MM accumulates one-sided directional inventory it
         # can't safely hold (session-9 audit finding).
         self.position_fn = position_fn
+        # Audit-23.13: aggregate-position lookup. Returns
+        # sum(|net_yes|) across all LIP-owned tickers in the current
+        # mode. Cached by the runner with ~10s TTL. If wired AND
+        # aggregate exceeds max_aggregate_contracts, ALL emissions
+        # (both buy and sell) are suppressed — same defense-in-depth
+        # pattern as FLB. None disables the gate (back-compat for
+        # tests).
+        self.aggregate_position_fn = aggregate_position_fn
+        self.max_aggregate_contracts = max_aggregate_contracts
+        # Audit-23.15: event_position_fn returns sum(|net_yes|) over
+        # LIP MM's open positions in the given event_ticker. Used to
+        # prevent accumulating correlated inventory across strikes in
+        # the same event (e.g. KXAAAGASM-26MAY31-5.00 NO +
+        # KXAAAGASM-26MAY31-5.10 YES — directionally opposing bets
+        # on adjacent strikes in the same gas-price ladder). When
+        # the event's existing inventory on OTHER tickers already
+        # meets the per-market cap, LIP MM refuses to OPEN a position
+        # on a new strike in that event. Existing positions keep their
+        # normal emit logic (flattening side still works). None
+        # disables the gate — back-compat for tests.
+        self.event_position_fn = event_position_fn
         # Per-market LIP incentive lookup. Returns dict with at least
         # `period_reward` (cents) and `target_size_fp` (contracts) for a
         # ticker, or None if not LIP-eligible. Without this we use the
@@ -406,6 +534,36 @@ class LIPMarketMaker(Strategy):
         # rebate. See lip_mm_config.LIP_EXCLUDED_SERIES_PREFIXES.
         if is_lip_excluded(market.ticker):
             return ()
+        # Audit-23.14: max-horizon filter. Pre-fix LIP MM happily
+        # quoted on a market resolving 8 months out (e.g.
+        # KXAIREVIEW-26MAY-JUN01 expiring 2027-01-01); on fill the
+        # capital was locked the entire window with rebate income
+        # that couldn't offset settlement variance. See
+        # lip_mm_config.MAX_HORIZON_DAYS for the threshold math.
+        # Falls back to close_time when expiration_time is missing
+        # (mirrors the near-expiry-flatten gate's data hygiene).
+        _deadline = market.expiration_time or market.close_time
+        if _deadline is not None:
+            try:
+                _days_out = (
+                    (_deadline - datetime.now(timezone.utc)).total_seconds()
+                    / 86400.0
+                )
+            except (TypeError, ValueError):
+                _days_out = None
+            if _days_out is not None and _days_out > CFG_MAX_HORIZON_DAYS:
+                return ()
+        # Audit-23.13: intra-refresh mid-band check. The universe
+        # filter (`preferred_markets_kalshi`) runs at watchlist refresh
+        # (every 5 min). Within that window mid can drift outside
+        # [LIP_MIN_MID, LIP_MAX_MID] (e.g. a $0.85 → $0.92 fast-move
+        # leaves the rebate-dense zone). Without this guard we waste
+        # quote cycles on a market that will be filtered out at the
+        # next watchlist refresh — and worse, accumulate inventory
+        # outside the rebate-density sweet spot.
+        if snap.mid is not None:
+            if snap.mid < self._lip_min_mid or snap.mid > self._lip_max_mid:
+                return ()
         ms = self._state.get(market.ticker)
         if ms is None:
             ms = _MarketState(market=market)
@@ -459,7 +617,16 @@ class LIPMarketMaker(Strategy):
             window_high = max(m for _, m in ms.fast_mids)
             anchor = max(window_low, 1e-6)  # avoid div-by-zero on near-0 mids
             move_pct = (window_high - window_low) / anchor
-            if move_pct >= FAST_MOVE_PCT and now_ts >= ms.suppressed_until_ts:
+            move_abs = window_high - window_low
+            # Audit-23.13: hybrid relative-OR-absolute. Relative catches
+            # extreme drops (KXAAAGASW 0.78→0.05 = 93% relative), absolute
+            # catches slow drifts at high prices (0.85→0.82 = 4% relative
+            # but 3¢ absolute = harmful sustained drift).
+            tripped = (
+                move_pct >= FAST_MOVE_PCT
+                or move_abs >= FAST_MOVE_DOLLARS_ABSOLUTE
+            )
+            if tripped and now_ts >= ms.suppressed_until_ts:
                 ms.suppressed_until_ts = now_ts + FAST_MOVE_SUPPRESSION_SECONDS
                 logger.warning(
                     "lip_mm_fast_move_suppressed",
@@ -468,6 +635,7 @@ class LIPMarketMaker(Strategy):
                         "window_low": window_low,
                         "window_high": window_high,
                         "move_pct": round(move_pct, 4),
+                        "move_abs": round(move_abs, 4),
                         "suppress_seconds": FAST_MOVE_SUPPRESSION_SECONDS,
                     },
                 )
@@ -594,11 +762,34 @@ class LIPMarketMaker(Strategy):
         # Score per CLAUDE.md P4. We emit only when score > min_margin
         # so a freshly-elevated adverse-selection reading widens or
         # suppresses quoting BEFORE we leak edge.
+        #
+        # Audit-23.15: compute scores TWICE — once with the LIP rebate
+        # term included (full two-sided snapshot earns), once without
+        # (single-sided fallback). Kalshi LIP only pays a snapshot if
+        # BOTH yes and no sides meet the target_size requirement
+        # (research/kalshi_docs/incentive_programs/kalshi_lip_scoring_formula.md
+        # § Validity). If only one side would clear the gate with
+        # rebate but fails without it, the rebate term is fictitious
+        # and we should NOT emit that side on the strength of phantom
+        # income. The dual computation lets us decide:
+        #   • both pass WITH rebate → emit both (real two-sided earn)
+        #   • neither passes WITH rebate → suppress (no edge)
+        #   • only one passes WITH rebate → fall back to the
+        #     no-rebate score: emit only if the side is still +EV on
+        #     pure edge / fee savings / inventory flattening.
         score_bid = self._score(
-            price=bid_price, side="buy", size=size, fv=fv, market=market
+            price=bid_price, side="buy", size=size, fv=fv, market=market,
         )
         score_ask = self._score(
-            price=ask_price, side="sell", size=size, fv=fv, market=market
+            price=ask_price, side="sell", size=size, fv=fv, market=market,
+        )
+        score_bid_no_rebate = self._score(
+            price=bid_price, side="buy", size=size, fv=fv, market=market,
+            include_rebate=False,
+        )
+        score_ask_no_rebate = self._score(
+            price=ask_price, side="sell", size=size, fv=fv, market=market,
+            include_rebate=False,
         )
 
         score_floor = self.min_score_margin_dollars * Decimal(size)
@@ -676,19 +867,170 @@ class LIPMarketMaker(Strategy):
 
         inv_pen_bid = _inventory_penalty_for("buy", size)
         inv_pen_ask = _inventory_penalty_for("sell", size)
-        # Re-evaluate the gate with the inventory cost folded in.
-        emit_buy = (score_bid - inv_pen_bid) > score_floor
-        emit_sell = (score_ask - inv_pen_ask) > score_floor
-        # Two-sided LIP rebate gate still applies — both must clear or
-        # rebate is fictitious. But the side-asymmetric penalty means:
-        #   • At q_signed=0: both penalties zero, original gate applies.
-        #   • At q_signed=+cap: buy_penalty kicks in, sell_penalty=0.
-        #     If LIP rebate is huge enough to cover, both pass. If not,
-        #     buy fails and one-sided emit_sell flattens us.
-        #   • At q_signed=+3×cap: buy_penalty dominates rebate; emit_sell
-        #     alone flattens (but we forfeit rebate for that snapshot).
-        # User intuition preserved: we ALWAYS quote when total EV is
-        # positive, even at high inventory.
+        # Audit-23.15: two-pass emit decision.
+        # Pass 1: do BOTH sides clear the floor with rebate included?
+        #         If yes, this is a legitimate two-sided LIP snapshot
+        #         and Kalshi will pay rebate → emit both.
+        # Pass 2: if not, the rebate term is fictitious (single-sided
+        #         snapshots earn ZERO LIP per the scoring formula).
+        #         Fall back to the no-rebate score; a side emits only
+        #         on standalone edge / maker savings / inventory
+        #         flattening. This preserves the audit-9.8 "always
+        #         emit when EV is positive even at extreme inventory"
+        #         intent while removing the phantom-rebate inflation
+        #         that let single-sided quotes through on imaginary
+        #         income.
+        both_pass_with_rebate = (
+            (score_bid - inv_pen_bid) > score_floor
+            and (score_ask - inv_pen_ask) > score_floor
+        )
+        if both_pass_with_rebate:
+            emit_buy = True
+            emit_sell = True
+        else:
+            emit_buy = (score_bid_no_rebate - inv_pen_bid) > score_floor
+            emit_sell = (score_ask_no_rebate - inv_pen_ask) > score_floor
+        # Side-asymmetric inventory penalty (audit-9.8) still governs:
+        #   • At q_signed=0: both penalties zero, both sides pass with
+        #     rebate (typical mid-band emission).
+        #   • At q_signed=+cap: buy_penalty kicks in. If LIP rebate
+        #     covers the penalty, both pass with rebate → emit both.
+        #     If not, two-sided fails and we fall back to no-rebate:
+        #     buy fails the +EV check, sell (flattening, no penalty)
+        #     still passes on edge alone → emit_sell only, no phantom
+        #     rebate credited.
+        #   • At q_signed=+3×cap: buy_penalty dominates rebate → no
+        #     two-sided pass → fall back to no-rebate, where only
+        #     emit_sell flattens.
+        # Audit-23.13: the soft-cap penalty alone is INSUFFICIENT when
+        # a market's LIP rebate is large enough to outrun it (observed
+        # in production paper: KXAAAGASW-4.540 at net_yes=-167 vs
+        # cap=15, 11× breach). The HARD ceiling at
+        # cap × HARD_INVENTORY_CEILING_MULTIPLE suppresses the
+        # worsening side regardless of score, leaving the flattening
+        # side to quote one-sided. Above the hard ceiling we accept
+        # the loss of one-snapshot rebate for the certainty that
+        # inventory cannot grow further.
+        hard_cap = cap * HARD_INVENTORY_CEILING_MULTIPLE
+        if q_signed >= hard_cap:
+            # Long beyond hard ceiling — buying worsens. Suppress.
+            emit_buy = False
+        elif q_signed <= -hard_cap:
+            # Short beyond hard ceiling — selling worsens. Suppress.
+            emit_sell = False
+
+        # Audit-23.15: annualized-return-on-locked-capital gate.
+        # LIP MM revenue mix is rebate (pre-fill, capital-free) +
+        # post-fill edge/savings/AS. Once a quote fills, capital
+        # locks until settlement. Without an annualized hurdle a
+        # 60-day-out market with the same per-snapshot EV as a
+        # 1-day-out market looks equally attractive — but the 60d
+        # market locks capital 60× longer. CLAUDE.md P5 names
+        # capital lockup the dominant cost on prediction markets;
+        # this gate makes that explicit per-emit.
+        #
+        # Only applied to OPENING quotes (q_signed == 0). Flattening
+        # emissions are exempt because they UNLOCK capital rather
+        # than lock more. Markets that already hold inventory keep
+        # their normal logic so the bot can always work down a
+        # position.
+        if abs(q_signed) == 0 and emit_buy:
+            ann_pct_buy = self._annualized_return_on_locked_capital(
+                score=score_bid,
+                price=bid_price,
+                side="buy",
+                size=size,
+                market=market,
+            )
+            if (
+                ann_pct_buy is not None
+                and ann_pct_buy < MIN_LIP_ANNUALIZED_RETURN_PCT
+            ):
+                emit_buy = False
+                logger.info(
+                    "lip_mm_ann_return_gate_suppressed",
+                    extra={
+                        "ticker": market.ticker,
+                        "side": "buy",
+                        "ann_pct": float(ann_pct_buy),
+                        "threshold": MIN_LIP_ANNUALIZED_RETURN_PCT,
+                    },
+                )
+        if abs(q_signed) == 0 and emit_sell:
+            ann_pct_sell = self._annualized_return_on_locked_capital(
+                score=score_ask,
+                price=ask_price,
+                side="sell",
+                size=size,
+                market=market,
+            )
+            if (
+                ann_pct_sell is not None
+                and ann_pct_sell < MIN_LIP_ANNUALIZED_RETURN_PCT
+            ):
+                emit_sell = False
+                logger.info(
+                    "lip_mm_ann_return_gate_suppressed",
+                    extra={
+                        "ticker": market.ticker,
+                        "side": "sell",
+                        "ann_pct": float(ann_pct_sell),
+                        "threshold": MIN_LIP_ANNUALIZED_RETURN_PCT,
+                    },
+                )
+
+        # Audit-23.15: per-event-ticker correlation guard. The
+        # KXAAAGASM-26MAY31 case (2026-05-13): LIP MM accumulated NO
+        # at strike $5.00 (79¢) AND YES at strike $5.10 (12¢) in the
+        # same monthly gas event. These strikes share a price ladder
+        # — the bot was implicitly betting AGAINST the $5.00-$5.10
+        # band landing. Per-market caps don't catch this; the aggregate
+        # ceiling caps total LIP exposure but not WITHIN one event.
+        # Rule: if LIP MM already has cap-sized inventory on a DIFFERENT
+        # ticker in this event, refuse to OPEN a new position on this
+        # ticker. Markets where we already hold inventory keep their
+        # normal emit logic (flattening side still works).
+        if (
+            self.event_position_fn is not None
+            and abs(q_signed) == 0
+            and getattr(market, "event_ticker", None)
+        ):
+            try:
+                event_inv = int(self.event_position_fn(market.event_ticker))
+            except Exception:
+                event_inv = 0
+            # event_inv is sum(|net_yes|) over all LIP MM open
+            # positions in this event_ticker, including the current
+            # ticker. Since q_signed==0 on the current ticker, the
+            # OTHER-strikes contribution equals event_inv directly.
+            if event_inv >= cap:
+                emit_buy = False
+                emit_sell = False
+                logger.info(
+                    "lip_mm_cross_strike_guard_suppressed",
+                    extra={
+                        "ticker": market.ticker,
+                        "event_ticker": market.event_ticker,
+                        "event_other_strikes_inv": event_inv,
+                        "per_market_cap": cap,
+                    },
+                )
+
+        # Audit-23.13: aggregate-inventory ceiling. Beyond this total
+        # |net_yes| across ALL LIP-owned tickers, suppress BOTH sides
+        # — at this point we're spread across enough markets that
+        # adding more exposure (in either direction on any market)
+        # blows past the runner's module cap. Mirrors the FLB
+        # aggregate-ceiling pattern. Only consulted if the runner
+        # wired aggregate_position_fn (None disables for tests).
+        if self.aggregate_position_fn is not None:
+            try:
+                agg_abs = int(self.aggregate_position_fn())
+            except Exception:
+                agg_abs = 0
+            if agg_abs >= self.max_aggregate_contracts:
+                emit_buy = False
+                emit_sell = False
 
         out: list[Signal] = []
         if emit_buy:
@@ -740,9 +1082,16 @@ class LIPMarketMaker(Strategy):
         # this row makes paper-mode rebate income visible on the
         # dashboard so the operator can validate "the strategy IS earning
         # estimated rebate before going live." Per /performance display.
-        # Computation matches `_score`'s e_lip term: rebate per side per
-        # second × refresh_seconds × n_sides_emitted.
-        if n_emitted > 0:
+        # Audit-23.10 P0: Kalshi pays LIP rebate ONLY on snapshots where
+        # BOTH yes and no sides meet the target_size requirement (per
+        # research/kalshi_docs/incentive_programs/kalshi_lip_scoring_formula.md
+        # § "Validity: snapshot only counts if two-sided liquidity meets
+        # the TargetSize on BOTH yes and no sides"). One-sided emit
+        # earns ZERO real rebate. Pre-fix the shadow accumulator credited
+        # `n_emitted` (1 or 2) which inflated the user's $45 paper-rebate
+        # number by ~50% (the bot was emitting one-sided ~half the time
+        # at high inventory). Now we ONLY accumulate on both-sided emit.
+        if n_emitted == 2:
             try:
                 # Re-derive the LIP rebate per second per CONTRACT for this
                 # market — same formula as _score, kept here so the
@@ -782,23 +1131,42 @@ class LIPMarketMaker(Strategy):
                     total_qualifying_size=target,
                     seconds_in_period=period,
                 )
+                # Two-sided only — see audit-23.10 comment above.
+                # `e_per_sec` is per-side; multiply by 2 for the both-sides
+                # snapshot. quote-seconds counts side-seconds.
                 rebate_this_quote = (
                     e_per_sec
                     * Decimal(self.QUOTE_REFRESH_SECONDS)
-                    * Decimal(n_emitted)  # 1 if one-sided, 2 if both
+                    * Decimal(2)
                 )
-                quote_seconds_total = self.QUOTE_REFRESH_SECONDS * n_emitted
+                quote_seconds_total = self.QUOTE_REFRESH_SECONDS * 2
                 # Persist asynchronously-safe via the standard db
                 # cursor pattern. Best-effort — don't fail the quote
                 # emission if the DB write hiccups.
+                #
+                # Audit-23.14.1: track in BOTH paper AND live. The
+                # original 23.13 paper-only restriction was meant to
+                # avoid double-counting after Kalshi paid out, but
+                # Kalshi has no per-user accrued-rewards endpoint, so
+                # the operator was flying blind on live LIP income
+                # between payouts. The dashboard labels these as
+                # "Estimated · pending Kalshi credit" to keep it
+                # clear that the bot's estimate ≠ Kalshi's eventual
+                # payout (which can differ due to competition, the
+                # $1 minimum, and Kalshi's exact discount-factor
+                # decay schedule). When Kalshi credits a payout to
+                # cash, the operator can manually compare against
+                # the running estimate to validate.
                 from src.core import db as _db
                 from src.core.config import get_settings as _gs
-                _db.upsert_lip_estimate(
-                    mode=str(_gs().mode),
-                    market_ticker=market.ticker,
-                    estimated_rebate_usd=rebate_this_quote,
-                    n_quote_seconds=quote_seconds_total,
-                )
+                _mode = str(_gs().mode)
+                if _mode in ("paper", "live", "demo"):
+                    _db.upsert_lip_estimate(
+                        mode=_mode,
+                        market_ticker=market.ticker,
+                        estimated_rebate_usd=rebate_this_quote,
+                        n_quote_seconds=quote_seconds_total,
+                    )
             except Exception as exc:
                 logger.debug(
                     "lip_estimate_persist_failed",
@@ -960,6 +1328,55 @@ class LIPMarketMaker(Strategy):
         now = datetime.now(timezone.utc)
         return max(60.0, (market.expiration_time - now).total_seconds())
 
+    def _annualized_return_on_locked_capital(
+        self, *,
+        score: Decimal,
+        price: Decimal,
+        side: str,
+        size: int,
+        market: Market,
+    ) -> Optional[float]:
+        """Annualized return on locked capital IF this quote fills.
+
+        Returns None if any of the required inputs are missing — caller
+        treats None as "skip gate" (don't penalise on incomplete data).
+
+        Math: capital-at-risk per contract is `price` for a BUY YES
+        fill (you pay the bid and hold until settlement) and
+        `(1 - price)` for a SELL YES fill (you collect the ask but
+        post collateral `1 - ask` until settlement). Multiply by
+        size to get total locked capital. The hurdle is the same
+        formulation FLB uses in `_annualized_ev_acceptable`:
+            ann_pct = (score / locked_capital) × (365 / days_to_settle)
+
+        Per CLAUDE.md P5 + Section I (capital lockup is the dominant
+        cost on prediction markets; FLB's
+        `ann_return_on_locked_capital_pct` is the canonical metric).
+        """
+        deadline = market.expiration_time or market.close_time
+        if deadline is None:
+            return None
+        now = datetime.now(timezone.utc)
+        days = (deadline - now).total_seconds() / 86400.0
+        if days <= 0:
+            return None
+        # Floor of 1 day matches FLB's gate (avoids divide-by-near-zero
+        # on imminent markets).
+        days = max(1.0, days)
+        if side == "buy":
+            cap_per_contract = price
+        else:
+            cap_per_contract = Decimal("1") - price
+        if cap_per_contract <= Decimal("0"):
+            return None
+        locked_capital = cap_per_contract * Decimal(size)
+        if locked_capital <= Decimal("0"):
+            return None
+        try:
+            return float(score / locked_capital) * (365.0 / days)
+        except (ArithmeticError, ValueError):
+            return None
+
     def _t_remaining_days(self, market: Market) -> float:
         """Time-to-expiry in days, capped at 1.0. The AS formula
         ``γ σ² (T-t)`` produces sensible half-spreads only when T-t
@@ -974,7 +1391,8 @@ class LIPMarketMaker(Strategy):
         return max(0.0, min(1.0, days))
 
     def _score(
-        self, *, price: Decimal, side: str, size: int, fv: Decimal, market: Market
+        self, *, price: Decimal, side: str, size: int, fv: Decimal, market: Market,
+        include_rebate: bool = True,
     ) -> Decimal:
         """Score = E[LIP rebate] + maker savings + edge - adverse-sel proxy.
 
@@ -982,6 +1400,13 @@ class LIPMarketMaker(Strategy):
         `period_reward` (cents) + `target_size_fp` from the live
         /incentive_programs response. Falls back to the constant
         target_pool_size / target_qualifying_size placeholders.
+
+        Audit-23.15: ``include_rebate=False`` zeros out the e_lip term
+        so the caller can compute a no-rebate fallback score. Kalshi
+        LIP only pays a snapshot if BOTH yes and no sides meet target_size
+        — single-sided emissions earn nothing. The on_orderbook flow
+        uses the no-rebate score to decide whether a side is +EV on
+        its own merits when the other side would fail the floor.
         """
         size_dec = Decimal(size)
         # Per-market LIP pool/target if available; else placeholder
@@ -1036,6 +1461,22 @@ class LIPMarketMaker(Strategy):
         # line 382 which uses size_floor; non-load-bearing for
         # placement-decision math.
         e_lip = e_lip_per_sec * Decimal(self.QUOTE_REFRESH_SECONDS)
+        # Audit-23.15: realistic qualifying-fraction discount. The
+        # per-second formula assumes every second of resting time
+        # actually earns rebate. In reality only a fraction
+        # qualifies — cancel-replace gaps, two-sided target failures,
+        # and DiscountFactor decay all reduce effective accrual. See
+        # LIP_QUALIFYING_FRACTION in lip_mm_config.py for the
+        # calibration rationale. The shadow accumulator path does
+        # NOT apply this discount (kept as the upper-bound estimate);
+        # the EV gate uses the realistic number so we don't emit on
+        # phantom 100%-qualifying rebate.
+        e_lip = e_lip * Decimal(str(LIP_QUALIFYING_FRACTION))
+        # Audit-23.15: caller may request no-rebate scoring for the
+        # single-sided fallback (Kalshi pays zero on snapshots where
+        # only one side qualifies).
+        if not include_rebate:
+            e_lip = Decimal("0")
         # Maker savings vs taker for the same fill: taker_fee - maker_fee.
         # Pass series-level fee_type + fee_multiplier (Kalshi puts these
         # on the SERIES, not the market — KalshiClient hydrates them).
@@ -1081,4 +1522,9 @@ class LIPMarketMaker(Strategy):
         return (e_lip + savings + edge - adv).quantize(Decimal("0.000001"))
 
 
-__all__ = ["LIPMarketMaker", "estimate_lip_reward_per_contract_per_second"]
+__all__ = [
+    "LIPMarketMaker",
+    "estimate_lip_reward_per_contract_per_second",
+    "credit_maker_fill_lip_shadow",
+    "MAKER_FILL_REST_SECONDS_ESTIMATE",
+]

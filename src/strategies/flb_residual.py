@@ -1,7 +1,7 @@
 """Module 5 — Favorite-Longshot Bias residual strategy.
 
-Ported from C:\\dev\\projects\\kalshi-flb (notes/kalshi_flb_strategy_audit.md
-documents the source). Maker-only forever per CLAUDE.md P2.
+Ported from C:\\dev\\projects\\kalshi-flb (see notes/kalshi_flb_deep_audit.md
+for the 30-row decision register). Maker-only forever per CLAUDE.md P2.
 
 Replacements vs the kalshi-flb source:
 1. **MZ regression replaced with hierarchical Bayesian model** in
@@ -22,7 +22,7 @@ References:
 - research/papers/burgi_deng_whelan_2025_makers_takers_kalshi.pdf  Table 4
 - research/papers/le_2026_decomposing_crowd_wisdom.pdf §3 (domain table)
 - research/datasets/becker/data/kalshi/  (backtest source)
-- C:\\dev\\projects\\kalshi-flb (port source — see notes/kalshi_flb_strategy_audit.md)
+- C:\\dev\\projects\\kalshi-flb (port source — see notes/kalshi_flb_deep_audit.md)
 - CLAUDE.md P2 (maker-only forever for FLB), P3 (domain priors)
 """
 from __future__ import annotations
@@ -108,7 +108,7 @@ class FLBResidualStrategy(Strategy):
     Per CLAUDE.md P2 this strategy is maker-only forever.
 
     Constants are from kalshi-flb's config/strategy.yaml and notes/
-    kalshi_flb_strategy_audit.md. Parameters are tuned (not re-derived)
+    kalshi_flb_deep_audit.md. Parameters are tuned (not re-derived)
     by src/backtest/run_flb_paramsearch.py.
     """
 
@@ -128,13 +128,34 @@ class FLBResidualStrategy(Strategy):
     MIN_TIME_TO_RESOLUTION_MINUTES = TUNED_MIN_TTR_MINUTES
     MIN_ANNUALIZED_EV_PCT = TUNED_MIN_ANNUALIZED_EV_PCT
     EDGE_FLOOR_DOLLARS = TUNED_EDGE_FLOOR_DOLLARS
-    # Audit-22b H2: per-ticker concentration cap (defense-in-depth
-    # against cap-rollup regressions). 30 contracts × $0.85 ≈ $25
-    # capital at risk on a typical favorite, well under the per-event
-    # cap at $1k bankroll. Prevents the MIAKSTOWERS28-class disaster
-    # of 4 fills accumulating to 108 contracts even if the cap math
-    # breaks again.
-    MAX_PER_TICKER_CONTRACTS = 30
+    # Audit-23.11: per-ticker concentration cap calibrated to live
+    # bankroll. At $100 live × 5% per-event = $5 cap; at $0.78 favorite
+    # entry that's ~6 contracts before the per-event cap binds. At
+    # $1000 paper × 5% = $50, 12 × $0.78 = $9.36 leaves headroom.
+    # 12 lets paper accumulate up to a defensible cap while live caps
+    # bind first (per-event rules out further fills before reaching
+    # this cap). Pre-fix 30 was set for $1k+ bankroll with looser
+    # caps; would silently allow $25-of-cap risk at live size,
+    # MIAKSTOWERS28-class.
+    MAX_PER_TICKER_CONTRACTS = 12
+
+    # Audit-23.13: aggregate FLB inventory ceiling — the per-ticker
+    # cap is necessary but not sufficient. With ~50 eligible favorites
+    # in the universe at any time, FLB at MAX_PER_TICKER_CONTRACTS×N
+    # could theoretically exceed the runner's module cap (20% of
+    # bankroll). The MIAKSTOWERS28 disaster (audit-22b, 108 contracts
+    # on ONE ticker) was prevented by tightening MAX_PER_TICKER_CONTRACTS
+    # to 12, but the broader runaway class — many tickers each near cap —
+    # was only protected by the runner's module-level rollup. Audit-22b
+    # itself was triggered by a cap-rollup miscount; if a future
+    # regression broke that rollup again, FLB could accumulate freely.
+    # This strategy-level ceiling is defense-in-depth — at 200 contracts
+    # of aggregate exposure (~$170 of capital at $0.85 avg favorite,
+    # equivalent to ~85% of a 20% module cap on a $1k paper bankroll),
+    # it never binds in normal operation but catches the runaway class.
+    # On a $100 live bankroll the runner module cap (~25 contracts)
+    # binds long before this ceiling — correct behaviour.
+    MAX_AGGREGATE_CONTRACTS = 200
 
     def __init__(
         self,
@@ -144,12 +165,10 @@ class FLBResidualStrategy(Strategy):
         calibrator: Optional[BayesianCalibrator] = None,
         kelly_fraction: float = TUNED_KELLY_FRACTION,
         position_fn: Optional[Callable[[str], int]] = None,
+        aggregate_position_fn: Optional[Callable[[], int]] = None,
     ) -> None:
         super().__init__(module_id=module_id, capital_allocation=capital_allocation)
         self.calibrator = calibrator or get_default_calibrator()
-        # Default kelly_fraction now resolves to the tuned 0.125 instead
-        # of the generic 0.25 — grid search showed 0.125 cuts max DD by
-        # ~50% with negligible Sortino impact.
         self.kelly_fraction = kelly_fraction
         # Per-(ticker) last-quote memo for dedup — mirrors the LIP MM
         # pattern at lip_market_maker.py:468-475.
@@ -159,6 +178,12 @@ class FLBResidualStrategy(Strategy):
         # BUY YES signal (and vice versa). Wired by the runner from
         # `risk.positions.net_yes` in production. Tests can pass None.
         self.position_fn = position_fn
+        # Audit-23.13: aggregate-position lookup. Returns
+        # sum(|net_yes|) across ALL FLB-owned tickers (mode-scoped).
+        # The runner caches this with ~10s TTL so we don't hit the
+        # DB on every book update. None disables the aggregate gate
+        # (tests; can also be used to revert if it ever misfires).
+        self.aggregate_position_fn = aggregate_position_fn
 
     def domain_filter(self, market: Market) -> bool:
         # Skip Le 2026 opposite-bias categories for FLB-flavored signals.
@@ -287,6 +312,17 @@ class FLBResidualStrategy(Strategy):
         yes_ask = Decimal("1") - no_bid
         no_ask = Decimal("1") - yes_bid
 
+        # Audit-23.13: crossed-book guard. yes_bid > yes_ask (or
+        # equivalently yes_bid + no_bid > 1) means the book is
+        # crossed/locked — typically an exchange artifact during fast
+        # updates. The downstream spread-cap check uses (yes_ask -
+        # yes_bid) which is NEGATIVE for a crossed book and silently
+        # passes any positive cap. Without this guard the strategy
+        # could quote at fav_bid+1¢ that exceeds fav_ask, accidentally
+        # crossing as a taker.
+        if yes_bid >= yes_ask or no_bid >= no_ask:
+            return ()
+
         # Determine favorite side. Use the ASK (conservative reference
         # price — what we'd actually pay as a taker, and what we calibrate
         # against). The favorite is whichever side has the higher ask.
@@ -356,6 +392,15 @@ class FLBResidualStrategy(Strategy):
         )
         fav_edge_lo_after_fee = fav_edge_lo - per_contract_fee
 
+        # Audit-23.10: the Bayesian CI-lower edge is ALREADY a
+        # conservative estimate (95% confidence the true edge is at
+        # least this much). Layering a relative floor on top would
+        # double-discount and block emission across all favorite
+        # bands the audit found profitable (0.90-0.99). The rel floor
+        # is kept in flb_config (TUNED_EDGE_FLOOR_REL) for reference
+        # but NOT applied here. KXLLM1-class thin-edge trades are
+        # filtered via EXCLUDED_SERIES_PREFIXES + FAVORITE_MIN_PRICE
+        # (raised to 0.85), which empirically blocks the losing bands.
         if fav_edge_lo_after_fee <= self.EDGE_FLOOR_DOLLARS:
             return ()
         if not self._annualized_ev_acceptable(
@@ -400,6 +445,23 @@ class FLBResidualStrategy(Strategy):
             # roughly half the per-event cap at $1k bankroll, leaving
             # cap room for a different module on the same event.
             if abs(existing_net_yes) >= self.MAX_PER_TICKER_CONTRACTS:
+                return ()
+
+        # Audit-23.13: aggregate-position ceiling. Defense-in-depth
+        # against a future runner cap-rollup regression — if that
+        # broke and the per-event/module cap stopped binding, FLB
+        # could spread MAX_PER_TICKER_CONTRACTS × N across many
+        # markets undetected. The aggregate ceiling caps total FLB
+        # exposure at MAX_AGGREGATE_CONTRACTS contracts regardless
+        # of how many tickers it's spread across. The aggregate
+        # function is mode-scoped (paper vs live tracked separately
+        # by the runner). Only consulted if wired (tests pass None).
+        if self.aggregate_position_fn is not None:
+            try:
+                aggregate_abs = int(self.aggregate_position_fn())
+            except Exception:
+                aggregate_abs = 0
+            if aggregate_abs >= self.MAX_AGGREGATE_CONTRACTS:
                 return ()
 
         # Quote at favorite_bid + MIN_TICK (kalshi-flb canonical post
@@ -515,10 +577,15 @@ class FLBResidualStrategy(Strategy):
 
         Returns True if the market passes ALL tier gates.
         """
-        # Compute time-to-close in hours
-        if market.expiration_time is not None:
+        # Compute time-to-close in hours. Audit-23.13: fall back to
+        # close_time when expiration_time is missing so the per-tier
+        # TTC floor still applies (pre-fix ttc_hours=None skipped the
+        # TIER_MIN_TTC_MINUTES check at line 637 below, leaving a hole
+        # in the long-term 120-min floor).
+        deadline = market.expiration_time or market.close_time
+        if deadline is not None:
             now = datetime.now(timezone.utc)
-            ttc_hours = max(0, (market.expiration_time - now).total_seconds() / 3600.0)
+            ttc_hours = max(0, (deadline - now).total_seconds() / 3600.0)
         else:
             ttc_hours = None
         tier = tier_from_ttc_hours(ttc_hours)
@@ -585,9 +652,17 @@ class FLBResidualStrategy(Strategy):
         """Annualized EV gate per kalshi-flb 2026-05-06 changelog
         (notes/kalshi_flb_deep_audit.md row 22). edge / cost gives a
         dollar-rate; scale by 365/days_to_resolution for a velocity
-        comparison. Skip if expiration_time unknown (default-open)."""
+        comparison.
+
+        Audit-23.13: fail-CLOSED when expiration_time is None, matching
+        `_time_horizon_acceptable`'s posture. Pre-fix this returned True
+        (= allow) while time-horizon returned False (= reject), so if
+        call order ever changed the EV gate would silently wave through
+        markets with no resolution time. Consistent fail-closed across
+        all time-derived gates.
+        """
         if market.expiration_time is None:
-            return True
+            return False
         now = datetime.now(timezone.utc)
         days = (market.expiration_time - now).total_seconds() / 86400.0
         if days <= 0:

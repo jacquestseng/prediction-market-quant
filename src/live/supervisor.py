@@ -196,6 +196,52 @@ def _is_clean_max_seconds_exit(rc: int) -> bool:
         return False
 
 
+async def _check_health_freshness() -> None:
+    """Audit-23.9: detect when health.json itself has gone stale —
+    the operator's primary "is the supervisor alive" probe.
+
+    `_emit_health`'s per-tick block is now wrapped (audit-23.9 P0) so a
+    transient OSError can't kill the loop. But a wedged disk or a
+    silently-blocked sub-coroutine can still freeze the write. This
+    watchdog runs alongside the no-fills-drought check (every 30 min
+    from `_emit_health`) and emits a CRITICAL alert if health.json is
+    >10 min stale despite the supervisor PID being live.
+
+    Sentinel `_HEALTH_STALE_ALERT_FIRED.tmp` makes alerting once-per-
+    drought; auto-clears when the next health write succeeds.
+    """
+    HEALTH_PATH = LOGS_DIR.parent / "health.json"
+    sentinel = LOGS_DIR / "_HEALTH_STALE_ALERT_FIRED.tmp"
+    STALE_SECONDS = 600  # 10 min
+    try:
+        if not HEALTH_PATH.exists():
+            return  # cold start; let _emit_health write the first one
+        age = time.time() - HEALTH_PATH.stat().st_mtime
+    except OSError:
+        return
+    if age <= STALE_SECONDS:
+        if sentinel.exists():
+            try:
+                sentinel.unlink()
+            except OSError:
+                pass
+        return
+    if sentinel.exists():
+        return  # already alerted this drought
+    alerts.critical(
+        "health_stale",
+        f"health.json is {age/60:.0f} min stale despite supervisor PID "
+        f"being live. _emit_health may have died silently. Restart the "
+        f"supervisor: `pmq stop && pmq start`. See "
+        f"src/live/supervisor.py:_emit_health and audit-23.9.",
+    )
+    try:
+        sentinel.parent.mkdir(parents=True, exist_ok=True)
+        sentinel.write_text(str(int(time.time())), encoding="utf-8")
+    except OSError:
+        pass
+
+
 async def _check_no_fills_drought() -> None:
     """Fire a single WARNING alert if the runner has been alive but
     produced zero fills in the last 6 hours during US business hours.
@@ -224,7 +270,7 @@ async def _check_no_fills_drought() -> None:
         from src.core import db
         with db.cursor() as c:
             c.execute(
-                "SELECT COUNT(*) AS n FROM fills WHERE fill_time >= ?",
+                "SELECT COUNT(*) AS n FROM fills WHERE ts >= ?",
                 (cutoff.isoformat(),),
             )
             row = c.fetchone()
@@ -283,6 +329,14 @@ async def _runner_lifecycle() -> None:
     # monotonic seconds, not date — this is independent of the once-per-
     # day daily_snapshot bucket.
     last_hourly_settlement: float = 0.0
+    # Audit-23.6: paper-mode auto-close gets its own faster cadence
+    # (5 min vs 1h for the broader settlement ingest). The auto-close
+    # query is cheap (one positions scan + per-ticker market_mids
+    # lookup), and the user-facing complaint was specifically that
+    # expired positions linger on Open for >1h. Settlement ingest
+    # still hourly — the REST endpoint is the canonical source and
+    # there's no reason to hammer it every 5min.
+    last_paper_autoclose: float = 0.0
     # Audit-22 C6: streak counter lives on _SUPERVISOR_RUNTIME_STATE so
     # the inner coroutine can read+write across iterations. Reset here
     # so a fresh supervisor startup begins with a clean slate.
@@ -370,13 +424,24 @@ async def _runner_lifecycle() -> None:
                     continue
                 tick = 0
                 last_health_emit = time.time()
-                _write_health({
-                    "ts": datetime.now(timezone.utc).isoformat(),
-                    "supervisor_uptime_seconds": time.monotonic() - start_ts,
-                    "mode": os.environ.get("KALSHI_MODE", "paper"),
-                    "runner_pid": proc.pid,
-                    "n_restarts_last_hour": len(restart_history),
-                })
+                # Audit-23.9: wrap the health write so a transient
+                # Windows AV / file-lock can't kill _emit_health for
+                # the rest of the supervisor's life. Pre-fix, an
+                # unhandled OSError here propagated to
+                # gather(return_exceptions=True), silently shelving
+                # _emit_health while the runner kept running — `pmq
+                # doctor` saw 58 min stale health.json with PID + WS
+                # both alive.
+                try:
+                    _write_health({
+                        "ts": datetime.now(timezone.utc).isoformat(),
+                        "supervisor_uptime_seconds": time.monotonic() - start_ts,
+                        "mode": os.environ.get("KALSHI_MODE", "paper"),
+                        "runner_pid": proc.pid,
+                        "n_restarts_last_hour": len(restart_history),
+                    })
+                except Exception as exc:
+                    print(f"[supervisor] health write failed: {exc}", flush=True)
                 # No-fills drought check — at most every 30 min
                 # Audit P0-30: hourly WAL checkpoint to keep the WAL
                 # file from growing unbounded. Best-effort; failures are
@@ -391,33 +456,64 @@ async def _runner_lifecycle() -> None:
                 if time.monotonic() - last_no_fills_check > 30 * 60:
                     try:
                         await _check_no_fills_drought()
+                        # Audit-23.9: piggy-back the health-freshness
+                        # watchdog on the same 30-min cadence — emits
+                        # CRITICAL if health.json is >10 min stale, so
+                        # a wedged-coroutine bug like the 58-min stale
+                        # one the user hit can't go silent.
+                        await _check_health_freshness()
                         last_no_fills_check = time.monotonic()
                     except Exception as exc:
                         print(f"[supervisor] no-fills check failed: {exc}", flush=True)
                 today = datetime.now(timezone.utc).date()
-                # Audit-22c I2: HOURLY settlement ingest + paper-mode
-                # auto-close so expired positions don't get stuck on
-                # the open list waiting for the daily cron. Cheap —
-                # the REST ingest uses since=max(settled_ts)-24h so
-                # it only fetches deltas after the first run.
-                if (time.monotonic() - last_hourly_settlement) > 3600:
+                # Audit-22c I2: HOURLY settlement ingest. The REST
+                # /portfolio/settlements endpoint is the canonical
+                # source for settled trades; the WS lifecycle handler
+                # also writes resolutions in real time. Hourly is
+                # plenty for the REST cleanup pass.
+                # Audit-23.14.4: 3600s → 900s (hourly → every 15 min).
+                # The user reported live positions stuck "expired 1h
+                # ago" on the dashboard for up to a full hour after
+                # market close. The WS lifecycle handler catches most
+                # settlements in real time, but when a WS event is
+                # missed (network blip, restart race) the operator
+                # waits up to an hour for the fallback REST ingest to
+                # reconcile. 15-min cadence cuts that window 4×;
+                # /portfolio/settlements is a cheap paginated query
+                # — well within rate budget.
+                if (time.monotonic() - last_hourly_settlement) > 900:
                     try:
                         from src.core.settlements import ingest_settlements_once_sync
                         n_h = ingest_settlements_once_sync()
                         if n_h:
                             print(
-                                f"[supervisor] hourly settlement ingest: "
+                                f"[supervisor] 15-min settlement ingest: "
                                 f"{n_h} rows changed", flush=True,
                             )
-                        # Paper-mode auto-close: any open paper position
-                        # whose market closed >1h ago AND still has no
-                        # resolution gets a synthetic close at last
-                        # known mid. Without this, paper positions
-                        # accumulate forever on the dashboard's open
-                        # list — the user sees "expired Nh ago" but
-                        # the row never moves to /positions closed.
+                    except Exception as exc:
+                        print(
+                            f"[supervisor] 15-min settlement ingest failed: {exc}",
+                            flush=True,
+                        )
+                    last_hourly_settlement = time.monotonic()
+                # Audit-23.6: paper-mode auto-close on a 5-min cadence
+                # so expired paper positions move from Open to Closed
+                # within minutes of expiry instead of waiting up to 2h
+                # for the hourly tick + 60min grace combo. Real
+                # settlements (REST + WS lifecycle) take precedence
+                # over paper_autoclose rows (per RESOLUTION_SOURCE_
+                # PRECEDENCE in db.py: ws_lifecycle=20, rest=30,
+                # paper_autoclose=5), so an early auto-close is
+                # automatically replaced by the real result later.
+                # Grace bumped down to 30 min (was 60) — Kalshi's WS
+                # lifecycle typically arrives within a few minutes of
+                # market close on liquid tickers, so 30 min of grace
+                # is conservative + reduces the worst-case "expired
+                # but still Open" window to ~35 min.
+                if (time.monotonic() - last_paper_autoclose) > 300:
+                    try:
                         from src.core.settlements import paper_autoclose_expired
-                        n_ac = paper_autoclose_expired()
+                        n_ac = paper_autoclose_expired(grace_seconds=1800)
                         if n_ac:
                             print(
                                 f"[supervisor] paper auto-close: "
@@ -426,10 +522,10 @@ async def _runner_lifecycle() -> None:
                             )
                     except Exception as exc:
                         print(
-                            f"[supervisor] hourly settlement ingest failed: {exc}",
+                            f"[supervisor] paper auto-close failed: {exc}",
                             flush=True,
                         )
-                    last_hourly_settlement = time.monotonic()
+                    last_paper_autoclose = time.monotonic()
                 # Settlement ingest runs FIRST (non-blocking on failure)
                 # so today's daily snapshot reads enriched data when
                 # available. Per session-4 plan A.5.
@@ -460,31 +556,72 @@ async def _runner_lifecycle() -> None:
                             )
                     except Exception as exc:
                         print(f"[supervisor] settlement ingest failed: {exc}", flush=True)
+                # Audit-23.13: any sync DB-heavy call below is a
+                # potential heartbeat-loop staller. Pre-fix observation:
+                # health.json wedged at a single uptime-60s write while
+                # the supervisor + runner stayed alive — daily-snapshot
+                # block was stalling the entire _emit_health coroutine.
+                # All synchronous heavy ops below now run in the default
+                # executor with explicit timeouts so the heartbeat loop
+                # ticks every 60s no matter what.
+                loop = asyncio.get_running_loop()
                 if last_daily_snapshot != today:
                     try:
-                        _daily_snapshot(today)
+                        await asyncio.wait_for(
+                            loop.run_in_executor(
+                                None, lambda: _daily_snapshot(today),
+                            ),
+                            timeout=60.0,
+                        )
                         last_daily_snapshot = today
+                    except asyncio.TimeoutError:
+                        print(
+                            "[supervisor] daily snapshot exceeded 60s; "
+                            "retrying tomorrow", flush=True,
+                        )
                     except Exception as exc:
                         print(f"[supervisor] daily snapshot failed: {exc}", flush=True)
-                    # Audit P0-19: automated daily backup. Pre-fix
-                    # backups/backup.py existed but no scheduler called
-                    # it — the 30-day P6.c paper-log gate was 'worthless
-                    # if disk crash zeroes the logs' (the script's own
-                    # docstring). Now: supervisor runs it as part of the
-                    # daily snapshot. Best-effort; failures don't break
-                    # the rest of the snapshot.
+                    # Audit P0-19: automated daily backup. Wrapped in
+                    # executor + 120s timeout — DB copies of 120MB+
+                    # plus filesystem latency on Windows AV can push
+                    # past 60s on a busy box. If exceeded the next
+                    # daily snapshot retries.
                     try:
                         from backups.backup import run_backup
-                        target = run_backup(today=today)
+                        target = await asyncio.wait_for(
+                            loop.run_in_executor(
+                                None, lambda: run_backup(today=today),
+                            ),
+                            timeout=120.0,
+                        )
                         print(
                             f"[supervisor] daily backup: {target}",
                             flush=True,
                         )
-                    except Exception as exc:
-                        print(
-                            f"[supervisor] daily backup failed: {exc}",
-                            flush=True,
+                    except asyncio.TimeoutError:
+                        # Audit-23.13: persistent backup failure used
+                        # to be a stdout-only print. AV-locked SQLite
+                        # could go a week without backup before anyone
+                        # noticed. Now fires WARN so it lands in
+                        # ALERTS.md + the dashboard.
+                        msg = (
+                            "daily backup exceeded 120s; skipping "
+                            "today (will retry tomorrow)"
                         )
+                        print(f"[supervisor] {msg}", flush=True)
+                        try:
+                            from src.live import alerts as _alerts
+                            _alerts.warn("daily_backup_timeout", msg)
+                        except Exception:
+                            pass
+                    except Exception as exc:
+                        msg = f"daily backup failed: {exc}"
+                        print(f"[supervisor] {msg}", flush=True)
+                        try:
+                            from src.live import alerts as _alerts
+                            _alerts.warn("daily_backup_failed", msg)
+                        except Exception:
+                            pass
                     # Audit P0-31: prune session logs older than the
                     # 60-day retention window. The 30-day P6.c paper-
                     # log gate uses content/mtime within a 30-day
@@ -540,7 +677,7 @@ async def _runner_lifecycle() -> None:
                         n_stale = await asyncio.wait_for(
                             loop.run_in_executor(
                                 None, lambda: prune_stale_paper_orders(
-                                    retention_minutes=60),
+                                    retention_minutes=1440),
                             ),
                             timeout=30.0,
                         )
@@ -600,13 +737,27 @@ async def _runner_lifecycle() -> None:
                     # (audit M6: the table existed but was never
                     # written). Idempotent — re-running the rollup on
                     # the same day overwrites prior rows.
+                    # Audit-23.13: db_rollup.materialize is sync DB-heavy
+                    # — wrap with executor + 60s timeout so it can't
+                    # stall the heartbeat loop.
                     try:
                         from src.core.db_rollup import materialize
-                        rollup = materialize(since_days=30)
+                        rollup = await asyncio.wait_for(
+                            loop.run_in_executor(
+                                None, lambda: materialize(since_days=30),
+                            ),
+                            timeout=60.0,
+                        )
                         print(
                             f"[supervisor] daily_pnl rollup: "
                             f"{rollup.get('rows', 0)} rows / "
                             f"{rollup.get('days', 0)} days",
+                            flush=True,
+                        )
+                    except asyncio.TimeoutError:
+                        print(
+                            "[supervisor] daily_pnl rollup exceeded 60s; "
+                            "skipping (next tick will retry)",
                             flush=True,
                         )
                     except Exception as exc:
@@ -623,9 +774,21 @@ async def _runner_lifecycle() -> None:
                 if time.monotonic() - last_state_refresh > STATE_REFRESH_SECONDS:
                     try:
                         from src.live.state_writer import write_state
-                        write_state()
+                        # Audit-23.13: write_state hits the DB AND
+                        # disk — a slow query or AV-locked file can
+                        # stall it. Wrap in executor + 30s timeout.
+                        await asyncio.wait_for(
+                            loop.run_in_executor(None, write_state),
+                            timeout=30.0,
+                        )
                         last_state_refresh = time.monotonic()
                         _SUPERVISOR_RUNTIME_STATE["state_refresh_streak"] = 0
+                    except asyncio.TimeoutError:
+                        print(
+                            "[supervisor] STATE.md refresh exceeded 30s; "
+                            "next tick will retry",
+                            flush=True,
+                        )
                     except Exception as exc:
                         print(f"[supervisor] STATE.md refresh failed: {exc}", flush=True)
                         streak = _SUPERVISOR_RUNTIME_STATE.get(
@@ -664,7 +827,7 @@ async def _runner_lifecycle() -> None:
             print("[supervisor] clean exit — not restarting", flush=True)
             return
         # Audit-22 P0: rc=86 means "operator action required"
-        # (bankroll mismatch, missing 30-day paper log, B1 not ready).
+        # (bankroll mismatch, forward-test gate failure, B1 not ready).
         # Restarting the runner can't fix any of these — write
         # STOP_FOR_USER.md immediately and halt.
         if rc == 86:
@@ -683,8 +846,9 @@ async def _runner_lifecycle() -> None:
                     f"Runner exited with rc=86 — operator action required.\n\n"
                     f"Common causes:\n"
                     f"- Bankroll-vs-actual mismatch (configured > 5x actual venue balance)\n"
-                    f"- Missing 30-day paper-mode log for the chosen venue\n"
-                    f"- Missing positive-Sortino backtest for an active module\n"
+                    f"- Forward-test gate failed: an active module has fewer than 30\n"
+                    f"  settled paper fills, or its average CLV per contract is <= 0\n"
+                    f"  (run `pmq readiness --mode=live` for per-module detail)\n"
                     f"- POLYMARKET_MODE=live without PMQ_PM_B1_READY=1\n\n"
                     f"See logs/{os.environ.get('KALSHI_MODE','paper')}/ "
                     f"for the specific refusal message.\n",
@@ -824,6 +988,45 @@ def main() -> int:
     ap.add_argument("--once", action="store_true", help="Run runner once; do not restart on crash")
     args = ap.parse_args()
 
+    # Audit-23.17: when launched via wscript (hidden, no console),
+    # supervisor's stdout/stderr have nowhere to go and the runner's
+    # SystemExit messages are lost. The 2026-05-13 04:15 crash storm
+    # was undiagnosable from on-disk artifacts because of this. When
+    # stdout isn't a TTY we tee it to logs/supervisor.out.log so
+    # post-mortem is possible without `pmq watch`. Foreground modes
+    # (pmq watch, direct `python -m src.live.supervisor`) keep TTY
+    # output as before.
+    try:
+        if not sys.stdout.isatty():
+            from src.core.config import LOGS_DIR as _LOGS
+            _log_path = _LOGS / "supervisor.out.log"
+            _log_path.parent.mkdir(parents=True, exist_ok=True)
+            # Rotate at ~10 MB so the file doesn't grow unbounded
+            # across long uptimes. Single .1 backup is plenty for
+            # post-mortem; older history lives in the per-session
+            # jsonl logs anyway.
+            try:
+                if _log_path.exists() and _log_path.stat().st_size > 10 * 1024 * 1024:
+                    rotated = _log_path.with_suffix(".out.log.1")
+                    if rotated.exists():
+                        rotated.unlink()
+                    _log_path.rename(rotated)
+            except Exception:
+                pass
+            _f = open(_log_path, "a", buffering=1, encoding="utf-8", errors="replace")
+            sys.stdout = _f
+            sys.stderr = _f
+            print(
+                f"[supervisor] log redirected to {_log_path} at "
+                f"{__import__('datetime').datetime.now().isoformat()}",
+                flush=True,
+            )
+    except Exception:
+        # Logging setup must never block startup — fall back silently
+        # if anything goes wrong. The alerts table is still written
+        # to via src/live/alerts and remains the canonical alert log.
+        pass
+
     if args.once:
         proc = subprocess.run(RUNNER_CMD)
         return proc.returncode or 0
@@ -831,6 +1034,33 @@ def main() -> int:
     # Audit-22 P0: lockfile guard against double-supervisor.
     if not _acquire_supervisor_lock():
         return 2
+
+    # Audit-23.17: archive any pre-existing STOP_FOR_USER.md on clean
+    # start. The sentinel is written on the supervisor-halt path
+    # (restart cap breached) and surfaced by state_writer.py as the
+    # top STATE.md banner. Without auto-clear, a manual `pmq start`
+    # after the operator has read + resolved the issue still shows
+    # the halt banner indefinitely because nothing clears the file.
+    # The alerts table is the canonical audit log; one rolling
+    # .previous backup in logs/ is plenty for forensics.
+    try:
+        stop_file = PROJECT_ROOT / "STOP_FOR_USER.md"
+        if stop_file.exists():
+            from src.core.config import LOGS_DIR as _LOGS
+            _LOGS.mkdir(parents=True, exist_ok=True)
+            backup = _LOGS / "STOP_FOR_USER.previous.md"
+            if backup.exists():
+                backup.unlink()
+            stop_file.rename(backup)
+            print(
+                f"[supervisor] archived stale STOP_FOR_USER.md to {backup} "
+                f"(operator action implicit in pmq start)",
+                flush=True,
+            )
+    except Exception:
+        # Never block startup on bookkeeping. Worst case the operator
+        # sees a stale banner — annoying but not unsafe.
+        pass
 
     # Signal handling: SIGINT (Ctrl-C) and SIGTERM (systemd / pkill /
     # Task Scheduler stop) both should cleanly terminate the runner

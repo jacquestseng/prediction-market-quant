@@ -48,6 +48,22 @@ LE_DOMAIN_ALPHA: dict[Domain, float] = {
 }
 
 
+# Audit-23.16: minimum settled-fill count per domain before we override
+# Le's prior with empirical data. 30 is the standard small-sample
+# threshold and matches CLAUDE.md P6.c forward-test gate convention.
+# Below this the empirical mean is noise-dominated; Le's published
+# value is a better point estimate.
+EMPIRICAL_ALPHA_MIN_SAMPLES = 30
+
+# Audit-23.16: cap on how far empirical α can shift from Le's prior.
+# A 0.15 unit shift in the regression equals ~15¢ adjustment to win
+# rate at p=0.5; larger shifts in our small-sample regime almost
+# certainly reflect path-dependence or selection bias, not real
+# bias. Bound to [Le - 0.20, Le + 0.20] so empirical updates can
+# refine but not flip the sign of the prior.
+EMPIRICAL_ALPHA_MAX_SHIFT = 0.20
+
+
 # ---- Bürgi/Deng/Whelan 2026 Table 4 col 1 priors --------------------------
 
 BURGI_ALPHA_MEAN = -1.736
@@ -55,6 +71,57 @@ BURGI_ALPHA_SE = 0.153
 BURGI_PSI_MEAN = 0.034
 BURGI_PSI_SE = 0.005
 BURGI_N = 156_986
+
+
+# Audit-23.13: Bürgi/Deng/Whelan 2025 Table 4 col 1 EMPIRICAL paper_wr
+# per band. Used as a CEILING on the predicted wr to fix two structural
+# overconfidence bugs in the MZ regression:
+#   1. At p>=0.99, regression predicts y=100.6 → wr_mean clips to 1.0,
+#      then CI_lower = 1.0 - 1.96*σ ≈ 0.99 → edge = +0¢ "phantom edge"
+#      even though Bürgi data says paper_wr in this band is 98%.
+#   2. At p<=0.01 (longshot YES), regression predicts y=-0.7 → wr_mean
+#      clips to 0.0, then CI_upper = 0 + 1.96*σ → ~0 → edge_NO = +0¢
+#      same artifact mirrored for the longshot side.
+# The empirical ceiling clips wr_mean at the band's actual paper_wr,
+# which makes edge correctly NEGATIVE when price exceeds the band's
+# empirical win rate (e.g. p=0.99 vs band 0.98 → edge -1¢).
+#
+# Mid-range (0.30 <= p < 0.70) is unaffected — Bürgi shows no FLB bias
+# in the middle; the regression's MZ extrapolation is fine there.
+BURGI_BUCKET_WR_CEILING: tuple[tuple[float, float, float], ...] = (
+    # (price_lo_inclusive, price_hi_exclusive, paper_wr_ceiling)
+    # Favorite side (high prices) — paper_wr is the empirical CEILING:
+    (0.99, 1.00, 0.985),  # extrapolation past Bürgi top band
+    (0.95, 0.99, 0.98),
+    (0.90, 0.95, 0.95),
+    (0.80, 0.90, 0.88),
+    (0.70, 0.80, 0.78),
+    # Longshot side (low prices) — paper_wr is the empirical CEILING
+    # for predicted YES wr (longshots win LESS than priced; mirror of
+    # the favorite compression):
+    (0.20, 0.30, 0.18),
+    (0.10, 0.20, 0.10),
+    (0.05, 0.10, 0.05),
+    (0.01, 0.05, 0.02),
+    (0.00, 0.01, 0.015),
+    # Mid-range omitted — no Bürgi correction.
+)
+
+
+def bucket_paper_wr_ceiling(price: float) -> Optional[float]:
+    """Empirical paper_wr ceiling for the Bürgi band containing price.
+
+    Returns None for the mid-range (0.30 <= p < 0.70), where Bürgi
+    shows no FLB bias and the MZ regression's prediction is the
+    correct unbiased estimate. Outside mid-range, returns the band's
+    empirical paper_wr — used by `estimate()` as `min(wr_mean, ceiling)`
+    to prevent boundary-extrapolation overconfidence.
+    """
+    p = float(price)
+    for lo, hi, wr in BURGI_BUCKET_WR_CEILING:
+        if lo <= p < hi:
+            return wr
+    return None
 
 
 @dataclass(frozen=True)
@@ -320,6 +387,16 @@ class BayesianCalibrator:
         wr_se = y_se / 100.0
         # Clamp to [0,1] for the means; CI bounds clamped after offset.
         wr_mean = max(0.0, min(1.0, wr_mean))
+        # Audit-23.13: empirical Bürgi-band ceiling. The MZ regression
+        # linearly extrapolates past 0.95 / under 0.05; combined with
+        # the [0,1] clip on wr_mean this produced "+0¢ phantom edge"
+        # at boundary prices where Bürgi data says edge is negative.
+        # Capping wr_mean at the band's empirical paper_wr makes edge
+        # correctly negative (e.g. at p=0.99 → wr=0.98, edge=-1¢).
+        # Mid-range (0.30-0.70) skipped — no FLB bias to correct.
+        ceiling = bucket_paper_wr_ceiling(float(price))
+        if ceiling is not None and wr_mean > ceiling:
+            wr_mean = ceiling
         ci_lo = max(0.0, wr_mean - 1.96 * wr_se)
         ci_hi = min(1.0, wr_mean + 1.96 * wr_se)
         edge_mean = wr_mean - float(price)
@@ -371,10 +448,169 @@ def get_default_calibrator() -> BayesianCalibrator:
     return _default_calibrator
 
 
+# Audit-23.16: empirical-alpha recompute from settled fills.
+def compute_empirical_alphas_from_fills(
+    *,
+    mode: Optional[str] = None,
+    min_samples: int = EMPIRICAL_ALPHA_MIN_SAMPLES,
+    max_shift: float = EMPIRICAL_ALPHA_MAX_SHIFT,
+) -> dict[Domain, dict]:
+    """Compute per-domain empirical α adjustments from this account's
+    settled fills. Returns ``{domain: {alpha, n_obs, le_prior,
+    used: bool}}`` — empty values for domains with fewer than
+    `min_samples` settled fills.
+
+    Method: for each settled fill, compute the realised y_cents
+    (100 if our YES-equivalent side won, 0 otherwise) and the
+    Bürgi-predicted y_cents at the fill price. Empirical α adjustment =
+    mean(realised − predicted), in regression cents. This is the
+    per-domain offset that, added to Le's α, would shift the mean
+    prediction to match observed realisation.
+
+    Bounded to ``[Le − max_shift, Le + max_shift]`` so a small sample
+    can refine but not flip Le's prior sign. Below `min_samples` the
+    domain is reported but `used=False` and Le's value is kept.
+
+    Schema requirement: needs `closing_mid` populated on
+    `market_resolutions` (audit-23.16 column add) for any future CLV-
+    based extension. The basic alpha computation only needs
+    `settlement_value_cents`, which is canonical from REST.
+    """
+    from src.core import db
+    from collections import defaultdict
+
+    where_parts = ["r.settlement_value_cents IS NOT NULL"]
+    params: list = []
+    if mode:
+        where_parts.append("f.mode = ?")
+        params.append(mode)
+    where_sql = " AND ".join(where_parts)
+
+    sums: dict[Domain, list[float]] = defaultdict(list)  # domain -> [delta_cents]
+    try:
+        with db.cursor() as c:
+            c.execute(
+                f"""SELECT f.fill_price, f.qty, f.action, f.side,
+                           r.settlement_value_cents,
+                           f.market_ticker, f.event_ticker, f.raw_json
+                      FROM fills f
+                      JOIN market_resolutions r
+                        ON r.market_ticker = f.market_ticker
+                     WHERE {where_sql}
+                     LIMIT 50000""",
+                params,
+            )
+            rows = list(c.fetchall())
+    except Exception:
+        return {}
+    # Need category to bucket into Le domains. Pull from a markets-side
+    # cache via the event_ticker → category mapping kept on raw_json
+    # if present. Fall back to "other" when unknown — those fills
+    # accumulate in the catch-all bucket.
+    # Simpler approach: fall back to "other" when category isn't
+    # available on the row. The runner is the source of truth for
+    # market.category; here we don't have a direct join, so we use a
+    # ticker-prefix heuristic that's good enough for the major
+    # Kalshi series (KXPRES/KXSEN/KXPOTUS → politics, etc.).
+    def _domain_from_ticker(t: str) -> Domain:
+        t = t or ""
+        if any(p in t for p in ("PRES", "POTUS", "SEN", "TRUMP", "TRUEV",
+                                "ELECT", "CONG", "SCOTUS")):
+            return "politics"
+        if any(p in t for p in ("NFL", "NBA", "NHL", "MLB", "ATP", "WTA",
+                                "PGA", "ITF", "UFC", "DOTA", "LOL", "CSGO",
+                                "EPL", "MLS", "SOCCER")):
+            return "sports"
+        if any(p in t for p in ("FED", "CPI", "GDP", "RATE", "INFL",
+                                "JOBS", "WTI", "BRENT", "GAS")):
+            return "macro"
+        if any(p in t for p in ("BTC", "ETH", "BITCOIN", "CRYPTO")):
+            return "crypto"
+        if any(p in t for p in ("WEATHER", "TEMP", "HURRICANE", "RAIN",
+                                "SNOW", "CLIMATE")):
+            return "weather"
+        if any(p in t for p in ("OSCAR", "ALBUM", "MUSIC", "CELEB",
+                                "EMMY", "GRAMMY", "MOVIE", "TV")):
+            return "entertainment"
+        return "other"
+
+    import math as _math
+    cal = get_default_calibrator()
+    for r in rows:
+        try:
+            fill_px = float(r["fill_price"])
+            qty = int(r["qty"])
+            action = r["action"]
+            side = r["side"]
+            payout = float(r["settlement_value_cents"]) / 100.0
+            yes_eq_fill = fill_px if side == "yes" else (1.0 - fill_px)
+            yes_eq_action = (
+                action if side == "yes"
+                else ("sell" if action == "buy" else "buy")
+            )
+            # Realised y_cents from our trade's perspective: 100 if the
+            # outcome favored us, 0 otherwise.
+            if yes_eq_action == "buy":
+                realised_y = 100.0 * payout  # 100 if YES won, 0 if NO won
+            else:
+                realised_y = 100.0 * (1.0 - payout)
+            # Predicted y_cents at the FILL PRICE per Bürgi posterior.
+            # We use the YES-equivalent fill price so the math matches
+            # the calibrator's input axis.
+            P_c = yes_eq_fill * 100.0
+            predicted_y = (
+                cal.posterior.alpha_mean
+                + (1.0 + cal.posterior.psi_mean) * P_c
+            )
+            delta = realised_y - predicted_y
+            # Weight by qty so heavy fills count more.
+            domain = _domain_from_ticker(r["market_ticker"])
+            sums[domain].extend([delta] * qty)
+        except (TypeError, ValueError):
+            continue
+
+    out: dict[Domain, dict] = {}
+    for d in ("politics", "sports", "macro", "crypto",
+              "weather", "entertainment", "other"):
+        samples = sums.get(d, [])  # type: ignore[arg-type]
+        n = len(samples)
+        le_prior = LE_DOMAIN_ALPHA.get(d, 0.0)  # type: ignore[arg-type]
+        if n < min_samples:
+            out[d] = {  # type: ignore[index]
+                "alpha": le_prior, "n_obs": n, "le_prior": le_prior,
+                "used": False,
+            }
+            continue
+        empirical_alpha = sum(samples) / n
+        # Bound the shift from Le's prior.
+        bounded = max(
+            le_prior - max_shift,
+            min(le_prior + max_shift, empirical_alpha),
+        )
+        out[d] = {  # type: ignore[index]
+            "alpha": bounded, "n_obs": n, "le_prior": le_prior,
+            "used": True, "raw": empirical_alpha,
+        }
+    return out
+
+
+def apply_empirical_alphas(empirical: dict) -> None:
+    """Override LE_DOMAIN_ALPHA in-place with any used empirical
+    values from `compute_empirical_alphas_from_fills`. Idempotent —
+    callers can re-run to refresh after new settlements land.
+    """
+    for d, info in empirical.items():
+        if info.get("used"):
+            LE_DOMAIN_ALPHA[d] = float(info["alpha"])  # type: ignore[index]
+
+
 __all__ = [
     "Domain",
     "LE_DOMAIN_ALPHA",
     "CalibrationResult",
     "BayesianCalibrator",
     "get_default_calibrator",
+    "compute_empirical_alphas_from_fills",
+    "apply_empirical_alphas",
+    "EMPIRICAL_ALPHA_MIN_SAMPLES",
 ]

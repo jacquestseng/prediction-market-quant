@@ -262,15 +262,35 @@ class PaperSimulator:
         now = datetime.now(timezone.utc)
         _stale_age = timedelta(seconds=90)
         existing = self._resting[order.market_ticker]
-        existing[:] = [
+        # Audit-23 P1: when we evict a resting maker order (because we're
+        # cancel-replacing it with a fresh quote), flip the DB row to
+        # 'cancelled' so the orders table preserves the historical post
+        # rather than letting `prune_stale_paper_orders` silently delete
+        # it as a 60-min-old 'submitted' row. Without this, the
+        # /positions "Fills / Posts" column always showed 0 posts —
+        # paper orders were rotting at 'submitted' until the prune.
+        evictees = [
             r for r in existing
-            if (now - r.placed_at) <= _stale_age
-            and not (
-                r.order.side == order.side
-                and r.order.action == order.action
-                and r.module_id == module_id
+            if not (
+                (now - r.placed_at) <= _stale_age
+                and not (
+                    r.order.side == order.side
+                    and r.order.action == order.action
+                    and r.module_id == module_id
+                )
             )
         ]
+        for r in evictees:
+            cid = getattr(r.order, "client_order_id", None)
+            if cid:
+                try:
+                    from src.core import db as _db
+                    _db.update_order_status(
+                        client_order_id=cid, status="cancelled",
+                    )
+                except Exception:
+                    pass
+        existing[:] = [r for r in existing if r not in evictees]
         # Cap initial queue position. Real maker fill rate matches Bürgi
         # θ=0.60 over a market's life; a 500-contract literal wall makes
         # paper sim wait for centuries. Capping at 50 contracts (audit
@@ -576,6 +596,7 @@ class ExecutionLayer:
                 db.insert_fill(
                     fill=fill, mode=mode, module_id=module_id,
                     fee_type=market.fee_type,
+                    event_ticker=getattr(market, "event_ticker", None),
                     # FEE_MODEL_VERSION_CURRENT defaults inside db.insert_fill
                 )
             except Exception as exc:
@@ -587,6 +608,20 @@ class ExecutionLayer:
                         "error": f"{type(exc).__name__}: {exc}",
                     },
                 )
+            # Audit-23.7: flip the orders row to 'filled' on every fill
+            # path (paper taker, backtest, live/demo). Symmetric to the
+            # maker/on_public_trade flip in runner._on_trade. Pre-fix,
+            # taker fills (FLB/CME-macro) left orders.status='submitted'
+            # so prune_stale_paper_orders deleted the parent post 24h
+            # later, surfacing as "fills > posts" on the dashboard.
+            if fill.client_order_id:
+                try:
+                    db.update_order_status(
+                        client_order_id=fill.client_order_id,
+                        status="filled",
+                    )
+                except Exception:
+                    pass
         return fill
 
     # ---- paper ---------------------------------------------------------
@@ -691,6 +726,23 @@ class ExecutionLayer:
                 "client_order_id": order.client_order_id,
             },
         )
+        # Audit-23.14: write the venue-assigned order_id back to the
+        # orders row inserted earlier with status='submitted' and
+        # kalshi_order_id=NULL. Without this the DB has zombie rows
+        # the bot can't reconcile or cancel — verified live against
+        # Kalshi /portfolio/orders showing 48 resting orders while
+        # the bot DB had 57 'submitted' rows with kalshi_order_id=NULL.
+        # The 'submitted' status is preserved; the 'filled' transition
+        # still fires via WS user_fills / on_public_trade.
+        if order_id and order.client_order_id:
+            try:
+                db.update_order_status(
+                    client_order_id=order.client_order_id,
+                    status="submitted",
+                    kalshi_order_id=order_id,
+                )
+            except Exception:
+                logger.exception("order_id_writeback_failed")
         # Audit-21 P5 / live-deployment H10: first-live-order alert.
         # Per-process flag — fires once when the bot crosses into
         # real-money territory. Operator gets a phone push so they

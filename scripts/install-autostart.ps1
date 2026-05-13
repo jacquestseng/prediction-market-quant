@@ -41,7 +41,15 @@ $Settings = New-ScheduledTaskSettingsSet `
 
 # Register under the current user; runs in the logon session so the
 # supervisor inherits the user's environment (PATH, .env via dotenv).
-$Principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+#
+# Audit-23.17: `-RunLevel Highest` lets the supervisor invoke
+# `w32tm /resync /force` from the runner's clock-drift auto-recovery
+# path. Without elevation that command returns 0x80070005 (Access
+# Denied), the recovery no-ops, and a post-sleep cold start with
+# drift > 300s hard-fails the live runner (the 2026-05-13 04:15
+# crash storm). Highest still prompts UAC the first time the task
+# is registered but runs silently on every subsequent logon.
+$Principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
 
 Register-ScheduledTask `
     -TaskName $TaskName `

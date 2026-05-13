@@ -74,29 +74,45 @@ def _mk_market(
 # ---- FLB universe selection ----------------------------------------------
 
 
-def test_flb_picks_favorite_band_at_70():
-    """Audit-9.6: marker test — yes_ask=0.70 must be picked. Pre-fix
-    the runner used 0.78 floor and would have skipped this."""
+def test_flb_picks_favorite_band_at_threshold():
+    """Audit-23.10: FLB favorite floor raised 0.70 -> 0.85 because the
+    0.70-0.85 band was empirically -14% / -5% ROI on the user's run.
+    Marker test: yes_ask at the new threshold (0.85) must still be
+    picked; below the threshold (0.70) is now skipped."""
     from src.strategies.flb_residual import FLBResidualStrategy
     flb = FLBResidualStrategy(module_id="flb_residual")
-    m_70 = _mk_market(ticker="K-FAV-70", yes_ask=Decimal("0.70"), yes_bid=Decimal("0.69"))
+    m_85 = _mk_market(ticker="K-FAV-85", yes_ask=Decimal("0.85"), yes_bid=Decimal("0.84"))
     picked = flb.preferred_markets_kalshi(
+        all_markets=[m_85], lip_tickers=set(),
+    )
+    assert picked is not None
+    assert m_85 in picked
+    # Below new floor: skipped
+    m_70 = _mk_market(ticker="K-FAV-70", yes_ask=Decimal("0.70"), yes_bid=Decimal("0.69"))
+    picked2 = flb.preferred_markets_kalshi(
         all_markets=[m_70], lip_tickers=set(),
     )
-    assert picked is not None
-    assert m_70 in picked
+    assert m_70 not in (picked2 or [])
 
 
-def test_flb_picks_longshot_band_at_30():
-    """yes_bid=0.30 picked under TUNED_LONGSHOT_MAX_PRICE=0.30."""
+def test_flb_picks_longshot_band_at_threshold():
+    """Audit-23.10: FLB longshot ceiling lowered 0.30 -> 0.15
+    (symmetric with favorite floor 0.85). yes_bid at 0.15 is picked;
+    0.30 is now skipped."""
     from src.strategies.flb_residual import FLBResidualStrategy
     flb = FLBResidualStrategy(module_id="flb_residual")
-    m_30 = _mk_market(ticker="K-LNG-30", yes_bid=Decimal("0.30"), yes_ask=Decimal("0.31"))
+    m_15 = _mk_market(ticker="K-LNG-15", yes_bid=Decimal("0.15"), yes_ask=Decimal("0.16"))
     picked = flb.preferred_markets_kalshi(
-        all_markets=[m_30], lip_tickers=set(),
+        all_markets=[m_15], lip_tickers=set(),
     )
     assert picked is not None
-    assert m_30 in picked
+    assert m_15 in picked
+    # Above new ceiling: skipped
+    m_30 = _mk_market(ticker="K-LNG-30", yes_bid=Decimal("0.30"), yes_ask=Decimal("0.31"))
+    picked2 = flb.preferred_markets_kalshi(
+        all_markets=[m_30], lip_tickers=set(),
+    )
+    assert m_30 not in (picked2 or [])
 
 
 def test_flb_skips_middle_band():

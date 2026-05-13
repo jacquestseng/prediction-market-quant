@@ -189,15 +189,17 @@ def _format(week_end: date) -> str:
         )
     lines.append("")
 
-    # Promotion eligibility
-    paper_days = _paper_session_days()
+    # Promotion eligibility (audit-23.8: forward-test gate is the sole P6.c)
     lines.append("## Promotion eligibility (P6.c)")
     lines.append("")
-    lines.append(f"- Paper session days accumulated: **{paper_days}** / 30 needed")
-    if paper_days >= 30:
-        lines.append("- ✅ 30-day paper requirement met — live mode unlocks once each module's backtest is positive-Sharpe.")
-    else:
-        lines.append(f"- ⏳ {30 - paper_days} more days of paper sessions needed before live can unlock.")
+    lines.append(
+        "Live promotion requires the forward-test gate per active module per "
+        "venue: at least 30 settled paper-mode fills AND positive average "
+        "CLV per contract on those fills. Run `pmq readiness --mode=live` "
+        "for the per-module status. The 30-day calendar gate and the "
+        "Sortino-backtest gate were removed in audit-23.8 — neither said "
+        "anything about whether the strategy actually has execution edge."
+    )
     lines.append("")
 
     # Kill criteria

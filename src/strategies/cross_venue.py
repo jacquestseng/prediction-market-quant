@@ -11,11 +11,11 @@ each backed by a distinct paper:
 and instantiated by the runner, BUT each one emits zero signals by
 default (`enabled=False` in config). Promotion to active requires:
 
-1. A backtest harness against the Becker dataset (Polymarket data
-   there is .com — different venue, same retail-flow patterns; treat
-   as a proxy until ≥30 days of .US trade history is collected).
-2. A 30-day paper run with venue-instrumented STATE.md.
-3. An entry in `notes/decisions.md` recording the promotion call.
+1. The forward-test gate per venue: >=30 settled paper-mode fills with
+   positive average CLV per contract for this module on this venue
+   (audit-23.8 — see CLAUDE.md P6.c). PM .com Becker history is a
+   proxy not .US calibration, so .US edge must be demonstrated live.
+2. An entry in `notes/decisions.md` recording the promotion call.
 
 References (cited in each class docstring):
 - research/papers/ng_peng_tao_zhou_2025_price_discovery.pdf

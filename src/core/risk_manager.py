@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -326,6 +327,58 @@ class PositionBook:
     def all_positions(self) -> dict[str, _Position]:
         return dict(self._pos)
 
+    def hydrate_from_db(self, *, mode: str, venue: str = "kalshi") -> int:
+        """Audit-23.15: rebuild the in-memory book from persisted fills.
+
+        The pre-fix book was reset to empty on every runner restart.
+        That broke cap math: a position opened on day 1 was invisible
+        to the runner on day 2, so caps re-armored an already-deployed
+        outcome. Also fired permanent reconciliation-drift CRITICAL
+        because reconcile_positions compared Kalshi's full view against
+        this empty book.
+
+        Called once at runner startup. Filters by (mode, venue) so a
+        Kalshi-live runner doesn't load paper or PM fills. Skips
+        markets that already resolved (no live exposure). Returns the
+        count of tickers loaded.
+        """
+        from src.core import db
+        loaded = 0
+        try:
+            with db.cursor() as c:
+                c.execute(
+                    "SELECT f.market_ticker, f.side, f.action, f.qty, "
+                    "       r.market_result "
+                    "  FROM fills f "
+                    "  LEFT JOIN market_resolutions r "
+                    "    ON r.market_ticker = f.market_ticker "
+                    " WHERE f.mode = ? "
+                    "   AND COALESCE(f.venue, 'kalshi') = ? "
+                    " ORDER BY f.ts ASC",
+                    (mode, venue),
+                )
+                rows = list(c.fetchall())
+        except Exception:
+            return 0
+        tickers_seen: set[str] = set()
+        for r in rows:
+            if r["market_result"] is not None:
+                continue  # settled markets have zero live exposure
+            ticker = r["market_ticker"]
+            qty = int(r["qty"])
+            signed = qty if r["action"] == "buy" else -qty
+            if r["side"] == "no":
+                signed = -signed
+            self._pos[ticker].yes_contracts += signed
+            tickers_seen.add(ticker)
+        # Drop entries that net to zero (manually closed pre-restart)
+        for t in list(self._pos.keys()):
+            if self._pos[t].yes_contracts == 0:
+                del self._pos[t]
+            elif t in tickers_seen:
+                loaded += 1
+        return loaded
+
 
 # ---- Avellaneda-Stoikov dynamics --------------------------------------------
 
@@ -389,6 +442,16 @@ def kelly_size_dollars(
     f = Decimal(str(fraction)) * f_star
     if f <= Decimal("0"):
         return Decimal("0")
+    # Audit-23.13: clip Kelly fraction at 1.0 as defense-in-depth.
+    # If a caller passes a mis-calibrated `edge` larger than the
+    # payoff (e.g., axis-leak bug producing a phantom 0.89 edge at
+    # payoff=0.06), f_star explodes (14.83×) and the position would
+    # size to 100% of bankroll on a single trade. Kelly criterion
+    # mathematically never recommends >100% bankroll on one bet;
+    # capping at 1.0 here matches the theoretical max and protects
+    # against any future axis-confusion bug.
+    if f > Decimal("1"):
+        f = Decimal("1")
     return (bankroll_usd * f).quantize(Decimal("0.01"))
 
 
@@ -506,6 +569,18 @@ class RiskManager:
         # rebuilder can attribute per-category exposure correctly. Filled
         # on every record_fill from the Market object passed in.
         self._market_categories: dict[tuple[str, str], str] = {}
+        # Per-(venue, ticker) market.event_ticker cache. Populated by
+        # the runner's book-update handler and on every record_fill so
+        # `_refresh_exposure_rollups` can key per-event exposure by the
+        # SAME string evaluate() does. Without this, the rollup fell
+        # back to a `parts[:-1].join('-')` heuristic which produces the
+        # wrong key for any Kalshi market with >2 dash-segments. On
+        # MLB-HR and NHL-GOAL series the heuristic generated
+        # "KXMLBHR-DATE-PLAYER" while evaluate() reads
+        # "KXMLBHR-DATE" — so cap rollups never aggregated within the
+        # event and per-event caps were silently bypassed (verified:
+        # 108 NO contracts × $0.85 = $92 of risk on a $55 cap).
+        self._market_event_tickers: dict[tuple[str, str], str] = {}
         # Exposure-cache TTL: the cap check refreshes from positions.py
         # at most every ``_EXPOSURE_REFRESH_TTL`` seconds OR after each
         # fill (cache-bust below). Session-19 fix: replaces the buggy
@@ -601,11 +676,26 @@ class RiskManager:
     def dynamic_bankroll(self) -> Decimal:
         """Active bankroll for caps + Kelly. Compounds with realised P&L.
 
-        Paper / backtest: env config + cum_realised from sim fills.
-        Live / demo: venue API balance from the latest heartbeat row
-        (already reflects every settled fill at the venue, so we DO
-        NOT add cum_realised on top — that would double-count).
-        Floored at $1 so caps never deadlock at zero.
+        Both modes compound the same way:
+          effective_cap = configured_bankroll + cum_realised_pnl
+          bankroll = min(venue_balance, effective_cap)  [live only]
+          bankroll = effective_cap                       [paper]
+
+        Wins (after SETTLEMENT) grow caps; losses shrink caps. Unrealised
+        MTM does NOT compound — too volatile to size against.
+
+        The `min(venue, ...)` clamp in live is a safety against venue
+        cash dropping unexpectedly. The configured value (audit-23.13)
+        is the operator's STARTING capital. Wins compound on top of it.
+
+        Audit-23.13 evolution:
+        - Pre-fix-1: bankroll = venue_balance directly (ignored config).
+        - Pre-fix-2: bankroll = min(venue, configured). One-direction
+          dynamic only (wins didn't compound; the $100 was a hard
+          ceiling even after gains). User-flagged: "my bankroll still
+          at $100 after winning trades — not dynamic."
+        - Post-fix: bankroll = min(venue, configured + cum_realised).
+          Wins compound, losses shrink, venue cash is the safety cap.
         """
         import time as _time
         now = _time.time()
@@ -614,17 +704,19 @@ class RiskManager:
             return cached[1]
         from src.core import db
         mode = (self.settings.mode or "").lower()
+        try:
+            cum_realised = self._cumulative_realised_pnl()
+        except Exception:
+            cum_realised = Decimal("0")
         if mode in ("live", "demo"):
+            configured = self.settings.bankroll_for("live").quantize(Decimal("0.01"))
+            effective_cap = (configured + cum_realised).quantize(Decimal("0.01"))
             live_bal = db.latest_live_balance_usd()
             if live_bal is not None and live_bal > Decimal("0"):
-                v = live_bal.quantize(Decimal("0.01"))
+                v = min(live_bal.quantize(Decimal("0.01")), effective_cap)
             else:
-                v = self.settings.bankroll_for("live").quantize(Decimal("0.01"))
+                v = effective_cap
         else:
-            try:
-                cum_realised = self._cumulative_realised_pnl()
-            except Exception:
-                cum_realised = Decimal("0")
             v = (self.settings.bankroll_for("paper") + cum_realised).quantize(
                 Decimal("0.01")
             )
@@ -698,8 +790,16 @@ class RiskManager:
 
     def daily_loss_cap(self) -> Decimal:
         """Per CLAUDE.md Section E: daily loss cap = 5% of bankroll.
-        Audit-10.4: now compounds with realised gains."""
-        return (self.dynamic_bankroll() * Decimal(str(self.MAX_DAILY_LOSS_PCT))).quantize(
+        Audit-10.4: now compounds with realised gains.
+        Audit-23.13: env-overridable via KALSHI_DAILY_LOSS_PCT — at
+        small bankrolls (e.g. $100) 5% = $5 = exactly one max-cap
+        losing event, leaving no headroom for variance. 10% is the
+        recommended override for first-live deploys.
+        """
+        pct = float(os.environ.get(
+            "KALSHI_DAILY_LOSS_PCT", str(self.MAX_DAILY_LOSS_PCT),
+        ))
+        return (self.dynamic_bankroll() * Decimal(str(pct))).quantize(
             Decimal("0.01")
         )
 
@@ -1141,8 +1241,35 @@ class RiskManager:
             notional_abs = _capital_at_risk_from_position(p)
             if notional_abs <= 0:
                 continue
-            parts = p.market_ticker.split("-")
-            event = "-".join(parts[:-1]) if len(parts) > 1 else p.market_ticker
+            # Audit-23 P0: per-event exposure MUST key on the actual
+            # Kalshi `market.event_ticker` (or PM equivalent), not a
+            # string-split of the market_ticker. The heuristic fails
+            # on any Kalshi market deeper than 2 dash-segments — for
+            # KXMLBHR-26MAY091610WSHMIA-MIAKSTOWERS28-1 the heuristic
+            # produced "KXMLBHR-26MAY091610WSHMIA-MIAKSTOWERS28" while
+            # market.event_ticker is "KXMLBHR-26MAY091610WSHMIA".
+            # evaluate()'s `_exposure_usd[event_ticker]` lookup
+            # ALWAYS read 0, so per-event caps never bound multi-fill
+            # positions on player-prop markets. Verified breach:
+            # 108 NO contracts × $0.85 = $92 of risk on a $55 cap.
+            # Source-of-truth precedence:
+            #   1. fills.event_ticker (persisted on every new fill;
+            #      survives runner restart and bypasses any in-memory
+            #      cache cold-start)
+            #   2. registered cache from runner's book-update path
+            #      (covers cold-start before any fill happens)
+            #   3. CONSERVATIVE fallback: use the FULL market_ticker
+            #      as the event key. This over-aggregates (treats each
+            #      market as its own event) so caps are TIGHTER than
+            #      intended — never looser. Vastly preferable to the
+            #      legacy heuristic that broke caps silently.
+            event: Optional[str] = getattr(p, "event_ticker", None)
+            if not event:
+                event = self._market_event_tickers.get(
+                    (p.venue, p.market_ticker)
+                )
+            if not event:
+                event = p.market_ticker
             new_event[event] += notional_abs
             new_mod[p.module_id] += notional_abs
             cat = self._market_categories.get(
@@ -1223,22 +1350,35 @@ class RiskManager:
 
         Used by ``evaluate()`` so the cap check counts in-flight orders,
         not just filled ones.
+
+        Audit-23.14.3: removed the OUTSTANDING_ORDER_TTL_SECONDS (90s)
+        cutoff. The assumption — "orders older than 3× quote-refresh
+        would have been cancelled by Kalshi's order_group expiry" —
+        only holds when the bot's own cancel-replace cycle fires
+        properly. The kalshi_order_id capture bug (pre-23.14) left
+        old orders alive on Kalshi without the bot tracking them.
+        When the bid book moved, dozens of stale SELL YES quotes at
+        $0.28 ALL filled simultaneously, pushing KXAPRPOTUS to 23 ct
+        ($16.69, 3.2× the $5.17 per-event cap) — while the cap
+        check thought "open exposure" was just the last 90 seconds
+        worth. Now: count EVERY status='submitted' row with a
+        captured kalshi_order_id. `reconcile_orders` keeps the
+        status accurate (zombies → 'cancelled') so this set tracks
+        real venue state. The TTL-style protection still applies
+        implicitly for orders that never got their kalshi_order_id
+        captured — those don't represent real venue state anyway and
+        the reconcile loop sweeps them within 6h.
         """
         from src.core import db
-        from datetime import datetime, timedelta, timezone
-        cutoff = (
-            datetime.now(timezone.utc)
-            - timedelta(seconds=self._OUTSTANDING_ORDER_TTL_SECONDS)
-        ).isoformat()
         try:
             with db.cursor() as c:
                 base_sql = (
                     "SELECT side, action, limit_price, qty, venue "
                     "  FROM orders "
                     " WHERE status = 'submitted' "
-                    "   AND ts >= ? "
+                    "   AND kalshi_order_id IS NOT NULL "
                 )
-                params: list = [cutoff]
+                params: list = []
                 if event_ticker is not None:
                     if venue == "polymarket":
                         # PM market_ticker == event_ticker (slug) — exact match
@@ -1473,6 +1613,30 @@ class RiskManager:
 
     # ---- ledger updates ----------------------------------------------
 
+    def register_market_metadata(
+        self, *, ticker: str, venue: str, event_ticker: str,
+        category: Optional[str] = None,
+    ) -> None:
+        """Register per-(venue, ticker) event_ticker + category so the
+        exposure rollup can key per-event exposure by the SAME
+        ``market.event_ticker`` that evaluate() reads.
+
+        Without this, ``_refresh_exposure_rollups`` falls back to a
+        string-split heuristic which generates a different key than
+        evaluate() and the per-event cap silently breaks for any
+        Kalshi market with more than two dash-segments (MLB-HR,
+        NHL-GOAL, NBA-REB, etc — entire sports player-prop universe).
+
+        Idempotent. Cheap. Wire from the runner's book-update handler
+        and from any code path that gets a fresh Market object.
+        """
+        if not ticker or not venue or not event_ticker:
+            return
+        key = (venue, ticker)
+        self._market_event_tickers[key] = event_ticker
+        if category:
+            self._market_categories[key] = category
+
     def update_mid(
         self, *, ticker: str, ts: datetime, mid: Decimal,
         venue: str = "kalshi",
@@ -1583,6 +1747,14 @@ class RiskManager:
         )
         cat = market.category or "uncategorized"
         self._market_categories[(venue_for_cat, fill.market_ticker)] = cat
+        # Audit-23 P0: register the parent event_ticker so the rollup
+        # keys per-event exposure correctly. Without this the rollup
+        # falls back to a heuristic that disagrees with evaluate()'s
+        # `market.event_ticker` lookup, breaking per-event caps on
+        # any market deeper than 2 dash-segments.
+        ev = getattr(market, "event_ticker", None)
+        if ev:
+            self._market_event_tickers[(venue_for_cat, fill.market_ticker)] = ev
         # Bust the exposure cache so the next evaluate() refreshes
         # rollups from positions.list_positions(). Session-19 fix:
         # the prior implementation did `_exposure[event] += sign × notional`

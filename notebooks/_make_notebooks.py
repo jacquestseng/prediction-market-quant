@@ -142,28 +142,32 @@ _save("07_kalshi_flb_vs_pmq_flb.ipynb", _nb([
     ),
 ]))
 
-# 08 — promotion eligibility
+# 08 — promotion eligibility (forward-test gate, audit-23.8)
 _save("08_promotion_eligibility.ipynb", _nb([
     _cell(
         "# Promotion eligibility (P6.c)\n\n"
-        "For each module, computes whether it satisfies P6.c gating today:\n"
-        "- 30-day paper session log exists, AND\n"
-        "- positive-return backtest exists for the module.\n",
+        "Per CLAUDE.md P6.c, live promotion requires the forward-test "
+        "gate per active module per venue: at least 30 settled paper "
+        "fills AND positive avg CLV per contract on those fills. "
+        "The 30-day calendar gate and the Sortino-backtest gate were "
+        "removed in audit-23.8.\n",
         "markdown",
     ),
     _cell(
-        "from src.live.runner import _has_30day_paper_log, _has_positive_backtest_for_active_modules\n\n"
-        "modules = ['lip_mm', 'flb_residual', 'cme_macro']\n"
+        "from src.live.runner import _forward_test_summary, MIN_FORWARD_FILLS_PER_MODULE\n\n"
+        "modules = ['lip_mm', 'flb_residual']\n"
         "import pandas as pd\n"
         "rows = []\n"
         "for mid in modules:\n"
+        "    s = _forward_test_summary(venue='kalshi', module_id=mid)\n"
         "    rows.append({\n"
         "        'module_id': mid,\n"
-        "        'paper_30d': _has_30day_paper_log(),\n"
-        "        'backtest_positive': _has_positive_backtest_for_active_modules([mid]),\n"
+        "        'n_fills': s['n_fills_settled'],\n"
+        "        'avg_clv_per_ct': round(s['avg_clv_per_contract'], 4),\n"
+        "        'meets_gate': s['meets_threshold'],\n"
         "    })\n"
         "df = pd.DataFrame(rows)\n"
-        "df['eligible'] = df['paper_30d'] & df['backtest_positive']\n"
+        "df['n_needed'] = MIN_FORWARD_FILLS_PER_MODULE - df['n_fills']\n"
         "df"
     ),
 ]))

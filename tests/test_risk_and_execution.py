@@ -280,17 +280,26 @@ def test_risk_daily_pnl_axis_correct_for_buy_no():
 
 def _seed_order(*, side, action, limit_price, qty, ticker="EV-A-X", venue="kalshi", module_id="m0", status="submitted"):
     """Helper: insert a fake order row into the test DB to exercise
-    _outstanding_order_notional collateral math."""
+    _outstanding_order_notional collateral math.
+
+    Audit-23.14.3: seed a synthetic kalshi_order_id so the row is
+    counted by the cap rollup (which now requires
+    kalshi_order_id IS NOT NULL — rows without it represent
+    in-flight orders whose venue-side state isn't confirmed and
+    shouldn't be assumed to be locking capital).
+    """
     from src.core import db
     from datetime import datetime, timezone
+    import uuid
     with db.cursor() as c:
         c.execute(
             "INSERT INTO orders (ts, mode, module_id, market_ticker, side, action, qty, "
-            "limit_price, client_order_id, status, venue) "
-            "VALUES (?, 'paper', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "limit_price, client_order_id, status, venue, kalshi_order_id) "
+            "VALUES (?, 'paper', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (datetime.now(timezone.utc).isoformat(), module_id, ticker,
              side, action, int(qty), str(limit_price),
-             f"test-{ticker}-{action}-{side}-{limit_price}-{qty}", status, venue),
+             f"test-{ticker}-{action}-{side}-{limit_price}-{qty}", status, venue,
+             f"k-{uuid.uuid4().hex[:12]}"),
         )
 
 

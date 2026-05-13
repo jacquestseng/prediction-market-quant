@@ -57,6 +57,11 @@ def test_normalize_keywords_empty():
 
 
 def test_matches_returns_market_tickers_for_hit():
+    """Audit-23.16: matcher requires ≥2 distinct keyword hits per
+    market (was: any single substring overlap). The old loose
+    matcher fired ~1/minute in production on spurious cross-topic
+    overlaps; the new gate requires multiple subject-word alignment.
+    """
     watches = [
         _MarketWatch(
             market_ticker="PRES-TRUMP-2028",
@@ -69,10 +74,31 @@ def test_matches_returns_market_tickers_for_hit():
             keywords=("rain", "nyc", "tomorrow"),
         ),
     ]
-    hits = _matches("Trump indicted in NYC court", watches)
-    # 'trump' hits the politics market; 'nyc' hits the weather market.
-    assert "PRES-TRUMP-2028" in hits
-    assert "WEATHER-NYC" in hits
+    # Single-keyword overlap should NOT fire post-audit-23.16:
+    # "trump" alone is too generic (every Trump article on the planet).
+    hits_single = _matches("Trump indicted in NYC court", watches)
+    assert "PRES-TRUMP-2028" not in hits_single  # only 'trump' matched
+    assert "WEATHER-NYC" not in hits_single      # only 'nyc' matched
+    # Two-keyword overlap DOES fire — distinct topical alignment:
+    hits_double_pres = _matches("Trump leads 2028 polls", watches)
+    assert "PRES-TRUMP-2028" in hits_double_pres
+    hits_double_wx = _matches("NYC rain tomorrow forecast", watches)
+    assert "WEATHER-NYC" in hits_double_wx
+
+
+def test_matches_legacy_single_keyword_via_threshold_override():
+    """Operators who want the legacy single-match behavior on a
+    specific call can pass min_keyword_matches=1. The DEFAULT is 2
+    (audit-23.16 fix), but the parameter is preserved for back-compat
+    and tests that intentionally exercise the looser matcher."""
+    watches = [
+        _MarketWatch(
+            market_ticker="X", title="some market", keywords=("foo", "bar"),
+        ),
+    ]
+    assert _matches("foo bar baz", watches, min_keyword_matches=1) == ["X"]
+    assert _matches("foo only", watches, min_keyword_matches=1) == ["X"]
+    assert _matches("foo only", watches, min_keyword_matches=2) == []
 
 
 def test_matches_returns_empty_when_no_keyword_overlap():

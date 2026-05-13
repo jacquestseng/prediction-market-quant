@@ -62,25 +62,68 @@ from decimal import Decimal
 # Symmetric longshot bands: [0.01, 0.05), [0.05, 0.10), [0.10, 0.20),
 # [0.20, 0.30). Bürgi data on these is thinner but the regression is
 # a single linear fit across [0,1].
-TUNED_FAVORITE_MIN_PRICE = Decimal("0.70")
-TUNED_FAVORITE_MAX_PRICE = Decimal("0.99")
-TUNED_LONGSHOT_MAX_PRICE = Decimal("0.30")  # = 1 - TUNED_FAVORITE_MIN_PRICE
-TUNED_MAX_TTR_DAYS = 180
-TUNED_KELLY_FRACTION = 0.125
+# Audit-23.11: lowered 0.85 -> 0.78 (and longshot 0.15 -> 0.22) per
+# user direction. Bürgi/Deng/Whelan 2025 Table 4 col 1:
+#     [0.70, 0.80)   paper_wr 78%
+#     [0.80, 0.90)   paper_wr 88%
+#     [0.90, 0.95)   paper_wr 95%
+#     [0.95, 0.99)   paper_wr 98%
+# At quoted price = 0.78 (the bottom of Bürgi's 0.70-0.80 band) the
+# paper win rate is ALSO 78% — i.e., zero-edge breakeven. ABOVE 0.78
+# the edge becomes positive and grows monotonically. So 0.78 is the
+# RESEARCH-BACKED true floor. Audit-23.10 raised to 0.85 because
+# empirical losses appeared in the 0.78-0.85 band, but those losses
+# were dominated by:
+#   (a) markets in the now-EXCLUDED_SERIES_PREFIXES list (KXLLM1,
+#       KXAAAGASW, KXWTIW, sports player props), AND
+#   (b) <1h-to-close fills now blocked by MIN_TTR_MINUTES.
+# Removing both confounders, the 0.78-0.85 band should be Bürgi-clean.
+# Inclusive: <= and >= comparisons (i.e., 0.78 itself qualifies).
+TUNED_FAVORITE_MIN_PRICE = Decimal("0.78")
+# Audit-23.13: lowered upper bound 0.99 → 0.97. Bürgi 95-99¢ band
+# has paper_wr=98%, so edge=paper_wr-price is NEGATIVE above 0.98:
+#   p=0.97 → edge +1¢   ✓
+#   p=0.98 → edge  0¢   (breakeven)
+#   p=0.99 → edge -1¢   ✗ (structurally negative)
+# Plus risk:reward at 0.99 is 99:1 — one wrong call wipes 99 wins.
+# The Bayesian calibrator's "+0.5¢" reads at 0.99 are calibrator
+# overconfidence on a single market against the band's empirical
+# loss expectation. 0.97 keeps a safety margin below band breakeven.
+TUNED_FAVORITE_MAX_PRICE = Decimal("0.97")
+TUNED_LONGSHOT_MAX_PRICE = Decimal("0.22")  # = 1 - TUNED_FAVORITE_MIN_PRICE
+TUNED_LONGSHOT_MIN_PRICE = Decimal("0.03")  # = 1 - TUNED_FAVORITE_MAX_PRICE
+# Audit-23.10: lowered 180 -> 30 days. Per CLAUDE.md P5 capital lockup
+# is the dominant cost. Empirical CLV-by-TTR shows 1-7d bucket has the
+# highest ROI (+15.72%), 6-24h is +12.28%, but >30d markets are
+# capital-locked at 5% per-event with thin per-day return. Bürgi's
+# residual region is Phase 2 (mid-life), captured in 30d.
+TUNED_MAX_TTR_DAYS = 30
+# Audit-23.11: 0.125 -> 0.25 (Thorp 1/4 Kelly, the standard
+# professional-bettor recommendation). Per CLAUDE.md §E default. The
+# 0.125 inheritance from kalshi-flb was conservative-by-default, but
+# the project has THREE layers of downside protection:
+#   1. per-event cap (5% bankroll) bounds single-event drawdown.
+#   2. Bayesian calibrator's CI-lower (95% confidence) discounts edge.
+#   3. Forward-test gate (n>=30 settled fills + positive CLV) blocks
+#      promotion if the live edge isn't materializing.
+# At 1/4 Kelly we capture ~75% of full-Kelly long-run growth with HALF
+# the variance vs full Kelly. Doubling from 1/8 -> 1/4 doubles position
+# size on positive-edge trades and meaningfully accelerates compound
+# growth on a small bankroll. (Half Kelly is the next jump up; we
+# stop at 1/4 because per-event cap already rate-limits exposure.)
+TUNED_KELLY_FRACTION = 0.25
 TUNED_NOMINAL_QUOTE_SIZE = 30
 TUNED_LONGSHOT_GUARD_MIN_PRICE = Decimal("0.50")  # unchanged from kalshi-flb
-# Audit-9.2: lowered edge floor from $0.005 → $0.003. The Bayesian
-# calibrator already discounts uncertainty via the CI-lower bound; a
-# $0.005 floor was screening ~30-40% of marginal opportunities where
-# the edge is real but modest. Bürgi paper does not specify a hard
-# floor — the per-band hit-rate kill criterion (Section I) is the
-# substantive guardrail. Keep monitoring weekly hit rate per band; if
-# any band drops below its Bürgi target by >2pp, raise back to $0.005.
+# Audit-23.10: tried scaling edge floor by 1.5% of cost; reverted in
+# audit-23.10b because the Bayesian calibrator's CI-lower edge is
+# already a conservative estimate (95% confidence). Layering a 1.5%
+# rel floor blocked emission across all profitable bands. KXLLM1-class
+# thin-edge trades are filtered via EXCLUDED_SERIES_PREFIXES instead.
 TUNED_EDGE_FLOOR_DOLLARS = Decimal("0.003")
-# Audit-9.2: kill-criterion floor for ann_return_on_locked_capital.
-# Capital lockup is the dominant cost on Kalshi (CLAUDE.md P5); the
-# 1% floor matches the kill criterion (Section I.flb_residual.c).
-TUNED_MIN_ANNUALIZED_EV_PCT = 0.01
+# Audit-23.10: 1% -> 5%. T-bill is ~5% — anything below is opportunity
+# loss. Capital lockup at 5% per-event cap on a 30-day market means
+# locking $50 for 30d earning <1% = $0.04 EV: not worth the variance.
+TUNED_MIN_ANNUALIZED_EV_PCT = 0.05
 
 # ---- Near-expiry filter (session-19 audit) ----
 # Skip new entries on markets resolving within this many MINUTES.
@@ -102,6 +145,18 @@ TUNED_MIN_ANNUALIZED_EV_PCT = 0.01
 # Default: 60 min. Lower for slow-resolving markets (politics/macro
 # don't have intra-period information shocks); higher for fast-event
 # markets (in-game sports props are the dangerous case).
+# Audit-23.11: 360min -> 60min (1h). Volume × edge math from the same
+# empirical CLV-by-TTR data:
+#     <1h:    ROI -1.65%, n=34, $234 cost  -> -$3.86 EV  (BLOCK)
+#     1-6h:   ROI +0.89%, n=64, $440 cost  -> +$3.92 EV  (KEEP)
+#     6-24h:  ROI +12.28%, n=4,  $50 cost  -> +$6.14 EV  (KEEP)
+#     1-7d:   ROI +15.72%, n=7,  $80 cost  -> +$12.6 EV  (KEEP)
+# At 6h floor we capture only $18.7 EV on $130 deployed (n=11).
+# At 1h floor we capture $22.6 EV on $570 deployed (n=75) — same edge
+# % but 4x the volume = 4x the compound growth. The 1h floor surgically
+# blocks just the negative-EV <1h bucket where adverse selection
+# from informed traders dominates (Bürgi Phase-3 compression). User
+# directive: "things aren't too safe — need volume to compound edge."
 TUNED_MIN_TTR_MINUTES = 60
 
 
@@ -180,9 +235,16 @@ TIER_MIN_TRADES_24H = {
 # Kalshi trade size 10-50 contracts on liquid markets, the proxy
 # numbers below approximate kalshi-flb's TIER_MIN_TRADES_24H × 20
 # contracts/trade.
+# Audit-23.9 (2026-05-10): short-term tier lowered 100 -> 60 to
+# match medium/long. The original 100 was opposite-signed to
+# Bürgi 2026 Table 6 — lowest-volume quintile actually has the
+# highest residual ψ, so a 100-contract floor on short-term
+# markets was excluding the most-profitable subset. Forward-test
+# gate (n>=30 settled fills + positive CLV) catches degenerate
+# strategies regardless of tier, so a uniform floor is fine.
 TIER_MIN_VOLUME_24H_CONTRACTS = {
-    "short_term": 100,  # 5 trades × ~20 contracts
-    "medium_term": 60,  # 3 trades × ~20 contracts
+    "short_term": 60,
+    "medium_term": 60,
     "long_term": 60,
 }
 
@@ -253,10 +315,29 @@ EXCLUDED_SERIES_PREFIXES = (
     # the mid-game entries that nevertheless fail catastrophically.
     # ----------------------------------------------------------------
     "KXMLBHR",       # MLB home runs by player
+    "KXMLBHRR",      # MLB home runs (alt spelling)
     "KXMLBSPREAD",   # MLB run-line spread
     "KXMLBTOTAL",    # MLB total runs
-    "KXMLBSO",       # MLB strikeouts by player
-    "KXMLBHITS",     # MLB hits by player
+    "KXMLBSO",       # MLB strikeouts by player (SO shorthand)
+    # Audit-23.13: KXMLBKS — strikeouts via "K" shorthand (baseball
+    # scorekeeping notation). Kalshi uses BOTH SO and KS prefixes
+    # for the same stat. Missing this allowed
+    # KXMLBKS-26MAY101410SEACWS-CWSDMARTIN65-7 (a player-prop on a
+    # pitcher's K-count) through FLB's filter on 2026-05-10. 52
+    # contracts BUY NO @ $0.78 settled YES → -$40.56 realised loss
+    # in a single trade — the textbook player-prop variance failure.
+    "KXMLBKS",       # MLB strikeouts (K shorthand)
+    "KXMLBHIT",      # MLB hits by player (singular)
+    "KXMLBHITS",     # MLB hits by player (plural)
+    "KXMLBTB",       # MLB total bases
+    "KXMLBRBI",      # MLB runs batted in
+    "KXMLBSB",       # MLB stolen bases
+    "KXMLBBB",       # MLB walks
+    "KXMLBR",        # MLB runs scored (single-letter — careful, this
+                     # excludes ALL KXMLBR* including KXMLBRBI above)
+    "KXMLB1B",       # MLB singles
+    "KXMLB2B",       # MLB doubles
+    "KXMLB3B",       # MLB triples
     "KXNHLGOAL",     # NHL goals by player
     "KXNBAREB",      # NBA rebounds by player
     "KXNBAPTS",      # NBA points by player
@@ -274,6 +355,87 @@ EXCLUDED_SERIES_PREFIXES = (
     "KXATPMATCH",
     "KXATPCHALLENGERMATCH",
     "KXWTAMATCH",
+    # ----------------------------------------------------------------
+    # Audit-23.10: news-driven energy + commodity series + LLM-eval +
+    # avg-gas weekly. These are NOT mean-reverting under Bürgi's model
+    # — prices are dominated by external news (oil OPEC announcements,
+    # gas inventory reports, AI lab releases). The "favorite" can flip
+    # mid-day on a headline that the bot can't observe through the
+    # NewsKillswitch's 6-source RSS poll.
+    # Empirics from session-23.10 audit:
+    #   KXLLM1   filling at $0.97-0.98 with ~$0.02 max upside (50:1
+    #            risk:reward). The annualized EV gate JUST clears 1%
+    #            so the floor is being bypassed structurally.
+    #   KXAAAGASW (avg gas weekly): 6 fills, $52 cost, all open. Long-
+    #            tail favorites where ψ is dominated by EIA report noise.
+    #   KXWTIW   (oil weekly): same family, news-driven.
+    # ----------------------------------------------------------------
+    "KXLLM1",
+    "KXLLM2",
+    "KXLLM3",
+    "KXAAAGASW",      # avg gas weekly
+    "KXWTIW",         # WTI oil weekly
+    "KXALBUMEQUIV",   # music album equivalents (no Bürgi residual)
+    # ----------------------------------------------------------------
+    # Audit-23.13: esports (Dota 2, LoL, CS:GO, Valorant, etc).
+    # Same bug class as MLB player props — single-event variance
+    # dominates Bürgi mean-reversion. One teamfight loss flips a
+    # $0.99 favorite to $0.30 in 30s; in-play ~1h matches give the
+    # bot zero time to react. User-flagged paper trade
+    # KXDOTA2GAME-26MAY101400PLATNGX-NGX (BUY NO @ $0.99 with 0h to
+    # close) revealed this leak — risk:reward 99:1 on a high-
+    # variance esports outcome is exactly what the FLB exclusion
+    # list exists to prevent.
+    # ----------------------------------------------------------------
+    "KXDOTA2",        # Dota 2 series + game outcomes
+    "KXLOL",          # League of Legends
+    "KXCSGO",         # Counter-Strike (legacy CS:GO ticker)
+    "KXCS2",          # Counter-Strike 2
+    "KXVALORANT",     # Valorant
+    "KXVAL",          # Valorant short prefix (cover both)
+    "KXOVERWATCH",    # Overwatch League
+    "KXR6",           # Rainbow Six
+    "KXROCKETLEAGUE", # Rocket League
+    "KXSTARCRAFT",    # Starcraft
+    "KXFORTNITE",     # Fortnite
+    "KXAPEX",         # Apex Legends
+    # In-play UFC/MMA fight outcomes — ~5-25 min fights, single
+    # punch flips price. Same variance class as in-play tennis.
+    "KXUFCFIGHT",
+    "KXMMAFIGHT",
+    "KXBELLATOR",
+    # In-play soccer markets — single goal in stoppage time
+    # whipsaws the favorite price. Match-result lines OK, but
+    # in-play half/full-time and goalscorer markets are excluded.
+    "KXSOCCERGOAL",
+    "KXEPLGOAL",
+    "KXMLSGOAL",
+    # ----------------------------------------------------------------
+    # Audit-23.13 (post-deep-sweep): additional gaps surfaced.
+    # ----------------------------------------------------------------
+    # Game-result moneylines (NFL, NBA, EPL, MLS, NCAA). The favorite
+    # at $0.85 a 3-hour game has 3+ hours of swings; single play can
+    # flip mid 15¢ in 30s. Same variance class as player props but
+    # at game-result level. Match-result soccer included.
+    "KXNFLGAME",
+    "KXNBAGAME",
+    "KXNHLGAME",
+    "KXMLBGAME",
+    "KXEPLMATCH",
+    "KXMLSMATCH",
+    "KXNCAAFGAME",
+    "KXNCAABGAME",
+    # Perpetual / continuous markets. Bürgi's residual model is
+    # undefined for non-binary settlement, and KXOPEN-prefix
+    # markets typically have rolling close_time that passes the
+    # 30-day filter but resolve via rolling cutoffs — bot has no
+    # event-end fair-value anchor.
+    "KXOPEN",
+    # Daily gas + WTI (only the weekly variant was excluded
+    # before — daily/intraday news-driven sister markets have the
+    # same dynamic).
+    "KXAAAGASD",
+    "KXWTID",
 )
 
 

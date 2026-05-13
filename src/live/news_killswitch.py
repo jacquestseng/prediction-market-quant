@@ -59,6 +59,25 @@ POLL_INTERVAL_SECONDS = 60
 RE_QUOTE_HALF_SPREAD_MULTIPLIER = 1.5
 RE_QUOTE_PAUSE_SECONDS = 60
 
+# Audit-23.16: minimum distinct keyword matches required to trigger the
+# killswitch. Pre-fix the matcher fired on a SINGLE substring overlap
+# (e.g. "trump" appearing in a generic article triggered every Trump-
+# mention market in the watchlist). Production data: 7971 fires over
+# 6 days ≈ 1/minute, mostly spurious cross-topic overlaps like
+# "Short flights are popular" matching KXALBUMSTREAMSU. Requiring ≥2
+# distinct keyword hits collapses that to genuine topical alignment
+# without losing the Mitts-Ofir target of agency / regulator action
+# announcements (those almost always mention multiple subject words).
+MIN_KEYWORD_MATCHES = 2
+
+# Audit-23.16: per-headline alert cooldown. Even with stricter
+# matching, a viral headline trending across multiple feeds can match
+# the same market repeatedly via slightly-different title strings. We
+# pause emitting `news_killswitch_fired` alerts for a market that
+# already saw a kill within this window — the underlying ticker pause
+# is already active and re-alerting is just noise.
+PER_MARKET_ALERT_COOLDOWN_SECONDS = 300
+
 
 # ---- Headline match -------------------------------------------------------
 
@@ -129,12 +148,32 @@ def _parse_rss(xml_text: str) -> list[_Headline]:
     return headlines
 
 
-def _matches(headline_title: str, watches: list[_MarketWatch]) -> list[str]:
-    """Return tickers that match the headline."""
+def _matches(
+    headline_title: str,
+    watches: list[_MarketWatch],
+    *,
+    min_keyword_matches: int = MIN_KEYWORD_MATCHES,
+) -> list[str]:
+    """Return tickers that match the headline.
+
+    Audit-23.16: requires `min_keyword_matches` DISTINCT keyword hits
+    rather than ANY single substring. The single-substring matcher
+    fired ~1/minute in production on spurious cross-topic overlaps
+    (e.g. "Short flights are popular" matching album-streams markets
+    via shared "popular" stopword leakage). Requiring multiple
+    distinct hits keeps the Mitts-Ofir target (insider-flow news on
+    regulator/agency action — those headlines name multiple subject
+    words) while cutting false positives by an order of magnitude.
+
+    Distinct hits are counted by unique keyword strings, so a
+    headline that mentions a single keyword twice still counts once.
+    """
     htl = headline_title.lower()
     hits: list[str] = []
     for w in watches:
-        if any(kw in htl for kw in w.keywords):
+        # Count distinct keywords that appear as substrings.
+        matched_kws = {kw for kw in w.keywords if kw and kw in htl}
+        if len(matched_kws) >= min_keyword_matches:
             hits.append(w.market_ticker)
     return hits
 
@@ -170,6 +209,11 @@ class NewsKillswitch:
         # seen titles are preserved when we trim.
         self._seen_titles: dict[str, None] = {}
         self._paused_until: dict[str, float] = {}  # ticker -> unpause_at_monotonic
+        # Audit-23.16: ticker -> last alert emit ts (monotonic). Used
+        # to suppress repeated alerts when a viral headline trends
+        # across feeds — the underlying ticker pause is already active
+        # so re-alerting just inflates the alerts table.
+        self._last_alert_ts: dict[str, float] = {}
 
     def is_paused(self, ticker: str) -> bool:
         until = self._paused_until.get(ticker)
@@ -229,17 +273,26 @@ class NewsKillswitch:
                     continue
                 self._seen_titles[key] = None
                 hits = _matches(h.title, watches)
+                now_mono = time.monotonic()
                 for ticker in hits:
                     n_cancel = await self.cancel_orders_for_market(ticker)
                     self._paused_until[ticker] = (
-                        time.monotonic() + RE_QUOTE_PAUSE_SECONDS
+                        now_mono + RE_QUOTE_PAUSE_SECONDS
                     )
-                    alerts.warn(
-                        "news_killswitch_fired",
-                        f"News '{h.title[:80]}' matched market {ticker}; "
-                        f"cancelled {n_cancel} orders, paused {RE_QUOTE_PAUSE_SECONDS}s",
-                        ticker=ticker, headline=h.title, link=h.link,
-                    )
+                    # Audit-23.16: only emit one alert per ticker per
+                    # PER_MARKET_ALERT_COOLDOWN_SECONDS window. The
+                    # killswitch still cancels orders and extends the
+                    # pause on every match (defensive); we just stop
+                    # re-alerting the operator.
+                    last_alert = self._last_alert_ts.get(ticker, 0.0)
+                    if now_mono - last_alert >= PER_MARKET_ALERT_COOLDOWN_SECONDS:
+                        self._last_alert_ts[ticker] = now_mono
+                        alerts.warn(
+                            "news_killswitch_fired",
+                            f"News '{h.title[:80]}' matched market {ticker}; "
+                            f"cancelled {n_cancel} orders, paused {RE_QUOTE_PAUSE_SECONDS}s",
+                            ticker=ticker, headline=h.title, link=h.link,
+                        )
                     n_actions += 1
         # Trim seen-titles to bound memory. Audit P3-9: dict iteration
         # is insertion-ordered, so taking the last 2000 keys preserves

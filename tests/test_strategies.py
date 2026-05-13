@@ -79,11 +79,20 @@ async def test_flb_emits_favorite_buy_signal():
 @pytest.mark.asyncio
 async def test_lip_mm_only_emits_for_lip_markets():
     s = LIPMarketMaker(bankroll_usd=Decimal("1000"))
-    # Non-LIP market — no signals
-    sigs_off = list(await s.on_orderbook(_snap("KX1"), _market("KX1", lip=False)))
+    # Non-LIP market — no signals (regardless of mid).
+    sigs_off = list(await s.on_orderbook(
+        _snap("KX1", yes_bid="0.45", no_bid="0.50"),
+        _market("KX1", lip=False),
+    ))
     assert sigs_off == []
-    # LIP market — at least one quote-side signal
-    sigs_on = list(await s.on_orderbook(_snap("KX2"), _market("KX2", lip=True)))
+    # LIP market with mid in the [0.10, 0.90] band — at least one
+    # quote-side signal. Audit-23.13: must use an in-band mid because
+    # on_orderbook now re-checks mid against LIP_MIN/MAX_MID
+    # (previously only checked at watchlist refresh).
+    sigs_on = list(await s.on_orderbook(
+        _snap("KX2", yes_bid="0.45", no_bid="0.50"),  # mid = 0.475
+        _market("KX2", lip=True),
+    ))
     assert len(sigs_on) >= 1
 
 
@@ -156,10 +165,11 @@ async def test_flb_skips_near_expiry_market():
 
 @pytest.mark.asyncio
 async def test_flb_allows_market_with_sufficient_horizon():
-    """Symmetry check: FLB enters when TTR exceeds the minimum threshold."""
+    """Symmetry check: FLB enters when TTR exceeds the minimum threshold.
+    Audit-23.10: MIN_TTR raised 60min -> 6h; fixture bumped to 8h."""
     s = FLBResidualStrategy()
-    # 2 hours out — well above the 60-min minimum.
-    market = _market(category="sports", expires_in_seconds=2 * 3600)
+    # 8 hours out — well above the 6h minimum (audit-23.10).
+    market = _market(category="sports", expires_in_seconds=8 * 3600)
     sigs = list(await s.on_orderbook(_snap(yes_bid="0.05", no_bid="0.93"), market))
     assert len(sigs) >= 1, "should emit at least one signal with sufficient horizon"
 
@@ -212,37 +222,76 @@ async def test_flb_direction_conflict_guard():
 
 @pytest.mark.asyncio
 async def test_flb_per_ticker_concentration_cap():
-    """Audit-22b H2: FLB must refuse to ADD to a same-direction
+    """Audit-22b H2 / 23.11: FLB must refuse to ADD to a same-direction
     position once |net_yes| >= MAX_PER_TICKER_CONTRACTS. Defense-in-
-    depth against cap-rollup regressions: even if the per-event cap
-    math breaks again, this strategy-level cap prevents the
-    MIAKSTOWERS28-class disaster (4 fills walking from 7 → 108
-    contracts on the same market because cap math under-counted by
-    6× on YES-equivalent rollup vs cash sizing).
+    depth against cap-rollup regressions.
 
-    Threshold (30 contracts) is set in flb_residual.py
-    MAX_PER_TICKER_CONTRACTS — roughly half the per-event cap at $1k
-    bankroll, leaving room for other modules on the same event.
+    Threshold (12 contracts as of audit-23.11) is set in flb_residual.py
+    MAX_PER_TICKER_CONTRACTS — calibrated so the per-event cap is the
+    binding constraint at live bankroll ($100 × 5% = $5; 12 × $0.78 =
+    $9.36 forces per-event to bind first).
     """
-    s = FLBResidualStrategy(position_fn=lambda t: -30)  # at cap, short YES
+    from src.strategies.flb_residual import FLBResidualStrategy
+    cap = FLBResidualStrategy.MAX_PER_TICKER_CONTRACTS
+    s = FLBResidualStrategy(position_fn=lambda t: -cap)  # at cap, short YES
     # NO favorite at 0.93 — would normally emit BUY NO (same direction
     # as our short-YES position); concentration cap should refuse.
     sigs = list(await s.on_orderbook(_snap(yes_bid="0.05", no_bid="0.93"), _market()))
     assert sigs == [], (
-        f"FLB should refuse ADD past per-ticker cap (|-30| ≥ 30): got {len(sigs)}"
+        f"FLB should refuse ADD past per-ticker cap (|-{cap}| >= {cap}): got {len(sigs)}"
     )
     # Just under the cap — adding is allowed.
-    s2 = FLBResidualStrategy(position_fn=lambda t: -29)
+    s2 = FLBResidualStrategy(position_fn=lambda t: -(cap - 1))
     sigs2 = list(await s2.on_orderbook(_snap(yes_bid="0.05", no_bid="0.93"), _market()))
     assert len(sigs2) >= 1, (
-        f"FLB should allow add when |net_yes|=29 < 30: got {len(sigs2)}"
+        f"FLB should allow add when |net_yes|={cap-1} < {cap}: got {len(sigs2)}"
     )
     # Symmetric on the long-YES side.
-    s3 = FLBResidualStrategy(position_fn=lambda t: +30)
+    s3 = FLBResidualStrategy(position_fn=lambda t: +cap)
     sigs3 = list(await s3.on_orderbook(_snap(yes_bid="0.93", no_bid="0.05"), _market()))
     assert sigs3 == [], (
         f"FLB should refuse ADD past per-ticker cap (long YES): got {len(sigs3)}"
     )
+
+
+@pytest.mark.asyncio
+async def test_flb_aggregate_ceiling_blocks_emission_at_cap():
+    """Audit-23.13: FLB must stop emitting once aggregate |net_yes|
+    across ALL FLB-owned tickers >= MAX_AGGREGATE_CONTRACTS.
+    Defense-in-depth against runner cap-rollup regressions — even
+    if per-event/module caps stop binding, FLB itself caps total
+    exposure at the strategy level.
+    """
+    from src.strategies.flb_residual import FLBResidualStrategy
+    ceiling = FLBResidualStrategy.MAX_AGGREGATE_CONTRACTS
+    # No per-ticker position (won't trip per-ticker cap), but
+    # aggregate is at the ceiling.
+    s = FLBResidualStrategy(
+        position_fn=lambda t: 0,
+        aggregate_position_fn=lambda: ceiling,
+    )
+    sigs = list(await s.on_orderbook(_snap(yes_bid="0.93", no_bid="0.05"), _market()))
+    assert sigs == [], (
+        f"FLB should refuse emission at aggregate ceiling "
+        f"({ceiling}): got {len(sigs)} signals"
+    )
+    # Just under the ceiling — emission allowed.
+    s2 = FLBResidualStrategy(
+        position_fn=lambda t: 0,
+        aggregate_position_fn=lambda: ceiling - 1,
+    )
+    sigs2 = list(await s2.on_orderbook(_snap(yes_bid="0.93", no_bid="0.05"), _market()))
+    assert len(sigs2) >= 1, (
+        f"FLB should allow emission when aggregate={ceiling-1} < "
+        f"ceiling={ceiling}: got {len(sigs2)}"
+    )
+    # Aggregate fn=None disables the gate (back-compat).
+    s3 = FLBResidualStrategy(
+        position_fn=lambda t: 0,
+        aggregate_position_fn=None,
+    )
+    sigs3 = list(await s3.on_orderbook(_snap(yes_bid="0.93", no_bid="0.05"), _market()))
+    assert len(sigs3) >= 1, "None aggregate fn should disable the gate"
 
 
 @pytest.mark.asyncio

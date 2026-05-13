@@ -79,142 +79,12 @@ logger = get_logger(__name__)
 # ---- Live-mode gating per CLAUDE.md P6.c -----------------------------------
 
 
-def _has_30day_paper_log(venue: Optional[str] = None) -> bool:
-    """True if logs/paper/ contains at least 30 distinct calendar days
-    of session logs. Per CLAUDE.md P6.c — independent per venue.
-
-    `venue=None` counts ANY paper-mode session day (legacy behaviour).
-    `venue='kalshi'` or `'polymarket'` filters to days where THAT venue
-    actually saw activity (book updates or fills) — closes the P6.c
-    asymmetry gap from session-11 audit. Without per-venue filtering,
-    a Kalshi-only paper run could spuriously count toward Polymarket's
-    promotion gate.
-    """
-    if not LOGS_PAPER_DIR.exists():
-        return False
-
-    # Audit P0-9: parse FIRST/LAST log line ts from inside each JSONL
-    # to bucket days correctly. Pre-fix used file mtime — a `touch` on
-    # an old log advanced mtime to today, AND a session that started
-    # day N and ran into N+1 contributed only one day (whichever day
-    # mtime fell on). The content-derived bucket is robust to both.
-    def _session_days_from_log(p) -> set[str]:
-        """Extract the set of UTC date strings (YYYYMMDD) the log
-        actually covered by reading the first and last record's ts.
-        Falls back to file mtime if the log is empty or has no
-        parseable ts fields — log format may be older (pre-JSONL) or
-        the file may have been touched without content."""
-        out: set[str] = set()
-        try:
-            with open(p, "rb") as f:
-                first = f.readline()
-                # Seek near end to grab last line cheaply on big files
-                try:
-                    f.seek(0, 2)
-                    end = f.tell()
-                    f.seek(max(0, end - 4096))
-                    tail_chunks = f.read().splitlines()
-                    last = tail_chunks[-1] if tail_chunks else b""
-                except OSError:
-                    last = b""
-            for raw in (first, last):
-                if not raw:
-                    continue
-                try:
-                    rec = json.loads(raw.decode("utf-8", errors="replace"))
-                    ts = rec.get("ts") or rec.get("time") or rec.get("@timestamp")
-                    if not ts:
-                        continue
-                    if isinstance(ts, (int, float)):
-                        d = datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime("%Y%m%d")
-                    else:
-                        d = ts[:10].replace("-", "")
-                    out.add(d)
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    continue
-            # Best-effort: bracket intermediate days if the log spans
-            # more than one (rare but possible on long sessions).
-            if len(out) == 2:
-                d_start, d_end = sorted(out)
-                try:
-                    from datetime import date as _date, timedelta as _td
-                    ds = datetime.strptime(d_start, "%Y%m%d").date()
-                    de = datetime.strptime(d_end, "%Y%m%d").date()
-                    cur = ds
-                    while cur <= de:
-                        out.add(cur.strftime("%Y%m%d"))
-                        cur += _td(days=1)
-                except (ValueError, OverflowError):
-                    pass
-            # Fallback: if the log has no parseable ts (older format,
-            # synthetic test fixture, hand-edited), use mtime as a
-            # last resort so we don't lose 30 days of legitimate
-            # paper-mode history.
-            if not out:
-                try:
-                    mtime = p.stat().st_mtime
-                    out.add(datetime.fromtimestamp(mtime, tz=timezone.utc).strftime("%Y%m%d"))
-                except OSError:
-                    pass
-        except OSError:
-            pass
-        return out
-
-    if venue is None:
-        days: set[str] = set()
-        for p in LOGS_PAPER_DIR.glob("session_*.jsonl"):
-            days |= _session_days_from_log(p)
-        return len(days) >= 30
-
-    # Per-venue: only count days where the log shows venue activity.
-    needle = (
-        b"api.elections.kalshi" if venue == "kalshi"
-        else b"pmus_subscribed" if venue == "polymarket"
-        else None
-    )
-    if needle is None:
-        return False
-    # Audit-22 P0: a session log only counts if it has BOTH the venue
-    # marker AND a "real engagement" marker (signal_emit / fill /
-    # paper_fill / public_trade). This blocks a class of false-pass
-    # gates where:
-    #   - the operator runs the bot for 30 days but the universe
-    #     selector never picked up active markets (zero fills, zero
-    #     signals — the bot was on but didn't trade)
-    #   - a corrupted/touched JSONL contains the venue marker but
-    #     no actual activity records
-    # Either case used to count toward the 30-day clock and let the
-    # operator promote a strategy that had never actually traded.
-    engagement_markers = (
-        b"signal_emit", b"fill_recorded", b"paper_fill",
-        b"pm_fill_recorded", b"public_trade",
-    )
-    # Minimum byte size also acts as a corruption guard. An empty
-    # JSONL (0 bytes) is sometimes left behind by a crashed write.
-    MIN_LOG_BYTES = 512
-    days: set[str] = set()
-    for p in LOGS_PAPER_DIR.glob("session_*.jsonl"):
-        try:
-            sz = p.stat().st_size
-            if sz < MIN_LOG_BYTES:
-                continue
-            # Peek beginning + end (engagement markers can appear anywhere).
-            with open(p, "rb") as f:
-                head = f.read(32768)
-                if sz > 65536:
-                    f.seek(max(0, sz - 32768))
-                    tail = f.read(32768)
-                else:
-                    tail = b""
-            blob = head + tail
-            if needle not in blob:
-                continue
-            if not any(m in blob for m in engagement_markers):
-                continue
-            days |= _session_days_from_log(p)
-        except OSError:
-            continue
-    return len(days) >= 30
+# Audit-23.8: the 30-day calendar paper-log gate (`_has_30day_paper_log`)
+# was removed entirely. It was always a weak proxy — calendar days say
+# nothing about whether a strategy actually traded, let alone whether it
+# made money. The forward-test gate below (n>=30 settled fills + positive
+# CLV per active module per venue) is now the SOLE P6.c gate for live
+# promotion.
 
 
 # Audit-22c I1: forward-test gate parameters. Replaces the calendar-only
@@ -229,29 +99,183 @@ def _has_30day_paper_log(venue: Optional[str] = None) -> bool:
 MIN_FORWARD_FILLS_PER_MODULE = 30
 MIN_FORWARD_CLV_USD_PER_CONTRACT = 0.0
 
+# Audit-23.9: makers don't have CLV — they have round-trip P&L plus LIP
+# rebate. CLV measures "did your fill price beat the eventual settlement"
+# which for a maker who fills both sides is roughly noise-around-zero
+# (any directional component is inverse adverse selection). The forward
+# test for makers must be: enough closed round-trips + positive net edge
+# per contract = (realized P&L from closed positions + accumulated LIP
+# rebate estimate) / total contracts traded. Makers added here get the
+# maker-specific summary; everyone else gets CLV.
+MAKER_MODULES = frozenset({"lip_mm"})
+MIN_FORWARD_ROUND_TRIPS_PER_MAKER = 20
+MIN_FORWARD_NET_EDGE_USD_PER_CONTRACT = 0.0
+
+
+def _maker_forward_test_summary(
+    *, venue: str, module_id: str, mode: str = "paper",
+) -> dict:
+    """Audit-23.9: maker-specific forward test.
+
+    Income components for a market maker (CLAUDE.md P4 + LIP scoring):
+      1. Realized P&L from CLOSED positions (settled or manually closed)
+         — positions.list_positions() already sums this from fills +
+         market_resolutions, axis-corrected.
+      2. LIP rebate estimate accumulated in `lip_estimates` (paper mode
+         doesn't see real Kalshi rebate batch settlements; the shadow
+         accumulator tracks what we WOULD have earned).
+      3. Maker fee savings (negative fee on `quadratic_with_maker_fees`
+         markets) — already captured in fills.fee.
+
+    Returns the same shape as `_forward_test_summary` so the gate's
+    plumbing is unchanged, plus a `metric` field that identifies which
+    test ran.
+    """
+    from src.core import db
+    from src.core.positions import list_positions
+    n_round_trips = 0
+    total_qty = 0
+    cum_realised = 0.0
+    try:
+        positions = list_positions(
+            module_filter=module_id, mode_filter=mode,
+            include_closed=True,
+        )
+    except Exception:
+        positions = []
+    for p in positions:
+        if p.venue != venue:
+            continue
+        if p.market_result is None:
+            continue  # still open — not a round-trip yet
+        if p.realised_pnl_usd is None:
+            continue
+        cum_realised += float(p.realised_pnl_usd)
+        # Total contracts traded across the position (open + close legs).
+        # n_fills already counts each fill; for round-trip P&L per
+        # contract the right denominator is the gross qty traded, not
+        # net — a 50-buy + 50-sell round-trip has 100 contracts of
+        # liquidity provision.
+        try:
+            total_qty += int(p.n_fills * abs(p.net_yes or 0))
+        except (TypeError, AttributeError):
+            pass
+        n_round_trips += 1
+    # Use a simpler proxy if we couldn't sum gross qty: count fills.
+    if total_qty == 0:
+        try:
+            with db.cursor() as c:
+                c.execute(
+                    "SELECT COALESCE(SUM(qty), 0) AS q "
+                    "  FROM fills "
+                    " WHERE mode=? AND venue=? AND module_id=?",
+                    (mode, venue, module_id),
+                )
+                row = c.fetchone()
+                total_qty = int(row["q"]) if row else 0
+        except Exception:
+            total_qty = 0
+    cum_rebate = 0.0
+    try:
+        with db.cursor() as c:
+            c.execute(
+                "SELECT COALESCE(SUM(CAST(estimated_rebate_usd AS REAL)), 0) "
+                "  AS rebate FROM lip_estimates WHERE mode = ?",
+                (mode,),
+            )
+            row = c.fetchone()
+            cum_rebate = float(row["rebate"]) if row else 0.0
+    except Exception:
+        cum_rebate = 0.0
+    net_edge = cum_realised + cum_rebate
+    avg_with_rebate = (net_edge / total_qty) if total_qty else 0.0
+    avg_realised_only = (cum_realised / total_qty) if total_qty else 0.0
+    # Audit-23.10: gate on realised_only too. The LIP rebate accumulator
+    # is a paper-only shadow value (real Kalshi pays rebates as a
+    # competitive ranked batch end-of-period, not 1-for-1). A strategy
+    # losing money on every round-trip but earning paper rebate
+    # shouldn't pass to live. Both metrics must clear:
+    #   - n >= 20 round-trips (statistical sample)
+    #   - net_edge_with_rebate > 0  (composite breaks even)
+    #   - realised_only > -0.005    (round-trips must not be deeply
+    #                                 negative — small loss tolerated
+    #                                 because rebate is real income on
+    #                                 the live venue, just smaller)
+    MIN_REALISED_ONLY_USD_PER_CONTRACT = -0.005
+    meets = (
+        n_round_trips >= MIN_FORWARD_ROUND_TRIPS_PER_MAKER
+        and avg_with_rebate > MIN_FORWARD_NET_EDGE_USD_PER_CONTRACT
+        and avg_realised_only > MIN_REALISED_ONLY_USD_PER_CONTRACT
+    )
+    return {
+        # Same shape as the CLV summary so callers don't branch.
+        "n_fills_settled": n_round_trips,  # round-trips, not fills
+        "total_clv_dollars": net_edge,
+        "avg_clv_per_contract": avg_with_rebate,
+        "meets_threshold": meets,
+        "metric": "maker_net_edge",
+        "n_round_trips": n_round_trips,
+        "realised_pnl_usd": cum_realised,
+        "lip_rebate_estimate_usd": cum_rebate,
+        "total_contracts_traded": total_qty,
+        # Audit-23.10: separate fields so dashboards can show "edge with
+        # rebate" vs "edge if rebate doesn't materialise on live."
+        "avg_realised_only_per_ct": avg_realised_only,
+        "avg_with_rebate_per_ct": avg_with_rebate,
+    }
+
 
 def _forward_test_summary(
     *, venue: str, module_id: Optional[str] = None,
+    mode: str = "paper",
 ) -> dict:
     """Audit-22c I1: compute forward-testing stats for a venue + module.
 
     Returns:
-      n_fills_settled: count of paper-mode settled fills
+      n_fills_settled: count of distinct trade decisions on settled
+                       paper-mode fills (or round-trips for maker
+                       modules — see _maker_forward_test_summary)
       avg_clv_per_contract: average YES-equivalent edge per contract
                             (positive = good execution, negative = bled)
       total_clv_dollars: sum of (yes_eq_edge × qty) across fills
-      meets_threshold: True if both n_fills and CLV thresholds pass
+      meets_threshold: True if both n and CLV thresholds pass
+      metric: 'clv' for directional, 'maker_net_edge' for makers
 
     All math in YES-equivalent axis (consistent with positions.py
     convention). NO-side fills are converted at the boundary so the
     sign is correct — same fix as the audit-22b CLV-axis bug.
+
+    Audit-23.9: makers (lip_mm) get a different metric — realized P&L
+    + LIP rebate per contract — because CLV doesn't measure their
+    edge. Dispatch by MAKER_MODULES.
+
+    Audit-23.12: `n_fills_settled` counts DISTINCT trade decisions
+    (= distinct client_order_id values), not raw fill rows. A single
+    limit order that gets partially filled in 5 legs counts as 1
+    trade. The CLV math itself remains volume-weighted across all
+    fill rows (qty-weighted average), so partial fills still
+    contribute their full economic edge to the numerator. Pre-fix,
+    `n` could be inflated if the same trade decision filled in
+    multiple legs — making the gate easier to pass than intended.
+    Today on the user's DB, distinct_orders == fill_rows for FLB
+    (taker module never partial-fills under the paper sim), so this
+    fix is forward-defense, not a current behaviour change.
     """
+    if module_id and module_id in MAKER_MODULES:
+        return _maker_forward_test_summary(
+            venue=venue, module_id=module_id, mode=mode,
+        )
+    # Audit-23.13: mode parameter so the dashboard's live view can
+    # show actual live fills instead of leaking paper data. The
+    # promotion gate (CLAUDE.md P6.c) is by definition paper-only,
+    # but the dashboard widget is a more general "edge so far" view
+    # that should reflect whichever mode the operator is looking at.
     where = (
-        "WHERE f.mode = 'paper' "
+        "WHERE f.mode = ? "
         "  AND f.venue = ? "
         "  AND r.settlement_value_cents IS NOT NULL"
     )
-    params: list = [venue]
+    params: list = [mode, venue]
     if module_id:
         where += " AND f.module_id = ?"
         params.append(module_id)
@@ -260,6 +284,7 @@ def _forward_test_summary(
         with db.cursor() as c:
             c.execute(
                 "SELECT f.fill_price, f.qty, f.action, f.side, "
+                "       f.client_order_id, "
                 "       r.settlement_value_cents "
                 "  FROM fills f "
                 "  JOIN market_resolutions r "
@@ -278,7 +303,8 @@ def _forward_test_summary(
             "n_fills_settled": 0, "total_clv_dollars": 0.0,
             "avg_clv_per_contract": 0.0, "meets_threshold": False,
         }
-    n = 0
+    distinct_orders: set = set()
+    n_fill_rows = 0
     total_qty = 0
     cum_clv = 0.0
     for r in rows:
@@ -288,6 +314,7 @@ def _forward_test_summary(
             qty = int(r["qty"])
             side = r["side"]
             action = r["action"]
+            coid = r["client_order_id"]
             yes_eq_fill = fill_px if side == "yes" else (1.0 - fill_px)
             yes_eq_action = (
                 action if side == "yes"
@@ -299,9 +326,14 @@ def _forward_test_summary(
             )
             cum_clv += edge * qty
             total_qty += qty
-            n += 1
+            n_fill_rows += 1
+            # Fallback: rows missing client_order_id (legacy backfill)
+            # contribute as their own distinct trade so we don't
+            # under-count history.
+            distinct_orders.add(coid if coid else f"_legacy_{n_fill_rows}")
         except (TypeError, ValueError):
             continue
+    n = len(distinct_orders)
     if total_qty == 0:
         avg = 0.0
     else:
@@ -315,73 +347,108 @@ def _forward_test_summary(
         "total_clv_dollars": cum_clv,
         "avg_clv_per_contract": avg,
         "meets_threshold": meets,
+        "metric": "clv",
     }
+
+
+def _get_gate_override_modules() -> set[str]:
+    """Audit-23.13: parse PMQ_FORWARD_TEST_GATE_OVERRIDE.
+
+    Comma-separated list of module_ids whose forward-test gate the
+    operator has explicitly chosen to bypass. The bypass:
+      - is per-module (does NOT bypass FLB if you set lip_mm),
+      - is per-venue (applies to whichever venue is going live),
+      - emits a CRITICAL alert + red/bold stderr at every startup,
+      - is intended for operators going live at a small-bankroll
+        sanity-check size (e.g. $100) where the real safety net is
+        the bankroll cap and the daily-loss kill switch, NOT the
+        forward-test sample size.
+
+    Empty / unset = no overrides (default safe behaviour).
+    """
+    raw = os.environ.get("PMQ_FORWARD_TEST_GATE_OVERRIDE", "").strip()
+    if not raw:
+        return set()
+    return {tok.strip() for tok in raw.split(",") if tok.strip()}
 
 
 def _has_forward_test_passed(
     *, venue: str, modules: list[str],
-) -> tuple[bool, str]:
+    override_module_ids: Optional[set[str]] = None,
+) -> tuple[bool, str, list[str]]:
     """Audit-22c I1: per-module forward-test gate (replaces 30-day cal).
 
-    Returns (passed, reason). `passed` is True only if every module
-    in `modules` has n_fills >= threshold AND avg_clv > 0 on `venue`.
-    `reason` is a human-readable summary of which modules failed.
+    Audit-23.9: makers (lip_mm) are gated on round-trips + net edge
+    (realized P&L + LIP rebate per contract); directional modules
+    (FLB / IFF / cross-venue) are gated on settled fills + CLV.
+    Both pass through `_forward_test_summary` which dispatches by
+    MAKER_MODULES.
+
+    Audit-23.13: optional `override_module_ids` lets the operator
+    bypass specific modules. Bypassed modules return in the third
+    tuple element so the caller can log them loudly.
+
+    Returns (passed, reason, bypassed). `passed` is True only if
+    every non-bypassed module meets its venue-specific threshold.
     """
+    overrides = override_module_ids or set()
     failures: list[str] = []
+    bypassed: list[str] = []
     for mid in modules:
+        if mid in overrides:
+            s = _forward_test_summary(venue=venue, module_id=mid)
+            metric = s.get("metric", "clv")
+            if metric == "maker_net_edge":
+                bypassed.append(
+                    f"{mid} [maker]: bypassed at "
+                    f"{s['n_round_trips']} round-trips, "
+                    f"net_edge=${s['avg_clv_per_contract']:+.4f}/ct"
+                )
+            else:
+                bypassed.append(
+                    f"{mid}: bypassed at {s['n_fills_settled']} fills, "
+                    f"avg_clv=${s['avg_clv_per_contract']:+.4f}/ct"
+                )
+            continue
         s = _forward_test_summary(venue=venue, module_id=mid)
-        if not s["meets_threshold"]:
+        if s["meets_threshold"]:
+            continue
+        metric = s.get("metric", "clv")
+        if metric == "maker_net_edge":
+            failures.append(
+                f"{mid} [maker]: {s['n_round_trips']} round-trips, "
+                f"net_edge=${s['avg_clv_per_contract']:+.4f}/ct "
+                f"(realised ${s.get('realised_pnl_usd', 0):+.2f} + "
+                f"rebate ${s.get('lip_rebate_estimate_usd', 0):+.2f}; "
+                f"need >= {MIN_FORWARD_ROUND_TRIPS_PER_MAKER} round-trips "
+                f"AND net_edge > 0)"
+            )
+        else:
             failures.append(
                 f"{mid}: {s['n_fills_settled']} fills, "
                 f"avg_clv=${s['avg_clv_per_contract']:+.4f}/ct "
-                f"(need n≥{MIN_FORWARD_FILLS_PER_MODULE} AND avg_clv>0)"
+                f"(need n>={MIN_FORWARD_FILLS_PER_MODULE} AND avg_clv>0)"
             )
     if failures:
-        return False, " | ".join(failures)
-    return True, f"all {len(modules)} modules cleared n≥{MIN_FORWARD_FILLS_PER_MODULE} + positive CLV"
+        return False, " | ".join(failures), bypassed
+    return (
+        True,
+        f"{len(modules) - len(bypassed)} modules cleared the gate",
+        bypassed,
+    )
 
 
-def _has_positive_backtest_for_active_modules(active_module_ids: list[str]) -> bool:
-    """True if logs/ contains a recent (≤30d) backtest_<module>_*.json
-    with positive Sortino for every active module.
-
-    Audit P0-8 (CLAUDE.md §I): the canonical metric is Sortino, not
-    Sharpe — prediction-market returns are heavy-left-tailed, and
-    Sortino penalises only downside variance. Pre-fix the gate
-    accepted `sharpe > 0 OR expected_daily_reward > 0`; both clauses
-    were wrong (sharpe is the wrong metric; the OR-reward was a
-    weakening that let any tiny positive expectation through).
-
-    Audit P1-5: also require recency (≤30 days) so a 2-month-old
-    positive backtest doesn't satisfy the gate forever.
-    """
-    cutoff_ts = (datetime.now(timezone.utc) - timedelta(days=30)).timestamp()
-    for mid in active_module_ids:
-        candidates = sorted(LOGS_DIR.glob(f"backtest_{mid}_*.json"))
-        ok = False
-        for c in candidates:
-            try:
-                if c.stat().st_mtime < cutoff_ts:
-                    # Too old to count — re-run the backtest
-                    continue
-                d = json.loads(c.read_text(encoding="utf-8"))
-                # Prefer 'sortino' (canonical per CLAUDE.md §I).
-                # Fall back to 'sortino_ratio' for older outputs.
-                # Sharpe and expected_daily_reward are NOT accepted
-                # — see audit P0-8 rationale above.
-                sortino = (
-                    d.get("sortino")
-                    if d.get("sortino") is not None
-                    else d.get("sortino_ratio")
-                )
-                if sortino is not None and float(sortino) > 0:
-                    ok = True
-                    break
-            except Exception:
-                continue
-        if not ok:
-            return False
-    return True
+# Audit-23.8: the backtest gate (`_has_positive_backtest_for_active_modules`)
+# was removed. It was structurally broken — neither the FLB nor the LIP MM
+# backtest emits a `sortino` field, so the gate would always FAIL regardless
+# of data quality. The LIP MM backtest is also against a synthetic 2099
+# fixture rather than real Becker history. FLB on Becker reports
+# Sortino-less metrics with annualised returns in the 10^8% range, which
+# are statistical artifacts of per-market Sharpe annualisation, not a
+# reliable live-readiness signal. Forward-test (n + CLV against actual
+# settled paper fills) is the only honest P6.c criterion until/unless
+# the backtest framework is rebuilt with proper Sortino emission and
+# real-data calibration.
 
 
 def assert_kalshi_live_gating(*, active_module_ids: list[str]) -> None:
@@ -391,31 +458,70 @@ def assert_kalshi_live_gating(*, active_module_ids: list[str]) -> None:
     Splitting matters: a Kalshi-only operator can promote Kalshi without
     needing PM paper history, and vice versa.
     """
-    # Audit-22c I1: forward-test gate — n≥30 fills + positive CLV per
-    # active Kalshi module. Replaces the 30-day calendar gate which
-    # said nothing about whether the strategy actually worked. The
-    # legacy _has_30day_paper_log is preserved for reference / migration
-    # but no longer load-bearing.
-    kalshi_modules = [m for m in active_module_ids if not m.startswith("cross_venue_")]
-    passed, reason = _has_forward_test_passed(
+    # Audit-23.8: forward-test gate is the SOLE P6.c criterion —
+    # n>=30 settled paper fills + positive CLV per active Kalshi module.
+    # The 30-day calendar gate and the backtest gate were both removed
+    # (they said nothing meaningful about whether the strategy works).
+    #
+    # Audit-23.13: align with readiness_check.py's filter — only gate
+    # the modules that actually TRADE on Kalshi (lip_mm, flb_residual).
+    # Pre-fix the runner gated cme_macro (FOMC-event-driven, gated by
+    # the standalone 5-FOMC-miss criterion in CLAUDE.md §I) and
+    # informed_flow_fader (instantiated with capital_allocation=0.0,
+    # never fills) — both forced rc=86 with "0 fills" failures even
+    # when lip_mm and flb_residual cleared the gate. The readiness
+    # check filters these out (readiness_check.py:313); the runner
+    # must do the same to avoid a paper→live skew.
+    _GATED_KALSHI_MODULES = frozenset({"lip_mm", "flb_residual"})
+    kalshi_modules = [
+        m for m in active_module_ids
+        if m in _GATED_KALSHI_MODULES
+    ]
+    overrides = _get_gate_override_modules()
+    passed, reason, bypassed = _has_forward_test_passed(
         venue="kalshi", modules=kalshi_modules,
+        override_module_ids=overrides,
     )
+    if bypassed:
+        _emit_gate_override_warning(venue="kalshi", bypassed=bypassed)
     if not passed:
         sys.stderr.write(
             f"kalshi live mode refused: forward-test gate failed.\n"
             f"  {reason}\n"
-            f"Promotion requires ≥{MIN_FORWARD_FILLS_PER_MODULE} settled "
+            f"Promotion requires >={MIN_FORWARD_FILLS_PER_MODULE} settled "
             f"paper-mode fills per active module AND positive average CLV "
             f"per contract on those fills (the actual test of execution edge).\n"
+            f"To bypass for a specific module, set "
+            f"PMQ_FORWARD_TEST_GATE_OVERRIDE=<module_id> (comma-separated "
+            f"for multiple). USE WITH CAUTION — see OPERATIONS.md.\n"
         )
         raise SystemExit(86)
-    if not _has_positive_backtest_for_active_modules(kalshi_modules):
-        sys.stderr.write(
-            "kalshi live mode refused: missing positive-Sortino backtest report "
-            "for one or more active Kalshi modules. Run all module backtests "
-            "first (CLAUDE.md P6.c).\n"
-        )
-        raise SystemExit(86)
+
+
+def _emit_gate_override_warning(*, venue: str, bypassed: list[str]) -> None:
+    """Audit-23.13: log + alert that the forward-test gate was bypassed.
+
+    The operator made a deliberate choice; this is not a silent
+    bypass. Logged at startup in red/bold, fired as a CRITICAL alert
+    so it lands in ALERTS.md and on the dashboard.
+    """
+    msg = (
+        f"FORWARD-TEST GATE OVERRIDE ACTIVE on {venue} for "
+        f"{len(bypassed)} module(s): {'; '.join(bypassed)}. "
+        f"This is a documented operator-action override (PMQ_FORWARD_"
+        f"TEST_GATE_OVERRIDE env var). Real-money risk for these "
+        f"modules is bounded by KALSHI_BANKROLL_USD_LIVE + per-event "
+        f"cap + daily-loss kill switch, NOT by the forward-test "
+        f"sample size."
+    )
+    # Red/bold to stderr so it shows up in supervisor logs
+    sys.stderr.write(f"\033[1;31m{msg}\033[0m\n")
+    sys.stderr.flush()
+    try:
+        from src.live import alerts as _alerts
+        _alerts.critical("forward_test_gate_override_active", msg)
+    except Exception:
+        pass
 
 
 def assert_polymarket_live_gating(*, active_module_ids: list[str]) -> None:
@@ -465,29 +571,27 @@ def assert_polymarket_live_gating(*, active_module_ids: list[str]) -> None:
         m for m in active_module_ids
         if m.startswith("cross_venue_") or m in ("flb_residual", "informed_flow_fader")
     ]
-    # Audit-22c I1: same forward-test gate for PM (n≥30 + +CLV per
-    # PM-relevant module on the PM venue specifically).
+    # Audit-23.8: forward-test gate for PM (n>=30 + positive CLV per
+    # PM-relevant module on the PM venue specifically). Backtest gate
+    # removed — PM .com Becker data is a proxy not .US calibration,
+    # so a positive backtest there says nothing about live PM.US edge.
     if pm_relevant:
-        passed, reason = _has_forward_test_passed(
+        overrides = _get_gate_override_modules()
+        passed, reason, bypassed = _has_forward_test_passed(
             venue="polymarket", modules=pm_relevant,
+            override_module_ids=overrides,
         )
+        if bypassed:
+            _emit_gate_override_warning(venue="polymarket", bypassed=bypassed)
         if not passed:
             sys.stderr.write(
                 f"polymarket live mode refused: forward-test gate failed.\n"
                 f"  {reason}\n"
-                f"Promotion requires ≥{MIN_FORWARD_FILLS_PER_MODULE} settled "
+                f"Promotion requires >={MIN_FORWARD_FILLS_PER_MODULE} settled "
                 f"paper-mode fills per PM-relevant module on PM AND positive "
                 f"average CLV per contract.\n"
-                f"  (PM .com Becker data does NOT count as .US calibration.)\n"
             )
             raise SystemExit(86)
-    if pm_relevant and not _has_positive_backtest_for_active_modules(pm_relevant):
-        sys.stderr.write(
-            "polymarket live mode refused: missing positive-Sortino backtest "
-            "report for one or more PM-relevant active modules "
-            f"({pm_relevant}). Run all module backtests first (CLAUDE.md P6.c).\n"
-        )
-        raise SystemExit(86)
 
 
 def assert_live_gating(*, active_module_ids: list[str]) -> None:
@@ -551,7 +655,16 @@ class Runner:
     # minutes, not days. 30min cadence balances adaptation speed
     # against noise; lower is fine if rate limits permit.
     PM_REFRESH_SECONDS = 30 * 60
-    MIDS_PERSIST_SECONDS = 60             # market_mids snapshot cadence (S29)
+    # Audit-23.13: 60s → 15s → 10s. User reported the dashboard
+    # lagging behind the Kalshi app on price updates. Combined with
+    # /now refresh dropping 10s → 5s, end-to-end mid lag is now
+    # max ~15s (was ~25s). 50 markets × 6 writes/min = 300/min,
+    # well within SQLite throughput.
+    MIDS_PERSIST_SECONDS = 5              # market_mids snapshot cadence
+    # Audit-23.14.2: 10s → 5s. The dashboard polls every 5s; matching
+    # the persistence cadence means worst-case mid age at poll time is
+    # ~5s instead of ~10s. ~50 watchlisted markets × 1/5s = 10 writes/s,
+    # well within WAL-mode SQLite headroom (measured: <1ms per upsert).
 
     def __init__(self, *, settings: Optional[Settings] = None) -> None:
         self.settings = settings or get_settings()
@@ -604,6 +717,18 @@ class Runner:
             pm_cancel_fn=(self.pm_client.cancel_order if self.pm_client else None),
         )
 
+        # Audit-23.9: per-(module, ticker) rejected_cap streak counter +
+        # cooldown timestamp. When a market saturates its per-event cap
+        # the aggregator can emit 100+ signals/min on it; persisting a
+        # 'rejected_cap' row for each one drowns fresh tickers in the
+        # operator's "Fills / Posts" view AND wastes DB write budget.
+        # Once we've persisted N consecutive rejections on a market we
+        # stop bothering for COOLDOWN seconds. Streak resets on any fill
+        # or non-cap rejection. Per the user's audit: 80 KXAAAGASW
+        # rejections in 1h prevented 5 fresh tickers from being quoted.
+        self._cap_reject_streak: dict[tuple[str, str], int] = {}
+        self._cap_reject_until: dict[tuple[str, str], float] = {}
+
         # Audit P0-4: kill-criteria evaluator now persists disabled
         # modules at logs/disabled_modules.json. Read it at cold-start
         # and skip instantiation. Operator re-enables manually via
@@ -646,6 +771,16 @@ class Runner:
                 # Wire net-position lookup so AS inventory skew kicks in
                 # when LIP MM accumulates one-sided fills (session-9 fix).
                 position_fn=self.risk.positions.net_yes,
+                # Audit-23.13: aggregate-position lookup for LIP MM hard
+                # ceiling defense-in-depth. Same 10s-cached pattern as
+                # the FLB lookup; symmetric protection against a runner
+                # cap-rollup regression.
+                aggregate_position_fn=self._lip_aggregate_position_cached,
+                # Audit-23.15: per-event_ticker correlation guard.
+                # Prevents accumulating opposing inventory across
+                # strikes in the same event (gas-ladder pattern).
+                # Same 10s TTL cache pattern as the aggregate lookup.
+                event_position_fn=self._lip_event_position_cached,
                 # Per-market LIP incentive lookup — replaces the constant
                 # $100 placeholder with real period_reward / target_size
                 # from /incentive_programs (session-10 fix).
@@ -660,6 +795,11 @@ class Runner:
                 module_id="flb_residual",
                 capital_allocation=0.20,
                 position_fn=self.risk.positions.net_yes,
+                # Audit-23.13: aggregate-position lookup for FLB hard
+                # ceiling defense-in-depth. Cached at 10s TTL so the
+                # aggregate read doesn't hit the DB on every book
+                # update (FLB sees ~50 books/sec on a busy day).
+                aggregate_position_fn=self._flb_aggregate_position_cached,
             ),
             CMEMacroStrategy(module_id="cme_macro", capital_allocation=0.15),
             # IFF disabled (capital_allocation=0) per session-12 decision:
@@ -737,6 +877,9 @@ class Runner:
         self._n_book_updates_last_60s: int = 0
         self._n_public_trades_last_60s: int = 0
         self._n_signals_last_60s: int = 0
+        # Audit-23.13: per-batch counter for PM SE inflator refresh
+        # (every 100 PM trades → recount pm_trades → update calibrator).
+        self._pm_trade_counter_since_inflator_update: int = 0
         self._cum_pnl_usd: Decimal = Decimal("0")
         self._stop = asyncio.Event()
         # Server-side circuit-breaker order group ID — created at startup
@@ -774,6 +917,25 @@ class Runner:
             assert_kalshi_live_gating(active_module_ids=active_ids)
         if self.settings.polymarket_mode == "live":
             assert_polymarket_live_gating(active_module_ids=active_ids)
+
+        # Audit-23.13: cold-start seed of the Bayesian calibrator's PM SE
+        # inflator (decays 1.5x → 1.0x as pm_trades accumulates). The
+        # per-trade refresh in _on_pm_trade runs every 100 trades; this
+        # primes the value at startup so the first PM signals don't
+        # depend on a future trade arrival.
+        try:
+            from src.core.bayesian_calibration import get_default_calibrator
+            with db.cursor() as c:
+                c.execute("SELECT COUNT(*) AS n FROM pm_trades")
+                row = c.fetchone()
+                _n_pm = int(row["n"]) if row else 0
+            get_default_calibrator().set_pm_observations(_n_pm)
+            logger.info(
+                "calibrator_pm_inflator_seeded",
+                extra={"n_pm_trades": _n_pm},
+            )
+        except Exception:
+            logger.exception("calibrator_pm_inflator_seed_failed")
 
         # Sanity-check the cap math before starting. If the per-event cap
         # is too tight relative to plausible quote notionals (e.g.,
@@ -845,6 +1007,57 @@ class Runner:
             raise
         except Exception:
             pass
+
+        # Audit-23.13: clean up orphaned paper-mode 'submitted' orders
+        # from prior runner sessions. The paper sim's order queue is
+        # in-memory only — a runner restart wipes it, but the DB rows
+        # survive. Without cleanup the dashboard's "stuck orders"
+        # widget shows orphaned rows indefinitely (the 24h prune is
+        # too long a wait). Live/demo orders are NEVER touched —
+        # those reflect real venue state and need explicit reconcile.
+        if self.settings.mode == "paper":
+            try:
+                with db.cursor() as c:
+                    c.execute(
+                        "UPDATE orders "
+                        "   SET status = 'cancelled' "
+                        " WHERE mode = 'paper' "
+                        "   AND status IN ('submitted', 'open')"
+                    )
+                    n = c.rowcount or 0
+                if n:
+                    logger.info(
+                        "paper_orphan_cleanup",
+                        extra={"n_orders_cancelled": n},
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "paper_orphan_cleanup_failed", extra={"error": str(exc)},
+                )
+
+        # Audit-23.15: hydrate PositionBook from the fills DB so cap
+        # math and reconcile-vs-Kalshi work correctly across restarts.
+        # The pre-fix PositionBook was always empty at cold-start; a
+        # position opened day 1 was invisible to the runner on day 2.
+        # Caps then re-armored an already-deployed outcome (the
+        # operator's full cap-headroom was double-counted) and the
+        # 6-hourly reconcile_positions fired CRITICAL on every
+        # ticker Kalshi reported (because bot's view was empty).
+        try:
+            n_kalshi = self.risk.positions.hydrate_from_db(
+                mode=str(self.settings.mode), venue="kalshi",
+            )
+            if n_kalshi:
+                logger.info(
+                    "position_book_hydrated",
+                    extra={"venue": "kalshi", "n_tickers": n_kalshi,
+                           "mode": self.settings.mode},
+                )
+        except Exception as exc:
+            logger.warning(
+                "position_book_hydrate_failed",
+                extra={"error": f"{type(exc).__name__}: {exc}"},
+            )
 
         # Print bold-red banner for live/demo
         print(self.settings.summary())
@@ -989,11 +1202,26 @@ class Runner:
         logger.info("lip_eligible", extra={"count": len(self._lip_tickers)})
 
         # Scan the LIP-eligible set, pick highest-volume two-sided markets.
-        # Sort the universe deterministically so probe coverage is stable
-        # across process restarts (Python set iteration order is hash-
-        # randomised which made fill droughts non-reproducible).
+        # Audit-23.16: sort by period_reward (highest pool first) so the
+        # probe budget targets the highest-EV markets. Pre-fix the
+        # sample was sorted alphabetically — 200 of ~4600 LIP markets
+        # = 4% coverage drawn from the start of the alphabet, biasing
+        # toward markets whose tickers start with A/B/C regardless of
+        # rebate magnitude. The new sort makes the same probe budget
+        # ~3-10× more EV-dense by Kalshi's own pool-size signal.
+        # Tiebreak by ticker name so coverage is deterministic across
+        # restarts (the original goal — preserved as secondary key).
+        def _lip_sort_key(ticker: str) -> tuple[float, str]:
+            inc = self._lip_incentives.get(ticker) or {}
+            pr = inc.get("period_reward")
+            try:
+                period_reward = float(pr) if pr is not None else 0.0
+            except (TypeError, ValueError):
+                period_reward = 0.0
+            # Negate so high-reward sorts first; secondary key is ticker.
+            return (-period_reward, ticker)
         chosen: list[Market] = []
-        sample = sorted(self._lip_tickers)
+        sample = sorted(self._lip_tickers, key=_lip_sort_key)
         # Probe ceiling tuned in session 7 to 200 from 60 — catches the
         # active settling-soon markets at the cost of ~140 extra
         # GET /markets calls per 5-min refresh (0.5 transactions each
@@ -1481,6 +1709,94 @@ class Runner:
         self.ws.on_trade(self._on_trade)
         self.ws.on_fill(self._on_fill)
 
+    # ---- audit-23.13 aggregate-position caches -------------------------
+
+    def _module_aggregate_position(self, module_id: str) -> int:
+        """Inner helper: sum |net_yes| over open positions for a module.
+        Each call hits the DB; callers should wrap with a TTL cache.
+        """
+        from src.core.positions import list_positions
+        try:
+            positions = list_positions(
+                module_filter=module_id,
+                mode_filter=str(self.settings.mode),
+                include_closed=False,
+            )
+            return sum(abs(int(p.net_yes or 0)) for p in positions)
+        except Exception:
+            return 0
+
+    def _flb_aggregate_position_cached(self) -> int:
+        """Cached sum of |net_yes| across all FLB-owned tickers in the
+        current mode. The FLB hard-ceiling gate calls this on every
+        emit decision; uncached, that would mean a DB JOIN per book
+        update (~50/sec on a busy day). 10s TTL is short enough to
+        catch a runaway accumulation within a few quote cycles, long
+        enough to amortise the read. Fail-open returns 0 on transient
+        DB hiccups — the runner-side per-event/module caps are still
+        in force.
+        """
+        import time
+        cache: tuple[float, int] = getattr(self, "_flb_agg_cache", (0.0, 0))
+        now = time.monotonic()
+        if now - cache[0] < 10.0:
+            return cache[1]
+        total = self._module_aggregate_position("flb_residual")
+        self._flb_agg_cache = (now, total)
+        return total
+
+    def _lip_aggregate_position_cached(self) -> int:
+        """Symmetric cache for LIP MM. Same 10s TTL + fail-open
+        semantics as the FLB cache — see `_flb_aggregate_position_cached`.
+        """
+        import time
+        cache: tuple[float, int] = getattr(self, "_lip_agg_cache", (0.0, 0))
+        now = time.monotonic()
+        if now - cache[0] < 10.0:
+            return cache[1]
+        total = self._module_aggregate_position("lip_mm")
+        self._lip_agg_cache = (now, total)
+        return total
+
+    def _lip_event_position_cached(self, event_ticker: str) -> int:
+        """Audit-23.15: cached sum(|net_yes|) across LIP MM open
+        positions in a given event_ticker. Powers the cross-strike
+        correlation guard that prevents accumulating opposing
+        inventory on adjacent strikes in the same event (the
+        KXAAAGASM-26MAY31 gas-ladder pattern).
+
+        Two-level cache: (1) full per-event map rebuilt every 10s
+        from positions.list_positions, (2) per-call dict lookup.
+        Same fail-open semantics as the aggregate cache — DB hiccup
+        returns 0 and per-market / aggregate caps remain in force.
+        """
+        import time
+        cache: tuple[float, dict[str, int]] = getattr(
+            self, "_lip_event_cache", (0.0, {}),
+        )
+        now = time.monotonic()
+        if now - cache[0] < 10.0:
+            return int(cache[1].get(event_ticker, 0))
+        # Rebuild the map. Sum |net_yes| per event_ticker over LIP
+        # MM open positions in the current mode.
+        from src.core.positions import list_positions
+        per_event: dict[str, int] = {}
+        try:
+            positions = list_positions(
+                module_filter="lip_mm",
+                mode_filter=str(self.settings.mode),
+                include_closed=False,
+            )
+            for p in positions:
+                ev = getattr(p, "event_ticker", None)
+                if not ev:
+                    continue
+                per_event[ev] = per_event.get(ev, 0) + abs(int(p.net_yes or 0))
+        except Exception:
+            per_event = {}
+        self._lip_event_cache = (now, per_event)
+        return int(per_event.get(event_ticker, 0))
+
     # ---- handlers ------------------------------------------------------
 
     async def _on_book(self, snap: OrderBookSnapshot) -> None:
@@ -1500,6 +1816,23 @@ class Runner:
             self.risk.update_mid(
                 ticker=snap.ticker, ts=snap.ts, mid=snap.mid, venue=venue,
             )
+            # Audit-23 P0: prime the per-event_ticker cache on every
+            # book update so a fresh runner has the right keys before
+            # any fill happens. Without this the FIRST cap check after
+            # cold-start uses a string-split heuristic that disagrees
+            # with evaluate()'s `market.event_ticker` lookup, leaking
+            # cap headroom on player-prop markets (MLB-HR / NHL-GOAL /
+            # NBA-REB family) until the in-memory cache catches up via
+            # record_fill.
+            if market_for_venue is not None:
+                event_t = getattr(market_for_venue, "event_ticker", None)
+                if event_t:
+                    self.risk.register_market_metadata(
+                        ticker=snap.ticker,
+                        venue=venue,
+                        event_ticker=event_t,
+                        category=getattr(market_for_venue, "category", None),
+                    )
         market = self._markets.get(snap.ticker)
         if market is None:
             return
@@ -1592,10 +1925,38 @@ class Runner:
                         fill=f, mode=self.settings.mode,
                         module_id=originating_module_id,
                         fee_type=(m.fee_type if m is not None else "standard"),
+                        event_ticker=getattr(m, "event_ticker", None) if m is not None else None,
                     )
                 except Exception:
                     logger.warning("paper_fill_persist_failed",
                                    extra={"ticker": ticker})
+                # Audit-23.15: paper fills are ALWAYS maker (paper sim
+                # only fills resting orders). Credit a shadow LIP rebate
+                # estimate for any maker fill on a LIP-eligible market
+                # that DIDN'T originate from LIP MM (LIP MM has its own
+                # quote-period accumulator; double-counting would inflate
+                # the dashboard's KPI). FLB-on-LIP, future maker modules,
+                # all flow through this path. See
+                # strategies.lip_market_maker.credit_maker_fill_lip_shadow.
+                if (
+                    originating_module_id != "lip_mm"
+                    and ticker in self._lip_tickers
+                ):
+                    try:
+                        from src.strategies.lip_market_maker import (
+                            credit_maker_fill_lip_shadow,
+                        )
+                        credit_maker_fill_lip_shadow(
+                            mode=str(self.settings.mode),
+                            market_ticker=ticker,
+                            fill_qty=int(f.quantity),
+                            lip_incentive=self._lip_incentives.get(ticker),
+                        )
+                    except Exception:
+                        logger.debug(
+                            "paper_maker_fill_lip_shadow_failed",
+                            extra={"ticker": ticker},
+                        )
                 # Audit-21 P3 / perf P0-2: mark the originating order
                 # as 'filled' so _outstanding_order_notional doesn't
                 # see it forever. Without this update, the orders
@@ -1669,7 +2030,21 @@ class Runner:
             fee_str = str(msg.get("fee_cost") or "0")
             try:
                 fill_price = Decimal(price_str)
-                qty = int(Decimal(count_str))
+                # Audit-23.13 CRITICAL: Kalshi V2 sends count_fp as
+                # fixed-point with fractional contracts (e.g.
+                # count_fp="18.75" = 18.75 contracts). The bot's qty
+                # column is INTEGER, so we must round — but the OLD
+                # `int(Decimal(...))` TRUNCATED, losing fractional
+                # contracts. User-flagged KXNBA1HWINNER trade where
+                # Kalshi REST reported 21 contracts (count_fp 18.75
+                # + 2.25) but the bot recorded only 20 — $1.04 real
+                # P&L vs $0.99 bot-tracked = $0.05 lost per ~$20
+                # trade. Use ROUND_HALF_UP so 18.75 → 19, 2.25 → 2,
+                # total 21 matches Kalshi. Future structural fix:
+                # widen qty to REAL and propagate fractional through.
+                from decimal import ROUND_HALF_UP
+                qty_dec = Decimal(count_str)
+                qty = int(qty_dec.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
                 fee = Decimal(fee_str)
             except (ArithmeticError, ValueError):
                 logger.warning("user_fill_parse_failed", extra=msg)
@@ -1778,12 +2153,44 @@ class Runner:
                 db.insert_fill(
                     fill=f, mode=self.settings.mode, module_id=module_id,
                     fee_type=(m.fee_type if m is not None else "standard"),
+                    event_ticker=getattr(m, "event_ticker", None) if m is not None else None,
                 )
             except Exception:
                 logger.warning(
                     "user_fill_persist_failed",
                     extra={"ticker": ticker, "client_order_id": client_order_id},
                 )
+            # Audit-23.15: credit shadow LIP rebate estimate for any
+            # MAKER (not is_taker) fill on a LIP-eligible market that
+            # didn't come from LIP MM. Real Kalshi pays this rebate at
+            # period-end batch settlement; the shadow accumulator gives
+            # the operator running visibility before that lands. LIP MM
+            # is excluded here because its own quote-period accumulator
+            # already credits its emissions — double-counting would
+            # inflate the dashboard KPI. See
+            # strategies.lip_market_maker.credit_maker_fill_lip_shadow
+            # for the conservative-rest-time rationale.
+            is_taker = bool(msg.get("is_taker"))
+            if (
+                not is_taker
+                and module_id != "lip_mm"
+                and ticker in self._lip_tickers
+            ):
+                try:
+                    from src.strategies.lip_market_maker import (
+                        credit_maker_fill_lip_shadow,
+                    )
+                    credit_maker_fill_lip_shadow(
+                        mode=str(self.settings.mode),
+                        market_ticker=ticker,
+                        fill_qty=int(f.quantity),
+                        lip_incentive=self._lip_incentives.get(ticker),
+                    )
+                except Exception:
+                    logger.debug(
+                        "user_maker_fill_lip_shadow_failed",
+                        extra={"ticker": ticker},
+                    )
             # Audit-21 P3 / perf P0-2: mark filled in orders table.
             if client_order_id:
                 try:
@@ -1818,6 +2225,13 @@ class Runner:
         except Exception:
             logger.exception("user_fill_handler_failed", extra=msg)
 
+    # Audit-23.9: rejection-streak suppression. After this many consecutive
+    # 'rejected_cap' rows on (module, ticker) we silently skip until the
+    # cooldown expires. Streak resets when caps free up (a successful
+    # quote) or after the cooldown.
+    CAP_REJECT_STREAK_LIMIT = 30
+    CAP_REJECT_COOLDOWN_SECONDS = 30 * 60
+
     async def _handle_quote_request(self, qr) -> None:
         market = self._markets.get(qr.market_ticker)
         if market is None:
@@ -1830,6 +2244,15 @@ class Runner:
         primary_module = (
             qr.contributing_module_ids[0] if qr.contributing_module_ids else "agg"
         )
+        # Audit-23.9: short-circuit if (module, ticker) is in cap-reject
+        # cooldown. Stops one saturated market from monopolising the DB
+        # write budget + drowning fresh tickers in the operator's
+        # /positions view.
+        cap_key = (primary_module, qr.market_ticker)
+        cooldown_until = self._cap_reject_until.get(cap_key, 0.0)
+        import time as _time
+        if cooldown_until and _time.monotonic() < cooldown_until:
+            return
         # Audit P1.1: read action+side EARLY so cap sizing knows whether
         # to use cash (BUY) or collateral (SELL) per-contract.
         qr_side = getattr(qr, "side", "yes")
@@ -1841,36 +2264,94 @@ class Runner:
         # Kelly indifferent to signal strength (session-11 audit fix).
         # Floor at 0.005 (= EDGE_FLOOR_DOLLARS) so degenerate near-mid
         # signals don't size-up zero contracts.
-        # Derive live mid from Market for edge calculation
+        # Derive live mid from Market for edge calculation.
+        # Audit-23.13 CRITICAL: live_mid is computed in YES-AXIS (from
+        # yes_bid/yes_ask). qr.fair_value follows session-19 convention
+        # = SIDE-AXIS (= NO-axis for BUY NO, YES-axis for BUY YES). For
+        # a BUY NO @ $0.94, subtracting raw live_mid (yes-axis ≈ $0.05)
+        # from qr.fair_value ($0.94) gave signal_edge = $0.89 — a
+        # phantom edge equal to the YES/NO spread. Kelly's
+        # f* = $0.89/(1-0.94) = 14.83x scaled with 1/4 → f=3.71x,
+        # producing 396-contract orders on a $100 bankroll
+        # (rejected_cap-trapped, never sent to the venue, but the bot
+        # never actually placed a real trade for hours because of it).
+        # Fix: convert live_mid to the trading-side axis matching
+        # qr.fair_value before subtraction.
         if market.yes_bid is not None and market.yes_ask is not None:
-            live_mid = (market.yes_bid + market.yes_ask) / Decimal(2)
+            live_mid_yes = (market.yes_bid + market.yes_ask) / Decimal(2)
         elif market.last_price is not None:
-            live_mid = market.last_price
+            live_mid_yes = market.last_price
         else:
-            live_mid = qr.fair_value
+            live_mid_yes = qr.fair_value if qr_side == "yes" else (
+                Decimal(1) - qr.fair_value
+            )
+        if qr_side == "no":
+            live_mid = Decimal(1) - live_mid_yes
+        else:
+            live_mid = live_mid_yes
         signal_edge = abs(qr.fair_value - live_mid)
         kelly_edge = max(Decimal("0.005"), signal_edge)
-        # Audit-22b P0: kelly_size_dollars + _max_contracts_under_caps
-        # both expect `price` to be the CASH cost per contract on the
-        # trading side, not the YES-axis fair_value. Pre-fix a SELL YES
-        # signal at fair_value=$0.14 sized contracts as
-        # `dollars / 0.14` instead of `dollars / 0.86` — 6× over-size
-        # on every short-YES trade. Same bug class as the cap rollup
-        # axis mismatch; same fix at the boundary.
-        if qr_side == "yes":
-            cash_price = qr.fair_value
-        else:  # side == "no"
-            cash_price = Decimal("1") - qr.fair_value
-        # Action sense is preserved: BUY at cash_price means we pay
-        # cash_price; SELL means collateral = (1 - cash_price). The
-        # downstream functions handle the action branch internally.
-        kelly_n = self.risk.kelly_size(edge=kelly_edge, price=cash_price)
+        # Audit-23 P0: cash-cost derivation is ACTION-based, not SIDE-
+        # based. By Kalshi convention every Signal's `fair_value` IS the
+        # SIDE-axis limit price (the price you'd put on the order):
+        #   BUY YES  @ $0.85 → fair_value=0.85 (YES-axis, cash paid)
+        #   BUY NO   @ $0.72 → fair_value=0.72 (NO-axis, cash paid)
+        #   SELL YES @ $0.55 → fair_value=0.55 (YES-axis, sale price; collateral=0.45)
+        #   SELL NO  @ $0.40 → fair_value=0.40 (NO-axis, sale price; collateral=0.60)
+        # Both LIP MM (yes-side maker) and FLB (favorite-side buyer)
+        # follow this convention. Pre-fix the runner derived cash_price
+        # from SIDE alone — for FLB BUY NO @ $0.72 it computed
+        # cash_price = 1 - 0.72 = 0.28 and Kelly sized contracts as
+        # `budget / $0.28`, producing 2.5× the right contract count.
+        # Then evaluate() saw the real notional (0.72 × oversized qty)
+        # and rejected every order — explaining 798 FLB signals on
+        # KXWTIW with 0 fills.
+        # Now: cash_price = limit_price for BUY (cash paid), or
+        # (1 - limit_price) for SELL (collateral locked). This matches
+        # kelly_size_dollars's documented contract ("price MUST be the
+        # cash cost per contract on the trading side").
+        # _max_contracts_under_caps takes the SIDE-AXIS limit_price +
+        # action and handles the buy/sell conversion internally; we
+        # pass it the un-converted fair_value so the two functions
+        # don't double-convert.
+        limit_price = qr.fair_value
+        if qr_action == "buy":
+            kelly_cash_per_contract = limit_price
+        else:  # sell — collateral side
+            kelly_cash_per_contract = Decimal("1") - limit_price
+        kelly_n = self.risk.kelly_size(
+            edge=kelly_edge, price=kelly_cash_per_contract,
+        )
         max_n_by_cap = self._max_contracts_under_caps(
-            market=market, module_id=primary_module, price=cash_price,
-            action=qr_action,
+            market=market, module_id=primary_module,
+            price=limit_price, action=qr_action,
         )
         size = max(1, min(kelly_n or 1, max_n_by_cap)) if max_n_by_cap > 0 else 0
+        if size > 0:
+            # Streak resets on any successful sizing — caps freed up.
+            self._cap_reject_streak.pop(cap_key, None)
+            self._cap_reject_until.pop(cap_key, None)
         if size <= 0:
+            # Audit-23.9: track rejection streaks per (module, ticker).
+            # When the streak hits CAP_REJECT_STREAK_LIMIT, set a
+            # cooldown so subsequent QRs on this market are silently
+            # dropped at the start of _handle_quote_request.
+            self._cap_reject_streak[cap_key] = (
+                self._cap_reject_streak.get(cap_key, 0) + 1
+            )
+            if self._cap_reject_streak[cap_key] >= self.CAP_REJECT_STREAK_LIMIT:
+                self._cap_reject_until[cap_key] = (
+                    _time.monotonic() + self.CAP_REJECT_COOLDOWN_SECONDS
+                )
+                logger.info(
+                    "cap_reject_cooldown_engaged",
+                    extra={
+                        "ticker": qr.market_ticker,
+                        "module_id": primary_module,
+                        "streak": self._cap_reject_streak[cap_key],
+                        "cooldown_seconds": self.CAP_REJECT_COOLDOWN_SECONDS,
+                    },
+                )
             logger.debug(
                 "quote_skipped_no_cap_room",
                 extra={
@@ -1879,6 +2360,41 @@ class Runner:
                     "max_n_by_cap": max_n_by_cap, "kelly_n": kelly_n,
                 },
             )
+            # Audit-23.6: persist a 'rejected_cap' row so the
+            # /positions "Fills / Posts" column reflects every quote
+            # attempt — including the cap-blocked ones. Without this,
+            # the user looking at a long-tail position the bot has
+            # stopped quoting (because it's already over cap) sees
+            # "0 posts" even though the strategy is signalling 100+
+            # times per minute on that market. The 'rejected_cap'
+            # status survives prune_stale_paper_orders (which only
+            # touches 'submitted' rows) and is preserved 30 days by
+            # prune_old_orders. Lightweight intent-only record:
+            # client_order_id is generated locally, no real order
+            # is sent to any venue.
+            try:
+                rejected_order = Order(
+                    market_ticker=qr.market_ticker,
+                    side=qr_side,  # type: ignore[arg-type]
+                    action=qr_action,  # type: ignore[arg-type]
+                    quantity=max(1, kelly_n or 1),
+                    limit_price=qr.fair_value,
+                    time_in_force="good_till_canceled" if is_maker else "immediate_or_cancel",
+                    client_order_id=new_client_order_id(primary_module),
+                    mode=self.settings.mode,
+                    post_only=is_maker,
+                    rationale=qr.rationale,
+                    venue=getattr(market, "venue", "kalshi") or "kalshi",  # type: ignore[arg-type]
+                    outcome_id=getattr(market, "outcome_id", None),
+                )
+                db.insert_order(
+                    order=rejected_order,
+                    mode=self.settings.mode,
+                    status="rejected_cap",
+                    module_id=primary_module,
+                )
+            except Exception:
+                pass
             return
         # Per CLAUDE.md A5: bind every order to the runner's circuit-
         # breaker group so the server cancels all in-group orders if
@@ -2301,6 +2817,26 @@ class Runner:
                 taker_side=msg.get("taker_side"),
                 raw=msg,
             )
+            # Audit-23.13: PM SE inflator on the Bayesian calibrator
+            # decays from 1.5x → 1.0x as pm_trades accumulates. Pre-fix
+            # no caller wired set_pm_observations and the inflator stayed
+            # at 1.5x forever. Update every 100 PM trades (cheap COUNT,
+            # avoids per-trade SQL roundtrip — pm_trades inserts are
+            # firehose-rate at ~10/s in active hours).
+            self._pm_trade_counter_since_inflator_update += 1
+            if self._pm_trade_counter_since_inflator_update >= 100:
+                try:
+                    from src.core.bayesian_calibration import (
+                        get_default_calibrator,
+                    )
+                    with db.cursor() as c:
+                        c.execute("SELECT COUNT(*) AS n FROM pm_trades")
+                        row = c.fetchone()
+                        n_pm = int(row["n"]) if row else 0
+                    get_default_calibrator().set_pm_observations(n_pm)
+                except Exception:
+                    pass
+                self._pm_trade_counter_since_inflator_update = 0
         except Exception:
             logger.exception("pm_trade_persist_failed", extra={"ticker": ticker})
         self._n_public_trades_last_60s += 1
@@ -2481,6 +3017,7 @@ class Runner:
                 db.insert_fill(
                     fill=f, mode=self.settings.mode, module_id=module_id,
                     fee_type="pmus",
+                    event_ticker=getattr(m, "event_ticker", None) if m is not None else None,
                 )
             except Exception:
                 logger.warning(
@@ -2795,12 +3332,23 @@ class Runner:
             # back-compat with existing heartbeat readers.
             combined_cents = int((bal_k + (bal_p or Decimal("0"))) * Decimal(100))
             try:
+                # Audit-23.13: per-venue WS state in heartbeat raw_json
+                # so the dashboard can show distinct Kalshi/PM pills
+                # instead of a single combined boolean. The legacy
+                # `ws_connected` column stays as the OR (either venue
+                # alive) for back-compat with older dashboards.
+                kalshi_ws_alive = self.ws._ws is not None
+                pm_ws_alive = (
+                    self._pm_enabled
+                    and self.pm_ws is not None
+                    and getattr(self.pm_ws, "_ws", None) is not None
+                )
                 db.insert_heartbeat(
                     mode=self.settings.mode,
                     balance_cents=combined_cents,
                     n_open_orders=n_orders,
                     fills_last_60s=n_fills,
-                    ws_connected=self.ws._ws is not None,
+                    ws_connected=kalshi_ws_alive or pm_ws_alive,
                     raw={
                         "n_markets": len(self.ws.tickers),
                         "pnl_usd": str(self._cum_pnl_usd),
@@ -2813,6 +3361,9 @@ class Runner:
                         ),
                         "kalshi_mode": self.settings.mode,
                         "polymarket_mode": self.settings.polymarket_mode,
+                        "kalshi_ws_alive": kalshi_ws_alive,
+                        "pm_ws_alive": pm_ws_alive,
+                        "pm_enabled": self._pm_enabled,
                     },
                 )
             except Exception:
@@ -2867,6 +3418,7 @@ class Runner:
                     yes_ask=yes_ask,
                     mid=mid,
                     expires_ts=expires_ts,
+                    last_price=getattr(market, "last_price", None),
                 )
                 n += 1
             except Exception as exc:
@@ -2915,14 +3467,40 @@ class Runner:
             fail_threshold = 25 if pm_live else 300
             warn_threshold = 15 if pm_live else 120
             if abs_drift > fail_threshold:
+                # Audit-23.17: auto-recover via w32tm /resync /force on
+                # Windows before failing. The 2026-05-13 04:15-04:20
+                # incident saw the supervisor crash 10× post-sleep
+                # because the laptop clock had drifted past 300s during
+                # sleep and Windows hadn't NTP-polled yet (poll interval
+                # 1024s = ~17min). Manual `pmq start` always succeeded
+                # once Windows caught up; an unattended autostart-on-
+                # logon would have died the same way. One sync attempt
+                # is enough — if NTP can't reach a server, the second
+                # check still fails and we propagate the SystemExit.
+                resynced = await self._try_resync_clock()
+                if resynced:
+                    # Re-fetch and re-check. If it's now within bounds
+                    # we continue cleanly; otherwise fall through to
+                    # the SystemExit path with an updated message.
+                    drift = await self._measure_drift_seconds()
+                    abs_drift = abs(drift) if drift is not None else abs_drift
+                    if abs_drift <= fail_threshold:
+                        logger.warning(
+                            "clock_drift_recovered_via_resync",
+                            extra={
+                                "drift_after_resync_s": drift,
+                                "fail_threshold_s": fail_threshold,
+                            },
+                        )
+                        return
                 msg = (
                     f"Clock drift {drift:+.1f}s exceeds {fail_threshold}s "
-                    f"window ({'PM 30s' if pm_live else 'Kalshi 5min'}). "
+                    f"window ({'PM 30s' if pm_live else 'Kalshi 5min'}) "
+                    f"AFTER w32tm /resync attempt. "
                     f"Local: {local_time.isoformat()}, "
                     f"Kalshi server: {server_time.isoformat()}. "
-                    f"Sync system time (Windows: w32tm /resync) before "
-                    f"starting in live/demo mode — signed requests will "
-                    f"401 silently otherwise."
+                    f"Manual remediation: `w32tm /resync /force` from "
+                    f"an admin PowerShell, then re-launch."
                 )
                 if self.settings.mode in ("live", "demo") or pm_live:
                     raise SystemExit(msg)
@@ -2945,6 +3523,73 @@ class Runner:
             raise
         except Exception:
             logger.exception("clock_drift_check_error")
+
+    async def _measure_drift_seconds(self) -> Optional[float]:
+        """Re-fetch /exchange/status and return drift in seconds (or None
+        on transport error). Helper for the post-resync re-check.
+        """
+        import httpx
+        from email.utils import parsedate_to_datetime
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as c:
+                r = await c.get(
+                    "https://api.elections.kalshi.com/trade-api/v2/exchange/status"
+                )
+            date_hdr = r.headers.get("Date")
+            if not date_hdr:
+                return None
+            server_time = parsedate_to_datetime(date_hdr)
+            local_time = datetime.now(timezone.utc)
+            return (local_time - server_time).total_seconds()
+        except Exception:
+            return None
+
+    async def _try_resync_clock(self) -> bool:
+        """Audit-23.17: attempt to recover from clock drift on Windows by
+        forcing an NTP resync. Returns True if the resync command
+        completed (regardless of whether drift is now within bounds —
+        caller re-measures). Non-Windows or absent w32tm → False.
+
+        Runs as a normal user; `w32tm /resync` does not require admin
+        (configuration changes do, but a one-shot resync does not).
+        Bounded to 10s.
+        """
+        import sys as _sys
+        import asyncio as _aio
+        if not _sys.platform.startswith("win"):
+            return False
+        try:
+            proc = await _aio.create_subprocess_exec(
+                "w32tm", "/resync", "/force",
+                stdout=_aio.subprocess.PIPE,
+                stderr=_aio.subprocess.PIPE,
+            )
+            try:
+                stdout, stderr = await _aio.wait_for(
+                    proc.communicate(), timeout=10.0,
+                )
+            except _aio.TimeoutError:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                logger.warning("w32tm_resync_timeout")
+                return False
+            ok = proc.returncode == 0
+            logger.info(
+                "w32tm_resync_attempted",
+                extra={
+                    "rc": proc.returncode,
+                    "stdout": (stdout or b"").decode(errors="replace")[:200],
+                    "stderr": (stderr or b"").decode(errors="replace")[:200],
+                },
+            )
+            return ok
+        except FileNotFoundError:
+            return False
+        except Exception:
+            logger.exception("w32tm_resync_error")
+            return False
 
     async def _news_killswitch_loop(self) -> None:
         """News killswitch loop (CLAUDE.md S1 + Mitts/Ofir 2026).

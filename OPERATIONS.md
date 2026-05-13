@@ -48,11 +48,11 @@ tokens from K and PM tickers and auto-promotes pairs that agree on all
 three. Quality is high enough that manual review is optional. Run
 weekly via scheduled task or whenever you want fresh mappings.
 
-For interactive review of edge cases:
-```powershell
-pmq mappings review            # walks `verified: false` entries
-pmq mappings review --no-browser  # skip URL-opening
-```
+For interactive review of edge cases (Stage 2 cross-venue): manually
+edit `config/outcome_mappings.yaml` and verify with
+`python tools/discover_outcome_mappings.py --from-structural`. The
+`pmq mappings review` CLI was removed in audit-23.8 because cross-venue
+strategies are `enabled=False`.
 
 ---
 
@@ -100,12 +100,13 @@ immediately without editing the profile.
 | Stop supervisor + runner | `pmq stop` |
 | Process status (sup / runner / dashboard) | `pmq status` |
 | Restart dashboard + open browser | `pmq dashboard` |
-| Print + refresh STATE.md | `pmq state` |
-| Tail today's paper-mode session log | `pmq logs` |
+| Health snapshot (supervisor pid, fills, db, open positions) | `pmq doctor` |
+| Daily summary (P&L, CLV, kill criteria distance) | `pmq morning` |
+| Live-promotion gate check | `pmq readiness --mode=live` |
+| Refresh + render STATE.md | `pmq status` |
+| Tail today's session log | `pmq logs` |
 | Tail ALERTS.md | `pmq alerts` |
-| Print health.json | `pmq health` |
 | Run all tests | `pmq test` |
-| Drift check | `pmq drift` |
 | Daily report (default) / weekly | `pmq report` / `pmq report weekly` |
 | Python REPL (project venv) | `pmq py` |
 | cd to project root | `pmq cd` |
@@ -113,12 +114,16 @@ immediately without editing the profile.
 | List subcommands | `pmq help` |
 | **CLI passthrough — any of:** | |
 | Trace a market | `pmq trace KXTICKER-...` |
-| Promote eligibility | `pmq promote flb_residual` |
+| Why isn't ticker filling? | `pmq why KXTICKER-...` |
+| Delete old session logs | `pmq prune-logs --days 7` |
 | Backtest | `pmq backtest flb_residual` |
 | Settlement ingest now | `pmq ingest-settlements` |
 | List recent resolutions | `pmq resolutions --limit 50` |
 | Full metric suite for one module | `pmq metrics flb_residual --days 30` |
 | Universe snapshot | `pmq universe` |
+| Cap-breach detector | `pmq violations` |
+| Emergency: cancel + halt | `pmq panic-stop` |
+| Close one position | `pmq flatten <TICKER>` |
 
 ## Recommended daily cadence
 
@@ -153,7 +158,7 @@ if every check is OK or SKIP. Pair with the manual items below.
       For PM promotion specifically, set `PMQ_PM_B1_READY=1` ONLY
       after verifying private-WS user-fill ingestion is wired and
       tested end-to-end (the bot will refuse to start otherwise).
-- [ ] Actual Kalshi balance verified by `pmq health` ≥ 2× `KALSHI_BANKROLL_USD_LIVE`.
+- [ ] Actual Kalshi balance verified by `pmq doctor` ≥ 2× `KALSHI_BANKROLL_USD_LIVE`.
 - [ ] `KALSHI_MODE` in `.env` will be set to `live` (DO NOT set yet).
 
 **Validation** (audit-22c: forward-test gate replaces calendar gate):
@@ -168,14 +173,13 @@ if every check is OK or SKIP. Pair with the manual items below.
 - [ ] `pmq killcheck` clean (no breaches).
 - [ ] `pmq violations` empty (all caps respected).
 - [ ] `pmq morning` shows positive WTD P&L on paper for last 7 days.
-- [ ] `pmq promote flb_residual` returns ELIGIBLE (positive Sortino backtest).
-- [ ] `pmq promote lip_mm` returns ELIGIBLE (or skipped if Kalshi-only allocation=0).
+- [ ] `pmq readiness --mode=live` returns 0 FAIL (or 1 WARN if `PMQ_FORWARD_TEST_GATE_OVERRIDE` is set deliberately).
 - [ ] `pmq disabled-modules` empty.
 
 **Safety**:
 - [ ] `pmq panic-stop` smoke-tested on paper today.
 - [ ] Phone receives `pmq alert-test` push (ntfy working).
-- [ ] Clock drift `pmq health | grep clock` < 30 seconds.
+- [ ] Clock drift checked via `pmq readiness --mode=live` (clock_drift entry).
 - [ ] `notes/decisions.md` has a "promoted to live YYYY-MM-DD" entry
   WRITTEN ABOVE the existing entries with rationale.
 
@@ -274,8 +278,8 @@ Log a rationale in `notes/decisions.md` per CLAUDE.md §I.
 
 ## Run the supervisor on every reboot (Windows Task Scheduler)
 
-The 30-day P6.c paper-mode clock requires the supervisor to keep
-running. To auto-start it at every user logon:
+The supervisor must keep running for the bot to trade. To auto-start
+it at every user logon:
 
 ```powershell
 cd C:\dev\projects\prediction-market-quant
@@ -286,13 +290,29 @@ This registers a Task Scheduler entry under your user (no admin
 rights needed). The task auto-restarts on failure (3 retries, 5-min
 interval) and survives reboots.
 
+> **Headless / locked-screen caveat (`-AtLogOn`)**: the task fires on
+> *interactive logon*, not on machine boot. If you reboot and walk
+> away with the screen still locked, the supervisor will NOT
+> auto-start until you log in. For a true unattended live runner:
+>
+> 1. Enable Windows auto-login (`netplwiz` → uncheck "Users must enter
+>    a username and password"). Note: this stores your password in
+>    plaintext in the registry — only do this on a dedicated trading
+>    box.
+> 2. OR run the task as `SYSTEM` with an `-AtStartup` trigger
+>    (requires admin; environment variables behave differently —
+>    you'll need to bake the .env values into the task definition).
+>
+> For first-deploy at $100, the `-AtLogOn` default is fine — just log
+> in after a reboot.
+
 Verify after install:
 
 ```powershell
 Get-ScheduledTask -TaskName "pmq supervisor"
 Start-ScheduledTask -TaskName "pmq supervisor"   # don't wait for logon
 # 5 minutes later:
-pmq state                                                 # fresh STATE.md timestamp
+pmq status                                                # fresh STATE.md timestamp
 ```
 
 To uninstall:
@@ -300,6 +320,46 @@ To uninstall:
 ```powershell
 .\scripts\uninstall-autostart.ps1
 ```
+
+## Forward-test gate override (small-bankroll first-live)
+
+For a first-live deploy at small bankroll (e.g. $100) where you want
+to ship a module that hasn't yet hit the n>=20 / n>=30 forward-test
+threshold, set the override env var **explicitly** in `.env`:
+
+```
+PMQ_FORWARD_TEST_GATE_OVERRIDE=lip_mm
+```
+
+Behaviour:
+- The gate skips the listed module(s) at startup. Other modules are
+  still gated normally.
+- A CRITICAL alert fires once per startup (`forward_test_gate_override_active`)
+  so the bypass is visible in ALERTS.md, the dashboard, and your phone.
+- The startup banner prints in red/bold to stderr.
+- `pmq readiness --mode=live` reports the bypass instead of silently OK'ing it.
+
+Risk envelope when overriding: the safety net becomes
+`KALSHI_BANKROLL_USD_LIVE` × per-event cap (5%) × per-module cap
+(20%) plus the daily-loss kill switch (5% bankroll). At $100 live
+that's $5 / $20 / $5 — bounded, but real. Remove the env var the
+moment you've gathered enough live evidence to promote properly.
+
+## `pmq start` vs `pmq watch` vs `python -m src.live.supervisor`
+
+Three ways to launch — pick by what you need to see:
+
+| Command | Mode | When |
+|---|---|---|
+| `pmq watch` | **FOREGROUND** | First live deploy. See startup banners (mode + override) and stdout live. Ctrl+C stops cleanly. |
+| `pmq start` (in PowerShell with profile.ps1) | **BACKGROUND** | Day-to-day. Spawns hidden window via wscript, acquires PID lock, returns immediately. Stdout goes to logs only. |
+| `pmq start` / `pmq runner` (any other shell) | FOREGROUND | Fallback when profile.ps1 isn't loaded — falls through to the CLI's foreground command. |
+| `venv\Scripts\python -m src.live.supervisor` | FOREGROUND | The lowest-level call. Same as `pmq watch`. |
+
+**Recommended live-deploy sequence**:
+1. `pmq watch` for the first 1-2 hours — read the red/bold banners, confirm the override alert fires, confirm the heartbeat starts.
+2. `Ctrl+C` once everything looks healthy.
+3. `pmq start` to relaunch in background. Now you can close the shell without killing the bot.
 
 ## Running the bot
 
@@ -362,7 +422,7 @@ Stop-ScheduledTask -TaskName "pmq supervisor"
 ```
 
 If you need a true graceful stop for a hard scheduled-task termination,
-foreground the bot first (open a PowerShell, attach with `pmq state`
+foreground the bot first (open a PowerShell, attach with `pmq watch`
 to find pid, focus the parent terminal, Ctrl+C). Or set
 `KALSHI_MODE=paper` so there are no resting orders to worry about.
 
@@ -421,8 +481,10 @@ All timestamps display in PT (Pacific Time) via
 `zoneinfo.ZoneInfo("America/Los_Angeles")`. Hover any timestamp to see
 the original UTC.
 
-Key sections worth knowing:
-- `/now` (Overview) — daily landing. KPI strip with bankroll, P&L,
+Key sections worth knowing (URL → display label in nav):
+- `/now` → **Overview** (daily landing — canonical name is "Overview";
+  the URL stays `/now` for back-compat with bookmarks, and `/overview`
+  is aliased to the same handler). KPI strip with bankroll, P&L,
   open positions, CLV per contract. Pipeline pulse + last-fill age.
 - `/performance` — equity curve, CLV scatter, Sortino comparison,
   per-module drilldowns. **LIP shadow rebate** section (session-19)
@@ -432,6 +494,11 @@ Key sections worth knowing:
 - `/fills` — execution analytics including CLV scatter against
   settled fills.
 - `/funnel` — signal → quote → fill conversion per module/venue.
+- `/analyze` — **(audit-23.16)** strategy breakdowns: FLB per-Bürgi-
+  band win rate, Le-2026 per-domain P&L, per-fee-type performance,
+  per-TTC bucket, CLV-vs-closing-line (Bürgi canonical edge), empirical
+  α vs Le prior, universe-scan stats. Live-updated from `fills` JOIN
+  `market_resolutions`; honours mode + module + days filters.
   Diagnoses "why no fills" with risk-block + price-distance breakdown.
 - `/markets` — watchlist with liquidity bucket (liquid / thin / wide).
 - `/strategies?module=flb_residual` — FLB drilldown including
