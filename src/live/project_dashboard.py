@@ -1939,15 +1939,23 @@ def _equity_components(mode: Optional[str] = None) -> dict:
     the $19 deployed.
     Post-fix: bankroll=$100 (cap), equity=$100+$0.09=$100.09. Correct.
     """
-    from src.core.positions import list_positions
+    # Audit-23.18 follow-up F6: consolidate per-(ticker, venue, mode)
+    # rows BEFORE summing collateral. Pre-fix, a KXWTI position with
+    # flb_residual +8 and manual_flatten −4 = +4 net was counted as
+    # 8 × $0.94 + 4 × $0.93 = $11.24 of locked capital, but the real
+    # exposure on the +4 net is only ~$3.75. This card feeds the
+    # "Available" calc (bankroll − collateral) so over-counted
+    # collateral artificially shrinks available trading budget too.
+    # See `consolidated_view` in src/core/positions.py.
+    from src.core.positions import list_positions, consolidated_view
     from src.core.config import get_settings
     s = get_settings()
     effective_mode = (mode or s.mode or "paper").lower()
     is_live = effective_mode in ("live", "demo")
     bankroll = float(_bankroll_dynamic_usd(mode=effective_mode))
-    open_positions = list_positions(
+    open_positions = consolidated_view(list_positions(
         include_closed=False, mode_filter=effective_mode,
-    )
+    ))
     unrealised = sum(
         (float(p.unrealised_pnl_usd or 0) for p in open_positions), 0.0,
     )
