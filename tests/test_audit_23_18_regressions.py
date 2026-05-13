@@ -543,6 +543,106 @@ def test_startup_repair_refuses_on_unrecoverable_drift():
     assert "KXUNRECOVERED-1" in summary["sample_drift"]
 
 
+def _insert_fill_raw(
+    *, ticker: str, module: str, action: str, side: str, qty: int,
+    fill_price: str, ts: str, kalshi_order_id: str = "kal-x",
+    client_order_id: str = "pmq-x", trade_id: Optional[str] = None,
+) -> None:
+    with db.cursor() as c:
+        c.execute(
+            """INSERT INTO fills
+            (ts, mode, module_id, market_ticker, side, action, qty,
+             fill_price, fee, simulated, client_order_id, kalshi_order_id,
+             venue, trade_id)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                ts, "live", module, ticker, side, action, qty,
+                fill_price, "0.005", 0,
+                client_order_id, kalshi_order_id, "kalshi", trade_id,
+            ),
+        )
+
+
+def test_cross_module_offset_moves_to_closed():
+    """Audit-23.18 follow-up: when two modules' fills on the same
+    (ticker, venue, mode) sum to 0 net_yes, both rows move from
+    'open' to 'manual_close' so the dashboard's open table matches
+    Kalshi 1:1.
+
+    The KXAAAGASM-5.00/-5.10 2026-05-13 incident: lip_mm opened a
+    LONG NO position; operator's manual_flatten opened an offsetting
+    LONG YES; per-module each had net != 0 (so leaked into 'open'),
+    but cross-module net = 0 (so Kalshi shows no position).
+    """
+    from src.core.positions import list_positions
+
+    # lip_mm BUY YES 5@$0.20 (= +5 YES) — opens
+    _insert_fill_raw(
+        ticker="KXOFFSET-1", module="lip_mm", action="buy", side="yes",
+        qty=5, fill_price="0.20",
+        ts="2026-05-13T10:00:00+00:00",
+        kalshi_order_id="kal-offset-lip", client_order_id="pmq-lip-1",
+        trade_id="trade-lip-1",
+    )
+    # manual_flatten BUY NO 5@$0.80 (= -5 YES) — closes
+    _insert_fill_raw(
+        ticker="KXOFFSET-1", module="manual_flatten", action="buy",
+        side="no", qty=5, fill_price="0.80",
+        ts="2026-05-13T14:00:00+00:00",
+        kalshi_order_id="kal-offset-mf", client_order_id="pmq-mf-1",
+        trade_id="trade-mf-1",
+    )
+    all_pos = list_positions(mode_filter="live", include_closed=True)
+    open_pos = [p for p in all_pos if p.market_ticker == "KXOFFSET-1"
+                and p.market_result is None]
+    closed_pos = [p for p in all_pos if p.market_ticker == "KXOFFSET-1"
+                  and p.market_result is not None]
+    # Both rows must be in CLOSED, none in OPEN
+    assert open_pos == [], (
+        f"Cross-module offset leaked into open: {open_pos}"
+    )
+    assert len(closed_pos) == 2
+    # Both rows tagged manual_close (cross-module offset variant)
+    for p in closed_pos:
+        assert p.market_result == "manual_close"
+
+
+def test_consolidated_view_merges_per_ticker():
+    """Audit-23.18 follow-up: `consolidated_view` collapses
+    (ticker, venue, mode) rows across modules into one display row.
+
+    KXWTI-T94.99 case: flb_residual +8 YES and manual_flatten -4 YES
+    → one merged row with net_yes=+4, module label
+    'flb_residual+manual_flatten'."""
+    from src.core.positions import list_positions, consolidated_view
+
+    _insert_fill_raw(
+        ticker="KXMERGE-1", module="flb_residual", action="buy",
+        side="yes", qty=8, fill_price="0.94",
+        ts="2026-05-13T11:00:00+00:00",
+        kalshi_order_id="kal-merge-1", client_order_id="pmq-flb-merge-1",
+        trade_id="trade-merge-1",
+    )
+    _insert_fill_raw(
+        ticker="KXMERGE-1", module="manual_flatten", action="buy",
+        side="no", qty=4, fill_price="0.07",
+        ts="2026-05-13T13:00:00+00:00",
+        kalshi_order_id="kal-merge-2", client_order_id="pmq-mf-merge-1",
+        trade_id="trade-merge-2",
+    )
+    per_module = [
+        p for p in list_positions(mode_filter="live", include_closed=False)
+        if p.market_ticker == "KXMERGE-1"
+    ]
+    assert len(per_module) == 2  # one per module
+    merged = consolidated_view(per_module)
+    assert len(merged) == 1
+    m = merged[0]
+    assert m.net_yes == 4  # +8 from flb, -4 from manual_flatten
+    assert "flb_residual" in m.module_id
+    assert "manual_flatten" in m.module_id
+
+
 def test_startup_repair_zero_drift_after_ingest():
     """When REST has the fill AND positions match after ingest, the
     pre-flight returns ok=True. End-to-end happy path."""

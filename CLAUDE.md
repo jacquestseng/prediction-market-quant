@@ -142,7 +142,7 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of audit-23.18 (2026-05-13):
 
 - **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq`. Polymarket added as second venue per revised P5.
-- **~28,000 LOC src + 10,000 LOC tests, 512 tests (all passing).** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~55s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
+- **~28,000 LOC src + 10,000 LOC tests, 514 tests (all passing).** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~55s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
 - **Modules** (current optimized config — see `flb_config.py` + `lip_mm_config.py` for tuned constants):
   - **Module 0 lip_mm** — Kalshi-only market maker. Post-at-inside with AS-derived ceiling + skew floor (NOT canonical Avellaneda-Stoikov — see `lip_mm_canonical_form` memory). Cap=15 per market, hard ceiling 2×cap, aggregate 100. **Audit-23.15 EV gates**: two-sided rebate gate (single-sided fills back off to no-rebate score), cross-strike correlation guard (`event_position_fn`), annualized-return gate `MIN_LIP_ANNUALIZED_RETURN_PCT=2%`, realistic `LIP_QUALIFYING_FRACTION=0.65` discount on rebate accrual, hard horizon `MAX_HORIZON_DAYS=45`. Excluded series: sports player props (KXMLBHR/HIT/KS/etc), in-play (KXNHLFIRSTGOAL, KXNBASPREAD), intraday crypto/index, news-driven (KXLLM*, KXALBUMEQUIV), and all daily/weekly/monthly oil+gas (KXAAAGASD/M, KXWTID/M, KXBRENT*).
   - **Module 5 flb_residual** — favorite-longshot residual; **session-19 canonical form: always BUY the favorite side** (no SELL paths). Tuned: favorite band `[0.78, 0.97]`, longshot `[0.01, 0.22]`, max TTR 30d, Kelly 0.25, edge floor $0.003, min annualized EV 5%, min TTR 60min. Per-ticker cap 12, aggregate 200. **Audit-23.16**: per-Bürgi-band realised win rate tracking via `analytics.flb_band_breakdown` — surfaces band-specific underperformance before aggregate kill criterion trips.
@@ -672,6 +672,32 @@ The 8 pre-existing `module_id='unknown'` fills (from manflatten
   DOES do the kid lookup correctly; the gap was only in the one-
   shot historical script.
 
+**Follow-up F5 — Dashboard 1:1 with Kalshi**
+Operator-stated goal: "make the dashboard's open positions match
+Kalshi's UI 1:1, not split per-module". Two-part fix in
+`src/core/positions.py`:
+
+  (a) **Cross-module offset detection** in `list_positions`. When
+      sibling rows on the same `(ticker, venue, mode)` sum to
+      `net_yes = 0` across modules (e.g., lip_mm BUY YES 5 closed
+      by manual_flatten BUY NO 5), both rows are tagged
+      `market_result='manual_close'` and move from `open_pos` to
+      the closed section. Pre-fix the per-module net was non-zero
+      so they leaked into 'open' as ghost positions
+      (KXAAAGASM-5.00/-5.10 incident, 2026-05-13).
+
+  (b) **`consolidated_view(positions)`** helper merges per-module
+      rows on the same `(ticker, venue, mode)` into a single
+      display row when net_yes != 0 (e.g., KXWTI-T94.99 with
+      flb_residual +8 and manual_flatten -4 collapses to one row
+      `flb_residual+manual_flatten` net_yes=+4). Used by
+      `project_dashboard._page_positions` for the open table.
+
+Closed positions keep their per-module attribution (per-module
+P&L is the analytics primary key). 13 dashboard rows on the
+2026-05-13 incident snapshot → 6 open after fix, matching the 6
+live Kalshi positions.
+
 ### Restart resilience contract (new in audit-23.18 follow-up)
 
 Operator promise: **`pmq start`, `pmq stop`, computer crash, power
@@ -685,7 +711,8 @@ state before placing a new order.**
   * `scripts/audit_23_18_repair.py` is the operator forensic tool
     (dry-run by default; `--apply` to repair manually).
 
-  512 tests passing (was 508 pre-followup, +4 startup_repair).
+  514 tests passing (was 508 pre-followup; +4 startup_repair,
+  +2 cross-module offset + consolidated_view).
 
 
 2026-05-13 (session 23.17 — mode-env pollution defense, LIP net-edge

@@ -624,16 +624,52 @@ def list_positions(
             event_ticker=position_event_ticker,
         ))
 
+    # Audit-23.18 follow-up: cross-module offset detection.
+    # When manual_flatten (or another module) closes a position that
+    # the original module opened, the resulting (ticker, venue, mode)
+    # has two `Position` rows with opposing net_yes that sum to zero
+    # across modules. Each per-module row has net_yes != 0 in
+    # isolation, so the legacy `manual_pos` filter (net_yes == 0)
+    # didn't catch them — they leaked into `open_pos` and the
+    # dashboard showed 4 "open" rows for tickers that are actually
+    # 0 on Kalshi (KXAAAGASM-5.00 + KXAAAGASM-5.10 incident,
+    # 2026-05-13). Compute per-(ticker, venue, mode) net across
+    # modules; any ticker whose net = 0 AND has >1 row is a cross-
+    # module offset — move all its rows to manual_close so they
+    # render in the closed section, not as open positions.
+    per_ticker_net: dict[tuple, int] = {}
+    per_ticker_count: dict[tuple, int] = {}
+    for p in positions:
+        if p.market_result is not None:
+            continue  # settled rows don't participate in offset detection
+        k = (p.market_ticker, p.venue, p.mode)
+        per_ticker_net[k] = per_ticker_net.get(k, 0) + p.net_yes
+        per_ticker_count[k] = per_ticker_count.get(k, 0) + 1
+    cross_offset_tickers: set[tuple] = {
+        k for k, net in per_ticker_net.items()
+        if net == 0 and per_ticker_count[k] > 1
+    }
+
     # Three buckets:
-    #   open      — net_yes != 0, no settlement
+    #   open      — net_yes != 0, no settlement, NOT in a cross-module
+    #               offset group
     #   resolved  — market settled (yes/no/void)
     #   manual    — net_yes == 0 but no settlement (closed by offset
-    #                before the market resolved). The buy and the sell
-    #                already produced cash, so realised P&L is the
-    #                negation of notional minus fees.
-    open_pos = [p for p in positions if p.net_yes != 0 and p.market_result is None]
+    #                before the market resolved). OR rows belonging to
+    #                a cross-module offset group (audit-23.18 follow-up).
+    def _is_cross_offset(_p: Position) -> bool:
+        return (_p.market_ticker, _p.venue, _p.mode) in cross_offset_tickers
+
+    open_pos = [
+        p for p in positions
+        if p.net_yes != 0 and p.market_result is None and not _is_cross_offset(p)
+    ]
     resolved_pos = [p for p in positions if p.market_result is not None]
-    manual_pos = [p for p in positions if p.net_yes == 0 and p.market_result is None]
+    manual_pos = [
+        p for p in positions
+        if p.market_result is None
+        and (p.net_yes == 0 or _is_cross_offset(p))
+    ]
     # For manual closes, compute realised from cash flow. The positions
     # we built above have notional_usd = sum(signed_qty * fill_price);
     # for net_yes=0 the position is fully offset, so realised =
@@ -835,4 +871,180 @@ def positions_summary(positions: list[Position]) -> dict:
     }
 
 
-__all__ = ["Position", "list_positions", "positions_summary"]
+def consolidated_view(positions: list[Position]) -> list[Position]:
+    """Audit-23.18 follow-up: group per-module Position rows into a
+    per-(ticker, venue, mode) view.
+
+    Why: the dashboard's open-positions table shows ONE row per
+    Position object, but `list_positions` keys on
+    (ticker, venue, module, mode) so a position opened by one module
+    and partially closed by another (e.g., lip_mm + manual_flatten on
+    KXWTI-T94.99) renders as TWO rows for ONE Kalshi position. The
+    operator-stated goal is "make the dashboard match Kalshi 1:1" —
+    this helper merges sibling rows into a single display row.
+
+    Per-module Position objects from `list_positions` are still
+    available for analytics (per-module CLV, P&L attribution).
+
+    Merge rules:
+      - module_id: '+'-joined list of contributing modules (sorted)
+      - net_yes: sum across modules
+      - n_fills, n_contracts_traded, n_orders: sum
+      - notional_usd, fees_paid, realised_pnl_usd,
+        partial_realised_pnl_usd: sum
+      - avg_fill_price: weighted by |signed contribution| to net
+        (best-effort; FIFO across modules isn't reconstructable from
+        per-module results without re-reading fills)
+      - mtm_mid, mtm_ts, expires_ts, days_to_expiry: copied from
+        any row (same per-ticker)
+      - unrealised_pnl_usd: RECOMPUTED from net_yes × mtm_mid -
+        notional - fees (cross-module net is what's actually MTM'd)
+      - open_ts: earliest across modules
+      - last_fill_ts: latest across modules
+      - days_held: recomputed
+      - annualized_return_pct, realised_return_pct: recomputed if
+        closed, None otherwise
+    """
+    if not positions:
+        return []
+    grouped: dict[tuple[str, str, str], list[Position]] = {}
+    for p in positions:
+        grouped.setdefault((p.market_ticker, p.venue, p.mode), []).append(p)
+
+    merged: list[Position] = []
+    for (ticker, venue, mode), rows in grouped.items():
+        if len(rows) == 1:
+            merged.append(rows[0])
+            continue
+        # Multiple modules on this (ticker, venue, mode). Merge.
+        net_yes = sum(r.net_yes for r in rows)
+        n_fills = sum(r.n_fills for r in rows)
+        n_contracts_traded = sum(r.n_contracts_traded for r in rows)
+        n_orders = sum(r.n_orders for r in rows)
+        notional = sum((r.notional_usd for r in rows), Decimal("0"))
+        fees = sum((r.fees_paid for r in rows), Decimal("0"))
+        realised = sum(
+            (r.realised_pnl_usd or Decimal("0") for r in rows),
+            Decimal("0"),
+        )
+        partial = sum(
+            (r.partial_realised_pnl_usd or Decimal("0") for r in rows),
+            Decimal("0"),
+        )
+        # Weighted avg_fill_price by |signed contribution|. When net=0
+        # use weighted-by-|qty| over all fills (fallback).
+        denom = sum(abs(r.net_yes) for r in rows)
+        if denom > 0:
+            avg_fill = (
+                sum(
+                    Decimal(abs(r.net_yes)) * (r.avg_fill_price or Decimal("0"))
+                    for r in rows
+                ) / Decimal(denom)
+            ).quantize(Decimal("0.0001"))
+        else:
+            qdenom = sum(r.n_contracts_traded for r in rows)
+            if qdenom > 0:
+                avg_fill = (
+                    sum(
+                        Decimal(r.n_contracts_traded) * (r.avg_fill_price or Decimal("0"))
+                        for r in rows
+                    ) / Decimal(qdenom)
+                ).quantize(Decimal("0.0001"))
+            else:
+                avg_fill = rows[0].avg_fill_price
+        # mtm + expires shared across modules (same ticker)
+        mtm_mid = next((r.mtm_mid for r in rows if r.mtm_mid is not None), None)
+        mtm_ts = next((r.mtm_ts for r in rows if r.mtm_ts is not None), None)
+        expires_ts = next(
+            (r.expires_ts for r in rows if r.expires_ts is not None), None
+        )
+        days_to_expiry = next(
+            (r.days_to_expiry for r in rows if r.days_to_expiry is not None), None
+        )
+        # Unrealised recompute from the NET position
+        unrealised: Optional[Decimal] = None
+        if mtm_mid is not None and net_yes != 0:
+            terminal = Decimal(net_yes) * mtm_mid
+            unrealised = (terminal - notional - fees).quantize(Decimal("0.01"))
+        # Timestamps
+        open_ts = min(r.open_ts for r in rows)
+        last_fill_ts = max(r.last_fill_ts for r in rows)
+        # Settled — only meaningful if ALL rows settled with the same
+        # result (cross-module open positions never have market_result
+        # set unless the market settled).
+        settled_rows = [r for r in rows if r.market_result is not None]
+        if settled_rows and len(settled_rows) == len(rows):
+            mr = settled_rows[0].market_result
+            settled_ts = settled_rows[0].settled_ts
+            settle_cents = settled_rows[0].settlement_value_cents
+        else:
+            mr = None
+            settled_ts = None
+            settle_cents = None
+        # Days held
+        days_held: Optional[float] = None
+        try:
+            t0 = datetime.fromisoformat(open_ts.replace("Z", "+00:00"))
+            t1_str = settled_ts or last_fill_ts
+            t1 = datetime.fromisoformat(t1_str.replace("Z", "+00:00"))
+            days_held = max(
+                1.0 / 24.0, (t1 - t0).total_seconds() / 86400.0,
+            )
+        except (TypeError, ValueError):
+            pass
+        # Returns (closed only) — same formula as per-module path.
+        ann_ret: Optional[float] = None
+        realised_ret: Optional[float] = None
+        if mr is not None and realised != 0 and abs(notional) > Decimal("0.01"):
+            try:
+                qty_abs = abs(float(net_yes))
+                yes_eq = float(avg_fill) if avg_fill is not None else 0.0
+                if net_yes >= 0:
+                    cap = qty_abs * yes_eq
+                else:
+                    cap = qty_abs * (1.0 - yes_eq)
+                base = cap if cap > 1e-9 else abs(float(notional))
+                rate = float(realised) / base
+                realised_ret = rate * 100.0
+                if days_held is not None and days_held >= 7.0:
+                    ann_ret = rate * (365.0 / days_held) * 100.0
+            except (ArithmeticError, TypeError, ValueError):
+                pass
+        # module_id label
+        mods = sorted({r.module_id for r in rows if r.module_id})
+        mod_label = "+".join(mods) if mods else "multiple"
+        merged.append(Position(
+            market_ticker=ticker,
+            venue=venue,
+            module_id=mod_label,
+            mode=mode,
+            net_yes=net_yes,
+            open_ts=open_ts,
+            last_fill_ts=last_fill_ts,
+            n_fills=n_fills,
+            n_contracts_traded=n_contracts_traded,
+            avg_fill_price=avg_fill,
+            notional_usd=notional.quantize(Decimal("0.01")),
+            fees_paid=fees.quantize(Decimal("0.0001")),
+            settled_ts=settled_ts,
+            settlement_value_cents=settle_cents,
+            market_result=mr,
+            realised_pnl_usd=realised.quantize(Decimal("0.01")) if mr is not None else None,
+            partial_realised_pnl_usd=(
+                partial.quantize(Decimal("0.01")) if (mr is None and net_yes != 0 and partial != 0) else None
+            ),
+            mtm_mid=mtm_mid,
+            mtm_ts=mtm_ts,
+            unrealised_pnl_usd=unrealised,
+            expires_ts=expires_ts,
+            days_to_expiry=days_to_expiry,
+            n_orders=n_orders,
+            days_held=days_held,
+            annualized_return_pct=ann_ret,
+            realised_return_pct=realised_ret,
+            event_ticker=rows[0].event_ticker,
+        ))
+    return merged
+
+
+__all__ = ["Position", "list_positions", "positions_summary", "consolidated_view"]

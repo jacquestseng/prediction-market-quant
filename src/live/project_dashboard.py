@@ -8246,7 +8246,17 @@ def _page_positions(query: dict | None = None) -> str:
             if fee_lookup.get((p.venue, p.market_ticker), "quadratic") == flt_fee_tier
         ]
     summary = positions_summary(positions)
-    open_pos = [p for p in positions if p.market_result is None]
+    # Audit-23.18 follow-up: consolidate cross-module rows for display
+    # so the open table shows one row per Kalshi position (was: one row
+    # per (ticker, module) which split KXWTI flb+manual_flatten + KXAPRPOTUS
+    # manual+lip into two rows each, confusing operators trying to
+    # match the dashboard against Kalshi's UI). Closed rows keep their
+    # per-module attribution because settlement P&L attribution by
+    # module is the analytics primary key.
+    from src.core.positions import consolidated_view as _consolidated_view
+    open_pos = _consolidated_view(
+        [p for p in positions if p.market_result is None]
+    )
     closed_pos = [p for p in positions if p.market_result is not None]
 
     # Audit-23.14: filter bar simplified to a single inline form —
