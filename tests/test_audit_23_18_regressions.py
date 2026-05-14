@@ -1146,6 +1146,61 @@ def test_cancel_before_replace_query_shape():
     )
 
 
+def test_lip_per_emit_spread_guard_f23():
+    """Audit-23.18 F23: spread check at EMIT time, not just universe-
+    refresh time.
+
+    KXKLAR-26MAYCONS-122000000 (2026-05-14) slipped past the
+    universe-refresh spread cap because at refresh-time the spread
+    was tight (≤3¢). Between refreshes, retail flow widened the book
+    to bid $0.13 / ask $0.36 (23¢ spread) but the bot kept emitting
+    because the universe check doesn't re-run inside the 5-min
+    window.
+
+    Post-F23: every emission also checks the live snap's spread.
+    If (yes_ask - yes_bid) > LIP_MAX_SPREAD_CENTS, skip emission."""
+    import asyncio
+    from datetime import datetime, timezone
+    from decimal import Decimal as _D
+    from src.strategies.lip_market_maker import LIPMarketMaker
+    from src.core.domain import Market, OrderBookSnapshot
+
+    lip = LIPMarketMaker(
+        module_id="lip_mm",
+        per_market_inventory_cap=15,
+        bankroll_usd=_D("100"),
+        position_fn=lambda t: 0,
+    )
+    market = Market(
+        ticker="KX-WIDE",
+        event_ticker="KX-WIDE",
+        series_ticker="KX-WIDE",
+        status="active",
+        yes_bid=_D("0.40"),
+        yes_ask=_D("0.60"),
+        no_bid=_D("0.40"),
+        no_ask=_D("0.60"),
+        last_price=_D("0.50"),
+        volume=10000,
+        open_interest=10000,
+        fee_type="quadratic",
+    )
+    # 20¢ spread: yes_bid=$0.40, no_bid=$0.40 → yes_ask=1-0.40=$0.60
+    # spread = 0.60 - 0.40 = 0.20 = 20¢ — well above LIP_MAX_SPREAD_CENTS (3)
+    snap = OrderBookSnapshot(
+        ticker="KX-WIDE",
+        ts=datetime.now(timezone.utc),
+        yes_dollars=((_D("0.40"), _D("100")),),
+        no_dollars=((_D("0.40"), _D("100")),),
+    )
+    sigs = list(asyncio.run(lip.on_orderbook(snap, market)))
+    # No emissions on wide-spread book — pre-F23 this emitted because
+    # only the universe refresh checked spread.
+    assert sigs == [], (
+        f"F23 should suppress emit on 20+c spread; got {len(sigs)} signals"
+    )
+
+
 def test_startup_repair_zero_drift_after_ingest():
     """When REST has the fill AND positions match after ingest, the
     pre-flight returns ok=True. End-to-end happy path."""

@@ -80,17 +80,21 @@ async def test_flb_emits_favorite_buy_signal():
 async def test_lip_mm_only_emits_for_lip_markets():
     s = LIPMarketMaker(bankroll_usd=Decimal("1000"))
     # Non-LIP market — no signals (regardless of mid).
+    # Audit-23.18 F23: spread must be ≤ LIP_MAX_SPREAD_CENTS=3 now
+    # that the per-emit spread guard fires. yes_bid=0.48 + no_bid=0.50
+    # gives yes_ask=0.50, spread=2¢ (within cap).
     sigs_off = list(await s.on_orderbook(
-        _snap("KX1", yes_bid="0.45", no_bid="0.50"),
+        _snap("KX1", yes_bid="0.48", no_bid="0.50"),
         _market("KX1", lip=False),
     ))
     assert sigs_off == []
-    # LIP market with mid in the [0.10, 0.90] band — at least one
+    # LIP market with mid in the [0.22, 0.78] band — at least one
     # quote-side signal. Audit-23.13: must use an in-band mid because
     # on_orderbook now re-checks mid against LIP_MIN/MAX_MID
     # (previously only checked at watchlist refresh).
+    # Audit-23.18 F23: spread also tightened to 2¢.
     sigs_on = list(await s.on_orderbook(
-        _snap("KX2", yes_bid="0.45", no_bid="0.50"),  # mid = 0.475
+        _snap("KX2", yes_bid="0.48", no_bid="0.50"),  # mid=0.49, spread=2¢
         _market("KX2", lip=True),
     ))
     assert len(sigs_on) >= 1

@@ -586,6 +586,28 @@ class LIPMarketMaker(Strategy):
         if effective_mid is not None:
             if effective_mid < self._lip_min_mid or effective_mid > self._lip_max_mid:
                 return ()
+
+        # Audit-23.18 F23: per-emit spread guard. Pre-fix the
+        # LIP_MAX_SPREAD_CENTS check only fired in `preferred_markets_
+        # kalshi` (universe selector at watchlist-refresh, every 5min).
+        # Within that window the spread can WIDEN from 3¢ to 20¢+
+        # without re-filtering — exactly what KXKLAR-26MAYCONS-122000000
+        # did (bid $0.13 / ask $0.36 = 23¢ spread when the bot quoted
+        # bid yes@$0.14, mid=$0.245). A 23¢ spread on a 5¢-min-mid
+        # market means the book is dominated by one-sided retail
+        # flow — quoting INTO that flow is adverse selection by
+        # definition. Now: per-emit spread check. If bid/ask spread
+        # exceeds LIP_MAX_SPREAD_CENTS (3¢), skip emission until the
+        # natural book tightens up.
+        if (
+            snap.best_yes_bid is not None
+            and snap.best_no_bid is not None
+        ):
+            _yes_ask = Decimal("1") - snap.best_no_bid
+            if _yes_ask > snap.best_yes_bid:
+                _spread_cents = int(((_yes_ask - snap.best_yes_bid) * Decimal(100)).quantize(Decimal("1")))
+                if _spread_cents > self._lip_max_spread_cents:
+                    return ()
         ms = self._state.get(market.ticker)
         if ms is None:
             ms = _MarketState(market=market)

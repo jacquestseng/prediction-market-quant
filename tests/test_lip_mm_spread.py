@@ -210,8 +210,13 @@ def test_lip_mm_quotes_at_inside_when_room(monkeypatch):
     mid ± half_spread which falls below the natural inside on
     typical 2¢-spread markets.
 
-    Setup: bid=0.55, ask=0.60 (5¢ spread). LIP MM should bid 0.56
-    (= bid+1c, improving inside) and ask 0.59 (= ask-1c).
+    Setup: bid=0.57, ask=0.60 (3¢ spread — within LIP_MAX_SPREAD_CENTS).
+    LIP MM should bid 0.58 (= bid+1c, improving inside) and ask 0.59
+    (= ask-1c).
+
+    Audit-23.18 F23: pre-F23 used 5¢ spread (bid=0.55, ask=0.60).
+    With F23's per-emit spread guard that fails. Tightened to 3¢
+    which is within cap.
     """
     mm = LIPMarketMaker(
         bankroll_usd=Decimal("1000"),
@@ -222,12 +227,12 @@ def test_lip_mm_quotes_at_inside_when_room(monkeypatch):
         },
     )
     market = _mk_market(expires_in_days=7)
-    # Override the snapshot to give explicit bid/ask = 5¢ spread
+    # 3¢ spread = within LIP_MAX_SPREAD_CENTS
     snap = OrderBookSnapshot(
         ticker="KX-TEST-1",
         ts=datetime.now(timezone.utc),
-        yes_dollars=[(Decimal("0.55"), Decimal("100"))],
-        no_dollars=[(Decimal("0.40"), Decimal("100"))],  # → yes_ask = 1 - 0.40 = 0.60
+        yes_dollars=[(Decimal("0.57"), Decimal("100"))],
+        no_dollars=[(Decimal("0.40"), Decimal("100"))],  # → yes_ask = 0.60
     )
 
     async def go():
@@ -249,15 +254,15 @@ def test_lip_mm_quotes_at_inside_when_room(monkeypatch):
     sells = [s for s in signals if s.action == "sell"]
     assert buys, "expected buy signals"
     assert sells, "expected sell signals"
-    # Buy should be inside the spread (between 0.56 and 0.59) — close
-    # to bid+1c (0.56). Allow 1c slack for skew.
+    # 3¢ spread: bid=0.57, ask=0.60. LIP MM should bid 0.58 (= bid+1c)
+    # and ask 0.59 (= ask-1c). Allow 1c slack for inventory skew.
     for b in buys:
-        assert Decimal("0.55") <= b.fair_value <= Decimal("0.59"), (
-            f"BUY {b.fair_value} should be inside 0.55-0.59 spread"
+        assert Decimal("0.57") <= b.fair_value <= Decimal("0.59"), (
+            f"BUY {b.fair_value} should be inside 0.57-0.59 spread"
         )
     for s in sells:
-        assert Decimal("0.56") <= s.fair_value <= Decimal("0.60"), (
-            f"SELL {s.fair_value} should be inside 0.56-0.60 spread"
+        assert Decimal("0.58") <= s.fair_value <= Decimal("0.60"), (
+            f"SELL {s.fair_value} should be inside 0.58-0.60 spread"
         )
 
 
