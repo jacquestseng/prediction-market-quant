@@ -473,9 +473,19 @@ def assert_kalshi_live_gating(*, active_module_ids: list[str]) -> None:
     # check filters these out (readiness_check.py:313); the runner
     # must do the same to avoid a paper→live skew.
     _GATED_KALSHI_MODULES = frozenset({"lip_mm", "flb_residual"})
+    # Audit-24 P2: filter modules whose per-module override demotes
+    # them out of live mode. If lip_mm is overridden to 'paper' via
+    # logs/module_modes.json, it's not actually going to write to Kalshi
+    # live, so the forward-test gate doesn't need to gate it.
+    # Modules NOT in the override file fall back to the global KALSHI_MODE,
+    # which IS 'live' in this code path (we only enter this function when
+    # KALSHI_MODE=live), so they remain gated.
+    from src.core.module_modes import load_module_modes
+    module_overrides = load_module_modes()
     kalshi_modules = [
         m for m in active_module_ids
         if m in _GATED_KALSHI_MODULES
+        and module_overrides.get(m, "live") == "live"
     ]
     overrides = _get_gate_override_modules()
     passed, reason, bypassed = _has_forward_test_passed(
@@ -570,6 +580,16 @@ def assert_polymarket_live_gating(*, active_module_ids: list[str]) -> None:
     pm_relevant = [
         m for m in active_module_ids
         if m.startswith("cross_venue_") or m in ("flb_residual", "informed_flow_fader")
+    ]
+    # Audit-24 P2: filter modules whose per-module override demotes them
+    # out of live mode (same rationale as the Kalshi gate above). A
+    # module overridden to 'paper' isn't actually writing live, so the
+    # forward-test gate doesn't need to gate it.
+    from src.core.module_modes import load_module_modes
+    _module_overrides = load_module_modes()
+    pm_relevant = [
+        m for m in pm_relevant
+        if _module_overrides.get(m, "live") == "live"
     ]
     # Audit-23.8: forward-test gate for PM (n>=30 + positive CLV per
     # PM-relevant module on the PM venue specifically). Backtest gate

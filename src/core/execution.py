@@ -526,8 +526,25 @@ class ExecutionLayer:
 
         # Pre-placement bid drift check (live/demo only — paper fills
         # against the simulator's latest book by definition).
+        # Audit-24 P2: resolve effective_mode FIRST so a per-module
+        # paper override correctly skips the drift abort. Pre-fix, a
+        # module routed to paper via override would still trigger the
+        # live-only drift abort because the global KALSHI_MODE was
+        # 'live', dropping signals on the floor instead of paper-filling.
+        order_venue = getattr(order, "venue", "kalshi")
+        if order_venue == "kalshi":
+            venue_default_mode = self.settings.mode
+        elif order_venue == "polymarket":
+            venue_default_mode = self.settings.polymarket_mode
+        else:
+            raise ModeViolation(f"unknown order venue: {order_venue!r}")
+        from src.core.module_modes import effective_mode_for_module
+        effective_mode = effective_mode_for_module(
+            module_id=module_id,
+            venue_default_mode=venue_default_mode,
+        )
         if (
-            self.settings.mode in ("live", "demo")
+            effective_mode in ("live", "demo")
             and scanner_yes_bid is not None
             and market.yes_bid is not None
         ):
@@ -547,16 +564,13 @@ class ExecutionLayer:
                 )
 
         # Per CLAUDE.md P6 (revised): each venue has an independent mode.
-        # The dispatch uses the venue-specific mode so a Kalshi-paper /
-        # PM-live setup correctly routes PM orders to _place_real while
-        # keeping Kalshi orders simulated.
-        order_venue = getattr(order, "venue", "kalshi")
-        if order_venue == "kalshi":
-            effective_mode = self.settings.mode
-        elif order_venue == "polymarket":
-            effective_mode = self.settings.polymarket_mode
-        else:
-            raise ModeViolation(f"unknown order venue: {order_venue!r}")
+        # Per audit-24 P2: per-module override (from
+        # logs/module_modes.json) wins over the venue default. Both
+        # already resolved above into ``effective_mode`` before the
+        # drift check. Use case: paper-validate a new strategy while
+        # live strategies (e.g. flb_residual) keep trading. The
+        # forward-test gate (P6.c) still applies on promotion from
+        # paper → live; the override is a routing flag, not a bypass.
 
         # PM has no demo. Reject explicitly so the routing intent is
         # unambiguous and the operator sees a clean error.

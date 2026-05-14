@@ -332,6 +332,21 @@ async def run_readiness_checks(*, target_mode: str = "live") -> list[CheckResult
         if m.startswith("cross_venue_")
         or m in ("flb_residual", "informed_flow_fader")
     ]
+    # Audit-24 P2: a module overridden to 'paper' via
+    # logs/module_modes.json is NOT writing live regardless of the
+    # global venue mode, so the forward-test gate doesn't need to gate
+    # it. Match the runner's assert_*_live_gating() filter so readiness
+    # and runtime agree.
+    from src.core.module_modes import load_module_modes
+    _module_overrides = load_module_modes()
+    kalshi_modules = [
+        m for m in kalshi_modules
+        if _module_overrides.get(m, "live") == "live"
+    ]
+    pm_modules = [
+        m for m in pm_modules
+        if _module_overrides.get(m, "live") == "live"
+    ]
     checks: list[CheckResult] = []
     checks.append(_check_db_writable())
     checks.append(_check_kalshi_key())

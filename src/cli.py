@@ -6,11 +6,13 @@ Invoked as `pmq <subcommand>` via scripts/profile.ps1, or directly via
 Run via:
     python -m src.cli <subcommand> [args]
 
-23 subcommands (per audit-23.8 prune + audit-24 module-control):
+26 subcommands (per audit-23.8 prune + audit-24 module-control):
   morning, doctor, readiness, predeploy, violations, status, trace,
   universe, metrics, report, backtest, alert-test, killcheck,
-  enable-module, disable-module, disabled-modules, panic-stop, stop,
-  flatten, db-compact, ingest-settlements, resolutions, reconcile.
+  enable-module, disable-module, disabled-modules,
+  set-module-mode, clear-module-mode, module-modes,
+  panic-stop, stop, flatten, db-compact, ingest-settlements,
+  resolutions, reconcile.
 
 Removed in audit-23.8: promote (broken — used legacy gates),
 drift (stale patterns), health (folded into doctor), state (folded
@@ -985,6 +987,74 @@ def cmd_disable_module(args) -> int:
     return 0
 
 
+def cmd_set_module_mode(args) -> int:
+    """Set a per-module mode override (audit-24 P2). Writes to
+    logs/module_modes.json. Use case: paper-validate a new strategy
+    while live strategies keep trading.
+
+    Module IDs are free-form text on purpose — operators may add new
+    strategies and the CLI shouldn't have to enumerate them. We warn
+    (but don't reject) when the module is not in the current
+    registry, in case it's a typo.
+    """
+    from src.core.module_modes import set_module_mode, load_module_modes
+    valid_modes = ("paper", "live", "demo", "backtest")
+    if args.mode not in valid_modes:
+        print(f"Invalid mode '{args.mode}'. "
+              f"Valid: {', '.join(valid_modes)}")
+        return 1
+    try:
+        set_module_mode(args.module, args.mode)
+    except ValueError as exc:
+        print(f"Failed: {exc}")
+        return 1
+    print(f"Set per-module override: {args.module} -> {args.mode}")
+    print("RESTART the runner for this to take effect "
+          "(running strategies stay in their pre-restart mode until "
+          "the next process start).")
+    if args.mode == "live":
+        print("NOTE: promotion to 'live' still requires the forward-test "
+              "gate (P6.c) on this module — restart will hard-fail if "
+              "the gate isn't met. Use PMQ_FORWARD_TEST_GATE_OVERRIDE "
+              "to bypass for first-deploy bootstrapping (logs a "
+              "CRITICAL alert).")
+    return 0
+
+
+def cmd_clear_module_mode(args) -> int:
+    """Remove a per-module mode override. Module falls back to the
+    venue's global mode (KALSHI_MODE / POLYMARKET_MODE)."""
+    from src.core.module_modes import clear_module_mode, load_module_modes
+    removed = clear_module_mode(args.module)
+    if not removed:
+        print(f"No override was set for '{args.module}' "
+              f"(it already follows the venue default).")
+        return 1
+    print(f"Cleared per-module override for '{args.module}'. "
+          f"It now falls back to the venue default at next runner "
+          f"restart.")
+    return 0
+
+
+def cmd_module_modes(args) -> int:
+    """List per-module mode overrides currently in effect."""
+    from src.core.module_modes import load_module_modes
+    from src.core.config import get_settings
+    current = load_module_modes()
+    s = get_settings()
+    print(f"Venue defaults: KALSHI_MODE={s.mode}  "
+          f"POLYMARKET_MODE={s.polymarket_mode}")
+    if not current:
+        print("No per-module overrides set. "
+              "All strategies follow the venue defaults above.")
+        return 0
+    print(f"\n{len(current)} per-module override(s) in effect:")
+    for mid, mode in sorted(current.items()):
+        print(f"  {mid:32s}  -> {mode}")
+    print("\nTo clear: `pmq clear-module-mode <module>`")
+    return 0
+
+
 def cmd_disabled_modules(args) -> int:
     """List currently disabled modules + when + why."""
     from src.core.kill_criteria import load_disabled_modules
@@ -1142,6 +1212,28 @@ def build_parser() -> argparse.ArgumentParser:
         "disabled-modules",
         help="list modules currently disabled (kill criteria + operator)",
     ).set_defaults(func=cmd_disabled_modules)
+
+    sp = sub.add_parser(
+        "set-module-mode",
+        help="set a per-module mode override (paper-test a strategy "
+             "while live ones keep running; RESTART runner to apply)",
+    )
+    sp.add_argument("module")
+    sp.add_argument("mode", choices=["paper", "live", "demo", "backtest"])
+    sp.set_defaults(func=cmd_set_module_mode)
+
+    sp = sub.add_parser(
+        "clear-module-mode",
+        help="remove a per-module mode override (module falls back "
+             "to KALSHI_MODE / POLYMARKET_MODE)",
+    )
+    sp.add_argument("module")
+    sp.set_defaults(func=cmd_clear_module_mode)
+
+    sub.add_parser(
+        "module-modes",
+        help="list per-module mode overrides currently in effect",
+    ).set_defaults(func=cmd_module_modes)
 
     sp = sub.add_parser(
         "readiness",
