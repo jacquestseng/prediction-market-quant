@@ -6,13 +6,13 @@ Invoked as `pmq <subcommand>` via scripts/profile.ps1, or directly via
 Run via:
     python -m src.cli <subcommand> [args]
 
-27 subcommands (per audit-23.8 prune + audit-24 module-control):
+28 subcommands (per audit-23.8 prune + audit-24 module-control):
   morning, doctor, readiness, predeploy, violations, status, trace,
   universe, metrics, report, backtest, alert-test, killcheck,
   strategies, enable-module, disable-module, disabled-modules,
   set-module-mode, clear-module-mode, module-modes,
-  panic-stop, stop, flatten, db-compact, ingest-settlements,
-  resolutions, reconcile.
+  panic-stop, stop, flatten, cancel-orders, db-compact,
+  ingest-settlements, resolutions, reconcile.
 
 Removed in audit-23.8: promote (broken — used legacy gates),
 drift (stale patterns), health (folded into doctor), state (folded
@@ -1369,7 +1369,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument(
         "target",
         help="market_ticker (e.g. KXAAAGASW-26MAY11-4.520) OR event "
-             "prefix (e.g. KXAAAGASW-26MAY11) to close all strikes",
+             "prefix (e.g. KXAAAGASW-26MAY11) to close all strikes. "
+             "Use 'all' or '*' to match every position (combine with "
+             "--module to flatten a whole strategy).",
     )
     sp.add_argument(
         "--module", default=None,
@@ -1379,7 +1381,41 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true",
         help="print the flatten plan but do not write fills",
     )
+    sp.add_argument(
+        "--live", action="store_true",
+        help="(audit-24) place REAL IOC taker orders against Kalshi "
+             "to close live positions. Requires KALSHI_MODE=live AND "
+             "--confirm. Without --live, defaults to paper-mode "
+             "synthetic close.",
+    )
+    sp.add_argument(
+        "--confirm", action="store_true",
+        help="required when --live is set; prevents accidental "
+             "real-money flatten.",
+    )
     sp.set_defaults(func=cmd_flatten)
+
+    # audit-24: cancel-orders — clear resting Kalshi maker orders for a
+    # disabled strategy so the disabled module's quotes don't keep
+    # filling against the runner until restart.
+    sp = sub.add_parser(
+        "cancel-orders",
+        help="(audit-24) cancel all still-resting Kalshi orders for "
+             "a given module (live mode only; --confirm required)",
+    )
+    sp.add_argument(
+        "--module", required=True,
+        help="module_id whose resting orders to cancel (e.g. lip_mm)",
+    )
+    sp.add_argument(
+        "--dry-run", action="store_true",
+        help="print what would be cancelled; do not actually cancel",
+    )
+    sp.add_argument(
+        "--confirm", action="store_true",
+        help="required: prevents accidental cancel storms",
+    )
+    sp.set_defaults(func=cmd_cancel_orders)
 
     # Audit-23.13: `pmq runner` (and `pmq start`) — fallback path for
     # operators not using the PowerShell profile.ps1 wrapper. The
@@ -1674,15 +1710,19 @@ def cmd_violations(args) -> int:
 
 
 def cmd_flatten(args) -> int:
-    """Paper-mode synthetic close: write counter-side fills at the
-    current market mid for every open position matching `target`.
+    """Close open positions matching `target`.
 
-    Use this to unwind cap-breach positions that were placed BEFORE
-    session-19 fixes landed. Live mode is REFUSED — closing live
-    positions belongs on the Kalshi UI where the operator can see
-    slippage in real time.
+    Modes:
+      DEFAULT (paper): synthesize a Fill at the current mid and insert
+        with simulated=True. Used to unwind cap-breach paper positions
+        without touching live cash.
+      --live + --confirm: place real IOC taker orders on Kalshi to
+        cross out of every matching live position. Requires an Order
+        Group (audit-24 P4 creates a fresh one for the flatten batch
+        so the server-side 15s circuit breaker covers each order).
+        Refuses without --confirm so a typo can't burn real money.
 
-    `target` matches in three ways (audit-23.13):
+    `target` matches in three ways:
       1. Exact market_ticker (close one strike)
       2. Event prefix — anything before the last hyphen segment
          (close all strikes of an event, e.g. KXAAAGASW-26MAY11)
@@ -1690,39 +1730,77 @@ def cmd_flatten(args) -> int:
          (close ALL events of a series, e.g. KXAAAGASW closes
          every KXAAAGASW-* across dates)
 
-    Implementation: synthesizes a Fill at the current mid_price and
-    inserts via db.insert_fill with simulated=True. The mid is
-    derived from the latest orderbook snapshot via
-    KalshiClient.get_orderbook. If no fresh book is available the
-    target is skipped with a warning.
+    --module narrows to a single module_id (e.g. --module=lip_mm).
 
-    Risk-manager rollups will refresh from positions on the next
-    cap-check cycle (5s TTL) and the breach disappears.
+    Implementation:
+      Paper: synthesizes a Fill at the cross-spread price (yes_bid for
+        SELL, yes_ask for BUY) and inserts via db.insert_fill with
+        simulated=True. Risk-manager rollups refresh on next cycle.
+      Live: builds an Order with IOC + post_only=False, gets a fresh
+        order_group_id, calls KalshiClient.create_order. WS user_fill
+        delivers the fill, runner._on_fill ingests it. Reconcile
+        catches anything WS missed.
     """
     import asyncio
     from decimal import Decimal as _D
     from src.core import db
     from src.core.config import get_settings, reset_settings_cache
-    from src.core.domain import Fill
-    from src.core.positions import list_positions
+    from src.core.domain import Fill, Order
+    from src.core.positions import list_positions, consolidated_view
     from src.core.venues.kalshi import KalshiClient
 
     reset_settings_cache()
     s = get_settings()
-    if str(s.mode) != "paper":
-        print(f"REFUSED: pmq flatten only runs in paper mode (current: {s.mode}).")
-        print("Live unwind belongs on the Kalshi UI where slippage is visible.")
-        return 2
-
     target = args.target.strip()
     module_filter = args.module
     dry_run = bool(args.dry_run)
+    live = bool(args.live)
+    confirm = bool(args.confirm)
 
-    positions = list_positions(include_closed=False, mode_filter="paper")
+    # Live-flatten safety gate. Live mode requires BOTH the operator
+    # set KALSHI_MODE=live AND the --confirm flag. Either missing →
+    # refuse. The --confirm is "I really mean it" friction.
+    if live:
+        if str(s.mode) != "live":
+            print(
+                f"REFUSED: --live requires KALSHI_MODE=live "
+                f"(current: {s.mode}). Set KALSHI_MODE=live in .env "
+                f"or unset --live for a paper-mode flatten."
+            )
+            return 2
+        # --dry-run is always allowed (doesn't actually write); --confirm
+        # is only required for the actual fire.
+        if not dry_run and not confirm:
+            print(
+                "REFUSED: --live requires --confirm. Run with --dry-run "
+                "first to preview what would be closed, then re-run with "
+                "--live --confirm to actually place the IOC taker orders."
+            )
+            return 2
+        mode_for_query = "live"
+    else:
+        if str(s.mode) != "paper":
+            print(f"REFUSED: pmq flatten without --live only runs in paper mode (current: {s.mode}).")
+            print("For live unwind: pmq flatten <target> --live --confirm")
+            return 2
+        mode_for_query = "paper"
+
+    positions = list_positions(
+        include_closed=False, mode_filter=mode_for_query,
+    )
+    # Audit-24: consolidate per-(ticker, venue, mode) so cross-module
+    # offsets (lip_mm + manual_flatten on same ticker) don't double-
+    # count when --module filter is broader than one module.
+    positions = consolidated_view(positions)
 
     def _matches(p) -> bool:
-        if module_filter and p.module_id != module_filter:
-            return False
+        # Audit-24: consolidated_view merges per-module rows; the
+        # `module_id` becomes a "+"-joined list ("lip_mm+manual_flatten").
+        # Match if the filter appears as ANY of the contributing modules.
+        if module_filter:
+            contributing = set(p.module_id.split("+"))
+            if module_filter not in contributing:
+                return False
         # 1. Exact ticker
         if p.market_ticker == target:
             return True
@@ -1737,25 +1815,46 @@ def cmd_flatten(args) -> int:
         # strikes across all event dates.
         if "-" not in target and p.market_ticker.startswith(target + "-"):
             return True
+        # 4. Audit-24: target == "all" or "*" matches everything that
+        # passes the module filter (useful for module-wide flatten).
+        if target in ("all", "*"):
+            return True
         return False
 
     matched = [p for p in positions if _matches(p) and p.net_yes != 0]
     if not matched:
-        print(f"No open paper positions match target '{target}'.")
+        print(f"No open {mode_for_query} positions match target '{target}'"
+              + (f" with module={module_filter}" if module_filter else "")
+              + ".")
         return 1
 
-    print(f"Found {len(matched)} open position(s) to flatten:")
+    label = "LIVE" if live else "paper"
+    print(f"Found {len(matched)} open {label} position(s) to flatten:")
     for p in matched:
-        print(f"  {p.module_id:14s}  {p.market_ticker:46s}  net_yes={p.net_yes:>5d}  notional=${float(abs(p.notional_usd)):.2f}")
+        print(f"  {p.module_id:30s}  {p.market_ticker:46s}  net_yes={p.net_yes:>5d}  notional=${float(abs(p.notional_usd)):.2f}")
 
     if dry_run:
-        print("\n--dry-run set; no fills written.")
+        print("\n--dry-run set; no orders/fills written.")
         return 0
 
-    async def _flatten() -> int:
-        cli = KalshiClient()
-        await cli.aopen()
-        n_written = 0
+    if live:
+        return asyncio.run(_flatten_live(matched))
+    return asyncio.run(_flatten_paper(matched))
+
+
+async def _flatten_paper(matched) -> int:
+    """Audit-24: extracted from cmd_flatten for clarity (and so the
+    live-flatten path can live alongside). Synthesizes counter-side
+    Fill rows; does NOT touch the venue."""
+    import uuid
+    from decimal import Decimal as _D
+    from src.core import db
+    from src.core.domain import Fill
+    from src.core.venues.kalshi import KalshiClient
+    cli = KalshiClient()
+    await cli.aopen()
+    n_written = 0
+    try:
         for p in matched:
             try:
                 snap = await cli.get_orderbook(p.market_ticker)
@@ -1767,12 +1866,10 @@ def cmd_flatten(args) -> int:
             if yes_bid is None or no_bid is None:
                 print(f"  SKIP {p.market_ticker}: one-sided book")
                 continue
-            yes_mid = (yes_bid + (_D("1") - no_bid)) / _D("2")
-            # Counter side: net_yes > 0 → SELL YES; net_yes < 0 → BUY YES.
             qty = abs(p.net_yes)
             if p.net_yes > 0:
                 side, action = "yes", "sell"
-                fill_price = yes_bid  # cross down to bid for immediate fill
+                fill_price = yes_bid  # cross down to bid
             else:
                 side, action = "yes", "buy"
                 fill_price = (_D("1") - no_bid)  # yes_ask
@@ -1780,23 +1877,224 @@ def cmd_flatten(args) -> int:
                 market_ticker=p.market_ticker,
                 side=side, action=action, quantity=qty,
                 fill_price=fill_price.quantize(_D("0.0001")),
-                fee=_D("0"),  # no maker rebate / no taker fee on synthetic
+                fee=_D("0"),
                 fill_time=datetime.now(timezone.utc),
                 simulated=True,
-                client_order_id=f"pmq-flatten-{p.market_ticker[:30]}",
+                client_order_id=(
+                    f"pmq-flatten-{uuid.uuid4().hex[:12]}"
+                ),
             )
             db.insert_fill(
-                fill=f, mode="paper", module_id=p.module_id,
+                fill=f, mode="paper", module_id="manual_flatten",
                 fee_type="quadratic",
             )
             n_written += 1
-            print(f"  CLOSED {p.module_id:14s}  {p.market_ticker:46s}  {action.upper()} {side} @ ${float(fill_price):.4f} qty={qty}")
+            print(f"  CLOSED {p.module_id:30s}  {p.market_ticker:46s}  {action.upper()} {side} @ ${float(fill_price):.4f} qty={qty}")
+    finally:
         await cli.aclose()
-        return n_written
-
-    n = asyncio.run(_flatten())
-    print(f"\n{n} synthetic close fills written. Risk caps will refresh on next runner cycle (5s).")
+    print(f"\n{n_written} synthetic close fills written. Risk caps will refresh on next runner cycle (5s).")
     return 0
+
+
+async def _flatten_live(matched) -> int:
+    """Audit-24: live unwind. Places real IOC taker orders that cross
+    the spread to close. Each order is in a fresh Order Group so the
+    server-side 15s circuit breaker covers the batch (CLAUDE.md §E + P4).
+
+    Returns rc=0 on full success, rc=1 on any failure (so an
+    automation script can detect a partial close and re-run).
+    """
+    import uuid
+    from decimal import Decimal as _D
+    from src.core.domain import Order
+    from src.core.venues.kalshi import KalshiClient
+    cli = KalshiClient()
+    await cli.aopen()
+    try:
+        # Fresh Order Group for this flatten batch — same pattern the
+        # runner uses on startup. Without this, create_order would
+        # ValueError "missing order_group_id" (kalshi.py line 679).
+        # The 15s rolling contract limit + max_orders=1000 mirrors
+        # the runner's defaults so a runaway loop can't ladder orders
+        # past the protection.
+        group = await cli.create_order_group(
+            limit_period_seconds=15,
+            max_orders=1000,
+        )
+        group_id = group.get("order_group_id") if isinstance(group, dict) else group
+        print(f"  fresh Order Group: {group_id}")
+
+        n_ok = 0
+        n_fail = 0
+        for p in matched:
+            try:
+                snap = await cli.get_orderbook(p.market_ticker)
+            except Exception as exc:
+                print(f"  SKIP {p.market_ticker}: get_orderbook failed: {exc}")
+                n_fail += 1
+                continue
+            yes_bid = snap.best_yes_bid
+            no_bid = snap.best_no_bid
+            if yes_bid is None or no_bid is None:
+                print(f"  SKIP {p.market_ticker}: one-sided book "
+                      f"(yes_bid={yes_bid}, no_bid={no_bid})")
+                n_fail += 1
+                continue
+            qty = abs(p.net_yes)
+            # Counter side. net_yes > 0 (long YES) → SELL YES at
+            # yes_bid (cross down). net_yes < 0 (short YES = long NO)
+            # → BUY YES at yes_ask = 1 - no_bid (cross up).
+            if p.net_yes > 0:
+                side, action = "yes", "sell"
+                limit_price = yes_bid
+            else:
+                side, action = "yes", "buy"
+                limit_price = (_D("1") - no_bid)
+            cid = f"pmq-manflatten-{uuid.uuid4().hex[:16]}"
+            order = Order(
+                market_ticker=p.market_ticker,
+                side=side,
+                action=action,
+                quantity=qty,
+                limit_price=limit_price.quantize(_D("0.01")),
+                time_in_force="immediate_or_cancel",
+                client_order_id=cid,
+                mode="live",
+                post_only=False,
+                order_group_id=group_id,
+                rationale="manual_flatten via pmq flatten --live",
+                venue="kalshi",
+            )
+            try:
+                order_id = await cli.create_order(order)
+                print(
+                    f"  PLACED {p.market_ticker:46s}  "
+                    f"{action.upper()} {side} qty={qty} "
+                    f"@ ${float(limit_price):.2f}  order_id={order_id[:8]}"
+                )
+                # Persist order intent. Fills land via WS user_fill +
+                # the runner's 5-min reconcile_fills_fast as canonical
+                # backup. The module_id is 'manual_flatten' so future
+                # audits can distinguish operator unwinds from
+                # strategy-emitted orders.
+                from src.core import db
+                try:
+                    db.insert_order(
+                        order=order, mode="live", status="submitted",
+                        module_id="manual_flatten",
+                    )
+                except Exception as exc:
+                    print(f"    (DB order persist failed: {exc})")
+                # Update the existing order with Kalshi's order_id so
+                # WS user_fill events can join correctly.
+                try:
+                    with db.cursor() as c:
+                        c.execute(
+                            "UPDATE orders SET kalshi_order_id=? "
+                            "WHERE client_order_id=?",
+                            (order_id, cid),
+                        )
+                except Exception:
+                    pass
+                n_ok += 1
+            except Exception as exc:
+                print(f"  FAILED {p.market_ticker}: {type(exc).__name__}: {exc}")
+                n_fail += 1
+    finally:
+        await cli.aclose()
+
+    print(
+        f"\nFlatten complete: {n_ok} order(s) placed, "
+        f"{n_fail} failure(s)."
+    )
+    print(
+        "Fills land via WS user_fills (real-time) and the 5-min "
+        "reconcile_fills_fast cycle (canonical backup). Run "
+        "`pmq doctor` or refresh /positions to confirm net_yes=0."
+    )
+    return 0 if n_fail == 0 else 1
+
+
+def cmd_cancel_orders(args) -> int:
+    """Cancel all still-resting Kalshi orders for a given module.
+
+    Use case: a strategy was disabled but the runner has yet to be
+    restarted, so its maker quotes are still resting on the book.
+    Cancels them now so no new fills accrue against the disabled
+    strategy. Live-only — for paper, the orders only exist in the
+    DB and are cosmetically cleaned by the supervisor's reconcile
+    on next restart.
+    """
+    import asyncio
+    from src.core import db
+    from src.core.config import get_settings, reset_settings_cache
+    from src.core.venues.kalshi import KalshiClient
+
+    reset_settings_cache()
+    s = get_settings()
+    if str(s.mode) != "live":
+        print(f"REFUSED: pmq cancel-orders only runs in live mode "
+              f"(current: {s.mode}).")
+        return 2
+    if not args.confirm:
+        print("REFUSED: --confirm required (this places real "
+              "cancel writes against Kalshi). Run with --dry-run "
+              "first to preview.")
+        return 2
+
+    async def _go() -> int:
+        cli = KalshiClient()
+        await cli.aopen()
+        try:
+            # Pull canonical resting orders from Kalshi REST
+            data = await cli.get("/portfolio/orders",
+                                 params={"status": "resting", "limit": 200})
+            resting = data.get("orders", []) or []
+            # Filter to module via local orders table lookup. Kalshi's
+            # /portfolio/orders doesn't expose our local module_id.
+            kids = {o["order_id"] for o in resting}
+            with db.cursor() as c:
+                qmarks = ",".join(["?"] * len(kids)) if kids else "''"
+                c.execute(
+                    f"SELECT kalshi_order_id, module_id, market_ticker "
+                    f"FROM orders WHERE kalshi_order_id IN ({qmarks})",
+                    list(kids),
+                )
+                local = {r["kalshi_order_id"]: dict(r) for r in c.fetchall()}
+            target_kids = [
+                kid for kid in kids
+                if local.get(kid, {}).get("module_id") == args.module
+            ]
+            print(f"Found {len(target_kids)} resting order(s) for "
+                  f"module='{args.module}' on Kalshi.")
+            if args.dry_run:
+                for kid in target_kids:
+                    info = local.get(kid, {})
+                    print(f"  WOULD CANCEL {kid[:12]}... "
+                          f"{info.get('market_ticker', '?')}")
+                return 0
+            n_cancelled = 0
+            for kid in target_kids:
+                try:
+                    await cli.cancel_order(kid)
+                    info = local.get(kid, {})
+                    print(f"  CANCELLED {kid[:12]}... "
+                          f"{info.get('market_ticker', '?')}")
+                    with db.cursor() as c:
+                        c.execute(
+                            "UPDATE orders SET status='cancelled' "
+                            "WHERE kalshi_order_id=?",
+                            (kid,),
+                        )
+                    n_cancelled += 1
+                except Exception as exc:
+                    print(f"  FAILED {kid[:12]}...: {exc}")
+            print(f"\n{n_cancelled} order(s) cancelled.")
+            return 0
+        finally:
+            await cli.aclose()
+
+    return asyncio.run(_go())
 
 
 def cmd_morning(args) -> int:
