@@ -241,6 +241,117 @@ Architectural choices not from research get flagged with `# DESIGN CHOICE
 (not from research): ...` so a reader knows whether to grep the source or
 question the choice.
 
+## Section J — Future-session protocol (audit-24)
+
+**FLB is the alpha. Do not break FLB.** The session-23.18 / audit-24
+work confirmed FLB's 91% hit rate + +$8.87 realised on 23 settled
+live fills is the only currently-validated execution edge in the
+system. Every future change must preserve FLB's live trading path.
+
+### Adding a new strategy (no FLB risk)
+
+Always use the audit-24 P3 manifest workflow. Never edit
+`runner._init_strategies` directly. The runner reads from
+`src.strategies.registry.ALL_MANIFESTS` — a tuple of manifests, one
+per strategy. Concrete procedure:
+
+1. Drop the new strategy class in `src/strategies/<NAME>.py`.
+2. At the bottom of that file, declare:
+   - `def _make_<NAME>(runner): return <NAME>Strategy(...)` — the
+     factory closure that builds the strategy with any runner-state
+     wiring it needs.
+   - `MANIFEST: StrategyManifest` — descriptor consumed by the
+     registry.
+3. Add ONE line to `src/strategies/registry.py`:
+   `from src.strategies.<NAME> import MANIFEST as <NAME>_MANIFEST`
+   and append it to `ALL_MANIFESTS`.
+4. `pmq set-module-mode <NAME> paper` BEFORE restarting the runner.
+   This ensures the new module routes through paper even when
+   KALSHI_MODE=live, so a regression can't touch real money.
+5. Restart the runner. FLB continues live, new module quotes paper.
+6. Validate via `pmq strategies` (the new module appears with mode
+   `paper*` — the asterisk indicates an override is in effect).
+7. After ≥30 paper fills with positive average CLV, promote with
+   `pmq clear-module-mode <NAME>` + restart. The forward-test gate
+   (P6.c) is checked at startup; the runner refuses to start in
+   live if the gate fails.
+
+### Modifying an existing strategy
+
+DO NOT edit FLB (`src/strategies/flb_residual.py`,
+`src/strategies/flb_config.py`) without:
+1. Running `pmq backtest flb_residual` first and capturing the
+   baseline metrics.
+2. Running the full test suite: `venv/Scripts/python.exe -m pytest tests/ -q`.
+3. After the edit, re-running both and comparing.
+4. Checking `/analyze` for any sudden change in `flb_band_breakdown`
+   or per-band hit rate.
+
+If a change is for a different strategy but touches shared code
+(`src/core/`, `src/strategies/base.py`, the aggregator, execution
+layer, risk_manager), THE FLB TEST PATH IS A REGRESSION TEST. Any
+red FLB test = stop and root-cause before merging.
+
+### Disabling / paper-demoting a module
+
+Both are operator-driven and persist across runner restarts:
+
+- `pmq disable-module <id> [--reason X]` writes to
+  `logs/disabled_modules.json`. Disabled module is NOT instantiated
+  at runner startup; no callbacks, no signals, no capital.
+- `pmq set-module-mode <id> paper` writes to
+  `logs/module_modes.json`. Module IS instantiated, but its order
+  emissions route through the paper simulator regardless of global
+  KALSHI_MODE.
+
+Defense in depth: even if a disabled module somehow emitted a
+signal, the SignalAggregator's zero-capital filter drops it
+(`self._capital.get(module_id, 0.0) > 0.0` check). Tested in
+`tests/test_disable_module_cli.py`.
+
+### Hard rules for future sessions
+
+1. **NEVER edit `runner._init_strategies` directly.** Always go
+   through the registry. Test
+   `test_strategy_manifest_registry::test_runner_init_uses_registry`
+   guards this.
+2. **NEVER promote a module to live without forward-test gate
+   clearing**, EXCEPT via the documented
+   `PMQ_FORWARD_TEST_GATE_OVERRIDE` env var (audit-23.13 escape
+   hatch — see OPERATIONS.md).
+3. **NEVER assume the previous Claude session's lip_mm state.**
+   Check `pmq strategies` to see what's currently disabled / mode-
+   overridden. The state lives in `logs/disabled_modules.json` and
+   `logs/module_modes.json`.
+4. **Read CLAUDE.md changelog (newest first) before making changes.**
+   The dated entries record empirical results and audit decisions
+   the test suite doesn't capture (e.g., "LIP MM has earned $0
+   actual rebate" is not a test, but it's a load-bearing fact for
+   any LIP-related work).
+5. **If a regression test fails after your change, DO NOT modify
+   the test to make it pass.** Root-cause the code change instead.
+   Failing tests are a feature; suppressing them is how you lose
+   FLB.
+6. **`pmq strategies` is the operator's mental model.** When
+   adding/removing/disabling/promoting modules, verify it prints
+   what the operator expects.
+
+### What's currently in production (2026-05-14)
+
+- KALSHI_MODE=live
+- `lip_mm`: DISABLED (audit-24 reason recorded) + module_modes
+  override to `paper` (so a future re-enable goes paper, not live).
+- `flb_residual`: LIVE. 91% hit, +$8.87 realised, the alpha.
+- `cme_macro`: active but FOMC-event-driven (sparse).
+- `informed_flow_fader`: capital=0 (observe-only, thesis inverted
+  on Kalshi 2024 corpus per session-12).
+- `cross_venue_*` (3 modules): wired, capital=0, enabled=False
+  inside the strategy class. Awaiting `outcome_mappings.yaml`.
+- POLYMARKET_MODE=paper. PM live-trading gated on B1 (private WS
+  user-fill ingest) — env-var `PMQ_PM_B1_READY=1` required.
+
+---
+
 ## Section I — Kill criteria
 
 Per-module kill criteria, evaluated daily by `src/core/kill_criteria.py`

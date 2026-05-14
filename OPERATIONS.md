@@ -94,8 +94,13 @@ immediately without editing the profile.
 | **Cap-breach report** (positions exceeding new collateral-aware caps) | `pmq violations` |
 | **Emergency: cancel all orders + stop runner** | `pmq panic-stop` |
 | **Evaluate kill criteria + auto-disable breached modules** | `pmq killcheck` |
-| **List currently kill-criterion-disabled modules** | `pmq disabled-modules` |
+| **List every registered strategy + its state** (audit-24) | `pmq strategies` |
+| **List currently disabled modules** | `pmq disabled-modules` |
+| **Disable a module manually** (audit-24; restart required) | `pmq disable-module <id> [--reason X]` |
 | **Re-enable a previously disabled module** | `pmq enable-module <id>` |
+| **Set per-module mode override** (audit-24; paper-test new strategy) | `pmq set-module-mode <id> <paper\|live>` |
+| **Clear per-module mode override** | `pmq clear-module-mode <id>` |
+| **List per-module mode overrides** | `pmq module-modes` |
 | Start supervisor (detached, survives terminal close) | `pmq start` |
 | Stop supervisor + runner | `pmq stop` |
 | Process status (sup / runner / dashboard) | `pmq status` |
@@ -692,21 +697,84 @@ To go from `demo` to `live` (real money):
 
 ---
 
-## Adding a new module
+## Adding a new module (audit-24 P3 workflow)
 
-1. Create `src/strategies/MODULE.py` extending `Strategy`.
-2. Implement `domain_filter()`, `on_orderbook()`, `on_trade()`.
-3. Define a `MODULE_config.py` with tunable constants and dated
-   rationale comments (per kalshi-flb pattern,
-   `notes/kalshi_flb_deep_audit.md` row 29).
-4. Add a backtest harness under `src/backtest/run_MODULE.py` that
-   writes `logs/backtest_MODULE_<ts>.json`.
-5. Wire into `src/live/runner.py`'s strategies list.
-6. Add a kill criterion check to `src/core/kill_criteria.py`.
-7. Add a row to the dashboard `/research` table.
-8. Update `CLAUDE.md` Section I (kill criteria).
-9. Run all tests: `pytest tests/ -q`.
-10. Run drift check: `python -m src.cli drift`.
+The strategy registry (`src/strategies/registry.py`) means new
+strategies don't require edits to `runner.py` or `cli.py`. Hot path:
+
+1. Create `src/strategies/<MODULE>.py` extending `Strategy`.
+   Implement `on_orderbook()` (and `on_trade()` if needed).
+2. Optional but recommended: `src/strategies/<MODULE>_config.py`
+   for tunable constants with dated rationale comments.
+3. At the bottom of `src/strategies/<MODULE>.py`, add a manifest:
+
+   ```python
+   from src.core.strategy_manifest import StrategyManifest
+
+   def _make_new_module(runner: object) -> "NewModuleStrategy":
+       return NewModuleStrategy(
+           module_id="new_module",
+           capital_allocation=0.0,  # observe-only until validated
+           # any runner.* wiring closures go here
+       )
+
+   MANIFEST = StrategyManifest(
+       module_id="new_module",
+       description="One-line purpose. Shown by pmq strategies.",
+       venue_kind="kalshi",  # or "polymarket" or "cross_venue"
+       default_capital_allocation=0.0,
+       default_enabled=True,
+       backtest_supported=False,
+       kill_criterion_name=None,  # or "check_new_module"
+       make=_make_new_module,
+   )
+   ```
+
+4. Add one line to `src/strategies/registry.py`:
+
+   ```python
+   from src.strategies.new_module import MANIFEST as NEW_MODULE_MANIFEST
+   ALL_MANIFESTS = (..., NEW_MODULE_MANIFEST)
+   ```
+
+5. Paper-validate WITHOUT touching live strategies:
+
+   ```powershell
+   pmq set-module-mode new_module paper  # gates all its writes to paper
+   pmq strategies                        # confirm it shows up
+   # restart runner; new_module quotes paper, FLB stays live
+   pmq watch                              # foreground
+   ```
+
+6. After 30 paper fills + positive avg CLV, promote:
+
+   ```powershell
+   pmq clear-module-mode new_module       # remove paper override
+   # restart runner; new_module now follows global KALSHI_MODE
+   ```
+
+   The forward-test gate (P6.c) is checked at startup; live promotion
+   hard-fails if `n<30` or CLV<=0.
+
+7. If it goes wrong:
+   - `pmq disable-module new_module --reason "..."` → skipped at restart
+   - `pmq set-module-mode new_module paper` → demoted to paper, keeps
+     accumulating data without touching live cash.
+
+Optional additional surfaces (not required to ship):
+- Backtest harness `src/backtest/run_<MODULE>.py` if you want
+  `pmq backtest <MODULE>` to work. Set `backtest_supported=True` in
+  the manifest. The CLI picks up the choice automatically from
+  `backtest_supported_modules()`.
+- Kill criterion in `src/core/kill_criteria.py` if you want weekly
+  auto-disable on poor performance. Reference its name in
+  the manifest's `kill_criterion_name`.
+- Dashboard `/research` row if there's strategy-specific telemetry
+  worth surfacing.
+
+**The new-module workflow does NOT require touching FLB or its
+manifest.** `pmq strategies` will show the new module alongside FLB;
+both run side-by-side; per-module mode lets you isolate testing.
 
 ---
 
