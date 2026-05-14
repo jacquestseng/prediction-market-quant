@@ -376,6 +376,122 @@ authoritative for current behavior; the archive is for forensic
 back-reference only.
 
 
+2026-05-14 (session 24 — strategy separation: per-module disable +
+per-module mode + StrategyManifest registry; lip_mm disabled):
+
+Operator-driven refactor after a Day-2 strategy audit revealed:
+  - **0 actual LIP rebate earned** across 2+ days live. The $0.01
+    "lifetime rewards" on Kalshi was a VIP (Volume Incentive) credit
+    on a single trade, not LIP. Bot's shadow rebate accumulator was
+    ~2000× the real Kalshi credit.
+  - LIP MM realised P&L: -$2.47 on 4 closed positions, 25% hit rate
+    (makers should hit 50%+; <50% confirms adverse selection).
+  - FLB working as designed: 91% hit, +$8.87 realised on 23 settled
+    fills.
+  - Settlement-ingest lagging: 30 settlements (incl. 4 just-settled
+    ATP tennis markets, $9 in winnings) sitting unpushed; dashboard
+    showed phantom "open" rows.
+
+Three-phase deliverable to give the operator clean strategy on/off
++ per-strategy test/live isolation + low-friction new-strategy
+addition. **556 tests passing** (was 521; +35 new). Same 5 pre-
+existing kill_criteria isolation failures unchanged.
+
+### Phase 1 (P1) — operator-driven disable + dashboard surface
+- `pmq disable-module <id> [--reason X]` CLI. Mirror of the existing
+  `pmq enable-module`. Writes to logs/disabled_modules.json (same
+  file kill_criteria.disable_module() writes to — single source of
+  truth). Idempotent.
+- Disabled modules skip strategy instantiation in
+  runner._init_strategies. Aggregator's zero-capital filter is the
+  runtime defense-in-depth net (a stray signal with disabled
+  module_id gets dropped because module_id isn't in capital_map).
+- /overview dashboard renders a "Disabled:" pill row beneath the
+  mode banner whenever any module is disabled, with reason + since
+  in tooltip. Hidden when empty.
+- 5 new tests in tests/test_disable_module_cli.py.
+
+### Phase 2 (P2) — per-module mode override
+- New file logs/module_modes.json: `{module_id: mode}` overrides
+  global KALSHI_MODE / POLYMARKET_MODE for that strategy. Use case:
+  paper-validate a new module while live strategies (e.g.
+  flb_residual) keep trading. Fail-CLOSED on corrupt JSON.
+- New module src/core/module_modes.py: load / set / clear / resolve.
+- Execution layer (src/core/execution.py) resolves effective_mode
+  via effective_mode_for_module BEFORE the live-mode drift abort
+  AND before the paper/live/demo dispatch. Per-module override wins
+  over venue default; absence falls back to venue default
+  (preserves pre-audit-24 behavior exactly for unconfigured modules).
+- Forward-test gate (P6.c) in BOTH readiness_check.py AND the
+  runner's assert_*_live_gating() filters out modules overridden
+  to 'paper' from the gated set. A paper-overridden module isn't
+  writing live, so it doesn't need to clear n>=30 + CLV.
+- CLI: `pmq set-module-mode <module> <paper|live|demo|backtest>`,
+  `pmq clear-module-mode <module>`, `pmq module-modes`.
+- 17 new tests in tests/test_module_modes.py including end-to-end
+  execution-layer integration (live venue + paper override demotes
+  routing correctly; no-override regression guard).
+
+### Phase 3 (P3) — StrategyManifest + auto-registry
+- New file src/core/strategy_manifest.py: `StrategyManifest`
+  frozen dataclass with module_id, description, venue_kind,
+  default_capital_allocation, default_enabled, backtest_supported,
+  kill_criterion_name, and a `make(runner) -> Strategy` factory
+  callable. Factory closes over runner state for the callbacks
+  it needs (position_fn, aggregate_position_fn, etc.).
+- Each strategy file declares a MANIFEST at the bottom:
+  lip_market_maker.py, flb_residual.py, cme_macro.py,
+  informed_flow_fader.py, cross_venue.py (3 manifests).
+- New file src/strategies/registry.py: ALL_MANIFESTS tuple is
+  the single registration point. Helpers: get_manifest,
+  kalshi_modules, polymarket_modules, cross_venue_modules,
+  backtest_supported_modules.
+- runner._init_strategies refactored to iterate ALL_MANIFESTS
+  and call manifest.make(self) instead of the previous ~80-line
+  hand-instantiation list. Behaviour is byte-identical for
+  every existing strategy.
+- `pmq backtest <module>` choices come from
+  backtest_supported_modules() — adding a new backtest-capable
+  strategy is now zero CLI edit.
+- New `pmq strategies` CLI: one-stop list of every registered
+  module + venue + default capital + effective mode (per-module
+  override marked with `*`) + disabled/active status.
+- 13 new tests in tests/test_strategy_manifest_registry.py
+  including a regression guard that fails if a future refactor
+  reintroduces hand-instantiation patterns in runner.py.
+
+### lip_mm disable (operator action)
+- `pmq disable-module lip_mm --reason "audit-24: 0 LIP rebate
+  actual vs ~$21 shadow on $100 bankroll; -$2.47 realised;
+  25% hit. Structural"`
+- `pmq set-module-mode lip_mm paper` so any future re-enable
+  starts paper-mode for re-validation (forward-test gate still
+  applies on promotion).
+- Effective at next runner restart. Operator closes remaining 9
+  LIP positions via Kalshi UI manually (existing `pmq flatten`
+  is paper-only by design — live unwind belongs on the venue UI
+  where slippage is visible).
+- FLB unaffected — continues live.
+
+### Adding a new strategy in audit-24+
+Drop a file in src/strategies/, write the Strategy subclass + a
+MANIFEST + a make() factory, add one line to ALL_MANIFESTS. No
+runner edit, no CLI edit, no kill-criteria edit. `pmq strategies`
+lists it; `pmq set-module-mode <id> paper` paper-validates it;
+once it earns n>=30 + positive CLV, `pmq clear-module-mode <id>`
+promotes it to whatever KALSHI_MODE is set to.
+
+### Settlement-ingest lag (separate, surfaced during the same
+audit; fix not in this commit)
+The 5-min `reconcile_fills_fast()` only backfills FILLS, not
+SETTLEMENTS. Real settlements come via supervisor's 15-min
+ingest_settlements_once_sync OR daily REST ingest. On this
+deploy the supervisor's background loop was stuck (latent bug
+audit-23.17 noted). Workaround: run `pmq ingest-settlements`
+manually. Recommended next fix: call ingest_settlements_once_sync
+from reconcile_loop too (cheap, idempotent, same KalshiClient).
+
+
 2026-05-13 (session 23.15-23.16 — LIP MM EV correctness + dashboard
 Analyze tab + reconcile fix):
 
