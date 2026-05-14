@@ -643,6 +643,83 @@ def test_consolidated_view_merges_per_ticker():
     assert "manual_flatten" in m.module_id
 
 
+def test_cancel_duplicate_resting_orders():
+    """Audit-23.18 F8: KXKLAR-120000000 had TWO identical SELL YES
+    1@$0.82 orders resting (placed 33 min apart by separate quote-
+    refresh cycles that lost their dedupe cache state). The duplicate
+    sweep must cancel the OLDER one and keep the youngest.
+
+    Younger orders carry the most recent inventory-skew + risk-check
+    decision; older duplicates leak capital without earning more
+    rebate (LIP scoring counts qualifying size at snapshot, not
+    per-order)."""
+    import asyncio
+    from src.core.reconcile import cancel_duplicate_resting_orders
+
+    cancelled_ids: list[str] = []
+
+    class _FakeC:
+        async def get(self, path, params=None):
+            return {"orders": [
+                {
+                    "order_id": "kal-OLD", "ticker": "KXDUP-1",
+                    "action": "sell", "side": "yes",
+                    "yes_price_dollars": "0.82",
+                    "created_time": "2026-05-13T23:23:34Z",
+                    "client_order_id": "pmq-old",
+                },
+                {
+                    "order_id": "kal-NEW", "ticker": "KXDUP-1",
+                    "action": "sell", "side": "yes",
+                    "yes_price_dollars": "0.82",
+                    "created_time": "2026-05-13T23:56:43Z",
+                    "client_order_id": "pmq-new",
+                },
+                # Different price — not a duplicate, must survive
+                {
+                    "order_id": "kal-OK", "ticker": "KXDUP-1",
+                    "action": "sell", "side": "yes",
+                    "yes_price_dollars": "0.83",
+                    "created_time": "2026-05-13T23:00:00Z",
+                    "client_order_id": "pmq-ok",
+                },
+            ]}
+
+        async def cancel_order(self, oid):
+            cancelled_ids.append(oid)
+
+    n = asyncio.run(cancel_duplicate_resting_orders(_FakeC()))
+    assert n == 1
+    assert cancelled_ids == ["kal-OLD"]  # younger kept, older cancelled
+
+
+def test_cancel_duplicate_resting_orders_noop_on_no_dups():
+    """No duplicates → no cancels. Bot's normal operation (one BUY +
+    one SELL per ticker side) must not trigger this sweep."""
+    import asyncio
+    from src.core.reconcile import cancel_duplicate_resting_orders
+
+    cancelled_ids: list[str] = []
+
+    class _FakeC:
+        async def get(self, path, params=None):
+            return {"orders": [
+                {"order_id": "k1", "ticker": "KXOK-1", "action": "buy",
+                 "side": "yes", "yes_price_dollars": "0.30",
+                 "created_time": "2026-05-13T00:00:00Z"},
+                {"order_id": "k2", "ticker": "KXOK-1", "action": "sell",
+                 "side": "yes", "yes_price_dollars": "0.32",
+                 "created_time": "2026-05-13T00:00:00Z"},
+            ]}
+
+        async def cancel_order(self, oid):
+            cancelled_ids.append(oid)
+
+    n = asyncio.run(cancel_duplicate_resting_orders(_FakeC()))
+    assert n == 0
+    assert cancelled_ids == []
+
+
 def test_startup_repair_zero_drift_after_ingest():
     """When REST has the fill AND positions match after ingest, the
     pre-flight returns ok=True. End-to-end happy path."""

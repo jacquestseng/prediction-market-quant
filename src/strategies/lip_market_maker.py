@@ -979,17 +979,40 @@ class LIPMarketMaker(Strategy):
                     },
                 )
 
-        # Audit-23.15: per-event-ticker correlation guard. The
-        # KXAAAGASM-26MAY31 case (2026-05-13): LIP MM accumulated NO
-        # at strike $5.00 (79¢) AND YES at strike $5.10 (12¢) in the
-        # same monthly gas event. These strikes share a price ladder
-        # — the bot was implicitly betting AGAINST the $5.00-$5.10
-        # band landing. Per-market caps don't catch this; the aggregate
-        # ceiling caps total LIP exposure but not WITHIN one event.
-        # Rule: if LIP MM already has cap-sized inventory on a DIFFERENT
-        # ticker in this event, refuse to OPEN a new position on this
-        # ticker. Markets where we already hold inventory keep their
-        # normal emit logic (flattening side still works).
+        # ----------------------------------------------------------------
+        # Cross-strike policy (operator question 2026-05-14, KXKLAR):
+        #
+        # LIP MM quotes EVERY LIP-eligible market independently. Two
+        # strikes in the same event (e.g. KXKLAR-26MAYCONS "above 120M"
+        # and "above 122M") each earn rebate per-second of qualifying
+        # resting time, INDEPENDENTLY. Quoting both is rebate-positive.
+        #
+        # When IS multi-strike quoting allowed?
+        #   * Same-side correlated (LONG YES on multiple monotonic
+        #     strikes): allowed — bounded by per-event 5% cap, each
+        #     market earns rebate, settlement outcomes overlap (122M
+        #     YES ⟹ 120M YES).
+        #   * Band/opposite-side trades (LONG YES@lower + LONG NO@higher
+        #     in a monotonic ladder = bet on "value lands in band"):
+        #     allowed — a legitimate market-microstructure pattern.
+        #
+        # When is multi-strike quoting BLOCKED?
+        #   * Gas-ladder antipattern (KXAAAGASM-26MAY31 2026-05-13):
+        #     LIP MM accumulated NO @ strike $5.00 (79¢) AND YES @
+        #     strike $5.10 (12¢) in the same monthly gas event. These
+        #     positions BOTH lose in the most-likely scenario
+        #     (5.00 < gas < 5.10) and require a tail event to BOTH win.
+        #     Whole gas/oil series prefixes are now in
+        #     LIP_EXCLUDED_SERIES_PREFIXES (lip_mm_config.py) so this
+        #     antipattern can't fire by ticker selection.
+        #
+        # Runtime guard below (audit-23.15): if we already hold
+        # cap-sized inventory on ANOTHER strike of the same event,
+        # refuse to OPEN a new position on this strike. This is a
+        # SECOND-LINE defense — the primary defense is series-level
+        # exclusion. Markets where we already hold inventory keep
+        # their normal emit logic (flattening side still works).
+        # ----------------------------------------------------------------
         if (
             self.event_position_fn is not None
             and abs(q_signed) == 0

@@ -687,6 +687,118 @@ async def reconcile_orders(client: KalshiClient) -> None:
         )
 
 
+async def cancel_duplicate_resting_orders(client: KalshiClient) -> int:
+    """Audit-23.18 follow-up F8: cancel duplicate maker quotes.
+
+    Operator observation 2026-05-14: KXKLAR-26MAYCONS-120000000 had
+    TWO identical `SELL YES 1@$0.82` orders resting (kal=152e5d2e +
+    afc0ff51, placed 33 min apart). Root cause: lip_mm's quote-refresh
+    cycle places a new maker quote when the strategy emits a fresh
+    Signal, but the runner's `_handle_quote_request` does NOT cancel
+    the previous resting order at the same (ticker, action, side,
+    price). The strategy-side `last_quoted_bid/ask` cache catches
+    most no-op refreshes, but when that cache state is lost (watchlist
+    drop+rejoin, runner restart, etc.) the bot can leak duplicates.
+
+    Detection: for each (ticker, action, side, yes_price_dollars) the
+    bot has >1 resting order on Kalshi, cancel all but the YOUNGEST
+    one. Younger orders carry the most recent inventory-skew + risk-
+    check decision, so they're the canonical "what the bot wants
+    posted right now." Older duplicates leak capital + rate-limit
+    budget without earning more LIP rebate (LIP scoring counts
+    qualifying size at the snapshot, not per-order).
+
+    Returns the count cancelled. Logs an alert if any duplicates were
+    detected (operator visibility into strategy-side cache drift).
+    """
+    try:
+        data = await client.get(
+            "/portfolio/orders",
+            params={"status": "resting", "limit": 1000},
+        )
+    except Exception as exc:
+        logger.warning(
+            "duplicate_sweep_fetch_failed",
+            extra={"error": f"{type(exc).__name__}: {exc}"},
+        )
+        return 0
+    resting = data.get("orders") or []
+    # Bucket by (ticker, action, side, yes_price_dollars).
+    by_key: dict[tuple, list[dict]] = {}
+    for o in resting:
+        key = (
+            o.get("ticker"),
+            o.get("action"),
+            o.get("side"),
+            o.get("yes_price_dollars"),
+        )
+        if not all(key):
+            continue
+        by_key.setdefault(key, []).append(o)
+    cancelled = 0
+    dup_keys: list[tuple] = []
+    for key, orders in by_key.items():
+        if len(orders) <= 1:
+            continue
+        dup_keys.append(key)
+        # Sort by created_time desc (Kalshi exposes `created_time`).
+        # Younger = first; cancel everything except [0].
+        orders.sort(
+            key=lambda o: o.get("created_time") or "",
+            reverse=True,
+        )
+        for stale in orders[1:]:
+            oid = stale.get("order_id")
+            if not oid:
+                continue
+            try:
+                await client.cancel_order(oid)
+                cancelled += 1
+                # Mirror status to local DB so the dashboard reflects it.
+                cid = stale.get("client_order_id")
+                if cid:
+                    try:
+                        with db.cursor() as c:
+                            c.execute(
+                                "UPDATE orders SET status='cancelled' "
+                                "WHERE client_order_id = ? AND status='submitted'",
+                                (cid,),
+                            )
+                    except Exception:
+                        pass
+                logger.info(
+                    "duplicate_resting_cancelled",
+                    extra={
+                        "ticker": key[0], "action": key[1], "side": key[2],
+                        "price": key[3], "order_id": oid,
+                        "n_duplicates_seen": len(orders),
+                    },
+                )
+            except Exception as exc:
+                logger.warning(
+                    "duplicate_cancel_failed",
+                    extra={
+                        "order_id": oid,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    },
+                )
+    if dup_keys:
+        sample = ", ".join(
+            f"{k[0]} {k[1]} {k[2]}@${k[3]}" for k in dup_keys[:3]
+        )
+        alerts.warn(
+            "duplicate_resting_orders_swept",
+            f"Cancelled {cancelled} duplicate maker quote(s) across "
+            f"{len(dup_keys)} (ticker, side, price) group(s). Sample: "
+            f"{sample}. Recurrent: investigate quote-refresh "
+            f"cache state (see "
+            f"src/strategies/lip_market_maker.py:last_quoted_bid/ask).",
+            n_cancelled=cancelled,
+            n_dup_groups=len(dup_keys),
+        )
+    return cancelled
+
+
 async def enforce_caps(client: KalshiClient) -> int:
     """Audit-23.14.4: proactive cap-breach response.
 
@@ -931,6 +1043,17 @@ async def reconcile_loop(client: KalshiClient, stop_event: asyncio.Event,
                 except Exception as exc:
                     logger.warning("enforce_caps_error",
                                    extra={"error": str(exc)})
+                # Audit-23.18 F8: scan for duplicate resting orders at
+                # the same (ticker, action, side, price) and cancel
+                # the older one. Cheap (no extra REST fetch — reuses
+                # the resting list internally) and catches the rare
+                # quote-refresh cache drift case before duplicates
+                # accumulate.
+                try:
+                    await cancel_duplicate_resting_orders(client)
+                except Exception as exc:
+                    logger.warning("dup_cancel_error",
+                                   extra={"error": str(exc)})
                 last_fast = now
         except Exception as exc:
             logger.warning("reconcile_loop_error", extra={"error": str(exc)})
@@ -947,5 +1070,5 @@ async def reconcile_loop(client: KalshiClient, stop_event: asyncio.Event,
 __all__ = [
     "reconcile_balance", "reconcile_fills", "reconcile_fills_fast",
     "reconcile_positions", "reconcile_orders", "enforce_caps",
-    "reconcile_loop",
+    "cancel_duplicate_resting_orders", "reconcile_loop",
 ]
