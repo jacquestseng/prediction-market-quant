@@ -418,17 +418,64 @@ def test_reconcile_orders_marks_cancelled_when_no_local_fill(monkeypatch):
 # ---- 5. LIP exclusion of KXAPRPOTUS ---------------------------------
 
 
-def test_kxaprpotus_is_lip_excluded():
-    """Audit-23.18: daily POTUS-approval narrow-strike series joins
-    the gas/oil series in LIP_EXCLUDED_SERIES_PREFIXES. Operator-
-    flagged after the lip_mm position ran to 23 ct net-NO on
-    KXAPRPOTUS-26MAY15-40.3 and required manual flatten."""
-    from src.strategies.lip_mm_config import is_lip_excluded
+def test_exclusion_prefixes_match_real_kalshi_series():
+    """Audit-23.18 follow-up F9: validate the exclusion lists match
+    the ACTUAL Kalshi series-ticker conventions (not the stale ones
+    from the audit-23.13 era).
 
-    assert is_lip_excluded("KXAPRPOTUS-26MAY15-40.3") is True
-    assert is_lip_excluded("KXAPRPOTUS-26MAY15-39.5") is True
-    # Weekly POTUS approval (different prefix) remains eligible
-    assert is_lip_excluded("KXPOTUSWEEKLY-26MAY15-45") is False
+    Two real bugs caught here:
+      1. `KXWTID` matched 0 markets. The actual daily-WTI series uses
+         ticker `KXWTI-<date>-T<strike>` (no D/M/W qualifier in the
+         series prefix). Replaced with blanket `KXWTI`.
+      2. `KXAPRPOTUS` was added to LIP exclusions in audit-23.18
+         but the post-deploy empirical data showed LIP MM round-
+         trips on POTUS approval were profitable. The accumulated
+         -23 NO position was a CAP issue (old $25/event cap), not
+         adverse selection. Re-enabled.
+    """
+    from src.strategies.lip_mm_config import is_lip_excluded
+    from src.strategies.flb_config import is_excluded_series
+
+    # Should be excluded (news-driven oil/gas, all cadences)
+    assert is_lip_excluded("KXWTI-26MAY14-T94.99") is True
+    assert is_excluded_series("KXWTI-26MAY14-T94.99") is True
+    assert is_lip_excluded("KXAAAGASD-26MAY15-5.00") is True
+    assert is_lip_excluded("KXAAAGASW-26MAY15-5.00") is True
+    assert is_lip_excluded("KXAAAGASM-26MAY31-5.00") is True
+    assert is_excluded_series("KXAAAGASD-26MAY15-5.00") is True
+
+    # POTUS approval — re-enabled per F9
+    assert is_lip_excluded("KXAPRPOTUS-26MAY15-40.3") is False
+    assert is_excluded_series("KXAPRPOTUS-26MAY15-40.3") is False
+
+    # Sports player props — still excluded (genuine variance)
+    assert is_lip_excluded("KXMLBHR-26MAY09-PLAYER") is True
+    assert is_excluded_series("KXMLBHR-26MAY09-PLAYER") is True
+
+    # Eligible markets — still pass through
+    assert is_lip_excluded("KXTOPMODEL-26MAY31-CLAUT") is False
+    assert is_lip_excluded("KXKLAR-26MAYCONS-120000000") is False
+
+
+def test_lip_band_excludes_flb_favorite_zone():
+    """Audit-23.18 follow-up F9: LIP_MAX_MID tightened 0.90 -> 0.78
+    so LIP MM stops where FLB starts. Empirical motivation: KXTOPMODEL
+    @ $0.84 lip_mm round-trip had +$0.32 spread+rebate income vs
+    -$0.34 expected settlement loss = -$0.02 net EV. Tightening the
+    band removes this failure mode without coupling the strategies."""
+    from src.strategies.lip_mm_config import LIP_MIN_MID, LIP_MAX_MID
+    from decimal import Decimal
+
+    assert LIP_MIN_MID == Decimal("0.22")
+    assert LIP_MAX_MID == Decimal("0.78")
+    # Bürgi favorite-zone start (0.78) and FLB longshot-zone end
+    # (0.22) should match LIP MM's band edges so the strategies
+    # don't compete for inventory.
+    from src.strategies.flb_config import (
+        TUNED_FAVORITE_MIN_PRICE, TUNED_LONGSHOT_MAX_PRICE,
+    )
+    assert LIP_MAX_MID == TUNED_FAVORITE_MIN_PRICE
+    assert LIP_MIN_MID == TUNED_LONGSHOT_MAX_PRICE
 
 
 # ---- 6. Startup-repair pre-flight ----------------------------------

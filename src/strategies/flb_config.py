@@ -373,8 +373,17 @@ EXCLUDED_SERIES_PREFIXES = (
     "KXLLM1",
     "KXLLM2",
     "KXLLM3",
-    "KXAAAGASW",      # avg gas weekly
-    "KXWTIW",         # WTI oil weekly
+    # Audit-23.18 follow-up F9: blanket KXAAAGAS / KXWTI prefixes
+    # catch all cadence variants (daily/weekly/monthly). Pre-fix the
+    # entries below only listed KXAAAGASW + KXWTIW (weekly) so the bot
+    # was trading daily WTI / monthly gas through FLB. Same dead-code
+    # bug fixed in lip_mm_config.py. The reasoning (EIA reports,
+    # OPEC/pipeline headlines dominate price action) applies to all
+    # cadences; the weekly variant was just the one Bürgi specifically
+    # measured on.
+    "KXAAAGAS",       # all AAA gas — KXAAAGASD/W/M
+    "KXWTI",          # all WTI oil — KXWTI, KXWTID, KXWTIW, KXWTIM
+    "KXBRENT",        # Brent crude (defense-in-depth, same news class)
     "KXALBUMEQUIV",   # music album equivalents (no Bürgi residual)
     # ----------------------------------------------------------------
     # Audit-23.13: esports (Dota 2, LoL, CS:GO, Valorant, etc).

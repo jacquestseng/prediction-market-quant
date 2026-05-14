@@ -228,6 +228,25 @@ table.pmq tbody tr { transition: background 100ms; }
 table.pmq tbody tr:last-child td { border-bottom: 0; }
 table.pmq tbody tr:hover { background: var(--bg-2); }
 .num { text-align: right; font-variant-numeric: tabular-nums; }
+/* Audit-23.18 follow-up F10: positions table has 13 columns and was
+   horizontally truncating "To Resolve" on standard laptop widths.
+   .pmq-positions tightens padding + font + lets the long Ticker
+   column wrap on hyphens (the only wide content), keeping all
+   columns visible without an inner scrollbar. */
+table.pmq-positions { font-size: 11.5px; }
+table.pmq-positions th { padding: 7px 8px; font-size: 9.5px; }
+table.pmq-positions td { padding: 6px 8px; font-size: 11.5px; }
+table.pmq-positions th:first-child, table.pmq-positions td:first-child {
+  white-space: normal; word-break: break-all; max-width: 22ch;
+}
+table.pmq-positions td.num, table.pmq-positions th.num {
+  white-space: nowrap;
+}
+table.pmq-positions th:nth-last-child(-n+3),
+table.pmq-positions td:nth-last-child(-n+3) {
+  /* Last 3 cols (Fills/Posts, Placed, To Resolve) need to breathe. */
+  white-space: nowrap; font-size: 11px;
+}
 /* KPI cards (session-17 polish — tighter, more professional density) */
 .kpi {
   padding: 14px 16px; transition: all 160ms;
@@ -1208,9 +1227,19 @@ def _kpi_card(label: str, value: str, *, sub: str = "", tone: str = "") -> str:
     )
 
 
-def _table(rows: list[list[str]], headers: list[str], *, num_cols: Optional[set[int]] = None) -> str:
+def _table(
+    rows: list[list[str]], headers: list[str], *,
+    num_cols: Optional[set[int]] = None,
+    table_class: str = "pmq",
+) -> str:
+    """Render a table. Pass `table_class='pmq pmq-positions'` for the
+    13-column positions tables so the tighter column CSS kicks in
+    (otherwise "To Resolve" truncates on standard laptop widths)."""
     num_cols = num_cols or set()
-    out = ['<div class="surface overflow-x-auto"><table class="pmq">', "<thead><tr>"]
+    out = [
+        f'<div class="surface overflow-x-auto"><table class="{table_class}">',
+        "<thead><tr>",
+    ]
     for i, h in enumerate(headers):
         cls = "num" if i in num_cols else ""
         out.append(f'<th class="{cls}">{html.escape(h)}</th>')
@@ -8772,6 +8801,9 @@ def _positions_open_section(open_pos: list, *, sort: str = "recent") -> str:
              "Size", "Mid", "MTM", "Unrealised P&L", "Ann EV",
              "Fills / Posts", "Placed", "To Resolve"],
             num_cols={5, 6, 7, 8, 9, 10},
+            # Audit-23.18 F10: tight column CSS to keep "To Resolve"
+            # visible on standard laptop widths.
+            table_class="pmq pmq-positions",
         )
     else:
         out += (
@@ -8794,6 +8826,7 @@ def _positions_open_section(open_pos: list, *, sort: str = "recent") -> str:
              "Size", "Mid", "MTM", "Unrealised P&L", "Ann EV",
              "Fills / Posts", "Placed", "To Resolve"],
             num_cols={5, 6, 7, 8, 9, 10},
+            table_class="pmq pmq-positions",
         )
     return out
 
@@ -8822,6 +8855,7 @@ def _positions_closed_section(closed_pos: list, *, sort: str = "recent") -> str:
          "Size", "Settled", "Realised P&L", "Ann Return", "Fills / Posts",
          "Placed", "Closed"],
         num_cols={6, 7, 8, 9, 10},
+        table_class="pmq pmq-positions",
     )
 
 

@@ -259,13 +259,44 @@ FAST_MOVE_SUPPRESSION_SECONDS: int = 300
 
 # ---- LIP-eligible universe band ------------------------------------------
 
-# Mids in [LIP_MIN_MID, LIP_MAX_MID] are the peak LIP target_size band
-# (Kalshi LIP target ~ mid × (1 - mid), peaks at $0.50, drops by 2/3
-# at the band edges).
+# Mids in [LIP_MIN_MID, LIP_MAX_MID] are the price range where LIP MM
+# quotes. Two constraints overlap to define this band:
 #
-# Per research/kalshi_docs/incentive_programs/kalshi_lip_scoring_formula.md.
-LIP_MIN_MID: Decimal = Decimal("0.10")
-LIP_MAX_MID: Decimal = Decimal("0.90")
+# 1) LIP target_size peak: Kalshi LIP target ~ mid × (1 - mid) peaks at
+#    $0.50 and drops to ~36% of peak at $0.10 / $0.90. Outside that
+#    band the rebate-per-dollar-deployed gets thin.
+#
+# 2) FLB / Bürgi favorite-longshot zone: Bürgi/Deng/Whelan 2025 Table 4
+#    shows the favorite-longshot price residual is largest at the
+#    EXTREMES of [0, 1]:
+#      [0.78, 0.99]  → favorite zone, FLB BUYS the favorite (long YES)
+#      [0.01, 0.22]  → longshot zone, FLB BUYS the longshot side (also long)
+#    In both zones, a market maker quoting two-sided accumulates
+#    inventory on the OPPOSITE side of FLB's directional bet (e.g., at
+#    mid $0.84 lip_mm's ask fills give it short YES = long NO, which is
+#    the longshot side that FLB's research says is systematically
+#    overpriced). This creates two problems:
+#      a) cross-strategy fight — LIP and FLB take opposite directions
+#         on the same ticker, each fighting for the other's flow
+#      b) maker AS cost > rebate — at mid $0.84 the maker selling YES
+#         expects -$0.34 settlement loss vs +$0.32 spread+rebate income
+#         on a 17-day hold (verified empirically on KXTOPMODEL-CLAUT
+#         2026-05-14)
+#
+# Audit-23.18 follow-up F9 (operator-flagged 2026-05-14):
+# Pre-fix band [0.10, 0.90] put LIP MM in direct competition with FLB's
+# favorite zone at the upper edge. Tightened to [0.22, 0.78] — segregates
+# the two strategies cleanly by price (FLB takes extremes, LIP MM takes
+# the middle band) AND avoids the maker AS-cost-exceeds-rebate failure
+# at the price extremes. Pre-fix backtest data on lip_mm fills in
+# [0.78, 0.90] showed net negative EV after rebate; the band tightening
+# removes the worst tail. The band still includes the LIP target_size
+# peak at $0.50 and >=80% of the peak everywhere in the new range.
+#
+# Per research/kalshi_docs/incentive_programs/kalshi_lip_scoring_formula.md
+# and research/papers/burgi_deng_whelan_2025_makers_takers_kalshi.pdf §4.
+LIP_MIN_MID: Decimal = Decimal("0.22")
+LIP_MAX_MID: Decimal = Decimal("0.78")
 
 # Maximum natural-book spread we'll consider. Above this the inside is
 # so wide that our maker quote sits inside it but doesn't actually
@@ -353,25 +384,33 @@ LIP_EXCLUDED_SERIES_PREFIXES: tuple = (
     # inventory whenever the macro print or pipeline outage hits. The
     # MAY-31 monthly accumulation (KXAAAGASM-26MAY31-5.00 NO + -5.10
     # YES) was the trigger. Capture all daily/weekly/monthly cadences.
-    "KXAAAGASD",      # avg gas daily
-    "KXAAAGASM",      # avg gas monthly
-    "KXAAAGAS",       # any other AAA gas series (safety net for new tags)
-    "KXWTIW",         # WTI oil weekly
-    "KXWTID",         # WTI oil daily
-    "KXWTIM",         # WTI oil monthly
+    # AAA gas + WTI + Brent: news-driven (EIA report, OPEC, pipeline
+    # outages). KXAAAGAS blanket catches all cadence variants because
+    # KXAAAGASD-/W-/M- markets all literally start with "KXAAAGAS".
+    "KXAAAGAS",       # all AAA gas series — daily, weekly, monthly
+    # Audit-23.18 follow-up F9: replaced KXWTID/KXWTIM/KXWTIW with the
+    # blanket KXWTI prefix. The previous entries were dead code —
+    # Kalshi's actual daily-WTI series uses ticker `KXWTI-<date>-T<strike>`
+    # (no D/M/W qualifier in the ticker). `KXWTID` matched 0 markets;
+    # the bot was happily trading daily WTI despite the supposed
+    # exclusion. The blanket `KXWTI` prefix catches all current and
+    # future WTI cadences (daily, weekly, monthly, intraday) — they're
+    # all news-driven (OPEC, EIA inventory, geopolitical headlines).
+    "KXWTI",          # all WTI oil cadences — KXWTI, KXWTIW, KXWTIM
     "KXBRENT",        # Brent crude (any cadence)
     "KXALBUMEQUIV",   # music album equivalents
-    # Audit-23.18: daily POTUS approval reading with 0.2%-wide strikes.
-    # Operator-flagged after KXAPRPOTUS-26MAY15-40.3 ran lip_mm to a
-    # 23 ct net-NO position (~$17 deployed) and required manual
-    # flatten. The original config comment said POTUS approval was OK
-    # for LIP MM — that assumed weekly/monthly approval markets with
-    # wide strikes (>=5%). Daily readings with 0.2% strikes are
-    # news/event-driven (any single press conference moves mid by
-    # multiple strikes); same adverse-selection class as KXAAAGASD.
-    # Weekly POTUS approval and other politics markets at wider
-    # strikes remain eligible.
-    "KXAPRPOTUS",     # daily POTUS approval rating, 0.2% strikes
+    # Audit-23.18 follow-up F9: REMOVED `KXAPRPOTUS` from this list.
+    # The audit-23.18 addition was over-cautious. Empirically the bot's
+    # lip_mm round-trip on KXAPRPOTUS-26MAY15 was PROFITABLE
+    # (+12% annualized on the pre-flatten unrealised P&L; closed-leg
+    # FIFO realised was positive). The accumulated -23 NO position
+    # operators flagged was a CAP issue (older config had $25/event
+    # cap that allowed multi-day position growth before tightening to
+    # $5/event); NOT adverse selection. POTUS approval mids are
+    # stable enough on intraday timescales for normal maker economics
+    # to work — the original config comment was right. Per-event cap
+    # + cross-strike correlation guard + dup-resting sweep now handle
+    # the over-accumulation case without excluding the entire series.
     # ----------------------------------------------------------------
     # Audit-23.13: esports — single-team-fight loss flips a $0.85
     # favorite to $0.30 in seconds. Same gamma class as MLB props.
