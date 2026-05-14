@@ -336,6 +336,47 @@ signal, the SignalAggregator's zero-capital filter drops it
    adding/removing/disabling/promoting modules, verify it prints
    what the operator expects.
 
+### Audit-24 P7 + P8 (2026-05-14, equity + stale-order fixes)
+
+**P7 — Equity math fix.** Bot reported Equity $482.33 vs Kalshi
+Portfolio $504.87. Three bugs:
+
+1. `equity = bankroll + unrealised` missed open-positions cost
+   basis. Correct: `equity = cash + (collateral + unrealised) =
+   cash + positions_MTM`.
+2. `available = bankroll - open_collateral` double-subtracted.
+   Kalshi already deducts collateral from `balance`; cash IS
+   available cash. Available now = bankroll.
+3. Caps based on cash, not equity. Caps shrank with deployment
+   (exactly when you don't want them to). New `dynamic_equity()` =
+   cash + positions MTM is the right Kelly base for compounding.
+   per_event/per_module/per_category now derive from
+   `dynamic_equity`. Daily-loss kill switch stays on cash for
+   safety. FLB + LIP MM factories wire `dynamic_equity` as their
+   `bankroll_fn` so per-ticker + aggregate caps scale with total
+   wealth.
+
+**P8 — Stale-submitted fix.** Audit found 1103 'post only cross'
+rejections in 2h, each leaving an orders-row stranded in
+`status='submitted'` `kid=NULL` forever. The reconcile loop
+eventually marked them `cancelled` but with significant delay.
+Pre-flight gate in runner._dispatch_quote rejects would-be
+crossing orders before sending (saves Kalshi API budget + prevents
+DB bloat). Catch-and-categorise in `execution.place` updates the
+orders row to `rejected_post_only_cross` /
+`rejected_insufficient_funds` / `rejected_venue_error` instead of
+letting the row sit. Re-raises for telemetry.
+
+Verified post-restart:
+  - 12 orders cleanly marked `rejected_post_only_cross` (vs
+    pre-fix: stranded `submitted` rows)
+  - Equity $507.74 vs Kalshi Portfolio $504.87 (~$3 MTM variance)
+
+10 new tests in test_uncapped_bankroll.py covering equity math +
+factory wiring + venue-specific bankroll.
+566 tests pass; same 5 pre-existing kill_criteria failures unchanged.
+
+
 ### Audit-24 P6 (2026-05-14, hotfix)
 
 Operator audit caught: Kalshi UI showed Cash $492.36 but the bot
