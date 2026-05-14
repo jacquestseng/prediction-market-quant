@@ -890,16 +890,40 @@ def lip_net_edge_summary(
         shadow accumulator (`credit_maker_fill_lip_shadow`) closes the
         visibility gap.
 
+    Audit-24: if lip_mm is disabled
+    (in `logs/disabled_modules.json`), the shadow rebate column is
+    suppressed (return 0) because:
+      * No new LIP-MM quotes are being placed, so any new shadow
+        accumulator entries would be from FLB/other modules hitting
+        LIP-eligible markets (still real LIP rebate, but not lip_mm's).
+      * Operator confirmed 2026-05-14 that Kalshi actual LIP rebate
+        is $0.00 lifetime — the shadow accumulator was 2000x too
+        optimistic. Surfacing pre-disable shadow accrual would
+        falsely suggest lip_mm was profitable.
+    The returned dict includes ``disabled=True`` + ``disabled_since``
+    so the dashboard can render a disabled-state label.
+
     Returns dict with:
         n_fills, total_qty, realised_pnl_dollars, rebate_dollars,
         realised_pnl_per_contract, rebate_per_contract,
         net_edge_per_contract, total_net_edge_dollars, fees_paid,
         win_rate (fraction of settled fills with positive realised P&L).
-    Or None if no settled LIP MM fills in window.
+    Or None if no settled LIP MM fills in window AND no provisional
+    data either.
 
     Per CLAUDE.md P4 (LIP rebates are first-class income, not a bonus)
     + session-19 maker-economics framing.
     """
+    # Audit-24: disabled-module awareness. Read once at top so both
+    # the historical path and the provisional fallback see the same
+    # state.
+    _disabled_info: Optional[dict] = None
+    try:
+        from src.core.kill_criteria import load_disabled_modules
+        _disabled_map = load_disabled_modules()
+        _disabled_info = _disabled_map.get("lip_mm")
+    except Exception:
+        _disabled_info = None
     cutoff_dt = datetime.now(timezone.utc) - timedelta(days=days)
     cutoff = cutoff_dt.isoformat()
     where_parts = [
@@ -935,7 +959,34 @@ def lip_net_edge_summary(
     # /analyze "Net edge · lip_mm" card showed "—" during the first
     # 2-4 weeks of live operation. Now it surfaces useful data.
     if not rows:
-        return _lip_net_edge_provisional(mode=mode, days=days)
+        result = _lip_net_edge_provisional(mode=mode, days=days)
+        if result is None:
+            return None
+        # Audit-24: when lip_mm is disabled, zero out the shadow rebate
+        # in the provisional fallback. Settled-fill P&L (none here) stays
+        # at zero, MTM unrealised stays accurate. Operator sees "$0
+        # net edge · DISABLED" instead of phantom +$21 shadow rebate.
+        if _disabled_info is not None:
+            result["disabled"] = True
+            result["disabled_since"] = _disabled_info.get("since_iso")
+            result["disabled_reason"] = _disabled_info.get("reason")
+            # Zero out shadow rebate column — phantom now, not income
+            result["rebate_dollars"] = 0.0
+            result["rebate_per_contract"] = 0.0
+            # Recompute net edge from realised + MTM only
+            pnl_only = (
+                result.get("realised_pnl_dollars", 0.0)
+                or result.get("total_net_edge_dollars", 0.0)
+                - 0  # rebate was already zeroed
+            )
+            tot_qty = max(1, result.get("total_qty") or 1)
+            result["net_edge_per_contract"] = round(pnl_only / tot_qty, 4)
+            result["total_net_edge_dollars"] = round(pnl_only, 4)
+            result["note"] = (
+                "lip_mm disabled — shadow rebate suppressed; "
+                "showing settled realised + open-position MTM only"
+            )
+        return result
 
     n = 0
     total_qty = 0
@@ -999,10 +1050,18 @@ def lip_net_edge_summary(
     except Exception:
         rebate_total = 0.0
 
+    # Audit-24: if lip_mm is disabled, zero out the shadow rebate
+    # term. Real Kalshi rebate paid for these historical fills is $0
+    # per operator (2026-05-14). The shadow accumulator was structurally
+    # 2000x too optimistic; surfacing it as "earned" misleads the
+    # operator about strategy P&L. Surface only settled-fill realised
+    # P&L (the spread capture + fee savings part of maker economics).
+    if _disabled_info is not None:
+        rebate_total = 0.0
     pnl_per = total_pnl / total_qty
     reb_per = rebate_total / total_qty
     net_per = pnl_per + reb_per
-    return {
+    result = {
         "n_fills": n,
         "total_qty": total_qty,
         "realised_pnl_dollars": round(total_pnl, 4),
@@ -1014,6 +1073,16 @@ def lip_net_edge_summary(
         "total_net_edge_dollars": round(total_pnl + rebate_total, 4),
         "win_rate": n_winners / n,
     }
+    if _disabled_info is not None:
+        result["disabled"] = True
+        result["disabled_since"] = _disabled_info.get("since_iso")
+        result["disabled_reason"] = _disabled_info.get("reason")
+        result["note"] = (
+            "lip_mm disabled — shadow rebate suppressed; "
+            "showing settled realised P&L only "
+            "(real Kalshi LIP rebate paid = $0)"
+        )
+    return result
 
 
 # ---- Universe-scan stats -------------------------------------------------

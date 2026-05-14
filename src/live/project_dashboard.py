@@ -3630,7 +3630,24 @@ def _page_now(query: dict | None = None) -> str:
 
     # LIP net-edge card. The maker metric is structurally different
     # from CLV — see _maker_forward_test_summary in runner.py.
-    if lip_fwd.get("n_round_trips"):
+    # Audit-24: when lip_mm is disabled, show a clear disabled-state
+    # card instead of phantom edge numbers. The forward-test helper
+    # now suppresses the shadow-rebate accumulator for disabled
+    # modules, so any displayed value here is settled-fill realised
+    # P&L only.
+    if lip_fwd.get("disabled"):
+        lip_edge_card = _kpi_card(
+            "LIP net edge",
+            '<span class="pill bad" style="font-size:11px;">DISABLED</span>',
+            tone="",
+            sub=(
+                'lip_mm disabled · '
+                '<a href="/strategies" style="color:var(--fg-2);'
+                'text-decoration:underline dotted;">see /strategies</a> '
+                'to re-enable'
+            ),
+        )
+    elif lip_fwd.get("n_round_trips"):
         lip_avg_full = float(lip_fwd.get("avg_with_rebate_per_ct") or 0.0)
         lip_avg_real = float(lip_fwd.get("avg_realised_only_per_ct") or 0.0)
         n_rt = int(lip_fwd["n_round_trips"])
@@ -4672,7 +4689,22 @@ def _page_performance(query: dict | None = None) -> str:
     from src.live.runner import _forward_test_summary as _fwd
     _lip_mode = (flt_mode or "paper")
     lip_fwd = _fwd(venue="kalshi", module_id="lip_mm", mode=_lip_mode)
-    if lip_fwd.get("n_round_trips", 0) > 0:
+    # Audit-24: explicit disabled-state rendering. The forward-test
+    # helper sets disabled=True + suppresses shadow rebate when
+    # lip_mm is in logs/disabled_modules.json. Surface this as a
+    # clear UI signal instead of phantom numbers.
+    if lip_fwd.get("disabled"):
+        clv_lip_card = _kpi_card(
+            "Net edge / contract · lip_mm",
+            '<span class="pill bad" style="font-size:11px;">DISABLED</span>',
+            tone="",
+            sub=(
+                'lip_mm disabled · realised + rebate frozen · '
+                '<a href="/strategies" style="color:var(--fg-2);'
+                'text-decoration:underline dotted;">/strategies</a>'
+            ),
+        )
+    elif lip_fwd.get("n_round_trips", 0) > 0:
         v = lip_fwd["avg_clv_per_contract"]
         # Live cards intentionally omit the LIP rebate term — the shadow
         # accumulator is a paper-only estimate (real Kalshi pays
@@ -7359,11 +7391,33 @@ def _page_analyze(query: dict | None = None) -> str:
         """Headline LIP MM card: net edge = realised P&L + shadow rebate,
         per contract. Audit-23.18 F17: when no settled fills exist
         (typical first 2-4 weeks of live), shows PROVISIONAL view from
-        open-position MTM + shadow rebate."""
+        open-position MTM + shadow rebate.
+
+        Audit-24: when lip_mm is disabled (info['disabled']=True), the
+        rebate column is zeroed and a DISABLED pill renders so the
+        operator isn't misled by phantom edge.
+        """
         if info is None:
             return _kpi_card(
                 "Net edge · lip_mm", "—",
                 sub="no LIP MM fills in window",
+            )
+        if info.get("disabled"):
+            per = float(info.get("net_edge_per_contract") or 0.0)
+            sub_note = info.get(
+                "note",
+                "module disabled · shadow rebate suppressed",
+            )
+            return _kpi_card(
+                "Net edge · lip_mm",
+                '<span class="pill bad" style="font-size:11px;">DISABLED</span>',
+                tone="",
+                sub=(
+                    f"realised only ${per:+.4f}/ct · "
+                    f"<span title=\"{sub_note}\" "
+                    f"style=\"text-decoration:underline dotted;\">why?</span> · "
+                    f'<a href="/strategies" style="color:var(--fg-2);">/strategies</a>'
+                ),
             )
         per = float(info["net_edge_per_contract"])
         tone = "good" if per > 0 else ("bad" if per < 0 else "")

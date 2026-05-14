@@ -176,17 +176,29 @@ def _maker_forward_test_summary(
         except Exception:
             total_qty = 0
     cum_rebate = 0.0
+    # Audit-24: when the module is disabled, suppress the shadow-rebate
+    # accumulator. The shadow column was structurally 2000x too
+    # optimistic (real Kalshi LIP rebate paid = $0 per operator audit on
+    # 2026-05-14), and surfacing it as forward-test income would
+    # falsely pass the maker gate. Realised-only is the truth.
+    _module_disabled = False
     try:
-        with db.cursor() as c:
-            c.execute(
-                "SELECT COALESCE(SUM(CAST(estimated_rebate_usd AS REAL)), 0) "
-                "  AS rebate FROM lip_estimates WHERE mode = ?",
-                (mode,),
-            )
-            row = c.fetchone()
-            cum_rebate = float(row["rebate"]) if row else 0.0
+        from src.core.kill_criteria import load_disabled_modules
+        _module_disabled = module_id in load_disabled_modules()
     except Exception:
-        cum_rebate = 0.0
+        _module_disabled = False
+    if not _module_disabled:
+        try:
+            with db.cursor() as c:
+                c.execute(
+                    "SELECT COALESCE(SUM(CAST(estimated_rebate_usd AS REAL)), 0) "
+                    "  AS rebate FROM lip_estimates WHERE mode = ?",
+                    (mode,),
+                )
+                row = c.fetchone()
+                cum_rebate = float(row["rebate"]) if row else 0.0
+        except Exception:
+            cum_rebate = 0.0
     net_edge = cum_realised + cum_rebate
     avg_with_rebate = (net_edge / total_qty) if total_qty else 0.0
     avg_realised_only = (cum_realised / total_qty) if total_qty else 0.0
@@ -222,6 +234,9 @@ def _maker_forward_test_summary(
         # rebate" vs "edge if rebate doesn't materialise on live."
         "avg_realised_only_per_ct": avg_realised_only,
         "avg_with_rebate_per_ct": avg_with_rebate,
+        # Audit-24: surface disabled state so dashboard renderers
+        # can show "DISABLED" pill instead of phantom edge values.
+        "disabled": _module_disabled,
     }
 
 
