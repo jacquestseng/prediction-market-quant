@@ -7624,14 +7624,17 @@ def _mtm_pct_html(p) -> str:
 
 
 def _mark_combined_html(p) -> str:
-    """Audit-23.18 F11: Mark cell = MTM % over per-contract $ stacked
-    over total unrealised $. Merges the prior two columns (MTM, Unrealised
-    P&L) into one to free a column slot for Entry EV without growing the
-    table beyond what fits on a laptop screen. No information loss:
+    """Audit-23.18 F11: MTM cell = mark-to-market % over per-contract $
+    stacked over total unrealised $. Merges the prior two columns
+    (MTM, Unrealised P&L) into one to free a column slot for
+    Expected EV without growing the table beyond what fits on a
+    laptop screen. No information loss:
 
-        +12% / +$0.025/ct       (MTM line — was "MTM" column)
-        $+0.50 total            (Unrealised — was "Unrealised P&L" column)
+        +12% / +$0.025/ct       (% change vs entry + per-contract $ move)
+        $+0.50 total            (total unrealised $ across position)
 
+    "MTM" is the standard finance term (mark-to-market); the column
+    header reads "MTM" so the operator's mental model matches.
     Same color tone applies to both lines."""
     if p.mtm_mid is None or (p.avg_fill_price or 0) <= 0:
         return '<span style="color:var(--fg-2);">no mid</span>'
@@ -7857,15 +7860,21 @@ runner restart (process-local)."""
 
 
 def _entry_ev_html(p) -> str:
-    """Audit-23.18 F11: per-contract EV calculated at trade entry.
+    """Audit-23.18 F11: Expected EV column — per-contract edge that
+    the strategy calculated at trade-entry time. This is the
+    "predicted edge" — what the strategy thought it was worth
+    capturing when it placed the order, NOT the running unrealised
+    return.
 
     Each strategy emits a Signal with a rationale string that encodes
     its EV calculation:
       * FLB: "FLB favorite-buy YES @ 0.6400 (bid+1¢) fav_ask=0.8400
               fav_true_wr=0.8527 edge_lo=0.0039 dom=politics"
         → edge_lo is the conservative (95% CI lower) edge per contract
+          after fee deduction. Bürgi/Deng/Whelan 2025 Table 4 baseline.
       * LIP MM: "LIP-MM bid yes@0.79 mid=0.8250 hs=0.0200 score=0.094375"
         → score is the per-emission EV (rebate + spread − adverse − fee)
+          per Avellaneda-Stoikov + LIP scoring formula.
 
     This function pulls the signal that triggered the position's first
     fill (matching by ticker + module + ts ≤ open_ts) and parses the
@@ -7873,7 +7882,8 @@ def _entry_ev_html(p) -> str:
       * signal pruned (>3d old)
       * unknown strategy with no rationale grammar
 
-    Displays as: per-contract edge + total $ EV for the position.
+    Displays as: per-contract expected edge + total $ across the
+    position (edge × |net_yes|).
     """
     import re
     ticker = p.market_ticker
@@ -7914,20 +7924,23 @@ def _entry_ev_html(p) -> str:
                         if m:
                             edge_per_ct = float(m.group(1))
                             tooltip = (
-                                "FLB edge_lo (Bayesian 95% CI-lower edge per "
-                                "contract, after fee deduction). Conservative "
-                                "estimate — the true edge is at least this much "
-                                "with 95% confidence."
+                                "Expected EV at entry — FLB edge_lo "
+                                "(Bayesian 95% CI-lower edge per contract, "
+                                "after maker fee). Conservative estimate "
+                                "from Bürgi/Deng/Whelan 2025 Table 4: the "
+                                "true edge is at least this much with 95% "
+                                "confidence."
                             )
                     elif primary_module == "lip_mm":
                         m = re.search(r"score=(-?\d+\.\d+)", rat)
                         if m:
                             edge_per_ct = float(m.group(1))
                             tooltip = (
-                                "LIP-MM score: per-emission EV combining "
+                                "Expected EV at entry — LIP-MM score: "
                                 "(LIP rebate + maker spread + signed edge − "
                                 "adverse-selection budget). $/contract over "
-                                "the quote period."
+                                "the quote period per the LIP scoring formula "
+                                "+ Avellaneda-Stoikov framework."
                             )
         except Exception:
             edge_per_ct = None
@@ -7938,7 +7951,13 @@ def _entry_ev_html(p) -> str:
         cached = _ENTRY_EV_CACHE[key]
     edge, tooltip = cached
     if edge != edge:  # NaN check
-        return '<span style="color:var(--fg-2);" title="No signal rationale on file (older than 3-day retention or unparseable)">—</span>'
+        return (
+            '<span style="color:var(--fg-2);" '
+            'title="Expected EV unavailable — signal rationale either '
+            'older than 3-day retention or unparseable for this strategy. '
+            'New positions populate this column from the strategy\'s '
+            'edge calculation at signal-emit time.">—</span>'
+        )
     qty = abs(int(p.net_yes or 0)) or int(p.n_contracts_traded or 0)
     total = edge * qty if qty else 0.0
     tone = "good" if edge >= 0 else "bad"
@@ -8989,8 +9008,8 @@ def _positions_open_section(open_pos: list, *, sort: str = "recent") -> str:
             # (2 -> 1), freeing space for the NEW Entry EV column.
             # Placed and To Resolve restored as SEPARATE columns per
             # operator request 2026-05-14.
-            ["Ticker", "Account", "Entry", "Size", "Mid", "Mark",
-             "Entry EV", "Ann EV", "Fills / Posts", "Placed", "To Resolve"],
+            ["Ticker", "Account", "Entry", "Size", "Mid", "MTM",
+             "Expected EV", "Ann EV", "Fills / Posts", "Placed", "To Resolve"],
             num_cols={3, 4, 5, 6, 7, 8},
         )
     else:
@@ -9010,8 +9029,8 @@ def _positions_open_section(open_pos: list, *, sort: str = "recent") -> str:
         rows = [_position_row_html(p, show_mtm=True) for p in pending[:200]]
         out += _table(
             rows,
-            ["Ticker", "Account", "Entry", "Size", "Mid", "Mark",
-             "Entry EV", "Ann EV", "Fills / Posts", "Placed", "To Resolve"],
+            ["Ticker", "Account", "Entry", "Size", "Mid", "MTM",
+             "Expected EV", "Ann EV", "Fills / Posts", "Placed", "To Resolve"],
             num_cols={3, 4, 5, 6, 7, 8},
         )
     return out
@@ -9038,7 +9057,7 @@ def _positions_closed_section(closed_pos: list, *, sort: str = "recent") -> str:
         # into "Account" (3 -> 1). Added Entry EV. Placed + Closed
         # restored as separate columns per operator request 2026-05-14.
         ["Ticker", "Account", "Result", "Entry", "Size", "Settled",
-         "Realised P&L", "Entry EV", "Ann Return", "Fills / Posts",
+         "Realised P&L", "Expected EV", "Ann Return", "Fills / Posts",
          "Placed", "Closed"],
         num_cols={4, 5, 6, 7, 8, 9},
     )
