@@ -395,6 +395,34 @@ placing a new order**. Three safety nets, in increasing latency:
 
 Operator forensic tool: `venv/Scripts/python.exe scripts/audit_23_18_repair.py` (dry-run by default; `--apply` to repair).
 
+### audit-23.18 follow-up wave 2 (F6-F14, 2026-05-14)
+
+The audit-23.18 family extended through F14. Key operator-facing changes:
+
+- **F11 Expected EV column** on /positions — parses each strategy's
+  signal rationale to show the calculated edge AT TRADE ENTRY:
+  - FLB: `edge_lo` (Bayesian 95% CI-lower)
+  - LIP MM: `score` (rebate + spread − adverse-selection budget)
+  Falls back to "—" if signal was pruned (3-day retention).
+
+- **F13 LIP MM sizing**: pre-F13 the bot quoted 1-contract LIP
+  orders even when per-event cap had room for 10. After F13, LIP
+  MM signals carry `desired_size` so the runner uses maker-volume
+  sizing instead of Kelly. Expected post-restart effect: 5-10x
+  larger LIP fills, Kalshi lifetime rewards growing from $0.01 to
+  $0.10-1.00/day per active market.
+
+- **F14 sport-spread exclusions**: KXNBASPREAD/TOTAL, KXNHLSPREAD/
+  TOTAL, KXNFLSPREAD/TOTAL, KXEPLSPREAD/TOTAL, KXMLSSPREAD/TOTAL,
+  KXNCAAFSPREAD/TOTAL, KXNCAABSPREAD/TOTAL all join MLB spread in
+  the exclusion list (same gamma-variance class).
+
+- **Dashboard naming convention**: `/now` URL renders the
+  **"Overview"** tab (NOT "Now"). The dashboard is BOTH a monitor
+  AND a diagnostic surface — preserve both purposes. The
+  `/overview` URL aliases to `/now` for legacy bookmarks. KPI
+  cards use "MTM" (mark-to-market), not "mark".
+
 ```powershell
 # Start (default = paper mode against prod data)
 venv\Scripts\python -m src.live.supervisor

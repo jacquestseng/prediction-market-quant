@@ -3528,7 +3528,7 @@ def _page_now(query: dict | None = None) -> str:
         + _kpi_card("Equity (MTM)", f"${equity:,.2f}",
                     tone=equity_tone,
                     sub=equity_sub)
-        + _kpi_card("Positions (mark)",
+        + _kpi_card("Positions (MTM)",
                     f"${positions_mark_value:,.2f}",
                     tone="good" if _eq_now["unrealised"] > 0 else "bad" if _eq_now["unrealised"] < 0 else "",
                     sub=(f"cost ${_eq_now['open_collateral']:,.2f} + "
@@ -8778,7 +8778,7 @@ def _page_positions(query: dict | None = None) -> str:
     # they match." They don't match BY DESIGN — the bot self-caps at
     # KALSHI_BANKROLL_USD_LIVE to limit risk on the first $100 live
     # deploy. The label now spells that out, and we add separate
-    # "Venue cash" + "Positions (mark)" cards so the operator can
+    # "Venue cash" + "Positions (MTM)" cards so the operator can
     # cross-check against the Kalshi UI without confusion.
     if flt_mode in ("live", "demo"):
         from src.core.config import get_settings as _gs
@@ -8827,7 +8827,7 @@ def _page_positions(query: dict | None = None) -> str:
                     sub=_eq_p_sub)
         + _kpi_card("Available", f"${_eq_p['available']:,.2f}",
                     sub=f"bankroll − deployed (${_eq_p['open_collateral']:,.2f})")
-        + _kpi_card("Positions (mark)",
+        + _kpi_card("Positions (MTM)",
                     f"${positions_mark_value:,.2f}",
                     tone="good" if _eq_p["unrealised"] > 0 else "bad" if _eq_p["unrealised"] < 0 else "",
                     sub=(f"cost ${_eq_p['open_collateral']:,.2f} + "

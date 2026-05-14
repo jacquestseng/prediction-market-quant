@@ -142,7 +142,7 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of audit-23.18 (2026-05-13):
 
 - **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq`. Polymarket added as second venue per revised P5.
-- **~28,000 LOC src + 10,000 LOC tests, 514 tests (all passing).** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~55s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
+- **~28,000 LOC src + 10,000 LOC tests, 523 tests (all passing).** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~55s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
 - **Modules** (current optimized config — see `flb_config.py` + `lip_mm_config.py` for tuned constants):
   - **Module 0 lip_mm** — Kalshi-only market maker. Post-at-inside with AS-derived ceiling + skew floor (NOT canonical Avellaneda-Stoikov — see `lip_mm_canonical_form` memory). Cap=15 per market, hard ceiling 2×cap, aggregate 100. **Audit-23.15 EV gates**: two-sided rebate gate (single-sided fills back off to no-rebate score), cross-strike correlation guard (`event_position_fn`), annualized-return gate `MIN_LIP_ANNUALIZED_RETURN_PCT=2%`, realistic `LIP_QUALIFYING_FRACTION=0.65` discount on rebate accrual, hard horizon `MAX_HORIZON_DAYS=45`. Excluded series: sports player props (KXMLBHR/HIT/KS/etc), in-play (KXNHLFIRSTGOAL, KXNBASPREAD), intraday crypto/index, news-driven (KXLLM*, KXALBUMEQUIV), and all daily/weekly/monthly oil+gas (KXAAAGASD/M, KXWTID/M, KXBRENT*).
   - **Module 5 flb_residual** — favorite-longshot residual; **session-19 canonical form: always BUY the favorite side** (no SELL paths). Tuned: favorite band `[0.78, 0.97]`, longshot `[0.01, 0.22]`, max TTR 30d, Kelly 0.25, edge floor $0.003, min annualized EV 5%, min TTR 60min. Per-ticker cap 12, aggregate 200. **Audit-23.16**: per-Bürgi-band realised win rate tracking via `analytics.flb_band_breakdown` — surfaces band-specific underperformance before aggregate kill criterion trips.
@@ -713,6 +713,146 @@ state before placing a new order.**
 
   514 tests passing (was 508 pre-followup; +4 startup_repair,
   +2 cross-module offset + consolidated_view).
+
+### audit-23.18 follow-up wave 2 (2026-05-14 — F6..F14)
+
+Day-2 operator audit of dashboard correctness, strategy filters,
+sizing, and exclusions. 8 more follow-ups, each a discrete fix
+landing as its own commit. **523 tests passing.**
+
+**F6 — KPI cards consolidate per-ticker.** /positions and /now
+showed Open=8 / Notional=$36.28 while net deployment was actually
+6 positions / $10.49 — per-module rows were being summed without
+collapsing cross-module pairs. Fixed `positions_summary` to take
+the consolidated_view input.
+
+**F7 — `_equity_components` consolidation.** Shared helper feeding
+"Positions (MTM)" / "Available" / "Open count" / "Bankroll" cards
+on /now, /positions, /performance. Pre-fix overstated collateral
+3.5× ($36.46 vs true $10.49). KXWTI flb+manual_flatten +8/-4 = +4
+net was counted as $11.24 of locked capital instead of $3.75.
+Fixed by wrapping list_positions in consolidated_view.
+
+**F8 — Cancel duplicate resting orders.** Operator-flagged
+KXKLAR-120M with TWO identical SELL YES 1@$0.82 orders on Kalshi
+(33 min apart, separate quote-refresh cycles that lost dedupe
+cache state). Added `cancel_duplicate_resting_orders` to the
+5-min reconcile cadence — detects (ticker, action, side, price)
+groups with >1 resting order and cancels everything except the
+YOUNGEST. Fires `duplicate_resting_orders_swept` alert when seen.
+
+**F9 — Exclusion dead-code + LIP band tightening.**
+  * `KXWTID`/`KXWTIM`/`KXWTIW` prefixes matched 0 markets — Kalshi's
+    actual daily-WTI series uses ticker `KXWTI-<date>-T<strike>`
+    with no D/M/W qualifier. Replaced with blanket `KXWTI` in both
+    lip_mm_config and flb_config. Same fix for `KXAAAGAS*` cadence
+    variants → blanket `KXAAAGAS`.
+  * `KXAPRPOTUS` over-excluded in F1. Empirical data showed lip_mm
+    round-trip was profitable (+12% ann unrealised, closed-leg
+    realised positive). Re-enabled.
+  * LIP MM band tightened `[0.10, 0.90] → [0.22, 0.78]`. Operator
+    flagged KXTOPMODEL-CLAUT lip_mm BUY NO @ $0.166 as "betting
+    against an obvious favorite." EV math: $0.32 spread+rebate
+    income vs $0.34 settle EV loss = -$0.02 net. Root cause:
+    overlap with FLB's favorite zone [0.78, 0.99]. Segregated by
+    price band so the strategies don't compete on positioning.
+
+**F10 — Dashboard "To Resolve" column truncating.** Two attempts:
+  * F10v1 (failed): tight .pmq-positions CSS — threw off margins
+    relative to other dashboard tables. Reverted.
+  * F10v2 (kept): merged Placed + To Resolve into single "Timing"
+    cell (13→12 cols). Later reverted in F11 per operator request
+    to restore separate columns.
+
+**F11 — Expected EV column + Account/MTM merges.** Operator wanted
+separate Placed + Resolve columns AND a new column showing the
+strategy's calculated edge at trade entry. Net 11 columns:
+  * Merged Venue + Mode + Module → single "Account" cell with
+    [k·live] pill stacked over module name (clickable filter link
+    preserved).
+  * Merged MTM% + Unrealised$ → single "MTM" cell with % line on
+    top + $ total below (audit-23.18 F11.1 renamed "Mark"→"MTM"
+    after operator preference — MTM is the standard finance term).
+  * NEW "Expected EV" column: parses signal rationale via regex:
+      - FLB:   `edge_lo=(\d+\.\d+)` (Bayesian 95% CI-lower edge)
+      - LIP MM: `score=(\d+\.\d+)` (rebate + spread − AS budget)
+    Shows per-contract + total $ for the position. Cached
+    per-(ticker, module, open_ts). Falls back to "—" when signal
+    rationale was pruned (3-day retention) or unparseable.
+
+**F12 — News killswitch tightening + first-live-order persistence.**
+Two unrelated noise sources fixed:
+  * news_killswitch fired 792 alerts/24h. Generic words like
+    'price', 'index', 'test', 'launch', 'order' were matching
+    spurious cross-topic headlines (KXOMEGA matched "Fed CEO on
+    inflation and consumer price index" via price+index).
+    Extended STOPWORDS with 45+ news-headline noise terms, bumped
+    min word length 4→5, take first 6 keywords instead of 8.
+    Validated against real production false positives — they no
+    longer fire while genuine cases (FDA approval, Trump-Taiwan
+    bilateral) still trigger.
+  * `first_live_order_<venue>` CRITICAL alert was per-process —
+    fired 8x in 24h across runner restarts. Now checks the alerts
+    table for a prior fire before alerting (once-per-bot-lifetime
+    per venue).
+
+**F13 — LIP MM sizes by per-event cap, not Kelly. (THE BIG ONE.)**
+Operator flagged "1-3 ct fills look small; Kalshi shows $0.01
+lifetime rewards." Diagnosis: the runner Kelly-sized every signal
+including LIP MM. For maker quotes, `signal_edge ≈ half-spread
+(~1¢)` × Kelly cash budget = 1 contract regardless of cap
+headroom. 81% of LIP submitted orders were size=1, leaving 80-95%
+of available rebate volume on the table.
+
+Architectural fix:
+  * `Signal` + `QuoteRequest` gained `desired_size: Optional[int]`.
+  * LIP MM's `_target_size` rewritten: per-event cap (5% bankroll)
+    ÷ collateral-aware per-contract cost, capped by
+    PER_MARKET_INVENTORY_CAP (15) and Kalshi `target_size_fp`.
+  * Aggregator forwards MAX across contributors.
+  * Runner uses `qr.desired_size` when set, clamped by caps; falls
+    back to Kelly when None.
+  * FLB stays on Kelly (correct for directional bets).
+
+Empirical post-fix sizing at $100 bankroll:
+  * mid $0.30 → 7 ct (was 1-2)
+  * mid $0.50 → 10 ct (was 1)
+  * mid $0.70 → 7 ct (was 1)
+
+Effective sizing increase: 5-10x. Within 24-48h of restart,
+Kalshi lifetime rewards should match shadow rebate estimates
+(within the 65% qualifying fraction discount). Per-event cap
+still binds at $5; per-module + per-category caps unchanged.
+
+**F14 — Sport-spread exclusion gap + Positions (MTM) rename.**
+Audit caught only `KXMLBSPREAD` in the exclusion list — sister-
+league spread+total markets (NBA/NHL/NFL/EPL/MLS/NCAA) slipped
+through. A 108-contract Kelly proposal on KXNBASPREAD-MINSAS made
+the gap visible; only the per-event cap saved the bot. Added
+14 missing prefixes (KXNBASPREAD/TOTAL, KXNHLSPREAD/TOTAL,
+KXNFLSPREAD/TOTAL, KXEPLSPREAD/TOTAL, KXMLSSPREAD/TOTAL,
+KXNCAAFSPREAD/TOTAL, KXNCAABSPREAD/TOTAL) to both lip_mm_config
+and flb_config.
+
+Also: renamed dashboard KPI card "Positions (mark)" → "Positions
+(MTM)" to match operator's preference + the standard finance
+term + the table-column header naming.
+
+### Operator note: existing 1-3 ct LIP positions
+
+The 11 small positions currently open were sized by pre-F13
+Kelly. After restart, LIP MM will continue quoting on these
+markets at the new (5-10x larger) target sizes. Natural maker
+accumulation will scale positions toward the per-event cap over
+time. No cancel-and-reopen needed — captured spread is preserved.
+
+### Dashboard tab naming reconfirmed (F14)
+
+The dashboard landing tab's URL is `/now`; display label is
+**"Overview"**. Comment markers exist at `_page_now` and in
+OPERATIONS.md "Key sections worth knowing." Dashboard is BOTH a
+monitor AND a diagnostic surface — preserve both purposes. The
+`/overview` URL aliases to `/now` for legacy bookmarks.
 
 
 2026-05-13 (session 23.17 — mode-env pollution defense, LIP net-edge

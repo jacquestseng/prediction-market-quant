@@ -975,6 +975,31 @@ def test_aggregator_none_desired_size_when_no_contributors_set():
     assert qrs[0].desired_size is None
 
 
+def test_sport_spread_exclusions_f14():
+    """Audit-23.18 F14: NBA/NHL/NFL/EPL/MLS/NCAA spread + total
+    markets share the same gamma-variance class as MLB spread
+    (already excluded). Single-play swings whipsaw the favorite
+    mid 15+¢ in seconds.
+
+    The 108-contract Kelly proposal on KXNBASPREAD-26MAY12MINSAS-MIN3
+    (2026-05-14) revealed the gap — only the per-event cap prevented
+    a KXMLBKS-class disaster."""
+    from src.strategies.flb_config import is_excluded_series
+    from src.strategies.lip_mm_config import is_lip_excluded
+
+    for ticker in [
+        "KXNBASPREAD-26MAY12MINSAS-MIN3",
+        "KXNBATOTAL-X", "KXNHLSPREAD-X", "KXNHLTOTAL-X",
+        "KXNFLSPREAD-X", "KXNFLTOTAL-X",
+        "KXEPLSPREAD-X", "KXEPLTOTAL-X",
+        "KXMLSSPREAD-X", "KXMLSTOTAL-X",
+        "KXNCAAFSPREAD-X", "KXNCAAFTOTAL-X",
+        "KXNCAABSPREAD-X", "KXNCAABTOTAL-X",
+    ]:
+        assert is_excluded_series(ticker) is True, f"FLB missed {ticker}"
+        assert is_lip_excluded(ticker) is True, f"LIP MM missed {ticker}"
+
+
 def test_startup_repair_zero_drift_after_ingest():
     """When REST has the fill AND positions match after ingest, the
     pre-flight returns ok=True. End-to-end happy path."""

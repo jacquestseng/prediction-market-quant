@@ -318,6 +318,26 @@ EXCLUDED_SERIES_PREFIXES = (
     "KXMLBHRR",      # MLB home runs (alt spelling)
     "KXMLBSPREAD",   # MLB run-line spread
     "KXMLBTOTAL",    # MLB total runs
+    # Audit-23.18 F14: sister-league spread/total markets share the
+    # same gamma-variance class as MLB spreads — single-play swings
+    # whipsaw the favorite mid 15+¢ in seconds. 108-contract Kelly
+    # proposal on KXNBASPREAD-26MAY12MINSAS-MIN3 (2026-05-14) made
+    # this gap visible; only the per-event cap saved the bot from a
+    # KXMLBKS-class disaster.
+    "KXNBASPREAD",   # NBA point spread
+    "KXNBATOTAL",    # NBA total points
+    "KXNHLSPREAD",   # NHL puck-line
+    "KXNHLTOTAL",    # NHL total goals
+    "KXNFLSPREAD",   # NFL point spread
+    "KXNFLTOTAL",    # NFL total points
+    "KXEPLSPREAD",   # EPL goal spread (when offered)
+    "KXEPLTOTAL",    # EPL total goals (when offered)
+    "KXMLSSPREAD",   # MLS goal spread
+    "KXMLSTOTAL",    # MLS total goals
+    "KXNCAAFSPREAD", # NCAAF point spread
+    "KXNCAAFTOTAL",  # NCAAF total points
+    "KXNCAABSPREAD", # NCAAB point spread
+    "KXNCAABTOTAL",  # NCAAB total points
     "KXMLBSO",       # MLB strikeouts by player (SO shorthand)
     # Audit-23.13: KXMLBKS — strikeouts via "K" shorthand (baseball
     # scorekeeping notation). Kalshi uses BOTH SO and KS prefixes

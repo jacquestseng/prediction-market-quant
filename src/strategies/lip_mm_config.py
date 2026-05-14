@@ -352,9 +352,21 @@ LIP_EXCLUDED_SERIES_PREFIXES: tuple = (
     "KXPGAR1LEAD",  # PGA round-1 lead
     "KXPGAR2LEAD",
     "KXPGAR3LEAD",
-    # In-game team lines
+    # In-game team lines (audit-23.18 F14: sister-league coverage)
     "KXMLBSPREAD",  # MLB run spreads
     "KXMLBTOTAL",   # MLB total runs
+    "KXNBASPREAD",  # NBA point spread
+    "KXNBATOTAL",   # NBA total points
+    "KXNHLSPREAD",  # NHL puck-line
+    "KXNHLTOTAL",   # NHL total goals
+    "KXNFLSPREAD",  # NFL point spread
+    "KXNFLTOTAL",   # NFL total points
+    "KXEPLSPREAD",  # EPL goal spread
+    "KXEPLTOTAL",   # EPL total goals
+    "KXMLSSPREAD",  # MLS spread
+    "KXMLSTOTAL",   # MLS total
+    "KXNCAAFSPREAD", "KXNCAAFTOTAL",
+    "KXNCAABSPREAD", "KXNCAABTOTAL",
     # In-play tennis (session 22b H2 — same gamma class as MLB)
     "KXITFMATCH",
     "KXITFWMATCH",
