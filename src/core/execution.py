@@ -597,14 +597,58 @@ class ExecutionLayer:
                 },
             )
         mode = effective_mode  # keep local var for downstream insert_fill
-        if mode == "paper":
-            fill = await self._place_paper(order=order, market=market, module_id=module_id, mid_at_fill=mid_at_fill)
-        elif mode == "backtest":
-            fill = await self._place_backtest(order=order, market=market, module_id=module_id)
-        elif mode in ("demo", "live"):
-            fill = await self._place_real(order=order, market=market, module_id=module_id)
-        else:
-            raise ModeViolation(f"unknown mode: {mode!r}")
+        # Audit-24 P8: catch venue-API exceptions and mark the orders
+        # row with a meaningful status. Pre-fix: any exception bubbled
+        # up to the runner where it was logged and the orders row was
+        # left in 'submitted' kid=NULL forever. Observed: 1103
+        # 'post only cross' rejections in 2h leaving 1103 stranded
+        # submitted rows — zombie growth that breaks reconcile +
+        # makes the open-orders count meaningless.
+        try:
+            if mode == "paper":
+                fill = await self._place_paper(order=order, market=market, module_id=module_id, mid_at_fill=mid_at_fill)
+            elif mode == "backtest":
+                fill = await self._place_backtest(order=order, market=market, module_id=module_id)
+            elif mode in ("demo", "live"):
+                fill = await self._place_real(order=order, market=market, module_id=module_id)
+            else:
+                raise ModeViolation(f"unknown mode: {mode!r}")
+        except Exception as exc:
+            # Categorise the error for the status column. 'post only
+            # cross' = Kalshi maker-protection rejection (book moved
+            # between signal emit and place); 'kalshi_http_error' for
+            # other API errors; 'placement_error' as fallback.
+            err_str = str(exc)
+            if "post only cross" in err_str.lower():
+                rejection_status = "rejected_post_only_cross"
+            elif "insufficient" in err_str.lower():
+                rejection_status = "rejected_insufficient_funds"
+            elif "kalshi" in err_str.lower() or "http" in err_str.lower():
+                rejection_status = "rejected_venue_error"
+            else:
+                rejection_status = "placement_error"
+            try:
+                if order.client_order_id:
+                    db.update_order_status(
+                        client_order_id=order.client_order_id,
+                        status=rejection_status,
+                    )
+            except Exception:
+                pass
+            logger.debug(
+                "place_caught_venue_error",
+                extra={
+                    "module_id": module_id,
+                    "ticker": order.market_ticker,
+                    "status_assigned": rejection_status,
+                    "error": f"{type(exc).__name__}: {err_str[:200]}",
+                },
+            )
+            # Re-raise so the runner's caller sees the exception and
+            # can decide whether to count it toward a per-ticker
+            # rejection streak. The DB row is now safe; the bubble-up
+            # is just for telemetry.
+            raise
         if fill is not None:
             try:
                 db.insert_fill(

@@ -2513,6 +2513,49 @@ class Runner:
                             "error": f"{type(_exc).__name__}: {_exc}",
                         },
                     )
+        # Audit-24 P8: pre-flight "post-only cross" check. Kalshi
+        # rejects maker orders that would cross the book ('post only
+        # cross' 400) because a post-only order isn't allowed to
+        # become a taker. Without this gate, FLB hit 1103 rejections
+        # in 2 hours, each leaving a stranded 'submitted' row.
+        #
+        # A BUY YES at price P crosses if P >= yes_ask (= 1 - no_bid).
+        # A SELL YES at price P crosses if P <= yes_bid.
+        # (For NO-side orders Kalshi normalises to YES-axis internally,
+        # so the same logic applies after side-conversion.)
+        if is_maker and market.yes_bid is not None and market.no_bid is not None:
+            from src.core.domain import derive_yes_ask
+            derived_yes_ask = derive_yes_ask(market.no_bid)
+            limit = qr.fair_value
+            # Normalize to YES-axis for the cross check
+            yes_axis_action = qr_action
+            yes_axis_limit = limit
+            if qr_side == "no":
+                # BUY NO  @ P_no = SELL YES @ (1 - P_no)
+                # SELL NO @ P_no = BUY  YES @ (1 - P_no)
+                yes_axis_limit = Decimal("1") - limit
+                yes_axis_action = "sell" if qr_action == "buy" else "buy"
+            would_cross = False
+            if yes_axis_action == "buy" and derived_yes_ask is not None:
+                if yes_axis_limit >= derived_yes_ask:
+                    would_cross = True
+            elif yes_axis_action == "sell":
+                if yes_axis_limit <= market.yes_bid:
+                    would_cross = True
+            if would_cross:
+                logger.debug(
+                    "preflight_post_only_cross_skipped",
+                    extra={
+                        "ticker": qr.market_ticker,
+                        "module": primary_module,
+                        "qr_side": qr_side,
+                        "qr_action": qr_action,
+                        "limit": str(limit),
+                        "yes_bid": str(market.yes_bid),
+                        "yes_ask": str(derived_yes_ask),
+                    },
+                )
+                return
         order = Order(
             market_ticker=qr.market_ticker,
             side=qr_side,  # type: ignore[arg-type]
