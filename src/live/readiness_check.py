@@ -153,19 +153,30 @@ def _check_forward_test(*, venue: str, modules: list[str], want_live: bool) -> C
         # (which lumps in shadow rebate and counts round-trips not
         # fills). Now we print "n=N fills clv=$X" for directional and
         # "rt=N net=$X (real-only $Y)" for makers.
+        # Audit-24: prefer live-mode evidence when present (matches
+        # runner's _has_forward_test_passed live-first logic).
         per_mod = []
         for m in modules:
-            s = _forward_test_summary(venue=venue, module_id=m)
+            # Try live first; fall back to paper if no live evidence.
+            s_live = _forward_test_summary(
+                venue=venue, module_id=m, mode="live",
+            )
+            if s_live.get("meets_threshold"):
+                src_label = "live"
+                s = s_live
+            else:
+                src_label = "paper"
+                s = _forward_test_summary(venue=venue, module_id=m)
             metric = s.get("metric", "clv")
             if metric == "maker_net_edge":
                 per_mod.append(
-                    f"{m}[maker] rt={s['n_round_trips']} "
+                    f"{m}[maker:{src_label}] rt={s['n_round_trips']} "
                     f"net=${s['avg_clv_per_contract']:+.4f}/ct "
                     f"(real-only ${s.get('avg_realised_only_per_ct', 0):+.4f})"
                 )
             else:
                 per_mod.append(
-                    f"{m} n={s['n_fills_settled']} "
+                    f"{m}[{src_label}] n={s['n_fills_settled']} "
                     f"avg_clv=${s['avg_clv_per_contract']:+.4f}/ct"
                 )
         return CheckResult(
@@ -187,12 +198,43 @@ def _check_disabled_modules() -> CheckResult:
                            f"load failed (fail-closed → empty): {exc}")
     if not disabled:
         return CheckResult("disabled_modules", "OK",
-                           "no kill-criterion-disabled modules")
-    names = ", ".join(sorted(disabled.keys()))
-    return CheckResult("disabled_modules", "FAIL",
-                       f"these modules are disabled by kill criteria: {names}. "
-                       f"Run `pmq enable-module <name>` only after addressing "
-                       f"the underlying issue.")
+                           "no disabled modules")
+    # Audit-24: distinguish operator-driven disable (via pmq disable-
+    # module) from kill-criterion auto-disable. Operator-driven is
+    # part of the normal workflow (paper-validate a new module while
+    # FLB stays live; permanently retire a losing strategy); it should
+    # NOT block live readiness. Kill-criterion auto-disable IS a
+    # warning sign — the safety system fired because a module breached
+    # thresholds — and warrants operator attention.
+    operator_disabled = []
+    kc_disabled = []
+    for mid, info in disabled.items():
+        reason = (info.get("reason") or "").lower()
+        # Heuristic: operator-disable rationales mention 'audit',
+        # 'operator', a date stamp, or a user note. Kill-criteria
+        # auto-disable rationales come from check_*.reason (canonical
+        # phrasing like "3 consecutive weeks ...").
+        if any(t in reason for t in (
+            "audit", "operator", "manual",
+            "structural", "retire", "deprecat",
+        )):
+            operator_disabled.append(mid)
+        else:
+            kc_disabled.append(mid)
+    if kc_disabled:
+        return CheckResult(
+            "disabled_modules", "FAIL",
+            f"kill-criterion-disabled: {', '.join(kc_disabled)}. "
+            f"Run `pmq enable-module <name>` only after addressing "
+            f"the underlying issue."
+            + (f" · operator-disabled (OK): {', '.join(operator_disabled)}"
+               if operator_disabled else "")
+        )
+    return CheckResult(
+        "disabled_modules", "OK",
+        f"operator-disabled: {', '.join(operator_disabled)} "
+        f"(pmq enable-module to restore)",
+    )
 
 
 async def _check_clock_drift(*, want_live: bool) -> CheckResult:

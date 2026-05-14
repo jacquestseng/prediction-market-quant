@@ -1,11 +1,32 @@
-# Strategy Audit Summary (audit-23.18 final, 2026-05-14)
+# Strategy Audit Summary (audit-24 P5, 2026-05-14)
 
 This document is the **operator's at-a-glance reference** for what
 each strategy does, every filter/gate that constrains it, and the
-research/empirical basis for each decision. Written after the
-audit-23.18 wave (F1-F18) closed.
+research/empirical basis for each decision. Audit-24 added strategy
+separation (per-module disable + per-module mode + StrategyManifest
+registry); audit-24 P5 removed the $100 bankroll cap and made FLB
+caps bankroll-relative.
 
-For deep code citations see CLAUDE.md Sections A-I.
+For deep code citations see CLAUDE.md Sections A-J.
+
+## Audit-24 state summary
+
+- **lip_mm**: DISABLED (operator action, audit-24 P3) +
+  `module_modes.json: lip_mm=paper` (so a future re-enable goes
+  paper, not live). Real Kalshi LIP rebate paid lifetime: $0. The
+  $0.01 May 2026 credit was a VIP (volume incentive) on a single
+  trade, not LIP. Disabled by operator + ratified by structural
+  evidence (25% hit rate on 4 closed; makers should hit 50%+).
+- **flb_residual**: LIVE on full venue cash. 91% hit rate, +$8.87
+  realised on 23 settled fills at $100 bankroll. Now scaled to
+  ~$562 venue cash; per-event cap = $28, per-module cap = $112,
+  per-ticker contracts cap = 33 (was 12), aggregate cap = 158
+  contracts (was hardcoded 200, now bankroll-relative).
+- **KALSHI_BANKROLL_USD_LIVE**: UNSET. Bot sizes against full
+  venue cash by default. To restore the self-imposed ceiling for
+  a new deployment, set the env var in `.env`.
+- All other modules (cme_macro, informed_flow_fader, cross_venue_*)
+  unchanged from audit-23.18 final state.
 
 ---
 
@@ -36,7 +57,8 @@ favorite (joining the bid by 1¢ as a maker) and holds to settlement.
 | Edge floor | edge_lo (95% CI lower) − fee > $0.003 | audit-23.10 |
 | Annualized EV gate | (edge / cost) × (365 / days_to_settle) ≥ 5% | TUNED_MIN_ANNUALIZED_EV_PCT |
 | Direction-conflict guard | refuse reverse direction on same ticker | session-19 |
-| Aggregate position cap | 100 contracts across all FLB tickers | aggregate_position_fn |
+| Per-ticker contracts cap | bankroll-relative: per_event_cap_$ / $0.85 avg fav price | audit-24 P5 _per_ticker_cap_contracts |
+| Aggregate position cap | bankroll-relative: module_cap_$ × 1.2 / $0.85 | audit-24 P5 _aggregate_cap_contracts |
 | Position size | Kelly fractional (0.25) | risk_manager.kelly_size |
 | Post-only | always maker, never taker | CLAUDE.md P2 |
 

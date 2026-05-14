@@ -326,6 +326,52 @@ To uninstall:
 .\scripts\uninstall-autostart.ps1
 ```
 
+## Bankroll cap: capped vs uncapped (audit-24 P5)
+
+`KALSHI_BANKROLL_USD_LIVE` is OPTIONAL. Its presence determines how
+the bot sizes live orders:
+
+### Capped (env var SET)
+For a NEW live deployment with a small bankroll. The bot self-caps:
+`bankroll = min(venue_cash, configured_cap + cum_realised)`.
+
+```
+KALSHI_BANKROLL_USD_LIVE=100
+```
+
+Use this on day one to limit blast radius while you confirm the
+runner behaves correctly with real money. The cap also serves as
+the denominator for all percentage caps (per-event 5%, per-module
+20%, etc.), keeping absolute exposure small.
+
+### Uncapped (env var UNSET — recommended after first week)
+```
+# KALSHI_BANKROLL_USD_LIVE=  (commented out or absent)
+```
+
+Bot sizes against the full venue cash (bankroll = venue balance).
+Per-event / per-module / daily-loss caps still apply, but their
+denominator scales with actual capital. Recommended after:
+1. A clean week of live trading with no kill-criterion approaches.
+2. FLB clears the forward-test gate on live evidence (≥30 settled
+   fills + positive avg CLV).
+3. No reconcile drift > $0.50 across the prior week.
+
+The dashboard shows `UNCAPPED (full venue cash)` in the bankroll
+card's sub-line when in this mode.
+
+### What auto-scales in uncapped mode
+- Per-event $ cap = 5% × venue_cash
+- Per-module $ cap = 20% × venue_cash
+- Per-category $ cap = 25% × venue_cash
+- Daily-loss kill switch = 5% × venue_cash
+- FLB per-ticker cap (contracts) = (5% × bankroll) / $0.85 ≈ 30 at $500
+- FLB aggregate cap (contracts) = (20% × bankroll × 1.2) / $0.85
+
+Re-set the cap if a regression event makes the venue cash unstable
+and you want a known floor.
+
+
 ## Forward-test gate override (small-bankroll first-live)
 
 For a first-live deploy at small bankroll (e.g. $100) where you want

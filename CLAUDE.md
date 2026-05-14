@@ -336,12 +336,20 @@ signal, the SignalAggregator's zero-capital filter drops it
    adding/removing/disabling/promoting modules, verify it prints
    what the operator expects.
 
-### What's currently in production (2026-05-14)
+### What's currently in production (2026-05-14, audit-24 P5)
 
 - KALSHI_MODE=live
+- **KALSHI_BANKROLL_USD_LIVE: UNSET** (audit-24 P5). Bot sizes
+  against full venue cash (~$562 currently). FLB's per-ticker +
+  aggregate caps are bankroll-relative — they scale automatically
+  with venue balance. Per-event cap dynamically = 5% × dynamic
+  bankroll (~$28 at current $562); per-module cap = 20% × bankroll
+  (~$112). Daily-loss kill switch = 5% of bankroll.
 - `lip_mm`: DISABLED (audit-24 reason recorded) + module_modes
   override to `paper` (so a future re-enable goes paper, not live).
 - `flb_residual`: LIVE. 91% hit, +$8.87 realised, the alpha.
+  Forward-test gate uses live evidence (n=52, avg_clv=+$0.089)
+  when present, falling back to paper as legacy validation source.
 - `cme_macro`: active but FOMC-event-driven (sparse).
 - `informed_flow_fader`: capital=0 (observe-only, thesis inverted
   on Kalshi 2024 corpus per session-12).
@@ -349,6 +357,8 @@ signal, the SignalAggregator's zero-capital filter drops it
   inside the strategy class. Awaiting `outcome_mappings.yaml`.
 - POLYMARKET_MODE=paper. PM live-trading gated on B1 (private WS
   user-fill ingest) — env-var `PMQ_PM_B1_READY=1` required.
+- `PMQ_FORWARD_TEST_GATE_OVERRIDE`: UNSET. FLB clears the gate
+  organically via live evidence; no bypass needed.
 
 ---
 
@@ -485,6 +495,110 @@ Earlier sessions (2-23.12) archived to
 `notes/sessions/CHANGELOG_ARCHIVE.md`. Sections A-I above are
 authoritative for current behavior; the archive is for forensic
 back-reference only.
+
+
+2026-05-14 (session 24 P5 — uncapped bankroll + LIP rebate display
+fix + FLB caps bankroll-relative + /strategies hub):
+
+Follow-up to session-24 P1-P3. Operator audit of dashboard surfaces
+flagged: phantom LIP rebate showing on /analyze, /performance,
+/overview (shadow accumulator was 2000x real Kalshi rebate, not
+suppressed when lip_mm disabled); 11 changes shipped in 4 commits.
+
+### LIP rebate displays — disabled-module-aware (P4)
+- `analytics.lip_net_edge_summary`: reads `logs/disabled_modules.json`
+  at top, suppresses the rebate column when lip_mm is disabled.
+  Sets `disabled`, `disabled_since`, `disabled_reason` on returned
+  dict. Both settled-fills path and provisional fallback.
+- `runner._maker_forward_test_summary`: same disabled-module read,
+  skips the lip_estimates query entirely. Returns `disabled=True`.
+- Dashboard /overview, /analyze, /performance: all three render a
+  red "DISABLED" pill in LIP cards when info['disabled']. Sub-line
+  links to /strategies for re-enable workflow. Phantom positive
+  numbers no longer surface anywhere.
+
+### /strategies dashboard hub (P3 extension)
+- The /strategies tab now leads with a "Module control center"
+  section: KPI cards (n_registered, n_active, n_disabled,
+  n_overridden) + a full registry table showing module_id, venue,
+  default capital, effective mode (with `*` marker on per-module
+  overrides), status pill, kill criterion name, and copy-paste-
+  ready CLI actions per row.
+- "Adding a new strategy" footer block references CLAUDE.md §J
+  and OPERATIONS.md for the manifest workflow.
+- Strategy dossier (research backing) preserved below as context.
+
+### FLB caps bankroll-relative (P5)
+- `MAX_PER_TICKER_CONTRACTS` and `MAX_AGGREGATE_CONTRACTS` are now
+  fallback constants (used only when no `bankroll_fn` is wired).
+  Production uses `_per_ticker_cap_contracts()` and
+  `_aggregate_cap_contracts()` which derive from per_event_cap_$
+  / per_module_cap_$ ÷ avg_favorite_price (0.85). Aggregate has
+  1.2× headroom over module cap so it's true defense-in-depth.
+- FLB factory wires `runner.risk.dynamic_bankroll` so caps refresh
+  on every emit. Tests without bankroll_fn fall back to the static
+  class constants — existing fixtures preserved.
+
+### Uncapped bankroll path (P5 — the big change)
+- `risk_manager.dynamic_bankroll`: when `Settings.bankroll_usd_live`
+  is None (env var UNSET), returns the venue balance directly. No
+  self-imposed ceiling. When SET, the legacy `min(venue, configured
+  + cum_realised)` clamp still fires for safety on new deployments.
+- `readiness_check._check_bankroll_vs_balance`: skips the mismatch
+  ratio check entirely when uncapped (tautological — bankroll IS
+  venue cash). Returns OK with "uncapped (full venue)" message.
+- `runner._assert_bankroll_vs_actual_balance`: skips the 5x abort
+  path when uncapped (same rationale).
+- Dashboard /overview, /positions, /performance: render "UNCAPPED
+  (full venue cash)" instead of the cap+realised breakdown when
+  KALSHI_BANKROLL_USD_LIVE is unset.
+
+### Forward-test gate prefers live evidence (P5)
+- `runner._has_forward_test_passed`: when a module has accumulated
+  live evidence (n>=30 settled live fills + positive avg CLV), the
+  paper-mode gate is bypassed on its own merits. The P6.c paper
+  requirement protects the FIRST live promotion; once live data
+  exists and is positive, IT is the validation. Pre-fix, a stale-
+  paper drag (legacy markets, since-excluded series) could block
+  the live runner from re-starting after a stop. FLB at 124
+  paper fills / -$0.002 avg CLV (stale, polluted with KXLLM/
+  KXALBUM pre-exclusion) now correctly clears the gate via live
+  evidence (52 fills / +$0.089).
+- `readiness_check._check_forward_test`: same live-first logic.
+  OK message labels by source: "flb_residual[live] n=52 avg_clv
+  =$+0.0893/ct" vs "[paper]".
+
+### Operator-disable vs kill-criterion-disable distinction
+- `readiness_check._check_disabled_modules`: pre-audit-24 returned
+  FAIL on ANY disabled module, treating operator-driven disable
+  (pmq disable-module) the same as kill-criterion auto-disable.
+  Audit-24 makes operator-disable a normal workflow (paper-test
+  new modules while live ones keep trading; retire losing strategies).
+  Now distinguishes via reason text — operator-disable returns OK
+  with "operator-disabled: lip_mm (pmq enable-module to restore)";
+  kill-criterion auto-disable still FAILs with the original message.
+
+### .env changes
+- KALSHI_BANKROLL_USD_LIVE commented out (was =100)
+- KALSHI_CAP_MODULE_PCT 0.30 → 0.20 (canonical default; only FLB
+  consumes module budget now lip_mm is disabled)
+- KALSHI_DAILY_LOSS_PCT 0.10 → 0.05 (canonical; 5% of larger
+  bankroll is still meaningful)
+- PMQ_FORWARD_TEST_GATE_OVERRIDE commented out (FLB clears gate
+  organically via live evidence)
+
+### Test infrastructure (audit-24 P5 follow-up)
+- conftest: stripped KALSHI_BANKROLL_USD_LIVE/PAPER env vars between
+  tests + monkeypatched the BOUND `load_dotenv` reference inside
+  `src.core.config` and `src.live.project_dashboard` (not just the
+  global `dotenv.load_dotenv`). Pre-fix, conftest's monkeypatch
+  didn't reach the bound references — tests read operator's real
+  .env. Caught when audit-24 P4 tests asserted
+  `Settings.bankroll_usd_live is None` and saw operator's $100.
+- 6 new tests in `tests/test_uncapped_bankroll.py`.
+
+562 tests pass (was 556 pre-P5); same 5 pre-existing
+kill_criteria-isolation failures unchanged.
 
 
 2026-05-14 (session 24 — strategy separation: per-module disable +

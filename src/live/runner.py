@@ -425,6 +425,18 @@ def _has_forward_test_passed(
                     f"avg_clv=${s['avg_clv_per_contract']:+.4f}/ct"
                 )
             continue
+        # Audit-24: when the module has accumulated LIVE evidence
+        # already (n>=30 settled live fills + positive avg CLV), the
+        # paper-mode gate is bypassable on its own merits. The original
+        # P6.c paper requirement protects the FIRST live promotion;
+        # once live data exists and is positive, it IS the validation.
+        # Pre-fix, a strategy could pass the gate, go live, do well live,
+        # but a stale-paper drag (legacy markets, since-excluded series)
+        # would cause readiness to flunk on subsequent restarts —
+        # blocking the live runner from re-starting after a stop.
+        s_live = _forward_test_summary(venue=venue, module_id=mid, mode="live")
+        if s_live.get("meets_threshold"):
+            continue
         s = _forward_test_summary(venue=venue, module_id=mid)
         if s["meets_threshold"]:
             continue
