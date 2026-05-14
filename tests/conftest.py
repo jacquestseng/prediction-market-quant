@@ -85,6 +85,25 @@ def _reset_env(monkeypatch):
     import tempfile, pathlib as _pl
     _tmp_alerts = _pl.Path(tempfile.gettempdir()) / "pmq_test_alerts.md"
     monkeypatch.setattr("src.live.alerts.ALERTS_FILE", _tmp_alerts)
+    # Audit-24: redirect logs/disabled_modules.json AND
+    # logs/module_modes.json to tmp paths during tests so that
+    # operator-set overrides (e.g. lip_mm disabled, lip_mm→paper
+    # for live-mode protection) don't bleed into test execution.
+    # Pre-fix this caused test_pm_demo_rejection.py to flip from
+    # green → red the moment the operator ran
+    # `pmq set-module-mode lip_mm paper` for real.
+    _tmp_disabled = _pl.Path(tempfile.gettempdir()) / "pmq_test_disabled_modules.json"
+    if _tmp_disabled.exists():
+        _tmp_disabled.unlink()
+    monkeypatch.setattr(
+        "src.core.kill_criteria.DISABLED_MODULES_PATH", _tmp_disabled,
+    )
+    _tmp_module_modes = _pl.Path(tempfile.gettempdir()) / "pmq_test_module_modes.json"
+    if _tmp_module_modes.exists():
+        _tmp_module_modes.unlink()
+    monkeypatch.setattr(
+        "src.core.module_modes.MODULE_MODES_PATH", _tmp_module_modes,
+    )
 
 
 @pytest.fixture(autouse=True)
