@@ -508,7 +508,7 @@ h1 { font-weight: 700; }
 # kalshi-flb (legacy redirect; use /performance?module=flb_residual),
 # /overview (legacy alias of /now).
 _NAV_ITEMS = [
-    ("/now", "Overview", "trade"),
+    ("/overview", "Overview", "trade"),
     ("/positions", "Positions", "trade"),
     ("/performance", "Performance", "trade"),
     ("/risk", "Risk", "trade"),
@@ -581,8 +581,8 @@ def _mode_banner_html() -> str:
 # string. The filter bar is rendered ONLY on these routes (others are
 # config / dossier views where filters don't apply).
 _FILTERABLE_ROUTES = frozenset({
-    "/now", "/positions", "/fills", "/funnel", "/performance", "/markets",
-    "/trace", "/risk", "/system", "/alerts", "/analyze",
+    "/overview", "/now", "/positions", "/fills", "/funnel", "/performance",
+    "/markets", "/trace", "/risk", "/system", "/alerts", "/analyze",
 })
 
 # Period choices in days. Used by every filterable page.
@@ -920,7 +920,7 @@ def _health_beacon() -> str:
     )
 
 
-def _layout(title: str, body_html: str, *, active_path: str = "/now",
+def _layout(title: str, body_html: str, *, active_path: str = "/overview",
             refresh_seconds: int = 30,
             active_mode: str = "") -> str:
     # Group nav items by section per session-14 rebuild. Each group
@@ -1991,6 +1991,87 @@ def _equity_components(mode: Optional[str] = None) -> dict:
         "is_live": is_live,
         "n_open": len(open_positions),
     }
+
+
+def _risk_metrics_overview_card(mode: str, days: int) -> str:
+    """Audit-23.18 F17: compact Overview KPI card showing the best
+    Sortino across active modules, with a tooltip surfacing all
+    modules' Sortino + Sharpe. Lets the operator see at a glance
+    whether the risk-adjusted returns are healthy without leaving
+    Overview."""
+    try:
+        from src.core.analytics import per_module_risk_metrics
+        m = per_module_risk_metrics(mode=mode or None, days=days)
+    except Exception:
+        m = {}
+    if not m:
+        return _kpi_card(
+            "Sortino · best",
+            "—",
+            sub="no settled fills yet (analyze →)",
+        )
+    # Pick the best Sortino among modules with enough samples
+    def _good(v: Optional[float], n_settled: int) -> bool:
+        return v is not None and n_settled >= 5 and abs(v) < 50
+    eligible = [
+        (mod, vals) for mod, vals in m.items()
+        if _good(vals.get("sortino_ann"), vals.get("n_settled", 0))
+    ]
+    if not eligible:
+        # Show the Sharpe instead since Sortino unstable
+        eligible_sh = [
+            (mod, vals) for mod, vals in m.items()
+            if _good(vals.get("sharpe_ann"), vals.get("n_settled", 0))
+        ]
+        if not eligible_sh:
+            return _kpi_card(
+                "Sortino · best",
+                "—",
+                sub=f"too few settled fills · {sum(v['n_fills'] for v in m.values())} fills · analyze →",
+            )
+        eligible_sh.sort(key=lambda x: -(x[1].get("sharpe_ann") or 0))
+        mod, vals = eligible_sh[0]
+        sharpe = vals["sharpe_ann"]
+        tone = "good" if sharpe > 1.0 else ("bad" if sharpe < 0 else "")
+        # Build tooltip with all modules' Sortino/Sharpe
+        lines = []
+        for mod_id, v in sorted(m.items()):
+            s_str = f"{v['sortino_ann']:+.2f}" if v.get("sortino_ann") is not None else "—"
+            sh_str = f"{v['sharpe_ann']:+.2f}" if v.get("sharpe_ann") is not None else "—"
+            lines.append(f"{mod_id}: Sortino={s_str} Sharpe={sh_str} (n={v['n_settled']} settled)")
+        tip = " | ".join(lines)
+        return _kpi_card(
+            "Sharpe · best",
+            f"{sharpe:+.2f}",
+            sub=(
+                f'<span title="{html.escape(tip)}" style="text-decoration:underline dotted;cursor:help;">'
+                f'{html.escape(mod)} · n={vals["n_settled"]} settled (sortino unstable)</span> '
+                f'· <a href="/analyze">analyze →</a>'
+            ),
+            tone=tone,
+        )
+    eligible.sort(key=lambda x: -(x[1].get("sortino_ann") or 0))
+    mod, vals = eligible[0]
+    sortino = vals["sortino_ann"]
+    tone = "good" if sortino > 1.0 else ("bad" if sortino < 0 else "")
+    # Tooltip shows all modules
+    lines = []
+    for mod_id, v in sorted(m.items()):
+        s_str = f"{v['sortino_ann']:+.2f}" if v.get("sortino_ann") is not None else "—"
+        sh_str = f"{v['sharpe_ann']:+.2f}" if v.get("sharpe_ann") is not None else "—"
+        lines.append(f"{mod_id}: Sortino={s_str} Sharpe={sh_str} (n={v['n_settled']} settled)")
+    tip = " | ".join(lines)
+    return _kpi_card(
+        "Sortino · best",
+        f"{sortino:+.2f}",
+        sub=(
+            f'<span title="{html.escape(tip)}" style="text-decoration:underline dotted;cursor:help;">'
+            f'{html.escape(mod)} · n={vals["n_settled"]} settled · '
+            f'Sharpe {vals["sharpe_ann"]:+.2f}</span> '
+            f'· <a href="/analyze">analyze →</a>'
+        ),
+        tone=tone,
+    )
 
 
 def _open_exposure_dollars(mode: Optional[str] = None) -> tuple[float, int]:
@@ -3184,6 +3265,14 @@ def _page_now(query: dict | None = None) -> str:
     """
     query = query or {}
     flt_mode = _normalise_mode(query.get("mode"))  # '' = no query / "all"
+    # Audit-23.18 F17: Overview's risk-metric card window. Defaults to
+    # 30 days (matches /analyze + matches the kill-criteria weekly
+    # Sortino multi-week window).
+    try:
+        flt_days = int(query.get("days") or 30)
+    except (TypeError, ValueError):
+        flt_days = 30
+    flt_days = max(1, min(365, flt_days))
     if flt_mode == "":
         # No mode toggle (or "all") → default to whatever the runner
         # is actively in. settings.mode is the canonical source.
@@ -3540,6 +3629,7 @@ def _page_now(query: dict | None = None) -> str:
                         f'<a href="/positions">view</a>')
         + flb_clv_card
         + lip_edge_card
+        + _risk_metrics_overview_card(flt_mode, flt_days)
         + _kpi_card("Resting maker orders", f"{n_open}",
                     sub=(
                         f"${open_exposure:,.0f} notional in book · "
@@ -4173,10 +4263,11 @@ def _page_now(query: dict | None = None) -> str:
         + equity_chart_html + fills_chart_html
         + modules_html + alerts_html + bottom_rail
     )
-    # Audit-23.13: 10s → 5s. /now is the operator's primary view;
+    # Audit-23.13: 10s → 5s. /overview is the operator's primary view;
     # users were noticing mid/MTM lag of "up to 10s" which when combined
     # with the 15s mid-persist cadence gave ~25s total lag.
-    return _layout("Overview", body, active_path="/now",
+    # Audit-23.18 F17: active_path swapped /now → /overview (canonical).
+    return _layout("Overview", body, active_path="/overview",
                    refresh_seconds=5, active_mode=flt_mode or "")
 
 
@@ -7123,20 +7214,24 @@ def _page_analyze(query: dict | None = None) -> str:
 
     def _lip_net_edge_card(info: Optional[dict]) -> str:
         """Headline LIP MM card: net edge = realised P&L + shadow rebate,
-        per contract. See analytics.lip_net_edge_summary for formula.
-        """
+        per contract. Audit-23.18 F17: when no settled fills exist
+        (typical first 2-4 weeks of live), shows PROVISIONAL view from
+        open-position MTM + shadow rebate."""
         if info is None:
             return _kpi_card(
                 "Net edge · lip_mm", "—",
-                sub="no settled LIP MM fills in window",
+                sub="no LIP MM fills in window",
             )
         per = float(info["net_edge_per_contract"])
         tone = "good" if per > 0 else ("bad" if per < 0 else "")
+        is_provisional = bool(info.get("provisional", False))
+        label_suffix = " (MTM)" if is_provisional else ""
+        sub_note = info.get("note", "spread+rebate")
         return _kpi_card(
-            "Net edge · lip_mm",
+            f"Net edge · lip_mm{label_suffix}",
             f"${per:+.4f}",
             sub=(f"n={info['n_fills']} · "
-                 f"spread+rebate · "
+                 f"{sub_note} · "
                  f"total ${info['total_net_edge_dollars']:+.2f}"),
             tone=tone,
         )
@@ -7222,6 +7317,67 @@ def _page_analyze(query: dict | None = None) -> str:
         )
     else:
         body += '<div class="mb-4"></div>'
+
+    # ---- Per-module risk metrics (Sortino / Sharpe / Calmar) ----
+    # Audit-23.18 F17: surface the kill-criteria + industry-standard
+    # risk-adjusted return metrics per module. Sortino is the primary
+    # (CLAUDE.md §I) — only downside variance penalised. Sharpe shown
+    # for industry comparability. Calmar = ann_pnl / max_drawdown.
+    from src.core.analytics import per_module_risk_metrics
+    risk = per_module_risk_metrics(mode=flt_mode, days=flt_days)
+    if risk:
+        body += '<div class="section-title">Per-module risk metrics</div>'
+        rrows: list[list[str]] = []
+        for mod, vals in sorted(risk.items()):
+            def _fmt_ratio(x: Optional[float]) -> str:
+                if x is None:
+                    return '<span style="color:var(--fg-2);">—</span>'
+                if x > 50 or x < -50:
+                    n_set = vals["n_settled"]
+                    return (
+                        f'<span title="Sample too small for stable ratio '
+                        f'(n_settled={n_set}); raw={x:.2f}">'
+                        f'{x:+.2f}*</span>'
+                    )
+                return f'{x:+.2f}'
+
+            def _fmt_pnl(x: float) -> str:
+                tone = "good" if x > 0 else ("bad" if x < 0 else "")
+                return f'<span class="{tone}">${x:+,.2f}</span>'
+
+            hit = (
+                f'{vals["hit_rate"]*100:.0f}%'
+                if vals["hit_rate"] is not None else "—"
+            )
+            rrows.append([
+                f'<span class="mono">{html.escape(mod)}</span>',
+                str(vals["n_fills"]),
+                str(vals["n_settled"]),
+                hit,
+                _fmt_pnl(vals["total_pnl_dollars"]),
+                f'${vals["max_dd_dollars"]:,.2f}',
+                _fmt_ratio(vals["sortino_ann"]),
+                _fmt_ratio(vals["sharpe_ann"]),
+                _fmt_ratio(vals["calmar_ann"]),
+            ])
+        body += _table(
+            rrows,
+            ["Module", "Fills", "Settled", "Hit rate", "Realised P&L",
+             "Max DD", "Sortino (ann)", "Sharpe (ann)", "Calmar (ann)"],
+            num_cols={1, 2, 3, 4, 5, 6, 7, 8},
+        )
+        body += (
+            '<div class="text-xs mb-4" style="color:var(--fg-2);">'
+            'Sortino is the primary kill-criteria metric (CLAUDE.md §I) — '
+            'penalises only downside variance, philosophically correct for '
+            'heavy-left-tail binary outcomes. Sharpe shown for industry-'
+            'standard comparison; treats up + down moves symmetrically so '
+            'a low-loss maker with steady wins looks worse than it is. '
+            'Calmar = annualised return / max drawdown — useful when '
+            'drawdown control matters most. * = sample size too small for '
+            'stable ratio (n_settled is what counts).'
+            '</div>'
+        )
 
     # ---- FLB per-band breakdown ----
     if flt_module in (None, "flb_residual"):
@@ -10441,9 +10597,14 @@ _PARAM_ROUTES: dict[str, Any] = {
 }
 
 _ROUTES = {
-    # Top-nav routes (4 buckets per session-19 reorg)
-    "/": _page_now,             # / → /now (default landing)
-    "/now": _page_now,
+    # Top-nav routes (4 buckets per session-19 reorg).
+    # Audit-23.18 F17: /overview is now the CANONICAL URL for the
+    # Overview landing tab. /now and / are kept as legacy aliases
+    # so old bookmarks + nav links don't break, but the canonical
+    # name in docs + nav is /overview (matches the display label).
+    "/": _page_now,             # default landing
+    "/overview": _page_now,     # CANONICAL
+    "/now": _page_now,          # legacy alias
     "/risk": _page_risk,
     "/promotion": _page_promotion,
     "/system": _page_system,
@@ -10456,7 +10617,6 @@ _ROUTES = {
     "/research": _page_research,
     "/universe": _page_universe,
     # Legacy back-compat aliases — kept so old bookmarks don't 404:
-    "/overview": _page_now,
     "/killcriteria": _page_promotion,  # kill criteria fold into Gates page
     "/params": _page_system,            # config-snapshots fold into Ops page
     "/kalshi-flb": lambda: _page_performance_drill("flb_residual"),

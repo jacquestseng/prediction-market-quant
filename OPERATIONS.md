@@ -417,11 +417,30 @@ The audit-23.18 family extended through F14. Key operator-facing changes:
   KXNCAAFSPREAD/TOTAL, KXNCAABSPREAD/TOTAL all join MLB spread in
   the exclusion list (same gamma-variance class).
 
-- **Dashboard naming convention**: `/now` URL renders the
-  **"Overview"** tab (NOT "Now"). The dashboard is BOTH a monitor
-  AND a diagnostic surface — preserve both purposes. The
-  `/overview` URL aliases to `/now` for legacy bookmarks. KPI
-  cards use "MTM" (mark-to-market), not "mark".
+- **Dashboard naming convention** (audit-23.18 F17): `/overview`
+  is now the **canonical URL** for the Overview landing tab.
+  `/now` and `/` are legacy aliases preserved for old bookmarks.
+  Display label is "Overview" everywhere. The dashboard is BOTH a
+  monitor AND a diagnostic surface — preserve both purposes. KPI
+  cards on /overview + /positions: **"Equity"** (no qualifier;
+  implicitly MTM) and **"Positions"** (matches Kalshi UI label).
+  Table-column header for the per-position % change: **"MTM %"**.
+
+- **/analyze tab** (audit-23.16): settled-fill breakdowns. F17
+  adds:
+  - **LIP MM "Net edge" card** falls back to provisional MTM
+    view when no settled fills exist (typical first 2-4 weeks of
+    live operation). Label gets "(MTM)" suffix when provisional.
+  - **Per-module risk metrics table**: Sortino (kill-criteria
+    primary per CLAUDE.md §I), Sharpe (industry comparison),
+    Calmar (return/drawdown). Sample-size guard: ratios > 50 or
+    < -50 flagged with `*` and tooltip.
+
+- **/overview KPI strip** (audit-23.18 F17): adds a compact
+  **"Sortino · best"** card showing the highest Sortino across
+  active modules with hover-tooltip listing all modules'
+  Sortino + Sharpe. Auto-falls back to "Sharpe · best" when
+  Sortino sample size too small.
 
 ```powershell
 # Start (default = paper mode against prod data)
@@ -509,9 +528,8 @@ A few routes are kept as legacy URLs but **not surfaced in nav**:
 - `/logs` — debug-only JSONL log tail. Kept for triage; prefer
   `/system` for normal ops or `tail -f logs/<mode>/session_*.jsonl`
   from a terminal.
-- `/research`, `/universe`, `/kalshi-flb`, `/overview` — redirect to
-  consolidated successors (`/strategies`, `/markets`, FLB drill,
-  `/now`).
+- `/research`, `/universe`, `/kalshi-flb` — redirect to
+  consolidated successors (`/strategies`, `/markets`, FLB drill).
 - `/params`, `/killcriteria` — redirect to `/system` and `/promotion`
   respectively (session-19 consolidation).
 
@@ -532,10 +550,11 @@ All timestamps display in PT (Pacific Time) via
 the original UTC.
 
 Key sections worth knowing (URL → display label in nav):
-- `/now` → **Overview** (daily landing — canonical name is "Overview";
-  the URL stays `/now` for back-compat with bookmarks, and `/overview`
-  is aliased to the same handler). KPI strip with bankroll, P&L,
-  open positions, CLV per contract. Pipeline pulse + last-fill age.
+- `/overview` → **Overview** (daily landing — canonical URL as of
+  audit-23.18 F17; `/now` and `/` are legacy aliases). KPI strip
+  with Bankroll, Equity, Positions, Open positions, CLV (flb),
+  LIP net edge, **Sortino · best** (F17), Resting maker orders,
+  Last fill age. Pipeline pulse panel below.
 - `/performance` — equity curve, CLV scatter, Sortino comparison,
   per-module drilldowns. **LIP shadow rebate** section (session-19)
   shows estimated rebate income for paper-mode visibility.

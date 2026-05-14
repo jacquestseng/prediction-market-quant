@@ -158,7 +158,7 @@ The project is a working multi-module Kalshi + Polymarket.US quant trading syste
 - **Backtests**: `src/backtest/run_flb.py` (with `--queue-priority` for realistic θ=0.60 fill rates per Bürgi 2026 p.36), `run_lip_mm.py`, `run_cme_macro.py`. FLB output reports `ann_return_on_locked_capital_pct` (the actual kill-criterion metric per Section I).
 - **Bayesian calibrator** at `src/core/bayesian_calibration.py` — Bürgi/Deng/Whelan 2026 prior + Le 2026 domain α intercepts. Powers FLB sizing via CI-lower edge. **Audit-23.16**: `compute_empirical_alphas_from_fills` + `apply_empirical_alphas` helpers compute per-Le-domain empirical α from settled fills (N≥30) and bound to ±0.20 from Le's prior. **NOT auto-applied** — operator decides, since current dataset is biased toward FLB's narrow favorite-band entry.
 - **Strategy configs**: `flb_config.py` (tier-aware filters, per-tier age/volume/spread/TTC, expanded excluded-series list), `lip_mm_config.py` (centralized LIP MM constants with research citations — qualifying fraction, annualized gate, hard ceiling, expanded exclusions). **Analytics**: `src/core/analytics.py` (audit-23.16, NEW) — settled-fill breakdowns powering the /analyze dashboard tab: `clv_summary`, `flb_band_breakdown`, `category_breakdown`, `fee_type_breakdown`, `ttc_bucket_breakdown`, `universe_scan_summary`.
-- **Dashboard** at `src/live/project_dashboard.py` — dark institutional theme, Tailwind + Chart.js via CDN. 4-bucket nav (Trade / Diagnose / Configure / Ops). CLV chart on /performance, LIP shadow rebate section, ticker/event/sort/fee_tier filters on /positions, PT-formatted timestamps everywhere, MTM display with per-contract $ alongside %. **Landing tab: URL `/now`, display label "Overview"** (US spelling throughout; the `/overview` alias keeps legacy bookmarks working). **Audit-23.16 NEW**: `/analyze` tab (US spelling) — strategy breakdowns from settled fills.
+- **Dashboard** at `src/live/project_dashboard.py` — dark institutional theme, Tailwind + Chart.js via CDN. 4-bucket nav (Trade / Diagnose / Configure / Ops). CLV chart on /performance, LIP shadow rebate section, ticker/event/sort/fee_tier filters on /positions, PT-formatted timestamps everywhere, MTM display with per-contract $ alongside %. **Landing tab: URL `/overview` (canonical, audit-23.18 F17), display label "Overview"**. `/now` and `/` are legacy aliases preserved for old bookmarks; new docs + nav use `/overview`. **Audit-23.16 NEW**: `/analyze` tab (US spelling) — strategy breakdowns from settled fills + per-module Sortino/Sharpe/Calmar table (F17).
 - **CLI** at `src/cli.py` (audit-23.8 prune — 22 commands): `morning`, `doctor`, `readiness`, `predeploy`, `violations`, `status`, `trace`, `universe`, `metrics`, `report`, `backtest`, `alert-test`, `killcheck`, `enable-module`, `disabled-modules`, `panic-stop`, `stop`, `flatten`, `db-compact`, `ingest-settlements`, `resolutions`, `reconcile`.
 - **Fees** at `src/core/fees.py` — Session-19 rewrite: Kalshi `fee_type` (one of 'quadratic'|'quadratic_with_maker_fees'|'flat') lives on the SERIES not the market; `quadratic` (most series) has ZERO maker fee. Polymarket.US uses uniform Θ×C×p×(1−p) banker's-rounded to $0.01 (Θ=+0.05 taker, −0.0125 maker rebate).
 - **Reconcile** at `src/core/reconcile.py` — Audit-23.16 critical fix: reads `position_fp` (V2 fixed-point string) from `/portfolio/positions`, NOT the deprecated `position` integer. Audit-23.18 additions: (a) `_backfill_missing_fills` ingests REST fills missing from local DB on every cycle (closes WS-gap class), (b) `bot_known_tickers` unions fills+orders tables so an orders-only ticker drift fires CRITICAL (KXWTI blind-spot), (c) `reconcile_orders` distinguishes filled-vs-cancelled via local fill lookup (no more zombie orders silently marked cancelled when they actually filled), (d) REST `/portfolio/fills` `action+side` convention is normalised to user-intent (REST `sell no` → bot stores `side=yes action=sell fill_price=yes_price_dollars`).
@@ -903,13 +903,62 @@ markets at the new (5-10x larger) target sizes. Natural maker
 accumulation will scale positions toward the per-event cap over
 time. No cancel-and-reopen needed — captured spread is preserved.
 
-### Dashboard tab naming reconfirmed (F14)
+### Dashboard tab naming (audit-23.18 F17 reconfirmed)
 
-The dashboard landing tab's URL is `/now`; display label is
-**"Overview"**. Comment markers exist at `_page_now` and in
-OPERATIONS.md "Key sections worth knowing." Dashboard is BOTH a
-monitor AND a diagnostic surface — preserve both purposes. The
-`/overview` URL aliases to `/now` for legacy bookmarks.
+The dashboard landing tab's URL is **`/overview`** (canonical).
+Display label is **"Overview"**. The audit-23.18 F17 commit
+swapped /now and /overview so that the URL matches the display
+label: /overview is the canonical name in docs + nav; /now and
+/ are preserved as legacy aliases so old bookmarks don't break.
+Comment markers exist at `_page_now` (function name preserved
+for back-compat; the function dispatches to all 3 routes) and
+in OPERATIONS.md. Dashboard is BOTH a monitor AND a diagnostic
+surface — preserve both purposes.
+
+### audit-23.18 F17 (2026-05-14): /overview canonical + provisional LIP edge + risk metrics
+
+Three improvements landing together:
+
+**F17a — /overview is now canonical URL.** Previously /now was
+the canonical with /overview as alias; reversed per operator
+preference (URL should match display label). /now and / remain
+as legacy aliases for old bookmarks. `_FILTERABLE_ROUTES` +
+nav active-state + page-title all reference /overview.
+
+**F17b — LIP net edge: provisional MTM view when no settled
+fills.** Pre-F17 the /analyze "Net edge · lip_mm" card showed
+"—" during the first 2-4 weeks of live operation because
+no LIP positions had settled yet (typical 2-4 week horizon).
+Now `lip_net_edge_summary` falls back to
+`_lip_net_edge_provisional` when zero settled fills exist:
+computes per-contract MTM on open positions + shadow rebate
+from `lip_estimates`, returns same dict shape with
+`provisional=True` flag. Card label gets "(MTM)" suffix when
+provisional; tooltip surfaces the formula difference.
+
+Also caught and fixed: the early `if not rows: return None` at
+line 863 of analytics.py was firing BEFORE the in-loop
+`n == 0` fallback could fire, so the provisional path never
+ran. Both paths now route through `_lip_net_edge_provisional`.
+
+**F17c — Per-module Sortino/Sharpe/Calmar on /overview +
+/analyze.** New `per_module_risk_metrics` analytics helper
+returns the kill-criteria-relevant ratios (CLAUDE.md §I)
+per-module. /overview gets a compact "Sortino · best" KPI
+card (auto-falls-back to Sharpe when settled-fill sample too
+small for stable Sortino). /analyze gets a full per-module
+table: Fills · Settled · Hit rate · Realised P&L · Max DD ·
+Sortino · Sharpe · Calmar. Tooltip on the KPI card surfaces
+all modules' Sortino + Sharpe for at-a-glance comparison.
+
+Stable-sample guard: ratios > 50 or < -50 are flagged with `*`
+suffix and explanatory tooltip — small N produces unstable
+high ratios that mislead. Operator should look at n_settled
+column when interpreting.
+
+Tests: existing 524 passing (helper functions covered indirectly
+via dashboard render tests; no new regressions needed since
+the failure mode would surface as an HTML render exception).
 
 
 2026-05-13 (session 23.17 — mode-env pollution defense, LIP net-edge

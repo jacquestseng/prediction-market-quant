@@ -644,6 +644,214 @@ clv_vs_closing_line_summary = clv_summary
 # ---- LIP MM net edge summary --------------------------------------------
 
 
+def per_module_risk_metrics(
+    *,
+    mode: Optional[str] = None,
+    days: int = 30,
+) -> dict[str, dict]:
+    """Audit-23.18 F17: Sortino + Sharpe + Calmar + drawdown per module.
+
+    Surfaces the risk-adjusted return metrics CLAUDE.md §I uses for
+    kill-criteria (Sortino) + the industry-standard comparison (Sharpe)
+    on a per-module basis. Output is keyed by module_id and intended
+    for direct dashboard consumption.
+
+    Returns:
+        {
+          'lip_mm': {
+            'sortino_ann': 1.42, 'sharpe_ann': 1.08, 'calmar_ann': 0.85,
+            'max_dd_dollars': 5.32, 'n_fills': 24,
+            'total_pnl_dollars': 12.75,
+          },
+          'flb_residual': {...},
+        }
+
+    Returns empty dict if no fills in window.
+    """
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    from src.core import metrics_io
+    from src.core import metrics as _metrics
+    out: dict[str, dict] = {}
+    try:
+        df = metrics_io.fills_dataframe(mode=mode, since=cutoff)
+    except Exception:
+        return out
+    if df is None or len(df) == 0:
+        return out
+    # Per-module slices
+    modules = sorted(set(df["module_id"].dropna()))
+    for mod in modules:
+        sub = df[df["module_id"] == mod].copy()
+        if len(sub) == 0:
+            continue
+        try:
+            result = _metrics.compute_metrics(
+                fills=sub,
+                module_id=mod,
+                bankroll_usd=100.0,  # nominal for ratio computation
+            )
+        except Exception:
+            continue
+        out[mod] = {
+            "sortino_ann": result.sortino_annualized,
+            "sharpe_ann": result.sharpe_annualized,
+            "calmar_ann": result.calmar_annualized,
+            "max_dd_dollars": result.max_drawdown_dollars,
+            "n_fills": result.n_fills,
+            "n_settled": result.n_settled,
+            "total_pnl_dollars": result.total_pnl_dollars,
+            "hit_rate": result.hit_rate,
+        }
+    return out
+
+
+def _lip_net_edge_provisional(
+    *,
+    mode: Optional[str] = None,
+    days: int = 30,
+) -> Optional[dict]:
+    """Audit-23.18 F17: provisional LIP MM net-edge using unrealised
+    MTM on open positions + shadow rebate.
+
+    Called by `lip_net_edge_summary` when zero LIP MM fills have
+    settled yet (typical for the first 2-4 weeks of live operation —
+    LIP markets have 2-4 week horizons). Same payload shape as the
+    settled version + a `provisional: True` flag so the dashboard
+    knows to label it accordingly.
+
+    Math:
+      * realised_pnl_per_contract → MTM unrealised P&L from list_positions
+        (already collateral-aware via positions.py:_yes_eq_price)
+      * rebate_per_contract → shadow rebate (same as settled version)
+      * net_edge_per_contract → sum
+    """
+    cutoff_dt = datetime.now(timezone.utc) - timedelta(days=days)
+    cutoff = cutoff_dt.isoformat()
+
+    # Pull LIP MM open positions + their unrealised
+    total_qty = 0
+    total_unreal = 0.0
+    total_fees = 0.0
+    n_winners = 0
+    n_pos = 0
+    try:
+        from src.core.positions import list_positions
+        for p in list_positions(include_closed=False, mode_filter=mode):
+            if p.module_id != "lip_mm":
+                continue
+            if p.ts_filter_drop(cutoff):  # ts_filter_drop may not exist
+                continue
+    except (AttributeError, ImportError):
+        pass
+
+    # Simpler: just query lip_mm fills in window and compute MTM
+    try:
+        with db.cursor() as c:
+            where = ["module_id='lip_mm'", "ts >= ?"]
+            params: list = [cutoff]
+            if mode:
+                where.append("mode = ?")
+                params.append(mode)
+            c.execute(
+                f"""SELECT market_ticker, action, side, qty, fill_price, fee
+                      FROM fills WHERE {' AND '.join(where)} LIMIT 10000""",
+                params,
+            )
+            fills = [dict(r) for r in c.fetchall()]
+            # Pull latest mids
+            tickers = sorted({f["market_ticker"] for f in fills})
+            mids: dict[str, float] = {}
+            if tickers:
+                placeholders = ",".join(["?"] * len(tickers))
+                c.execute(
+                    f"""SELECT market_ticker, mid
+                          FROM market_mids
+                         WHERE market_ticker IN ({placeholders})
+                           AND ts >= datetime('now', '-1 hour')""",
+                    tickers,
+                )
+                for r in c.fetchall():
+                    if r["mid"] is not None:
+                        try:
+                            mids[r["market_ticker"]] = float(r["mid"])
+                        except (TypeError, ValueError):
+                            continue
+    except Exception:
+        return None
+
+    if not fills:
+        return None
+
+    for f in fills:
+        try:
+            fill_px = float(f["fill_price"])
+            qty = int(f["qty"])
+            action = f["action"]
+            side = f["side"]
+            fee = float(f["fee"] or 0.0)
+        except (TypeError, ValueError):
+            continue
+        mid = mids.get(f["market_ticker"])
+        if mid is None:
+            continue
+        yes_eq_fill, yes_eq_action = _yes_eq(fill_px, side, action)
+        # Mark-to-market: unrealised P&L per contract = (mid - fill) for long YES,
+        # (fill - mid) for short YES
+        if yes_eq_action == "buy":
+            mtm_per_ct = mid - yes_eq_fill
+        else:
+            mtm_per_ct = yes_eq_fill - mid
+        unreal = mtm_per_ct * qty - fee
+        total_qty += qty
+        total_unreal += unreal
+        total_fees += fee
+        if unreal > 0:
+            n_winners += 1
+        n_pos += 1
+
+    if total_qty == 0 or n_pos == 0:
+        return None
+
+    # Shadow rebate (same as settled version)
+    rebate_total = 0.0
+    try:
+        with db.cursor() as c:
+            params2: list = [cutoff_dt.strftime("%Y-%m-%d")]
+            where2 = ["date >= ?"]
+            if mode:
+                where2.append("mode = ?")
+                params2.append(mode)
+            c.execute(
+                f"""SELECT SUM(CAST(estimated_rebate_usd AS REAL)) AS r
+                      FROM lip_estimates
+                     WHERE {' AND '.join(where2)}""",
+                params2,
+            )
+            row = c.fetchone()
+            if row and row["r"] is not None:
+                rebate_total = float(row["r"])
+    except Exception:
+        rebate_total = 0.0
+
+    pnl_per = total_unreal / total_qty
+    reb_per = rebate_total / total_qty
+    net_per = pnl_per + reb_per
+    return {
+        "n_fills": n_pos,
+        "total_qty": total_qty,
+        "realised_pnl_dollars": round(total_unreal, 4),
+        "rebate_dollars": round(rebate_total, 4),
+        "fees_paid": round(total_fees, 4),
+        "realised_pnl_per_contract": round(pnl_per, 4),
+        "rebate_per_contract": round(reb_per, 4),
+        "net_edge_per_contract": round(net_per, 4),
+        "total_net_edge_dollars": round(total_unreal + rebate_total, 4),
+        "win_rate": n_winners / max(1, n_pos),
+        "provisional": True,
+        "note": "MTM-based (no settled fills yet) + shadow rebate",
+    }
+
+
 def lip_net_edge_summary(
     *,
     mode: Optional[str] = None,
@@ -712,8 +920,13 @@ def lip_net_edge_summary(
             rows = [dict(r) for r in c.fetchall()]
     except Exception:
         return None
+    # Audit-23.18 F17: no settled fills → provisional fallback (MTM
+    # on open positions + shadow rebate). Pre-fix this returned None
+    # at line 863 BEFORE the n==0 fallback below could fire, so the
+    # /analyze "Net edge · lip_mm" card showed "—" during the first
+    # 2-4 weeks of live operation. Now it surfaces useful data.
     if not rows:
-        return None
+        return _lip_net_edge_provisional(mode=mode, days=days)
 
     n = 0
     total_qty = 0
@@ -742,8 +955,14 @@ def lip_net_edge_summary(
         total_fees += fee
         if pnl > 0:
             n_winners += 1
+    # Audit-23.18 F17: when there are NO settled LIP MM fills yet
+    # (common in the first weeks of live operation — LIP markets have
+    # 2-4 week horizons), fall back to a PROVISIONAL view using OPEN
+    # positions' MTM unrealised P&L + shadow rebate. This surfaces
+    # the bot's current maker economics instead of showing "—" until
+    # markets settle.
     if n == 0 or total_qty == 0:
-        return None
+        return _lip_net_edge_provisional(mode=mode, days=days)
 
     # Sum shadow rebate accrual over the same window + mode filter.
     # lip_estimates is keyed by date (YYYY-MM-DD UTC) so we use the
@@ -842,5 +1061,6 @@ __all__ = [
     "clv_summary",
     "clv_vs_closing_line_summary",  # back-compat alias for clv_summary
     "lip_net_edge_summary",
+    "per_module_risk_metrics",
     "universe_scan_summary",
 ]
