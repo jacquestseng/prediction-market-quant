@@ -1209,13 +1209,24 @@ def _kpi_card(label: str, value: str, *, sub: str = "", tone: str = "") -> str:
 
 
 def _table(
-    rows: list[list[str]], headers: list[str], *,
+    rows: list[list[str]], headers: list, *,
     num_cols: Optional[set[int]] = None,
     table_class: str = "pmq",
 ) -> str:
-    """Render a table. Pass `table_class='pmq pmq-positions'` for the
-    13-column positions tables so the tighter column CSS kicks in
-    (otherwise "To Resolve" truncates on standard laptop widths)."""
+    """Render a table.
+
+    `headers` items can be:
+      * str (plain label) — auto HTML-escaped
+      * tuple (label, tooltip) — renders <th title="..."> with a
+        dotted-underline hint; label is HTML-escaped, tooltip is too
+      * str starting with '<' — treated as raw HTML, not escaped
+        (legacy escape hatch; prefer the tuple form for clarity)
+
+    Audit-23.18 F20: pre-fix every header was passed through
+    html.escape unconditionally, which broke when a header
+    contained a <span title="..."> tooltip — the whole HTML
+    rendered as visible text in the column header. Operator
+    screenshot 2026-05-14 caught it on the "Fills / Posts" column."""
     num_cols = num_cols or set()
     out = [
         f'<div class="surface overflow-x-auto"><table class="{table_class}">',
@@ -1223,7 +1234,20 @@ def _table(
     ]
     for i, h in enumerate(headers):
         cls = "num" if i in num_cols else ""
-        out.append(f'<th class="{cls}">{html.escape(h)}</th>')
+        if isinstance(h, tuple) and len(h) == 2:
+            label, tip = h
+            out.append(
+                f'<th class="{cls}" title="{html.escape(str(tip))}" '
+                f'style="cursor:help;">'
+                f'<span style="text-decoration:underline dotted;">'
+                f'{html.escape(str(label))}</span>'
+                f'</th>'
+            )
+        elif isinstance(h, str) and h.lstrip().startswith("<"):
+            # Raw HTML escape hatch (caller already built the <th> body)
+            out.append(f'<th class="{cls}">{h}</th>')
+        else:
+            out.append(f'<th class="{cls}">{html.escape(str(h))}</th>')
     out.append("</tr></thead><tbody>")
     for row in rows:
         out.append("<tr>")
@@ -9207,19 +9231,23 @@ def _positions_open_section(open_pos: list, *, sort: str = "recent") -> str:
             # operator request 2026-05-14.
             ["Ticker", "Account", "Entry", "Size", "Mid", "MTM / Total",
              "Expected EV", "Ann EV",
-             '<span title="FILLS = matched executions (one fill row per '
-             'counterparty leg that matched our order). A 4-contract order '
-             'hit by a single 4-ct counterparty = 1 fill. A 4-ct order hit '
-             'by four 1-ct counterparties = 4 fills. POSTS = total order '
-             'submissions including cancel-replace cycles (makers naturally '
-             'have 100-1000:1 posts:fills ratio). CT = total contracts '
-             'traded across all fills (the unit Kalshi pays out on). '
-             'NET = current open position size. When ct > |net|, the bot '
-             'bought AND sold on this market — e.g. 6 fills · 18 ct → '
-             'net 6 means 12 ct were round-trip (buy + sell back) plus '
-             '6 ct un-offset." '
-             'style="text-decoration:underline dotted;cursor:help;">'
-             'Fills / Posts</span>',
+             # Audit-23.18 F20: tuple form — _table renders this as
+             # <th title="..."> with dotted-underline hint. Avoids the
+             # html.escape pre-fix that turned the whole <span> into
+             # visible text (operator screenshot 2026-05-14).
+             ("Fills / Posts",
+              "FILLS = matched executions (one fill row per "
+              "counterparty leg that matched our order). A 4-contract "
+              "order hit by a single 4-ct counterparty = 1 fill. A 4-ct "
+              "order hit by four 1-ct counterparties = 4 fills. "
+              "POSTS = total order submissions including cancel-replace "
+              "cycles (makers naturally have 100-1000:1 posts:fills "
+              "ratio). CT = total contracts traded across all fills "
+              "(the unit Kalshi pays out on). NET = current open "
+              "position size. When ct > |net|, the bot bought AND sold "
+              "on this market — e.g. 6 fills · 18 ct → net 6 means "
+              "12 ct were round-trip (buy + sell back) plus 6 ct "
+              "un-offset."),
              "Placed", "To Resolve"],
             num_cols={3, 4, 5, 6, 7, 8},
         )
@@ -9242,19 +9270,23 @@ def _positions_open_section(open_pos: list, *, sort: str = "recent") -> str:
             rows,
             ["Ticker", "Account", "Entry", "Size", "Mid", "MTM / Total",
              "Expected EV", "Ann EV",
-             '<span title="FILLS = matched executions (one fill row per '
-             'counterparty leg that matched our order). A 4-contract order '
-             'hit by a single 4-ct counterparty = 1 fill. A 4-ct order hit '
-             'by four 1-ct counterparties = 4 fills. POSTS = total order '
-             'submissions including cancel-replace cycles (makers naturally '
-             'have 100-1000:1 posts:fills ratio). CT = total contracts '
-             'traded across all fills (the unit Kalshi pays out on). '
-             'NET = current open position size. When ct > |net|, the bot '
-             'bought AND sold on this market — e.g. 6 fills · 18 ct → '
-             'net 6 means 12 ct were round-trip (buy + sell back) plus '
-             '6 ct un-offset." '
-             'style="text-decoration:underline dotted;cursor:help;">'
-             'Fills / Posts</span>',
+             # Audit-23.18 F20: tuple form — _table renders this as
+             # <th title="..."> with dotted-underline hint. Avoids the
+             # html.escape pre-fix that turned the whole <span> into
+             # visible text (operator screenshot 2026-05-14).
+             ("Fills / Posts",
+              "FILLS = matched executions (one fill row per "
+              "counterparty leg that matched our order). A 4-contract "
+              "order hit by a single 4-ct counterparty = 1 fill. A 4-ct "
+              "order hit by four 1-ct counterparties = 4 fills. "
+              "POSTS = total order submissions including cancel-replace "
+              "cycles (makers naturally have 100-1000:1 posts:fills "
+              "ratio). CT = total contracts traded across all fills "
+              "(the unit Kalshi pays out on). NET = current open "
+              "position size. When ct > |net|, the bot bought AND sold "
+              "on this market — e.g. 6 fills · 18 ct → net 6 means "
+              "12 ct were round-trip (buy + sell back) plus 6 ct "
+              "un-offset."),
              "Placed", "To Resolve"],
             num_cols={3, 4, 5, 6, 7, 8},
         )
