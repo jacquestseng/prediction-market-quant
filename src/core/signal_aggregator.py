@@ -210,6 +210,14 @@ class SignalAggregator:
         # For horizon, take the min so we don't outlast the shortest-lived view
         horizon = min(s.horizon_seconds for s in sigs)
 
+        # Audit-23.18 F13: forward desired_size from contributing
+        # signals. Take MAX across contributors — the most aggressive
+        # maker wins, then the runner clamps to caps. Returns None if
+        # no contributing signal set a size (legacy / Kelly-sized
+        # strategies like FLB).
+        sized = [s.desired_size for s in sigs if s.desired_size is not None]
+        desired_size = max(sized) if sized else None
+
         return QuoteRequest(
             market_ticker=ticker,
             fair_value=weighted_fv.quantize(Decimal("0.0001")),
@@ -220,4 +228,5 @@ class SignalAggregator:
             horizon_seconds=horizon,
             side=side,  # type: ignore[arg-type]
             action=action,  # type: ignore[arg-type]
+            desired_size=desired_size,
         )

@@ -168,12 +168,33 @@ class Signal:
     quote pair; without this field, the aggregator collapsed both
     into a single mid-priced order and half the LIP intent never
     became real orders (session-17 fix)."""
+    desired_size: Optional[int] = None
+    """Audit-23.18 F13: maker-quote target size in contracts.
+    When SET, the runner uses this (clamped by per-event/module/
+    category caps) instead of Kelly-derived sizing. When None
+    (default), the runner falls back to Kelly. The split matters
+    because the two sizing models have different inputs:
+      * LIP MM: rebate scales with size up to LIP target_size (the
+        Kalshi pool's qualifying volume). Each contract earns a
+        proportional share — quote-at-target-size is +EV all the way
+        up to the per-event cap.
+      * FLB: directional bet sized on calibrated edge per contract.
+        Kelly is the correct framework here (and the signal_edge
+        encodes the alpha).
+    Pre-F13 the runner Kelly-sized LIP MM signals; signal_edge for a
+    maker quote = half-spread ~1¢, Kelly cash budget = $0.50, sized
+    to 1 contract. The bot was leaving 80-95% of available LIP rebate
+    volume on the table."""
 
     def __post_init__(self) -> None:
         if not (0.0 <= self.confidence <= 1.0):
             raise ValueError(f"confidence must be in [0,1], got {self.confidence!r}")
         if not (Decimal("0") <= self.fair_value <= ONE_DOLLAR):
             raise ValueError(f"fair_value must be in [0, 1.00], got {self.fair_value!r}")
+        if self.desired_size is not None and self.desired_size <= 0:
+            raise ValueError(
+                f"desired_size must be positive when set, got {self.desired_size!r}"
+            )
 
 
 # ---- Order --------------------------------------------------------------------
@@ -417,6 +438,12 @@ class QuoteRequest:
     cohort so a two-sided maker (LIP MM bid + ask) becomes two QRs
     instead of one collapsed mid-priced order. Defaults preserve
     backward-compat with existing single-direction strategies."""
+    desired_size: Optional[int] = None
+    """Audit-23.18 F13: forwarded from Signal.desired_size. When the
+    aggregator merges multiple signals on the same (ticker, side,
+    action), it takes MAX of their desired_size values — the most
+    aggressive maker wins. The runner clamps to per-event /
+    per-module / per-category caps before placing the order."""
 
 
 __all__ = [

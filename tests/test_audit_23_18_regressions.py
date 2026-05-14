@@ -878,6 +878,103 @@ def test_first_live_order_alert_persists_across_restarts(tmp_path, monkeypatch):
     assert pm_fired is False  # never seeded; PM still due to fire
 
 
+def test_signal_carries_desired_size():
+    """Audit-23.18 F13: Signal supports desired_size for maker-volume
+    sizing. LIP MM emits this; runner uses it instead of Kelly.
+
+    Pre-F13 the runner Kelly-sized every signal. For a maker quote
+    with signal_edge = ~1¢ half-spread + bankroll $100 + kelly_fraction
+    0.25, that produced size=1 contracts regardless of available cap
+    headroom — 80-95% of LIP rebate volume left on the table.
+    """
+    from src.core.domain import Signal
+    from decimal import Decimal as _D
+
+    # Valid signal with desired_size
+    s = Signal(
+        module_id="lip_mm",
+        market_ticker="KX-TEST",
+        side="yes",
+        fair_value=_D("0.45"),
+        confidence=0.5,
+        urgency="maker_only",
+        horizon_seconds=15,
+        rationale="test",
+        source_paper="test",
+        action="buy",
+        desired_size=10,
+    )
+    assert s.desired_size == 10
+
+    # None means runner falls back to Kelly
+    s_none = Signal(
+        module_id="flb_residual",
+        market_ticker="KX-TEST",
+        side="yes",
+        fair_value=_D("0.65"),
+        confidence=0.6,
+        urgency="maker_only",
+        horizon_seconds=60,
+        rationale="test",
+        source_paper="test",
+        action="buy",
+    )
+    assert s_none.desired_size is None
+
+    # Zero/negative is rejected at construction
+    import pytest as _pytest
+    with _pytest.raises(ValueError, match="desired_size"):
+        Signal(
+            module_id="lip_mm", market_ticker="KX-TEST", side="yes",
+            fair_value=_D("0.45"), confidence=0.5, urgency="maker_only",
+            horizon_seconds=15, rationale="test", source_paper="test",
+            action="buy", desired_size=0,
+        )
+
+
+def test_aggregator_forwards_max_desired_size():
+    """Audit-23.18 F13: aggregator takes MAX of contributor sizes."""
+    from src.core.domain import Signal
+    from src.core.signal_aggregator import SignalAggregator
+    from decimal import Decimal as _D
+
+    agg = SignalAggregator(module_capital={"lip_mm": 1.0, "other": 0.5})
+    agg.add(Signal(
+        module_id="lip_mm", market_ticker="KX-TEST", side="yes",
+        fair_value=_D("0.50"), confidence=0.5, urgency="maker_only",
+        horizon_seconds=15, rationale="lip", source_paper="x",
+        action="buy", desired_size=8,
+    ))
+    agg.add(Signal(
+        module_id="other", market_ticker="KX-TEST", side="yes",
+        fair_value=_D("0.50"), confidence=0.5, urgency="maker_only",
+        horizon_seconds=15, rationale="other", source_paper="x",
+        action="buy", desired_size=5,
+    ))
+    qrs = agg.aggregate(markets_by_ticker={})
+    assert len(qrs) == 1
+    assert qrs[0].desired_size == 8  # max of 8 and 5
+
+
+def test_aggregator_none_desired_size_when_no_contributors_set():
+    """No signal sets desired_size → QR.desired_size is None → runner
+    falls back to Kelly (FLB-style legacy sizing)."""
+    from src.core.domain import Signal
+    from src.core.signal_aggregator import SignalAggregator
+    from decimal import Decimal as _D
+
+    agg = SignalAggregator(module_capital={"flb_residual": 1.0})
+    agg.add(Signal(
+        module_id="flb_residual", market_ticker="KX-TEST", side="yes",
+        fair_value=_D("0.85"), confidence=0.6, urgency="maker_only",
+        horizon_seconds=60, rationale="flb", source_paper="x",
+        action="buy",
+        # no desired_size — FLB stays on Kelly
+    ))
+    qrs = agg.aggregate(markets_by_ticker={})
+    assert qrs[0].desired_size is None
+
+
 def test_startup_repair_zero_drift_after_ingest():
     """When REST has the fill AND positions match after ingest, the
     pre-flight returns ok=True. End-to-end happy path."""

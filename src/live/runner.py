@@ -2338,7 +2338,19 @@ class Runner:
             market=market, module_id=primary_module,
             price=limit_price, action=qr_action,
         )
-        size = max(1, min(kelly_n or 1, max_n_by_cap)) if max_n_by_cap > 0 else 0
+        # Audit-23.18 F13: when a strategy populates qr.desired_size
+        # (LIP MM does this since it's a maker-volume model, not a
+        # Kelly directional bet), USE THE STRATEGY'S SIZE clamped by
+        # caps. Pre-F13 the runner Kelly-sized every signal, which for
+        # maker quotes (signal_edge = ~1¢ half-spread) produced
+        # 1-contract orders even when per-event cap had room for 10+
+        # contracts. The bot was leaving 80-95% of available LIP
+        # rebate volume on the table.
+        desired = getattr(qr, "desired_size", None)
+        if desired is not None and desired > 0:
+            size = min(int(desired), max_n_by_cap) if max_n_by_cap > 0 else 0
+        else:
+            size = max(1, min(kelly_n or 1, max_n_by_cap)) if max_n_by_cap > 0 else 0
         if size > 0:
             # Streak resets on any successful sizing — caps freed up.
             self._cap_reject_streak.pop(cap_key, None)

@@ -1056,6 +1056,15 @@ class LIPMarketMaker(Strategy):
                 emit_sell = False
 
         out: list[Signal] = []
+        # Audit-23.18 F13: propagate `size` (already computed by
+        # _target_size) to the Signal so the runner uses maker-volume
+        # sizing instead of Kelly. Pre-F13 the runner Kelly-sized LIP
+        # MM signals using signal_edge = half-spread ≈ 1¢, which
+        # produced 1-contract orders regardless of the per-event cap.
+        # The bot was leaving 80-95% of available LIP rebate volume on
+        # the table. `size` here = min(PER_MARKET_INVENTORY_CAP,
+        # bankroll-derived per-quote budget) — the runner still clamps
+        # to per-event / per-module / per-category caps.
         if emit_buy:
             out.append(
                 Signal(
@@ -1069,9 +1078,10 @@ class LIPMarketMaker(Strategy):
                     horizon_seconds=int(self.QUOTE_REFRESH_SECONDS),
                     rationale=(
                         f"LIP-MM bid yes@{bid_price} mid={fv} hs={half_spread:.4f} "
-                        f"score={score_bid:.6f}"
+                        f"score={score_bid:.6f} size={size}"
                     ),
                     source_paper="research/kalshi_docs/incentive_programs/kalshi_lip_scoring_formula.md",
+                    desired_size=int(size),
                 )
             )
         if emit_sell:
@@ -1087,9 +1097,10 @@ class LIPMarketMaker(Strategy):
                     horizon_seconds=int(self.QUOTE_REFRESH_SECONDS),
                     rationale=(
                         f"LIP-MM ask yes@{ask_price} mid={fv} hs={half_spread:.4f} "
-                        f"score={score_ask:.6f}"
+                        f"score={score_ask:.6f} size={size}"
                     ),
                     source_paper="research/kalshi_docs/incentive_programs/kalshi_lip_scoring_formula.md",
+                    desired_size=int(size),
                 )
             )
 
@@ -1336,11 +1347,63 @@ class LIPMarketMaker(Strategy):
     # ---- helpers ----
 
     def _target_size(self, market: Market) -> int:
-        # min(50 contracts, 1% of bankroll worth of contracts at price ≈ 0.5)
-        cap_usd = self.bankroll_usd * Decimal("0.01")
-        per_contract_cost = Decimal("0.50")  # mid of book; conservative upper bound
-        cap_n = int(cap_usd / per_contract_cost)
-        return min(self.per_market_inventory_cap, max(1, cap_n))
+        """Audit-23.18 F13: rewritten for maker-volume sizing.
+
+        Pre-F13 sized to 1% bankroll = $1 / $0.50 = 2 contracts.
+        Way too small — left 80-95% of LIP rebate volume on the
+        table. The right size for a maker quote is:
+          1) Per-event cap (CLAUDE.md §E: 5% bankroll on Kalshi)
+          2) Per-market inventory soft cap (LIP MM internal)
+          3) Reasonable upper bound to avoid quoting more than the
+             LIP qualifying target_size (where rebate share peaks)
+
+        Post-F13: size = min of:
+          * Per-event cap converted to contracts at current price
+          * PER_MARKET_INVENTORY_CAP (soft inventory ceiling)
+          * Available target_size_fp from incentive_programs when set
+        Floor of 1 so we always emit at least one contract.
+
+        The runner clamps this further (per-event, per-module,
+        per-category) before placing — defense-in-depth.
+        """
+        bankroll = self.bankroll_usd
+        # Per-event cap on Kalshi = 5% of bankroll (CLAUDE.md §E).
+        # Use the configured value if available; conservative default.
+        per_event_pct = Decimal("0.05")
+        cap_dollars = bankroll * per_event_pct
+        # Convert to contracts using a CONSERVATIVE per-contract cost.
+        # Use mid if available (yes_bid + yes_ask) / 2, else $0.50
+        # (the worst-case for collateral-aware sizing).
+        if (
+            getattr(market, "yes_bid", None) is not None
+            and getattr(market, "no_bid", None) is not None
+        ):
+            yes_ask = Decimal("1") - market.no_bid
+            mid = (market.yes_bid + yes_ask) / Decimal(2)
+            # Conservative: use the WORSE side (higher cost-per-contract
+            # for collateral-aware sizing). For a buy at p, cost = p;
+            # for a sell at p, collateral = (1-p). Use max so a $0.80
+            # market sizes against $0.80 not $0.20.
+            per_contract = max(mid, Decimal("1") - mid)
+        else:
+            per_contract = Decimal("0.50")
+        if per_contract <= Decimal("0.01"):
+            per_contract = Decimal("0.50")
+        cap_n = int(cap_dollars / per_contract)
+        # Cap to LIP target_size_fp if available (quoting beyond doesn't
+        # earn more rebate — pool share is capped at target_size).
+        target_size_fp: Optional[Decimal] = None
+        try:
+            if self.incentive_fn is not None:
+                incentive = self.incentive_fn(market.ticker)
+                if incentive and incentive.get("target_size_fp"):
+                    target_size_fp = Decimal(str(incentive["target_size_fp"]))
+        except Exception:
+            target_size_fp = None
+        candidates = [self.per_market_inventory_cap, max(1, cap_n)]
+        if target_size_fp is not None and target_size_fp > 0:
+            candidates.append(int(target_size_fp))
+        return max(1, min(candidates))
 
     def _t_remaining_seconds(self, market: Market) -> float:
         """Legacy helper, kept for any external callers. Prefer
