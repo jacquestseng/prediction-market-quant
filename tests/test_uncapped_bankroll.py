@@ -40,6 +40,7 @@ def test_dynamic_bankroll_uncapped_returns_venue_balance(monkeypatch):
         mode="live", balance_cents=50000,  # $500
         bankroll_util_pct=0.0, n_open_orders=0,
         ws_connected=True, n_msgs_last_60s=10,
+        raw={"kalshi_balance_usd": "500.00"},
     )
     from src.core.risk_manager import RiskManager
     rm = RiskManager()
@@ -66,6 +67,7 @@ def test_dynamic_bankroll_capped_still_clamps(monkeypatch):
         mode="live", balance_cents=50000,  # $500
         bankroll_util_pct=0.0, n_open_orders=0,
         ws_connected=True, n_msgs_last_60s=10,
+        raw={"kalshi_balance_usd": "500.00"},
     )
     from src.core.risk_manager import RiskManager
     rm = RiskManager()
@@ -127,6 +129,53 @@ def test_flb_no_bankroll_fn_falls_back_to_static():
     s = FLBResidualStrategy()
     assert s._per_ticker_cap_contracts() == 12  # static fallback
     assert s._aggregate_cap_contracts() == 200  # static fallback
+
+
+def test_latest_live_balance_usd_venue_kalshi(monkeypatch):
+    """Audit-24 P6: latest_live_balance_usd(venue='kalshi') reads from
+    raw_json's kalshi_balance_usd key, NOT the combined balance_cents
+    column. Pre-fix, Kalshi-only callers received K+P combined which
+    inflated bankroll by PM fiat."""
+    from src.core import db
+    db.insert_heartbeat(
+        mode="live",
+        balance_cents=56236,  # combined K+P = $562.36
+        n_open_orders=0, ws_connected=True,
+        raw={
+            "kalshi_balance_usd": "492.36",
+            "polymarket_balance_usd": "70.00",
+        },
+    )
+    assert db.latest_live_balance_usd(venue="kalshi") == Decimal("492.36")
+    assert db.latest_live_balance_usd(venue="polymarket") == Decimal("70.00")
+    # No-venue → combined back-compat
+    assert db.latest_live_balance_usd() == Decimal("562.36")
+
+
+def test_dynamic_bankroll_uses_kalshi_only_not_combined(monkeypatch):
+    """Risk-manager bankroll must use Kalshi-only when scoping caps.
+    With Kalshi=$500 + PM=$70 in the heartbeat, dynamic_bankroll
+    should return $500 — not $570."""
+    monkeypatch.delenv("KALSHI_BANKROLL_USD_LIVE", raising=False)
+    monkeypatch.setenv("KALSHI_MODE", "live")
+    from src.core.config import reset_settings_cache
+    reset_settings_cache()
+    from src.core import db
+    db.insert_heartbeat(
+        mode="live",
+        balance_cents=57000,  # K+P combined
+        n_open_orders=0, ws_connected=True,
+        raw={
+            "kalshi_balance_usd": "500.00",
+            "polymarket_balance_usd": "70.00",
+        },
+    )
+    from src.core.risk_manager import RiskManager
+    rm = RiskManager()
+    assert rm.dynamic_bankroll() == Decimal("500.00"), (
+        "Bankroll must NOT include PM fiat — Kalshi sizing is "
+        "Kalshi-scoped"
+    )
 
 
 def test_flb_factory_wires_bankroll_fn_through_manifest():

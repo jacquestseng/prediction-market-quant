@@ -1902,7 +1902,10 @@ def _bankroll_static_usd(mode: Optional[str] = None) -> Decimal:
             return Decimal(str(s.bankroll_for("paper")))
         if mode in ("live", "demo"):
             configured = Decimal(str(s.bankroll_for("live")))
-            live = db.latest_live_balance_usd()
+            # Audit-24 P6: Kalshi-only — see comment in
+            # _bankroll_dynamic_usd. Pre-fix this used the K+P combined
+            # balance, inflating any displayed bankroll by PM fiat.
+            live = db.latest_live_balance_usd(venue="kalshi")
             if live is not None and live > Decimal("0"):
                 return min(live, configured)
             return configured
@@ -1998,7 +2001,11 @@ def _bankroll_dynamic_usd(mode: Optional[str] = None) -> Decimal:
             _configured_raw = _settings_live.bankroll_usd_live
         except Exception:
             _configured_raw = None
-        live_bal = db.latest_live_balance_usd()
+        # Audit-24 P6: pull Kalshi-only balance (not the K+P combined
+        # number) so the displayed Bankroll matches what the runner
+        # actually uses for Kalshi sizing. PM fiat shows up on
+        # /system as its own venue card.
+        live_bal = db.latest_live_balance_usd(venue="kalshi")
         if _configured_raw is None:
             # Uncapped path — bankroll IS the venue balance. Realised
             # P&L is already reflected in venue cash so we don't add

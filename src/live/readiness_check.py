@@ -306,12 +306,10 @@ def _check_bankroll_vs_balance(*, want_live: bool) -> CheckResult:
     s = load_settings()
     try:
         from src.core import db
-        # Audit-23.8: latest_live_balance_usd() already returns Decimal
-        # USD (it divides cents/100 internally — see db.py:1263). The
-        # pre-fix code divided AGAIN by 100, producing a 100x phantom
-        # mismatch. Verified: real Kalshi balance $500 was reported as
-        # $5.7 by readiness. Now used as-is.
-        actual = db.latest_live_balance_usd()
+        # Audit-24 P6: Kalshi-only balance (was K+P combined). The
+        # combined number was inflating displayed actual by PM fiat,
+        # making the Kalshi readiness check report wrong numbers.
+        actual = db.latest_live_balance_usd(venue="kalshi")
     except Exception as exc:
         return CheckResult("bankroll_balance", "WARN",
                            f"could not read latest_live_balance_usd: {exc}")

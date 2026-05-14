@@ -1331,19 +1331,30 @@ def heartbeats_recent(limit: int = 50) -> list[sqlite3.Row]:
         return c.fetchall()
 
 
-def latest_live_balance_usd() -> Optional[Decimal]:
-    """Latest combined Kalshi+Polymarket account balance from heartbeats.
+def latest_live_balance_usd(
+    *, venue: Optional[str] = None,
+) -> Optional[Decimal]:
+    """Latest account balance from heartbeats.
 
     Audit-10.5.1: live bankroll comes from venue APIs, not env config.
     The runner writes both the combined `balance_cents` column and the
     per-venue `kalshi_balance_usd` / `polymarket_balance_usd` keys in
-    `raw_json` every minute; this helper returns the combined dollar
-    figure (or None if no heartbeat has landed yet — cold start).
+    `raw_json` every minute.
+
+    Audit-24 P6: ``venue`` parameter to pull venue-specific balance.
+    Pre-fix this returned the COMBINED Kalshi+PM sum unconditionally —
+    so a Kalshi-only sizing path (per-event cap, FLB Kelly) added the
+    full PM fiat balance to its bankroll denominator, inflating caps
+    by the PM amount. With PM=$70 and Kalshi=$492, the bot sized
+    Kalshi orders against a $562 phantom bankroll, +14% over real.
+    Callers should now pass ``venue="kalshi"`` for Kalshi-only sizing
+    and ``venue="polymarket"`` for PM-only. ``venue=None`` returns the
+    combined value for back-compat (dashboard portfolio total).
     """
     try:
         with cursor() as c:
             c.execute(
-                "SELECT balance_cents FROM heartbeats "
+                "SELECT balance_cents, raw_json FROM heartbeats "
                 "WHERE balance_cents IS NOT NULL "
                 "ORDER BY id DESC LIMIT 1"
             )
@@ -1352,7 +1363,54 @@ def latest_live_balance_usd() -> Optional[Decimal]:
         return None
     if row is None or row["balance_cents"] is None:
         return None
-    return Decimal(int(row["balance_cents"])) / Decimal(100)
+    if venue is None:
+        return Decimal(int(row["balance_cents"])) / Decimal(100)
+    # Per-venue: pull from raw_json. Field names match runner.py heartbeat
+    # writer (kalshi_balance_usd / polymarket_balance_usd).
+    try:
+        import json as _json
+        raw = _json.loads(row["raw_json"] or "{}")
+    except Exception:
+        raw = {}
+    key = (
+        "kalshi_balance_usd" if venue == "kalshi"
+        else "polymarket_balance_usd" if venue == "polymarket"
+        else None
+    )
+    if key is None:
+        return None
+    v = raw.get(key)
+    if v is None:
+        # Audit-24 P6: fallback — older heartbeats wrote balance_cents
+        # without raw_json keys. For Kalshi-only callers, look back
+        # through recent heartbeats to find one with the venue key
+        # populated. Bounded scan (10 rows) so we don't degrade on
+        # pathological cases.
+        try:
+            with cursor() as c:
+                c.execute(
+                    "SELECT raw_json FROM heartbeats "
+                    "WHERE balance_cents IS NOT NULL "
+                    "ORDER BY id DESC LIMIT 10"
+                )
+                for r in c.fetchall():
+                    try:
+                        raw_b = _json.loads(r["raw_json"] or "{}")
+                    except Exception:
+                        continue
+                    v_b = raw_b.get(key)
+                    if v_b is not None:
+                        try:
+                            return Decimal(str(v_b))
+                        except Exception:
+                            continue
+        except Exception:
+            pass
+        return None
+    try:
+        return Decimal(str(v))
+    except Exception:
+        return None
 
 
 def alerts_recent(limit: int = 50) -> list[sqlite3.Row]:

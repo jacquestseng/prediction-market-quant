@@ -714,10 +714,19 @@ class RiskManager:
             # No self-imposed cap; bankroll = venue balance compounded
             # by realised. When SET, the legacy behavior holds: a
             # self-imposed ceiling clamps any sudden venue-cash jump.
-            live_bal = db.latest_live_balance_usd()
+            #
+            # Audit-24 P6: ``venue="kalshi"`` so PM fiat balance ($70
+            # of unused PM cash, say) does NOT inflate the Kalshi-only
+            # sizing bankroll. RiskManager is shared by both venues
+            # but the per-event/per-module caps in this codebase are
+            # Kalshi-scoped today (Modules 7-9 cross-venue are wired
+            # but enabled=False). When cross-venue strategies activate
+            # they'll need a per-venue dynamic_bankroll variant; for
+            # now Kalshi-only is the right scope.
+            live_bal = db.latest_live_balance_usd(venue="kalshi")
             configured_raw = self.settings.bankroll_usd_live
             if configured_raw is None:
-                # No cap — use venue cash + realised P&L compounding.
+                # No cap — use Kalshi venue cash + realised P&L compounding.
                 # Realised P&L is already reflected IN venue cash
                 # (cash settled to the account), so we don't add it
                 # again. Just use the venue balance.

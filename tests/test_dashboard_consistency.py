@@ -432,13 +432,16 @@ def test_live_bankroll_reads_heartbeat_balance(monkeypatch):
     import src.core.config as cfg
     cfg.reset_settings_cache()
     from src.core import db
-    # Heartbeat with $73.42 combined balance.
+    # Heartbeat with $73.42 Kalshi-only balance. Audit-24 P6:
+    # latest_live_balance_usd(venue="kalshi") reads from raw_json now,
+    # so the test must seed the kalshi_balance_usd key explicitly.
     db.insert_heartbeat(
         mode="live",
         balance_cents=7342,
         n_open_orders=0,
         fills_last_60s=0,
         ws_connected=True,
+        raw={"kalshi_balance_usd": "73.42"},
     )
     import src.live.project_dashboard as dash
     live = float(dash._bankroll_static_usd(mode="live"))

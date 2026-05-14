@@ -973,6 +973,11 @@ class Runner:
             # loop's first write. With H8, also seed it now.
             if self.settings.mode in ("live", "demo"):
                 try:
+                    # Audit-24 P6: write Kalshi-only balance into
+                    # raw_json so latest_live_balance_usd(venue=...)
+                    # works on cold-start heartbeats. Without this,
+                    # the first runner cycle reads None for venue-
+                    # specific and falls back to bankroll_usd default.
                     db.insert_heartbeat(
                         mode=str(self.settings.mode),
                         balance_cents=int(actual_k * Decimal("100")),
@@ -980,6 +985,11 @@ class Runner:
                         n_open_orders=0,
                         ws_connected=False,
                         n_msgs_last_60s=0,
+                        raw={
+                            "kalshi_balance_usd": str(actual_k),
+                            "polymarket_balance_usd": None,
+                            "cold_start_seed": True,
+                        },
                     )
                 except Exception:
                     logger.debug("cold_start_balance_seed_failed")
