@@ -100,20 +100,66 @@ class _MarketWatch:
 
 
 def _normalize_keywords(market_title: str, category: Optional[str]) -> tuple[str, ...]:
-    """Build a small set of substrings for headline matching."""
+    """Build a small set of substrings for headline matching.
+
+    Audit-23.18 F12: tightened keyword extraction to cut spurious
+    cross-topic matches. Production logged 792 alerts/24h, most
+    on word pairs like ('price', 'index') for the Bezel Omega
+    Index market matching every Fed/CPI headline that mentions
+    both "price" and "index" — clearly unrelated, but two-keyword
+    overlap.
+
+    Tightening:
+      * Minimum length 5 (was 4) — drops 4-letter generics
+      * Expanded STOPWORDS to include common news-headline words
+        (price, index, test, launch, system, order, before, after,
+        report, market, time, etc.)
+      * Take only first 6 surviving words (was 8) — leans toward
+        early-title proper nouns over later qualifiers
+    """
     out: set[str] = set()
-    # Use the first ~6 words of the market title (drop stopwords)
+    # Audit-23.18 F12: extended stopword list. Each entry came from a
+    # known false-positive in the audit-23.18 log (KXOMEGA, KXHLS,
+    # KX14AMENDCASE class). Generic words like "price", "index",
+    # "launch", "system" appear in 30-50% of news headlines.
+    STOPWORDS = frozenset({
+        # short articles + prepositions (legacy)
+        "the", "a", "an", "to", "of", "for", "and", "or", "in",
+        "on", "at", "by", "be", "is", "with", "will",
+        # news-headline noise (audit-23.18 F12)
+        "above", "below", "after", "before", "into", "than",
+        "during", "between", "across", "without", "under",
+        "year", "years", "month", "month's", "week", "weekly",
+        "monthly", "daily", "today", "tomorrow",
+        # numeric units / vague quantifiers
+        "price", "index", "value", "level", "count", "rate",
+        "amount", "total", "above", "below",
+        # generic action words frequent in headlines
+        "test", "launch", "report", "order", "system", "case",
+        "come", "comes", "make", "makes", "made", "give",
+        "gives", "go", "goes", "going", "get", "gets", "got",
+        "see", "sees", "seen", "say", "says", "said", "do",
+        "does", "did", "have", "has", "had", "their",
+        # market / finance generic
+        "market", "markets", "stock", "stocks", "share", "shares",
+        "trade", "trader", "traders", "trading",
+    })
     if market_title:
         words = re.findall(r"[A-Za-z][A-Za-z0-9'-]+", market_title)
-        # Skip common words
-        stop = {"the", "a", "an", "to", "of", "for", "and", "or", "in",
-                "on", "at", "by", "be", "is", "with", "will"}
-        kept = [w for w in words if w.lower() not in stop]
-        for w in kept[:8]:
-            if len(w) >= 4:
+        kept = [w for w in words if w.lower() not in STOPWORDS]
+        # Take first 6 surviving keywords (was 8) — biased toward the
+        # subject of the question, dropping later qualifiers.
+        for w in kept[:6]:
+            # Min length 5 (was 4) — drops "year", "fed", "ceo",
+            # "data" class generics.
+            if len(w) >= 5:
                 out.add(w.lower())
+    # Category as-is (rarely set, but specific when present).
     if category:
-        out.add(category.lower())
+        cat_clean = category.lower().strip()
+        # Skip overly generic categories that match too many headlines.
+        if len(cat_clean) >= 5 and cat_clean not in STOPWORDS:
+            out.add(cat_clean)
     return tuple(out)
 
 

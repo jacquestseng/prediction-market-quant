@@ -750,23 +750,44 @@ class ExecutionLayer:
         # the first fills land. Per-venue: Kalshi and PM each get
         # their own first-order alert because they're independently
         # gated.
+        # Audit-23.18 F12: first_live_order_<venue> alert is BOT-LIFETIME
+        # once, not per-process. The legacy per-instance flag re-fired
+        # CRITICAL on every runner restart (8 alerts in 24h during the
+        # 2026-05-13 audit window). Now we check the alerts table for
+        # any prior firing on this venue before alerting, and set the
+        # per-instance flag so the DB check only happens once per
+        # process.
         attr = f"_first_live_order_alerted_{order_venue}"
         if not getattr(self, attr, False):
+            already_fired = False
             try:
-                setattr(self, attr, True)
-                from src.live import alerts as _alerts
-                _alerts.critical(
-                    code=f"first_live_order_{order_venue}",
-                    message=(
-                        f"FIRST LIVE ORDER on {order_venue}: {order.action} "
-                        f"{order.side} {order.quantity}× {order.market_ticker} "
-                        f"@ ${order.limit_price}. Module: {module_id}. "
-                        f"Watch for fill in next 60s; cancel via "
-                        f"`pmq panic-stop` if anything looks wrong."
-                    ),
-                )
+                from src.core import db as _db
+                with _db.cursor() as _c:
+                    _c.execute(
+                        "SELECT 1 FROM alerts WHERE code = ? LIMIT 1",
+                        (f"first_live_order_{order_venue}",),
+                    )
+                    already_fired = _c.fetchone() is not None
             except Exception:
-                logger.exception("first_live_order_alert_failed")
+                # DB lookup failure shouldn't suppress the alert — fall
+                # through to the legacy per-process behavior.
+                pass
+            setattr(self, attr, True)
+            if not already_fired:
+                try:
+                    from src.live import alerts as _alerts
+                    _alerts.critical(
+                        code=f"first_live_order_{order_venue}",
+                        message=(
+                            f"FIRST LIVE ORDER on {order_venue}: {order.action} "
+                            f"{order.side} {order.quantity}× {order.market_ticker} "
+                            f"@ ${order.limit_price}. Module: {module_id}. "
+                            f"Watch for fill in next 60s; cancel via "
+                            f"`pmq panic-stop` if anything looks wrong."
+                        ),
+                    )
+                except Exception:
+                    logger.exception("first_live_order_alert_failed")
         return None  # fills come back via WS user_fills
 
     # ---- public-trade hook (paper mode) -------------------------------
