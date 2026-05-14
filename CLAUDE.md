@@ -336,6 +336,24 @@ signal, the SignalAggregator's zero-capital filter drops it
    adding/removing/disabling/promoting modules, verify it prints
    what the operator expects.
 
+### Audit-24 P6 (2026-05-14, hotfix)
+
+Operator audit caught: Kalshi UI showed Cash $492.36 but the bot
+displayed bankroll $562.36 — bot was including the $70 Polymarket
+fiat balance in the Kalshi-only sizing path. `db.latest_live_
+balance_usd()` returned K+P combined unconditionally; now takes a
+`venue=` arg and Kalshi-scoped callers (RiskManager.dynamic_bankroll,
+dashboard, readiness, runner startup gate) all pass `venue="kalshi"`.
+Combined number still available as the default for portfolio-total
+displays.
+
+Cold-start heartbeat seed also now writes raw_json with
+kalshi_balance_usd so first-cycle reads work. Fallback scan in
+`latest_live_balance_usd` walks last 10 heartbeats for venue keys
+to tolerate legacy rows.
+
+2 new tests in tests/test_uncapped_bankroll.py. 562 tests pass.
+
 ### What's currently in production (2026-05-14, audit-24 P5)
 
 - KALSHI_MODE=live
