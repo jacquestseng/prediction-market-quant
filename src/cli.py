@@ -1917,11 +1917,7 @@ async def _flatten_live(matched) -> int:
         # The 15s rolling contract limit + max_orders=1000 mirrors
         # the runner's defaults so a runaway loop can't ladder orders
         # past the protection.
-        group = await cli.create_order_group(
-            limit_period_seconds=15,
-            max_orders=1000,
-        )
-        group_id = group.get("order_group_id") if isinstance(group, dict) else group
+        group_id = await cli.create_order_group(contracts_limit=1000)
         print(f"  fresh Order Group: {group_id}")
 
         n_ok = 0
