@@ -7623,6 +7623,69 @@ def _mtm_pct_html(p) -> str:
         return '<span style="color:var(--fg-2);">—</span>'
 
 
+def _mark_combined_html(p) -> str:
+    """Audit-23.18 F11: Mark cell = MTM % over per-contract $ stacked
+    over total unrealised $. Merges the prior two columns (MTM, Unrealised
+    P&L) into one to free a column slot for Entry EV without growing the
+    table beyond what fits on a laptop screen. No information loss:
+
+        +12% / +$0.025/ct       (MTM line — was "MTM" column)
+        $+0.50 total            (Unrealised — was "Unrealised P&L" column)
+
+    Same color tone applies to both lines."""
+    if p.mtm_mid is None or (p.avg_fill_price or 0) <= 0:
+        return '<span style="color:var(--fg-2);">no mid</span>'
+    unreal = float(p.unrealised_pnl_usd or 0)
+    tone = "good" if unreal >= 0 else "bad"
+    mtm_inner = _mtm_pct_html(p)
+    return (
+        f'<div>{mtm_inner}</div>'
+        f'<div class="mono {tone}" style="font-size:11px; '
+        f'color:var(--fg-2); margin-top:2px;" '
+        f'title="Total unrealised P&L on this position ($ change × net_yes ct)">'
+        f'${unreal:+,.2f} total</div>'
+    )
+
+
+def _venue_mode_pill(p) -> str:
+    """Audit-23.18 F11: combined venue·mode pill, saves a column slot.
+
+    Uses the venue first letter (k/p) + mode tag. Tooltip exposes
+    full names for cases where the operator is debugging a mixed-mode
+    view.
+
+        [k · live]   ← compact pill, fits in module column header
+
+    Used in the Account column (Venue + Mode + Module merged) so the
+    table has one less column than the legacy 3-pill layout."""
+    venue_name = p.venue or "kalshi"
+    venue_letter = venue_name[0].lower()
+    mode = p.mode or "paper"
+    tooltip = f"venue={venue_name} mode={mode}"
+    return (
+        f'<span class="tag-mini" style="margin-right:4px;" '
+        f'title="{html.escape(tooltip)}">'
+        f'{html.escape(venue_letter)}·{html.escape(mode)}'
+        f'</span>'
+    )
+
+
+def _account_cell_html(p) -> str:
+    """Compact Venue·Mode·Module cell — merges 3 columns to 1.
+
+    Layout (single cell):
+        [k · live]
+        lip_mm
+    """
+    pill = _venue_mode_pill(p)
+    module = p.module_id or "unknown"
+    mod_link = (
+        f'<a class="mono" href="/positions?module={html.escape(module)}" '
+        f'style="font-size:11.5px;">{html.escape(module)}</a>'
+    )
+    return f'<div>{pill}</div><div style="margin-top:2px;">{mod_link}</div>'
+
+
 def _time_to_resolve_html(p) -> str:
     """For open positions: days/hours until expected resolution.
 
@@ -7746,12 +7809,15 @@ def _ord_fill_html(p) -> str:
         )
     n_traded = int(getattr(p, "n_contracts_traded", 0) or 0)
     net_yes = int(getattr(p, "net_yes", 0) or 0)
-    # Audit-23.14.2: surface gross ct traded so the operator can
-    # instantly see why a 6-ct net position has 19 separate fills
-    # (= many small maker matches that mostly offset each other).
+    # Audit-23.14.2 (revised audit-23.18 F11): always show the gross
+    # ct traded → net breakdown. Pre-fix it only appeared when
+    # n_traded != abs(net_yes), which hid useful info on clean
+    # positions (operator couldn't tell at a glance whether "3 fills"
+    # meant 3 contracts traded or 3 separate 1-ct matches summing
+    # to a multi-ct net). Always emit; the suffix is short.
     gross_str = ""
-    if n_traded and abs(net_yes) != n_traded:
-        gross_str = f" · {n_traded} ct traded → net {abs(net_yes)}"
+    if n_traded:
+        gross_str = f" · {n_traded} ct → net {abs(net_yes)}"
     tooltip = (
         f"{n_f} discrete fill{'s' if n_f != 1 else ''} (one matched leg "
         f"from a counterparty) summing to {n_traded} contract"
@@ -7776,6 +7842,112 @@ def _ord_fill_html(p) -> str:
         f'<span class="mono" title="{html.escape(tooltip)}">'
         f'<span style="color:var(--fg-2);">0 fills</span>'
         f'<span style="color:var(--fg-2); font-size:10px;"> / {n_o:,} posts</span>'
+        f'</span>'
+    )
+
+
+_ENTRY_EV_CACHE: dict[tuple[str, str, str], tuple[float, str]] = {}
+"""Audit-23.18 F11: in-process cache for parsed entry-EV values.
+
+Key: (market_ticker, module_id, open_ts). Value: (edge_per_ct, tooltip).
+Signals get pruned at 3-day retention but positions can live longer;
+once we've successfully parsed a position's entry EV we don't need to
+re-query the signals table on every dashboard render. Cleared on
+runner restart (process-local)."""
+
+
+def _entry_ev_html(p) -> str:
+    """Audit-23.18 F11: per-contract EV calculated at trade entry.
+
+    Each strategy emits a Signal with a rationale string that encodes
+    its EV calculation:
+      * FLB: "FLB favorite-buy YES @ 0.6400 (bid+1¢) fav_ask=0.8400
+              fav_true_wr=0.8527 edge_lo=0.0039 dom=politics"
+        → edge_lo is the conservative (95% CI lower) edge per contract
+      * LIP MM: "LIP-MM bid yes@0.79 mid=0.8250 hs=0.0200 score=0.094375"
+        → score is the per-emission EV (rebate + spread − adverse − fee)
+
+    This function pulls the signal that triggered the position's first
+    fill (matching by ticker + module + ts ≤ open_ts) and parses the
+    edge/score. Falls back to "—" when:
+      * signal pruned (>3d old)
+      * unknown strategy with no rationale grammar
+
+    Displays as: per-contract edge + total $ EV for the position.
+    """
+    import re
+    ticker = p.market_ticker
+    module = p.module_id or ""
+    open_ts = p.open_ts or ""
+    # Tolerate merged modules ("lip_mm+manual_flatten") — use the
+    # FIRST module's signal grammar.
+    primary_module = module.split("+")[0] if module else ""
+    key = (ticker, primary_module, open_ts)
+    cached = _ENTRY_EV_CACHE.get(key)
+    if cached is None:
+        edge_per_ct: Optional[float] = None
+        tooltip = ""
+        try:
+            with db.cursor() as c:
+                c.execute(
+                    "SELECT rationale FROM signals "
+                    " WHERE market_ticker = ? AND module_id = ? "
+                    "   AND ts <= ? "
+                    " ORDER BY ts DESC LIMIT 1",
+                    (ticker, primary_module, open_ts),
+                )
+                row = c.fetchone()
+                if row is None:
+                    # Fallback: any signal on this ticker+module (the
+                    # exact fill-time signal may have been pruned).
+                    c.execute(
+                        "SELECT rationale FROM signals "
+                        " WHERE market_ticker = ? AND module_id = ? "
+                        " ORDER BY ts ASC LIMIT 1",
+                        (ticker, primary_module),
+                    )
+                    row = c.fetchone()
+                if row and row["rationale"]:
+                    rat = row["rationale"]
+                    if primary_module == "flb_residual":
+                        m = re.search(r"edge_lo=(-?\d+\.\d+)", rat)
+                        if m:
+                            edge_per_ct = float(m.group(1))
+                            tooltip = (
+                                "FLB edge_lo (Bayesian 95% CI-lower edge per "
+                                "contract, after fee deduction). Conservative "
+                                "estimate — the true edge is at least this much "
+                                "with 95% confidence."
+                            )
+                    elif primary_module == "lip_mm":
+                        m = re.search(r"score=(-?\d+\.\d+)", rat)
+                        if m:
+                            edge_per_ct = float(m.group(1))
+                            tooltip = (
+                                "LIP-MM score: per-emission EV combining "
+                                "(LIP rebate + maker spread + signed edge − "
+                                "adverse-selection budget). $/contract over "
+                                "the quote period."
+                            )
+        except Exception:
+            edge_per_ct = None
+        _ENTRY_EV_CACHE[key] = (
+            edge_per_ct if edge_per_ct is not None else float("nan"),
+            tooltip,
+        )
+        cached = _ENTRY_EV_CACHE[key]
+    edge, tooltip = cached
+    if edge != edge:  # NaN check
+        return '<span style="color:var(--fg-2);" title="No signal rationale on file (older than 3-day retention or unparseable)">—</span>'
+    qty = abs(int(p.net_yes or 0)) or int(p.n_contracts_traded or 0)
+    total = edge * qty if qty else 0.0
+    tone = "good" if edge >= 0 else "bad"
+    return (
+        f'<span class="mono {tone}" title="{html.escape(tooltip)}">'
+        f'${edge:+.4f}'
+        f'<span style="color:var(--fg-2); font-size:10px;"> / ct</span>'
+        f'<br>'
+        f'<span style="color:var(--fg-2); font-size:11px;">${total:+.2f} total</span>'
         f'</span>'
     )
 
@@ -8079,21 +8251,23 @@ def _position_row_html(p, *, show_mtm: bool) -> list[str]:
         )
         return [
             f'<a class="mono text-xs" href="/trace?ticker={html.escape(p.market_ticker)}" title="{html.escape(p.market_ticker)}">{html.escape(p.market_ticker)}</a>',
-            _venue_pill(p.venue),
-            mode_pill,
-            f'<a class="mono" href="/positions?module={html.escape(p.module_id)}">{html.escape(p.module_id)}</a>',
+            # Audit-23.18 F11: Account = Venue + Mode + Module merged.
+            # Frees 2 column slots so we can add Entry EV and keep
+            # Placed + Resolve as separate columns.
+            _account_cell_html(p),
             direction_pill,
             size_str,
             current_str,
-            _mtm_pct_html(p),
-            unrealised_str,
+            # Audit-23.18 F11: Mark = MTM% over Unrealised $ stacked
+            # (was 2 columns). No info loss; same tone applied to both.
+            _mark_combined_html(p),
+            # Audit-23.18 F11: NEW Entry EV column — per-contract edge
+            # at trade entry, parsed from signal rationale.
+            _entry_ev_html(p),
             _ann_ev_html(p),
             ord_fill_str,
-            # Audit-23.18 F10: combined Placed + To Resolve into a
-            # single Timing cell. The two-column layout was truncating
-            # "To Resolve" on standard laptop widths; combining them
-            # vertically saves a column while preserving all info.
-            _placed_and_resolve_html(p),
+            _placed_with_last_fill_html(p),
+            _time_to_resolve_html(p),
         ]
     # Closed positions
     pnl = p.realised_pnl_usd
@@ -8111,9 +8285,10 @@ def _position_row_html(p, *, show_mtm: bool) -> list[str]:
     result_pill = (
         f'<span class="pill {result_pill_class}">{html.escape(result_label)}</span>'
     )
-    # Audit-23.18 F10: combined Placed + Closed into a single Timing
-    # cell for closed positions (same pattern as open). Drops 13 -> 12
-    # columns so "Closed" stops truncating.
+    # Audit-23.18 F11: closed positions use the same Account merge
+    # (Venue + Mode + Module → one cell) so the column count matches
+    # the open layout. Placed and Closed stay as SEPARATE columns
+    # (operator-requested 2026-05-14).
     placed_raw = p.open_ts or ""
     closed_raw = p.settled_ts or p.last_fill_ts or ""
     placed_html = (
@@ -8124,25 +8299,19 @@ def _position_row_html(p, *, show_mtm: bool) -> list[str]:
         f'<span title="{html.escape(closed_raw)} UTC">{_fmt_pt(closed_raw)}</span>'
         if closed_raw else "—"
     )
-    timing_html = (
-        f'<div>{placed_html}</div>'
-        f'<div style="margin-top:4px; padding-top:4px; '
-        f'border-top:1px dashed var(--border); '
-        f'color:var(--fg-2); font-size:11px;">closed {closed_html}</div>'
-    )
     return [
         f'<a class="mono text-xs" href="/trace?ticker={html.escape(p.market_ticker)}" title="{html.escape(p.market_ticker)}">{html.escape(p.market_ticker)}</a>',
-        _venue_pill(p.venue),
-        mode_pill,
-        f'<span class="mono">{html.escape(p.module_id)}</span>',
+        _account_cell_html(p),
         result_pill,
         direction_pill,
         size_str,
         settle_str,
         pnl_str,
+        _entry_ev_html(p),
         _ann_ev_html(p),
         ord_fill_str,
-        timing_html,
+        placed_html,
+        closed_html,
     ]
 
 
@@ -8815,14 +8984,14 @@ def _positions_open_section(open_pos: list, *, sort: str = "recent") -> str:
         rows = [_position_row_html(p, show_mtm=True) for p in truly_open[:200]]
         out += _table(
             rows,
-            # Audit-23.13: Size column inserted between Entry and Mid.
-            # Audit-23.18 F10 (revised): Placed + To Resolve merged
-            # into single "Timing" column (13 -> 12 cols) so no
-            # column truncates on standard laptop widths.
-            ["Ticker", "Venue", "Mode", "Module", "Entry",
-             "Size", "Mid", "MTM", "Unrealised P&L", "Ann EV",
-             "Fills / Posts", "Timing"],
-            num_cols={5, 6, 7, 8, 9, 10},
+            # Audit-23.18 F11: 12-column layout. Merged Venue+Mode+Module
+            # into "Account" (3 -> 1) and MTM+Unrealised into "Mark"
+            # (2 -> 1), freeing space for the NEW Entry EV column.
+            # Placed and To Resolve restored as SEPARATE columns per
+            # operator request 2026-05-14.
+            ["Ticker", "Account", "Entry", "Size", "Mid", "Mark",
+             "Entry EV", "Ann EV", "Fills / Posts", "Placed", "To Resolve"],
+            num_cols={3, 4, 5, 6, 7, 8},
         )
     else:
         out += (
@@ -8841,10 +9010,9 @@ def _positions_open_section(open_pos: list, *, sort: str = "recent") -> str:
         rows = [_position_row_html(p, show_mtm=True) for p in pending[:200]]
         out += _table(
             rows,
-            ["Ticker", "Venue", "Mode", "Module", "Entry",
-             "Size", "Mid", "MTM", "Unrealised P&L", "Ann EV",
-             "Fills / Posts", "Timing"],
-            num_cols={5, 6, 7, 8, 9, 10},
+            ["Ticker", "Account", "Entry", "Size", "Mid", "Mark",
+             "Entry EV", "Ann EV", "Fills / Posts", "Placed", "To Resolve"],
+            num_cols={3, 4, 5, 6, 7, 8},
         )
     return out
 
@@ -8866,15 +9034,13 @@ def _positions_closed_section(closed_pos: list, *, sort: str = "recent") -> str:
     rows = [_position_row_html(p, show_mtm=False) for p in closed_pos[:200]]
     return out + _table(
         rows,
-        # Audit-23.13: Size column inserted between Entry and Settled.
-        # "Settle Px" renamed "Settled" with explicit winner annotation
-        # ($1.00 · YES won / $0.00 · NO won / $0.50 · void).
-        # Audit-23.18 F10 (revised): Placed + Closed merged into
-        # single "Timing" column (13 -> 12 cols).
-        ["Ticker", "Venue", "Mode", "Module", "Result", "Entry",
-         "Size", "Settled", "Realised P&L", "Ann Return", "Fills / Posts",
-         "Timing"],
-        num_cols={6, 7, 8, 9, 10},
+        # Audit-23.18 F11: 12-column layout. Merged Venue+Mode+Module
+        # into "Account" (3 -> 1). Added Entry EV. Placed + Closed
+        # restored as separate columns per operator request 2026-05-14.
+        ["Ticker", "Account", "Result", "Entry", "Size", "Settled",
+         "Realised P&L", "Entry EV", "Ann Return", "Fills / Posts",
+         "Placed", "Closed"],
+        num_cols={4, 5, 6, 7, 8, 9},
     )
 
 
