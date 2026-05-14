@@ -336,18 +336,28 @@ signal, the SignalAggregator's zero-capital filter drops it
    adding/removing/disabling/promoting modules, verify it prints
    what the operator expects.
 
-### Audit-24 P9 (2026-05-14, FLB-optimized risk caps)
+### Audit-24 P9.1 (2026-05-14, FLB-optimized risk caps)
 
 Operator-driven retune for FLB-only sit-and-compound. At 91% hit
 rate / 0.85 avg favorite, full Kelly = 39.8%, 1/4 Kelly = ~10%.
 Current 5% per-event is more conservative than 1/4 Kelly.
 
-| Cap | Pre-P9 | Post-P9 | Rationale |
+P9 (initial) raised per_category to 35%. P9.1 (operator-flagged)
+caught that per_category > per_module made the category cap a no-op
+in FLB-only mode (FLB can't deploy > 25% total, so it can never
+exceed 25% in any category). Lowered per_category to 15% so it
+ACTUALLY constrains FLB into diversifying across categories.
+
+| Cap | Original | Post-P9.1 | Rationale |
 |---|---|---|---|
-| per_event | 5% | **5%** | Kelly-conservative; UNCHANGED. One full-cap loss = 5% drawdown. |
-| per_module | 20% | **25%** | Lets FLB run 5 concurrent events at full cap (was 4). Re-tune to 15-20% when adding more modules so cross-module concentration stays bounded. |
-| per_category | 25% | **35%** | FLB sees mostly one category at a time. Raising lets FLB compound without category-cap binding. Lower to 20-25% when multi-module deploys add cross-strategy concentration. |
+| per_event | 5% | **5%** | Kelly-conservative; UNCHANGED. One full-cap loss = 5% drawdown. 1 event. |
+| per_category | 25% | **15%** | SMALLER than per_module so it actually binds. 3 events per category. Forces correlation-resistant deployment across politics/sports/weather/commodities. Re-raise to 25-35% when adding 2nd+ live module. |
+| per_module | 20% | **25%** | Lets FLB run 5 concurrent events at full cap. Re-tune to 15-20% when adding more modules so cross-module concentration stays bounded. |
 | daily_loss | 5% | **10%** | Kill switch should catch SYSTEMATIC failure not normal variance. 5% tripped on every max-cap loss (30%/day prob). 10% trips on 2-loss day (4%/day, ~1x/month). |
+
+**Natural ordering**: per_event (1) < per_category (3) < per_module (5).
+Tighter buckets nest inside larger ones — each constraint actually
+binds in some scenario.
 
 ### Per-TTR cap (considered, rejected)
 
