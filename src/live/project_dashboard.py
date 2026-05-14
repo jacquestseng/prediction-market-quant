@@ -1994,11 +1994,21 @@ def _equity_components(mode: Optional[str] = None) -> dict:
 
 
 def _risk_metrics_overview_card(mode: str, days: int) -> str:
-    """Audit-23.18 F17: compact Overview KPI card showing the best
-    Sortino across active modules, with a tooltip surfacing all
-    modules' Sortino + Sharpe. Lets the operator see at a glance
-    whether the risk-adjusted returns are healthy without leaving
-    Overview."""
+    """Audit-23.18 F19: Overview KPI card showing BOTH Sortino AND Sharpe
+    of the best-performing module side-by-side. Operator wants to see
+    both metrics; previously only one was shown (whichever was stable).
+
+    Selection logic: pick the module with the highest Sortino (or
+    Sharpe if Sortino unstable). Display both ratios stacked. Hover
+    tooltip surfaces per-module breakdown.
+
+    Sortino (downside-only variance) is the CLAUDE.md §I kill-criteria
+    primary metric — heavy-left-tail binary outcomes mean upside
+    variance shouldn't be penalised. Sharpe is industry-standard but
+    treats up + down symmetrically (so a low-loss maker with steady
+    wins looks WORSE than Sortino reports). Showing BOTH lets the
+    operator triangulate.
+    """
     try:
         from src.core.analytics import per_module_risk_metrics
         m = per_module_risk_metrics(mode=mode or None, days=days)
@@ -2006,72 +2016,96 @@ def _risk_metrics_overview_card(mode: str, days: int) -> str:
         m = {}
     if not m:
         return _kpi_card(
-            "Sortino · best",
+            "Sortino / Sharpe",
             "—",
             sub="no settled fills yet (analyze →)",
         )
-    # Pick the best Sortino among modules with enough samples
-    def _good(v: Optional[float], n_settled: int) -> bool:
+
+    def _stable(v: Optional[float], n_settled: int) -> bool:
         return v is not None and n_settled >= 5 and abs(v) < 50
-    eligible = [
-        (mod, vals) for mod, vals in m.items()
-        if _good(vals.get("sortino_ann"), vals.get("n_settled", 0))
-    ]
-    if not eligible:
-        # Show the Sharpe instead since Sortino unstable
-        eligible_sh = [
+
+    # Rank modules: prefer stable Sortino; fall back to stable Sharpe
+    sortino_eligible = sorted(
+        [
             (mod, vals) for mod, vals in m.items()
-            if _good(vals.get("sharpe_ann"), vals.get("n_settled", 0))
-        ]
-        if not eligible_sh:
-            return _kpi_card(
-                "Sortino · best",
-                "—",
-                sub=f"too few settled fills · {sum(v['n_fills'] for v in m.values())} fills · analyze →",
-            )
-        eligible_sh.sort(key=lambda x: -(x[1].get("sharpe_ann") or 0))
-        mod, vals = eligible_sh[0]
-        sharpe = vals["sharpe_ann"]
-        tone = "good" if sharpe > 1.0 else ("bad" if sharpe < 0 else "")
-        # Build tooltip with all modules' Sortino/Sharpe
-        lines = []
-        for mod_id, v in sorted(m.items()):
-            s_str = f"{v['sortino_ann']:+.2f}" if v.get("sortino_ann") is not None else "—"
-            sh_str = f"{v['sharpe_ann']:+.2f}" if v.get("sharpe_ann") is not None else "—"
-            lines.append(f"{mod_id}: Sortino={s_str} Sharpe={sh_str} (n={v['n_settled']} settled)")
-        tip = " | ".join(lines)
+            if _stable(vals.get("sortino_ann"), vals.get("n_settled", 0))
+        ],
+        key=lambda x: -(x[1].get("sortino_ann") or 0),
+    )
+    sharpe_eligible = sorted(
+        [
+            (mod, vals) for mod, vals in m.items()
+            if _stable(vals.get("sharpe_ann"), vals.get("n_settled", 0))
+        ],
+        key=lambda x: -(x[1].get("sharpe_ann") or 0),
+    )
+
+    # Choose the headline module:
+    if sortino_eligible:
+        mod, vals = sortino_eligible[0]
+    elif sharpe_eligible:
+        mod, vals = sharpe_eligible[0]
+    else:
+        n_fills = sum(v["n_fills"] for v in m.values())
         return _kpi_card(
-            "Sharpe · best",
-            f"{sharpe:+.2f}",
-            sub=(
-                f'<span title="{html.escape(tip)}" style="text-decoration:underline dotted;cursor:help;">'
-                f'{html.escape(mod)} · n={vals["n_settled"]} settled (sortino unstable)</span> '
-                f'· <a href="/analyze">analyze →</a>'
-            ),
-            tone=tone,
+            "Sortino / Sharpe",
+            "—",
+            sub=f"too few settled fills · {n_fills} fills total · "
+                f'<a href="/analyze">analyze →</a>',
         )
-    eligible.sort(key=lambda x: -(x[1].get("sortino_ann") or 0))
-    mod, vals = eligible[0]
-    sortino = vals["sortino_ann"]
-    tone = "good" if sortino > 1.0 else ("bad" if sortino < 0 else "")
-    # Tooltip shows all modules
+
+    sortino = vals.get("sortino_ann")
+    sharpe = vals.get("sharpe_ann")
+
+    def _fmt(x: Optional[float]) -> str:
+        if x is None:
+            return '<span style="color:var(--fg-2);">—</span>'
+        if abs(x) > 50:
+            # Unstable ratio — mark with asterisk + tooltip
+            return (
+                f'<span title="Sample too small for stable ratio (raw={x:.2f})" '
+                f'style="text-decoration:underline dotted;cursor:help;">'
+                f'{x:+.2f}*</span>'
+            )
+        return f'{x:+.2f}'
+
+    # Tone: use Sortino (primary metric) when available, else Sharpe
+    primary_ratio = sortino if _stable(sortino, vals.get("n_settled", 0)) else sharpe
+    if primary_ratio is None:
+        tone = ""
+    elif primary_ratio > 1.0:
+        tone = "good"
+    elif primary_ratio < 0:
+        tone = "bad"
+    else:
+        tone = ""
+
+    # Tooltip with full per-module breakdown
     lines = []
     for mod_id, v in sorted(m.items()):
-        s_str = f"{v['sortino_ann']:+.2f}" if v.get("sortino_ann") is not None else "—"
-        sh_str = f"{v['sharpe_ann']:+.2f}" if v.get("sharpe_ann") is not None else "—"
-        lines.append(f"{mod_id}: Sortino={s_str} Sharpe={sh_str} (n={v['n_settled']} settled)")
+        s_str = (f"{v['sortino_ann']:+.2f}"
+                 if v.get("sortino_ann") is not None else "—")
+        sh_str = (f"{v['sharpe_ann']:+.2f}"
+                  if v.get("sharpe_ann") is not None else "—")
+        lines.append(
+            f"{mod_id}: Sortino={s_str} Sharpe={sh_str} "
+            f"(n={v['n_settled']} settled)"
+        )
     tip = " | ".join(lines)
-    return _kpi_card(
-        "Sortino · best",
-        f"{sortino:+.2f}",
-        sub=(
-            f'<span title="{html.escape(tip)}" style="text-decoration:underline dotted;cursor:help;">'
-            f'{html.escape(mod)} · n={vals["n_settled"]} settled · '
-            f'Sharpe {vals["sharpe_ann"]:+.2f}</span> '
-            f'· <a href="/analyze">analyze →</a>'
-        ),
-        tone=tone,
+
+    value_html = (
+        f'<span style="font-size:0.85em;">Sort </span>'
+        f'<span>{_fmt(sortino)}</span>'
+        f'<span style="color:var(--fg-2); margin:0 0.4em;">·</span>'
+        f'<span style="font-size:0.85em;">Sh </span>'
+        f'<span>{_fmt(sharpe)}</span>'
     )
+    sub_html = (
+        f'<span title="{html.escape(tip)}" style="text-decoration:underline dotted;cursor:help;">'
+        f'{html.escape(mod)} · n={vals["n_settled"]} settled</span> '
+        f'· <a href="/analyze">analyze →</a>'
+    )
+    return _kpi_card("Sortino / Sharpe", value_html, sub=sub_html, tone=tone)
 
 
 def _open_exposure_dollars(mode: Optional[str] = None) -> tuple[float, int]:
@@ -7971,12 +8005,16 @@ def _ord_fill_html(p) -> str:
         )
     n_traded = int(getattr(p, "n_contracts_traded", 0) or 0)
     net_yes = int(getattr(p, "net_yes", 0) or 0)
-    # Audit-23.14.2 (revised audit-23.18 F11): always show the gross
-    # ct traded → net breakdown. Pre-fix it only appeared when
-    # n_traded != abs(net_yes), which hid useful info on clean
-    # positions (operator couldn't tell at a glance whether "3 fills"
-    # meant 3 contracts traded or 3 separate 1-ct matches summing
-    # to a multi-ct net). Always emit; the suffix is short.
+    # Audit-23.14.2 (revised F11/F19): always show "X ct → net Y".
+    # "fills" = number of MATCHED EXECUTIONS (one fill row per
+    # counterparty leg that matched our order). A 4-ct order hit by a
+    # single 4-ct counterparty = 1 fill. A 4-ct order hit by four 1-ct
+    # counterparties = 4 fills. "ct" = contracts (the actual count;
+    # what Kalshi pays out on at settlement). "net" = current net YES
+    # position (sum of buys − sells in YES-equivalent units). The
+    # difference between ct and net matters when the bot bought AND
+    # sold on the same market: e.g., 6 fills · 18 ct → net 6 means
+    # 12 ct of buy-and-sell-back trades + 6 ct of un-offset position.
     gross_str = ""
     if n_traded:
         gross_str = f" · {n_traded} ct → net {abs(net_yes)}"
@@ -9169,12 +9207,18 @@ def _positions_open_section(open_pos: list, *, sort: str = "recent") -> str:
             # operator request 2026-05-14.
             ["Ticker", "Account", "Entry", "Size", "Mid", "MTM / Total",
              "Expected EV", "Ann EV",
-             '<span title="Fills = matched executions (Kalshi reports one '
-             'fill row per matched counterparty leg). Posts = total order '
-             'submissions including cancel-replace cycles (makers '
-             'naturally have 100-1000:1 posts:fills). The X ct → net Y '
-             'suffix shows gross contracts traded vs current net '
-             'position." style="text-decoration:underline dotted;cursor:help;">'
+             '<span title="FILLS = matched executions (one fill row per '
+             'counterparty leg that matched our order). A 4-contract order '
+             'hit by a single 4-ct counterparty = 1 fill. A 4-ct order hit '
+             'by four 1-ct counterparties = 4 fills. POSTS = total order '
+             'submissions including cancel-replace cycles (makers naturally '
+             'have 100-1000:1 posts:fills ratio). CT = total contracts '
+             'traded across all fills (the unit Kalshi pays out on). '
+             'NET = current open position size. When ct > |net|, the bot '
+             'bought AND sold on this market — e.g. 6 fills · 18 ct → '
+             'net 6 means 12 ct were round-trip (buy + sell back) plus '
+             '6 ct un-offset." '
+             'style="text-decoration:underline dotted;cursor:help;">'
              'Fills / Posts</span>',
              "Placed", "To Resolve"],
             num_cols={3, 4, 5, 6, 7, 8},
@@ -9198,12 +9242,18 @@ def _positions_open_section(open_pos: list, *, sort: str = "recent") -> str:
             rows,
             ["Ticker", "Account", "Entry", "Size", "Mid", "MTM / Total",
              "Expected EV", "Ann EV",
-             '<span title="Fills = matched executions (Kalshi reports one '
-             'fill row per matched counterparty leg). Posts = total order '
-             'submissions including cancel-replace cycles (makers '
-             'naturally have 100-1000:1 posts:fills). The X ct → net Y '
-             'suffix shows gross contracts traded vs current net '
-             'position." style="text-decoration:underline dotted;cursor:help;">'
+             '<span title="FILLS = matched executions (one fill row per '
+             'counterparty leg that matched our order). A 4-contract order '
+             'hit by a single 4-ct counterparty = 1 fill. A 4-ct order hit '
+             'by four 1-ct counterparties = 4 fills. POSTS = total order '
+             'submissions including cancel-replace cycles (makers naturally '
+             'have 100-1000:1 posts:fills ratio). CT = total contracts '
+             'traded across all fills (the unit Kalshi pays out on). '
+             'NET = current open position size. When ct > |net|, the bot '
+             'bought AND sold on this market — e.g. 6 fills · 18 ct → '
+             'net 6 means 12 ct were round-trip (buy + sell back) plus '
+             '6 ct un-offset." '
+             'style="text-decoration:underline dotted;cursor:help;">'
              'Fills / Posts</span>',
              "Placed", "To Resolve"],
             num_cols={3, 4, 5, 6, 7, 8},
