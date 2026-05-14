@@ -7780,27 +7780,30 @@ def _mtm_pct_html(p) -> str:
 
 
 def _mark_combined_html(p) -> str:
-    """Audit-23.18 F11: MTM cell = mark-to-market % over per-contract $
-    stacked over total unrealised $. Merges the prior two columns
-    (MTM, Unrealised P&L) into one to free a column slot for
-    Expected EV without growing the table beyond what fits on a
-    laptop screen. No information loss:
+    """Audit-23.18 F18: "MTM / Total" cell = mark-to-market % over
+    per-contract $ (top) + total unrealised $ (bottom). BOTH lines
+    are tone-colored green/red so the operator can see at a glance
+    whether the position is up or down by either measure.
 
-        +12% / +$0.025/ct       (% change vs entry + per-contract $ move)
-        $+0.50 total            (total unrealised $ across position)
+        +12% / +$0.025/ct       ← MTM % + per-contract $ (colored)
+        $+0.50 total            ← Total unrealised $ (colored)
 
-    "MTM" is the standard finance term (mark-to-market); the column
-    header reads "MTM" so the operator's mental model matches.
-    Same color tone applies to both lines."""
+    Column header is "MTM / Total" so the operator's mental model
+    matches what's in the cell. Pre-F18 the Total line was gray
+    text — visually de-emphasized relative to the MTM line — which
+    operator found confusing when the per-contract move was small
+    but total $ was significant (or vice versa)."""
     if p.mtm_mid is None or (p.avg_fill_price or 0) <= 0:
         return '<span style="color:var(--fg-2);">no mid</span>'
     unreal = float(p.unrealised_pnl_usd or 0)
-    tone = "good" if unreal >= 0 else "bad"
+    tone = "good" if unreal >= 0 else ("bad" if unreal < 0 else "")
     mtm_inner = _mtm_pct_html(p)
+    # Audit-23.18 F18: the total $ line now uses the SAME tone class
+    # (good/bad) as the MTM% line above — operator wanted to see both
+    # numbers in green/red, not just the % line.
     return (
         f'<div>{mtm_inner}</div>'
-        f'<div class="mono {tone}" style="font-size:11px; '
-        f'color:var(--fg-2); margin-top:2px;" '
+        f'<div class="mono {tone}" style="font-size:11px; margin-top:2px;" '
         f'title="Total unrealised P&L on this position ($ change × net_yes ct)">'
         f'${unreal:+,.2f} total</div>'
     )
@@ -9164,8 +9167,16 @@ def _positions_open_section(open_pos: list, *, sort: str = "recent") -> str:
             # (2 -> 1), freeing space for the NEW Entry EV column.
             # Placed and To Resolve restored as SEPARATE columns per
             # operator request 2026-05-14.
-            ["Ticker", "Account", "Entry", "Size", "Mid", "MTM %",
-             "Expected EV", "Ann EV", "Fills / Posts", "Placed", "To Resolve"],
+            ["Ticker", "Account", "Entry", "Size", "Mid", "MTM / Total",
+             "Expected EV", "Ann EV",
+             '<span title="Fills = matched executions (Kalshi reports one '
+             'fill row per matched counterparty leg). Posts = total order '
+             'submissions including cancel-replace cycles (makers '
+             'naturally have 100-1000:1 posts:fills). The X ct → net Y '
+             'suffix shows gross contracts traded vs current net '
+             'position." style="text-decoration:underline dotted;cursor:help;">'
+             'Fills / Posts</span>',
+             "Placed", "To Resolve"],
             num_cols={3, 4, 5, 6, 7, 8},
         )
     else:
@@ -9185,8 +9196,16 @@ def _positions_open_section(open_pos: list, *, sort: str = "recent") -> str:
         rows = [_position_row_html(p, show_mtm=True) for p in pending[:200]]
         out += _table(
             rows,
-            ["Ticker", "Account", "Entry", "Size", "Mid", "MTM %",
-             "Expected EV", "Ann EV", "Fills / Posts", "Placed", "To Resolve"],
+            ["Ticker", "Account", "Entry", "Size", "Mid", "MTM / Total",
+             "Expected EV", "Ann EV",
+             '<span title="Fills = matched executions (Kalshi reports one '
+             'fill row per matched counterparty leg). Posts = total order '
+             'submissions including cancel-replace cycles (makers '
+             'naturally have 100-1000:1 posts:fills). The X ct → net Y '
+             'suffix shows gross contracts traded vs current net '
+             'position." style="text-decoration:underline dotted;cursor:help;">'
+             'Fills / Posts</span>',
+             "Placed", "To Resolve"],
             num_cols={3, 4, 5, 6, 7, 8},
         )
     return out

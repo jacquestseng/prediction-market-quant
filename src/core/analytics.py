@@ -601,6 +601,7 @@ def clv_summary(
     total_qty = 0
     cum_edge = 0.0
     n_winners = 0
+    winning_contracts = 0
     for r in rows:
         try:
             fill_px = float(r["fill_price"])
@@ -622,14 +623,22 @@ def clv_summary(
         n += 1
         if edge_per > 0:
             n_winners += 1
+            winning_contracts += qty
     if n == 0 or total_qty == 0:
         return None
+    # Audit-23.18 F18: report BOTH per-fill and per-contract win rate.
+    # Per-fill is decision-count (how often we're right). Per-contract
+    # is contract-weighted (more honest sample size when fills are
+    # heterogeneous in size). Operator can judge stability by comparing.
     return {
         "n_fills": n,
         "total_qty": total_qty,
         "avg_clv_per_contract": cum_edge / total_qty,
         "total_clv_dollars": cum_edge,
-        "win_rate": n_winners / n,
+        "win_rate": n_winners / n,                 # per-fill (legacy key)
+        "win_rate_per_fill": n_winners / n,
+        "win_rate_per_contract": winning_contracts / total_qty,
+        "winning_contracts": winning_contracts,
     }
 
 
