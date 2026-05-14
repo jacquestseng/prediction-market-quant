@@ -228,25 +228,6 @@ table.pmq tbody tr { transition: background 100ms; }
 table.pmq tbody tr:last-child td { border-bottom: 0; }
 table.pmq tbody tr:hover { background: var(--bg-2); }
 .num { text-align: right; font-variant-numeric: tabular-nums; }
-/* Audit-23.18 follow-up F10: positions table has 13 columns and was
-   horizontally truncating "To Resolve" on standard laptop widths.
-   .pmq-positions tightens padding + font + lets the long Ticker
-   column wrap on hyphens (the only wide content), keeping all
-   columns visible without an inner scrollbar. */
-table.pmq-positions { font-size: 11.5px; }
-table.pmq-positions th { padding: 7px 8px; font-size: 9.5px; }
-table.pmq-positions td { padding: 6px 8px; font-size: 11.5px; }
-table.pmq-positions th:first-child, table.pmq-positions td:first-child {
-  white-space: normal; word-break: break-all; max-width: 22ch;
-}
-table.pmq-positions td.num, table.pmq-positions th.num {
-  white-space: nowrap;
-}
-table.pmq-positions th:nth-last-child(-n+3),
-table.pmq-positions td:nth-last-child(-n+3) {
-  /* Last 3 cols (Fills/Posts, Placed, To Resolve) need to breathe. */
-  white-space: nowrap; font-size: 11px;
-}
 /* KPI cards (session-17 polish — tighter, more professional density) */
 .kpi {
   padding: 14px 16px; transition: all 160ms;
@@ -7979,6 +7960,31 @@ def _placed_with_last_fill_html(p) -> str:
     return placed_html
 
 
+def _placed_and_resolve_html(p) -> str:
+    """Audit-23.18 F10 (revised): Combined "Timing" cell stacking
+    placed-timestamp + to-resolve in one column, dropping the table
+    from 13 -> 12 columns so "To Resolve" stops truncating on
+    standard laptop widths.
+
+    Layout (vertical stack in one cell):
+        Placed 2026-05-13 15:26 PT
+        last fill 38m
+        ─────────────────────────
+        17.5d to resolve
+
+    Preserves all information that the two prior columns surfaced;
+    just denser vertically. The user-flagged truncation went away
+    by removing one column rather than squeezing all 13."""
+    placed = _placed_with_last_fill_html(p)
+    resolve = _time_to_resolve_html(p)
+    return (
+        f'<div>{placed}</div>'
+        f'<div style="margin-top:4px; padding-top:4px; '
+        f'border-top:1px dashed var(--border); '
+        f'color:var(--fg-2); font-size:11px;">{resolve}</div>'
+    )
+
+
 def _settle_cell_html(p) -> str:
     """Audit-23.13: human-readable settlement display.
 
@@ -8083,12 +8089,11 @@ def _position_row_html(p, *, show_mtm: bool) -> list[str]:
             unrealised_str,
             _ann_ev_html(p),
             ord_fill_str,
-            # Audit-23.13: Placed cell now shows last-fill timestamp
-            # as a sub-line when it differs from open_ts (multi-fill
-            # positions). Avoids the "Last fill 26m vs Placed 13:52"
-            # confusion when a position was added to since its open.
-            _placed_with_last_fill_html(p),
-            _time_to_resolve_html(p),
+            # Audit-23.18 F10: combined Placed + To Resolve into a
+            # single Timing cell. The two-column layout was truncating
+            # "To Resolve" on standard laptop widths; combining them
+            # vertically saves a column while preserving all info.
+            _placed_and_resolve_html(p),
         ]
     # Closed positions
     pnl = p.realised_pnl_usd
@@ -8106,6 +8111,25 @@ def _position_row_html(p, *, show_mtm: bool) -> list[str]:
     result_pill = (
         f'<span class="pill {result_pill_class}">{html.escape(result_label)}</span>'
     )
+    # Audit-23.18 F10: combined Placed + Closed into a single Timing
+    # cell for closed positions (same pattern as open). Drops 13 -> 12
+    # columns so "Closed" stops truncating.
+    placed_raw = p.open_ts or ""
+    closed_raw = p.settled_ts or p.last_fill_ts or ""
+    placed_html = (
+        f'<span title="{html.escape(placed_raw)} UTC">{_fmt_pt(placed_raw)}</span>'
+        if placed_raw else "—"
+    )
+    closed_html = (
+        f'<span title="{html.escape(closed_raw)} UTC">{_fmt_pt(closed_raw)}</span>'
+        if closed_raw else "—"
+    )
+    timing_html = (
+        f'<div>{placed_html}</div>'
+        f'<div style="margin-top:4px; padding-top:4px; '
+        f'border-top:1px dashed var(--border); '
+        f'color:var(--fg-2); font-size:11px;">closed {closed_html}</div>'
+    )
     return [
         f'<a class="mono text-xs" href="/trace?ticker={html.escape(p.market_ticker)}" title="{html.escape(p.market_ticker)}">{html.escape(p.market_ticker)}</a>',
         _venue_pill(p.venue),
@@ -8118,12 +8142,7 @@ def _position_row_html(p, *, show_mtm: bool) -> list[str]:
         pnl_str,
         _ann_ev_html(p),
         ord_fill_str,
-        # Audit-23.7: Closed positions "Placed" was rendering raw UTC
-        # while the same row's "Closed" used PT — internally inconsistent.
-        # Match the Open list pattern (line 5562) so every timestamp on
-        # /positions reads in PT with a UTC tooltip.
-        (lambda raw: f'<span title="{html.escape(raw)} UTC">{_fmt_pt(raw)}</span>' if raw else '—')(p.open_ts or ""),
-        (lambda raw: f'<span title="{html.escape(raw)} UTC">{_fmt_pt(raw)}</span>' if raw else '—')(p.settled_ts or p.last_fill_ts or ""),
+        timing_html,
     ]
 
 
@@ -8797,13 +8816,13 @@ def _positions_open_section(open_pos: list, *, sort: str = "recent") -> str:
         out += _table(
             rows,
             # Audit-23.13: Size column inserted between Entry and Mid.
+            # Audit-23.18 F10 (revised): Placed + To Resolve merged
+            # into single "Timing" column (13 -> 12 cols) so no
+            # column truncates on standard laptop widths.
             ["Ticker", "Venue", "Mode", "Module", "Entry",
              "Size", "Mid", "MTM", "Unrealised P&L", "Ann EV",
-             "Fills / Posts", "Placed", "To Resolve"],
+             "Fills / Posts", "Timing"],
             num_cols={5, 6, 7, 8, 9, 10},
-            # Audit-23.18 F10: tight column CSS to keep "To Resolve"
-            # visible on standard laptop widths.
-            table_class="pmq pmq-positions",
         )
     else:
         out += (
@@ -8824,9 +8843,8 @@ def _positions_open_section(open_pos: list, *, sort: str = "recent") -> str:
             rows,
             ["Ticker", "Venue", "Mode", "Module", "Entry",
              "Size", "Mid", "MTM", "Unrealised P&L", "Ann EV",
-             "Fills / Posts", "Placed", "To Resolve"],
+             "Fills / Posts", "Timing"],
             num_cols={5, 6, 7, 8, 9, 10},
-            table_class="pmq pmq-positions",
         )
     return out
 
@@ -8851,11 +8869,12 @@ def _positions_closed_section(closed_pos: list, *, sort: str = "recent") -> str:
         # Audit-23.13: Size column inserted between Entry and Settled.
         # "Settle Px" renamed "Settled" with explicit winner annotation
         # ($1.00 · YES won / $0.00 · NO won / $0.50 · void).
+        # Audit-23.18 F10 (revised): Placed + Closed merged into
+        # single "Timing" column (13 -> 12 cols).
         ["Ticker", "Venue", "Mode", "Module", "Result", "Entry",
          "Size", "Settled", "Realised P&L", "Ann Return", "Fills / Posts",
-         "Placed", "Closed"],
+         "Timing"],
         num_cols={6, 7, 8, 9, 10},
-        table_class="pmq pmq-positions",
     )
 
 
