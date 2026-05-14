@@ -1669,11 +1669,15 @@ def _make_lip_mm(runner: object) -> "LIPMarketMaker":
     and the live LIP incentive lookup. Each closure references runner
     state that's set up before _init_strategies is called.
     """
+    # Audit-24 P7: bankroll_fn = dynamic_equity (cash + positions MTM)
+    # so LIP MM sizing scales with total wealth, not just cash. Same
+    # rationale as FLB factory — caps should compound with deployed
+    # capital rather than shrink with it.
     return LIPMarketMaker(
         module_id="lip_mm",
         capital_allocation=0.25,
         bankroll_usd=runner.settings.bankroll_for(runner.settings.mode),
-        bankroll_fn=runner.risk.dynamic_bankroll,
+        bankroll_fn=runner.risk.dynamic_equity,
         adverse_estimate_fn=lambda: runner.risk.adverse.average_realised(
             venue="kalshi"
         ),

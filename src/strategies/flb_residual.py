@@ -783,10 +783,12 @@ def _make_flb_residual(runner: object) -> "FLBResidualStrategy":
     flipping entries and enforce its hard-ceiling defense-in-depth on
     aggregate inventory.
 
-    Audit-24: also wires the dynamic bankroll fn + per-event/per-module
-    cap pcts so the per-ticker and aggregate caps scale with bankroll
-    (no more 12-contract / 200-contract hardcaps that broke at
-    higher-than-$100 sizes).
+    Audit-24 P5/P7: wires `dynamic_equity` (cash + open-positions MTM)
+    as the bankroll fn so per-ticker and aggregate caps scale with
+    TOTAL wealth, not just cash. Pre-P7: per-ticker cap = 28 contracts
+    at $483 cash (ignored $23 of already-deployed capital);
+    post-P7: 29 contracts at $505 equity (includes deployed capital).
+    The right Kelly base for compounding is wealth, not cash.
     """
     s = runner.settings
     return FLBResidualStrategy(
@@ -794,7 +796,7 @@ def _make_flb_residual(runner: object) -> "FLBResidualStrategy":
         capital_allocation=0.20,
         position_fn=runner.risk.positions.net_yes,
         aggregate_position_fn=runner._flb_aggregate_position_cached,
-        bankroll_fn=runner.risk.dynamic_bankroll,
+        bankroll_fn=runner.risk.dynamic_equity,
         per_event_cap_pct=getattr(s, "per_event_cap_pct", 0.05),
         per_module_cap_pct=getattr(s, "per_module_cap_pct", 0.20),
     )

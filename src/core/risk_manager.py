@@ -807,18 +807,75 @@ class RiskManager:
                     continue
         return total.quantize(Decimal("0.01"))
 
+    def dynamic_equity(self) -> Decimal:
+        """Audit-24 P7: equity = cash + open-positions MTM.
+
+        The right base for Kelly sizing + per-event/per-module caps.
+        Pre-audit-24 P7, caps were a % of cash, which:
+          - SHRINK as capital deploys (cash drops as collateral locks)
+          - Prevent natural compounding (caps tied to deployable cash,
+            not total wealth)
+
+        Equity = cash + sum(open_position_MTM where MTM = collateral +
+        unrealised P&L) is invariant to deployment timing — caps stay
+        stable as positions open and close.
+
+        Daily-loss kill switch stays on `dynamic_bankroll` (cash) for
+        a conservative safety net — a sudden MTM drop shouldn't make
+        the kill threshold un-trippable.
+
+        Cached on the same TTL as dynamic_bankroll to keep cap-check
+        latency in line.
+        """
+        import time as _time
+        now = _time.time()
+        cached = getattr(self, "_equity_cache", None)
+        if cached is not None and (now - cached[0] < self._BANKROLL_CACHE_TTL_SECONDS):
+            return cached[1]
+        cash = self.dynamic_bankroll()
+        # Sum open-position MTM. In paper/backtest there's no real
+        # cash collateral but the MTM math still applies.
+        from src.core.positions import list_positions, consolidated_view
+        positions_mtm = Decimal("0")
+        try:
+            mode = (self.settings.mode or "").lower()
+            opens = consolidated_view(list_positions(
+                include_closed=False, mode_filter=mode,
+            ))
+            for p in opens:
+                try:
+                    qty = abs(int(p.net_yes or 0))
+                    px = p.avg_fill_price or Decimal("0")
+                    if int(p.net_yes or 0) >= 0:
+                        collateral = Decimal(qty) * px
+                    else:
+                        collateral = Decimal(qty) * (Decimal("1") - px)
+                    unreal = p.unrealised_pnl_usd or Decimal("0")
+                    positions_mtm += collateral + unreal
+                except (TypeError, ValueError, ArithmeticError):
+                    continue
+        except Exception:
+            positions_mtm = Decimal("0")
+        v = (cash + positions_mtm).quantize(Decimal("0.01"))
+        if v < Decimal("1"):
+            v = Decimal("1")
+        self._equity_cache = (now, v)
+        return v
+
     def per_event_cap(self) -> Decimal:
-        return (self.dynamic_bankroll() * Decimal(str(self.settings.per_event_cap_pct))).quantize(
+        # Audit-24 P7: switched to dynamic_equity. Pre-fix used cash —
+        # caps shrank with deployment, preventing compounding.
+        return (self.dynamic_equity() * Decimal(str(self.settings.per_event_cap_pct))).quantize(
             Decimal("0.01")
         )
 
     def per_category_cap(self) -> Decimal:
-        return (self.dynamic_bankroll() * Decimal(str(self.settings.per_category_cap_pct))).quantize(
+        return (self.dynamic_equity() * Decimal(str(self.settings.per_category_cap_pct))).quantize(
             Decimal("0.01")
         )
 
     def per_module_cap(self) -> Decimal:
-        return (self.dynamic_bankroll() * Decimal(str(self.settings.per_module_cap_pct))).quantize(
+        return (self.dynamic_equity() * Decimal(str(self.settings.per_module_cap_pct))).quantize(
             Decimal("0.01")
         )
 
@@ -829,6 +886,10 @@ class RiskManager:
         small bankrolls (e.g. $100) 5% = $5 = exactly one max-cap
         losing event, leaving no headroom for variance. 10% is the
         recommended override for first-live deploys.
+        Audit-24 P7: still on CASH (dynamic_bankroll), not equity —
+        the kill switch should remain reachable on a sudden MTM
+        drop; using equity could push the threshold above realisable
+        cash and make the kill un-trippable.
         """
         pct = float(os.environ.get(
             "KALSHI_DAILY_LOSS_PCT", str(self.MAX_DAILY_LOSS_PCT),

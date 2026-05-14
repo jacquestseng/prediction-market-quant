@@ -2084,13 +2084,29 @@ def _equity_components(mode: Optional[str] = None) -> dict:
                 open_collateral += qty * (1.0 - px)
         except (TypeError, ValueError):
             pass
-    equity = bankroll + unrealised
-    available = max(0.0, bankroll - open_collateral)
+    # Audit-24 P7: equity = cash + open-positions MTM. Pre-fix:
+    #   equity = bankroll + unrealised  (missed cost basis of open
+    #   positions = $23 understatement)
+    # Pre-pre-fix: bankroll WAS the self-imposed cap which already
+    # encompassed locked collateral, so bankroll+unrealised was correct.
+    # Post-audit-24 P5 bankroll = Kalshi CASH (excludes collateral —
+    # Kalshi holds collateral separately when positions open), so we
+    # must add it back in. The MTM = cost_basis + unrealised P&L.
+    positions_mtm = open_collateral + unrealised
+    equity = bankroll + positions_mtm
+    # Audit-24 P7: "available" = cash you can spend on NEW orders.
+    # Kalshi already deducted collateral from `balance`, so cash IS
+    # available — no second subtraction needed. Pre-fix this was
+    # `bankroll - open_collateral` which underreported by $X
+    # whenever positions were open (correct in the OLD bankroll=cap
+    # world; wrong now that bankroll=cash).
+    available = bankroll
     return {
         "bankroll": bankroll,
         "open_collateral": open_collateral,
         "available": available,
         "unrealised": unrealised,
+        "positions_mtm": positions_mtm,
         "equity": equity,
         "is_live": is_live,
         "n_open": len(open_positions),
@@ -3575,20 +3591,31 @@ def _page_now(query: dict | None = None) -> str:
                 open_collateral_total += _qty * (1.0 - _px)
         except (TypeError, ValueError):
             pass
-    equity = bankroll + unreal_total
-    available_cash = max(0.0, bankroll - open_collateral_total)
+    # Audit-24 P7: equity = cash + open-positions MTM (= collateral +
+    # unrealised). Pre-fix: equity = bankroll + unrealised (missed
+    # cost basis of open positions). The right definition of equity
+    # is total wealth = cash you can spend + value of what's already
+    # spent.
+    positions_mtm_total = open_collateral_total + unreal_total
+    equity = bankroll + positions_mtm_total
+    # Audit-24 P7: "available" = cash (= bankroll). Pre-fix
+    # `bankroll - open_collateral_total` double-subtracted because
+    # bankroll is already the CASH balance (Kalshi has already
+    # deducted collateral). The pre-fix value made sense in the OLD
+    # bankroll=self-imposed-cap world; now it's just cash.
+    available_cash = bankroll
     realised_tone = "good" if cum_realised > 0 else "bad" if cum_realised < 0 else ""
-    # Equity tone vs bankroll: equity > bankroll means net unrealised
-    # gain; equity < bankroll means net unrealised loss. (Locked
-    # collateral does NOT inflate equity anymore so this is honest.)
+    # Equity tone vs bankroll: equity > bankroll means positions add
+    # value beyond cash; equity < bankroll means positions are
+    # underwater. Tone shows MTM direction.
     equity_tone = "good" if (equity - bankroll) > 0.01 else "bad" if (equity - bankroll) < -0.01 else ""
     if is_live:
+        # Show cash, deployed (positions MTM), and Equity = cash + MTM
         bankroll_sub = (
-            f"cap ${bankroll:,.2f} · "
-            f"deployed ${open_collateral_total:,.2f} · "
-            f"available ${available_cash:,.2f}"
+            f"cash ${bankroll:,.2f} · "
+            f"+ positions ${positions_mtm_total:,.2f}"
         )
-        equity_sub = f"bankroll + ${unreal_total:+,.2f} unrealised"
+        equity_sub = f"cash + positions MTM"
     else:
         # Paper: bankroll is the paper notional + realised. The
         # venue cards below show ACTUAL real money on accounts (the
@@ -4773,10 +4800,13 @@ def _page_performance(query: dict | None = None) -> str:
         _clv_summary(mode=flt_mode or None, days=30, module_id="flb_residual"),
     )
 
-    # Audit-23.13: Equity KPI on /performance. equity = bankroll +
-    # unrealised. Locked collateral is part of bankroll, not added on top.
+    # Audit-23.13 + audit-24 P7: Equity = cash + positions MTM
+    # (collateral + unrealised). Pre-P7 the formula was
+    # bankroll + unrealised which understated by deployed cost basis.
     _eq = _equity_components(mode=flt_mode or None)
-    _eq_sub = f"bankroll + ${_eq['unrealised']:+,.2f} unrealised"
+    _eq_sub = (
+        f"cash + ${_eq.get('positions_mtm', 0):+,.2f} positions MTM"
+    )
     body += (
         '<div class="grid grid-cols-2 md:grid-cols-5 gap-3 mb-4">'
         + _kpi_card("Bankroll", f"${float(bankroll):,.2f}",
@@ -9158,12 +9188,14 @@ def _page_positions(query: dict | None = None) -> str:
         float(summary['total_notional_usd']) / float(bankroll) * 100
         if bankroll > 0 else 0
     )
-    # Audit-23.13: Equity + Available KPIs on /positions.
-    # Equity = bankroll + unrealised (locked is part of bankroll).
-    # Available = bankroll − deployed (what's left to spend per
-    # the bot's self-imposed cap).
+    # Audit-23.13 + audit-24 P7: Equity = bankroll (cash) + positions
+    # MTM (cost basis + unrealised). The MTM term is what's missing
+    # from the pre-P7 formula; without it equity equaled cash + unreal
+    # which understated equity by the deployed cost basis.
     _eq_p = _equity_components(mode=flt_mode or None)
-    _eq_p_sub = f"bankroll + ${_eq_p['unrealised']:+,.2f} unrealised"
+    _eq_p_sub = (
+        f"cash + ${_eq_p.get('positions_mtm', 0):+,.2f} positions MTM"
+    )
     # Audit-23.15: bankroll sub-label MUST describe what the displayed
     # value actually IS, not where it CAME FROM. Pre-fix said "live ·
     # venue API balance" while the value was min(venue, configured cap
@@ -9226,7 +9258,10 @@ def _page_positions(query: dict | None = None) -> str:
                     tone="good" if _eq_p["equity"] - _eq_p["bankroll"] > 0.01 else "bad" if _eq_p["equity"] - _eq_p["bankroll"] < -0.01 else "",
                     sub=_eq_p_sub)
         + _kpi_card("Available", f"${_eq_p['available']:,.2f}",
-                    sub=f"bankroll − deployed (${_eq_p['open_collateral']:,.2f})")
+                    sub=(
+                        f"cash · deployed ${_eq_p['open_collateral']:,.2f} "
+                        f"(positions MTM ${_eq_p.get('positions_mtm', 0):+,.2f})"
+                    ))
         + _kpi_card("Positions",
                     f"${positions_mark_value:,.2f}",
                     tone="good" if _eq_p["unrealised"] > 0 else "bad" if _eq_p["unrealised"] < 0 else "",

@@ -152,6 +152,103 @@ def test_latest_live_balance_usd_venue_kalshi(monkeypatch):
     assert db.latest_live_balance_usd() == Decimal("562.36")
 
 
+def test_dynamic_equity_includes_open_positions_mtm(monkeypatch):
+    """Audit-24 P7: dynamic_equity = cash + open-positions MTM.
+
+    Pre-P7 the caps were based on cash alone, so caps SHRANK as
+    capital deployed (which is exactly when you DON'T want them to
+    shrink — strategy is running well). Equity-based caps stay
+    stable through the deployment cycle and reflect true wealth.
+    """
+    monkeypatch.delenv("KALSHI_BANKROLL_USD_LIVE", raising=False)
+    monkeypatch.setenv("KALSHI_MODE", "live")
+    from src.core.config import reset_settings_cache
+    reset_settings_cache()
+    from src.core import db
+    db.insert_heartbeat(
+        mode="live",
+        balance_cents=50000,  # $500 cash
+        n_open_orders=0, ws_connected=True,
+        raw={"kalshi_balance_usd": "500.00"},
+    )
+    # Seed an open position: 10 contracts long YES at $0.85 → cost
+    # basis $8.50, no mid yet so unrealised=None
+    from datetime import datetime, timezone
+    from decimal import Decimal as _D
+    db.insert_fill_legacy_v1(
+        ts=datetime.now(timezone.utc).isoformat(),
+        mode="live",
+        module_id="flb_residual",
+        market_ticker="KX-TEST",
+        side="yes",
+        action="buy",
+        qty=10,
+        fill_price=_D("0.85"),
+        fee=_D("0"),
+    ) if hasattr(db, "insert_fill_legacy_v1") else None
+    # If above helper doesn't exist, fall back to insert_fill
+    if not hasattr(db, "insert_fill_legacy_v1"):
+        from src.core.domain import Fill
+        f = Fill(
+            market_ticker="KX-TEST", side="yes", action="buy",
+            quantity=10, fill_price=_D("0.85"), fee=_D("0"),
+            fill_time=datetime.now(timezone.utc),
+            simulated=True, client_order_id="test-eq-1",
+        )
+        db.insert_fill(
+            fill=f, mode="live", module_id="flb_residual",
+            fee_type="quadratic",
+        )
+
+    from src.core.risk_manager import RiskManager
+    rm = RiskManager()
+    cash = rm.dynamic_bankroll()
+    equity = rm.dynamic_equity()
+    # Cash unchanged at $500 (heartbeat-driven, not affected by the
+    # synthetic fill). Equity should be cash + $8.50 cost basis (no
+    # mid → unrealised=0, MTM = collateral only).
+    assert cash == _D("500.00")
+    # Equity = $500 cash + $8.50 collateral - $0 unrealised
+    assert equity >= _D("508.00") and equity <= _D("509.00"), (
+        f"equity should reflect cost basis of open position; got {equity}"
+    )
+
+
+def test_per_event_cap_uses_equity_not_cash(monkeypatch):
+    """Audit-24 P7: per_event_cap derives from dynamic_equity not
+    dynamic_bankroll, so caps don't shrink with deployment."""
+    monkeypatch.delenv("KALSHI_BANKROLL_USD_LIVE", raising=False)
+    monkeypatch.setenv("KALSHI_MODE", "live")
+    monkeypatch.setenv("KALSHI_CAP_EVENT_PCT", "0.05")
+    from src.core.config import reset_settings_cache
+    reset_settings_cache()
+    from src.core import db
+    db.insert_heartbeat(
+        mode="live", balance_cents=50000,
+        n_open_orders=0, ws_connected=True,
+        raw={"kalshi_balance_usd": "500.00"},
+    )
+    # Seed a position to drive cash != equity
+    from src.core.domain import Fill
+    from decimal import Decimal as _D
+    from datetime import datetime, timezone
+    f = Fill(
+        market_ticker="KX-TEST-CAP", side="yes", action="buy",
+        quantity=10, fill_price=_D("0.85"), fee=_D("0"),
+        fill_time=datetime.now(timezone.utc),
+        simulated=True, client_order_id="test-cap-1",
+    )
+    db.insert_fill(fill=f, mode="live", module_id="flb_residual",
+                   fee_type="quadratic")
+    from src.core.risk_manager import RiskManager
+    rm = RiskManager()
+    # 5% × $508.50 equity = $25.43 ≠ 5% × $500 cash = $25.00
+    cap = rm.per_event_cap()
+    assert cap > _D("25.00"), (
+        f"per_event_cap should reflect equity (cash + MTM), got {cap}"
+    )
+
+
 def test_dynamic_bankroll_uses_kalshi_only_not_combined(monkeypatch):
     """Risk-manager bankroll must use Kalshi-only when scoping caps.
     With Kalshi=$500 + PM=$70 in the heartbeat, dynamic_bankroll
@@ -179,16 +276,18 @@ def test_dynamic_bankroll_uses_kalshi_only_not_combined(monkeypatch):
 
 
 def test_flb_factory_wires_bankroll_fn_through_manifest():
-    """The audit-24 P3 factory at flb_residual.py bottom should wire
-    runner.risk.dynamic_bankroll. A regression where the wiring
-    disappears would silently return FLB to the static 12-contract
-    cap at any bankroll."""
+    """The audit-24 P3 factory wires `dynamic_equity` (post-P7) so
+    FLB sizing uses total wealth, not just cash. A regression where
+    the wiring disappears or reverts to dynamic_bankroll-only would
+    silently return FLB to cash-only sizing (caps shrink as capital
+    deploys, preventing compounding).
+    """
     from unittest.mock import MagicMock
     from src.strategies.flb_residual import _make_flb_residual
     runner = MagicMock()
     runner.settings.per_event_cap_pct = 0.05
     runner.settings.per_module_cap_pct = 0.20
-    runner.risk.dynamic_bankroll = lambda: Decimal("500")
+    runner.risk.dynamic_equity = lambda: Decimal("500")
     runner.risk.positions.net_yes.return_value = 0
     runner._flb_aggregate_position_cached.return_value = 0
     strat = _make_flb_residual(runner)
