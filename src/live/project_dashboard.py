@@ -3771,6 +3771,36 @@ def _page_now(query: dict | None = None) -> str:
     mode_label_full = "LIVE MODE (real money)" if is_live else "PAPER MODE (sim)"
     mode_pill_class = "bad" if is_live else "muted"
     other_mode = "paper" if is_live else "live"
+    # Disabled-modules pill row. Surfaced near the mode banner so operator
+    # sees at a glance which strategies are NOT running. Reads the same
+    # source of truth the runner uses (logs/disabled_modules.json) so
+    # the dashboard can't drift from the runner's behavior.
+    disabled_html = ""
+    try:
+        from src.core.kill_criteria import load_disabled_modules as _ldm
+        _disabled = _ldm()
+    except Exception:
+        _disabled = {}
+    if _disabled:
+        _pills = []
+        for _mid, _info in sorted(_disabled.items()):
+            _reason = str(_info.get("reason", "") or "")[:80]
+            _since = str(_info.get("since_iso", "") or "")
+            _title = f"{_mid}: {_reason} (since {_since})"
+            _pills.append(
+                f'<span class="pill bad" style="font-size:11px;" '
+                f'title="{html.escape(_title)}">{html.escape(_mid)}</span>'
+            )
+        disabled_html = (
+            '<div class="flex items-center gap-2 mb-2" '
+            'style="font-size:11px;">'
+            '<span class="text-xs" style="color:var(--fg-2);">Disabled:</span>'
+            + ''.join(_pills) +
+            '<span class="text-xs" style="color:var(--fg-2);">'
+            '· no callbacks / no signals / no capital · '
+            'pmq enable-module &lt;id&gt; to restore</span>'
+            '</div>'
+        )
     kpi_grid = (
         '<div class="flex items-center gap-2 mb-2 mt-1">'
         f'<span class="pill {mode_pill_class}" style="font-size:11px;">'
@@ -3778,7 +3808,8 @@ def _page_now(query: dict | None = None) -> str:
         f'<a class="text-xs" style="color:var(--fg-2);" '
         f'href="?mode={other_mode}">switch to {other_mode}</a>'
         '</div>'
-        '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-3">'
+        + disabled_html
+        + '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-3">'
         + active_pnl_row + '</div>'
         '<div class="text-xs text-gray-500 uppercase tracking-wider mb-1 mt-2">'
         'Capital + execution edge'

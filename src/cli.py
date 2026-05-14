@@ -6,11 +6,11 @@ Invoked as `pmq <subcommand>` via scripts/profile.ps1, or directly via
 Run via:
     python -m src.cli <subcommand> [args]
 
-22 subcommands (per audit-23.8 prune):
+23 subcommands (per audit-23.8 prune + audit-24 module-control):
   morning, doctor, readiness, predeploy, violations, status, trace,
   universe, metrics, report, backtest, alert-test, killcheck,
-  enable-module, disabled-modules, panic-stop, stop, flatten,
-  db-compact, ingest-settlements, resolutions, reconcile.
+  enable-module, disable-module, disabled-modules, panic-stop, stop,
+  flatten, db-compact, ingest-settlements, resolutions, reconcile.
 
 Removed in audit-23.8: promote (broken — used legacy gates),
 drift (stale patterns), health (folded into doctor), state (folded
@@ -953,6 +953,38 @@ def cmd_enable_module(args) -> int:
     return 0
 
 
+def cmd_disable_module(args) -> int:
+    """Manually disable a strategy module. Operator-driven counterpart to
+    the kill-criteria auto-disable path. Writes to the same
+    logs/disabled_modules.json so the runner picks it up at next startup.
+
+    A disabled module is excluded from `self.strategies` entirely (see
+    runner.py `_init_strategies`), so it receives no book/trade
+    callbacks, emits no signals, and gets no capital allocation. The
+    SignalAggregator also drops any stray signals carrying a disabled
+    module_id as a defense-in-depth check at the execution gate.
+
+    To re-enable: `pmq enable-module <module>` (operator decision; log
+    rationale in notes/decisions.md).
+    """
+    from src.core.kill_criteria import disable_module, load_disabled_modules
+    current = load_disabled_modules()
+    if args.module in current:
+        print(f"Module '{args.module}' is ALREADY disabled.")
+        print(f"  reason: {current[args.module].get('reason', '?')}")
+        print(f"  since:  {current[args.module].get('since_iso', '?')}")
+        return 0
+    reason = args.reason or "operator disabled (no reason given)"
+    disable_module(args.module, reason=reason)
+    print(f"Disabled '{args.module}'.")
+    print(f"  reason: {reason}")
+    print("RESTART the runner for this to take effect "
+          "(running strategies stay in memory until restart).")
+    print("Log the rationale + expected re-enable criteria in "
+          "notes/decisions.md.")
+    return 0
+
+
 def cmd_disabled_modules(args) -> int:
     """List currently disabled modules + when + why."""
     from src.core.kill_criteria import load_disabled_modules
@@ -1093,9 +1125,22 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("module")
     sp.set_defaults(func=cmd_enable_module)
 
+    sp = sub.add_parser(
+        "disable-module",
+        help="manually disable a strategy module (operator-driven; "
+             "RESTART runner for it to take effect)",
+    )
+    sp.add_argument("module")
+    sp.add_argument(
+        "--reason",
+        default=None,
+        help="short rationale recorded with the disable (free-form text)",
+    )
+    sp.set_defaults(func=cmd_disable_module)
+
     sub.add_parser(
         "disabled-modules",
-        help="list modules currently disabled by kill criteria",
+        help="list modules currently disabled (kill criteria + operator)",
     ).set_defaults(func=cmd_disabled_modules)
 
     sp = sub.add_parser(
