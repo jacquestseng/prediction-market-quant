@@ -60,6 +60,11 @@ def _reset_env(monkeypatch):
     would break tests that calibrate to those defaults.
     """
     monkeypatch.delenv("PMQ_FORWARD_TEST_GATE_OVERRIDE", raising=False)
+    # Audit-24: also strip the bankroll env vars so tests insulated
+    # from operator's first-live $100 cap. Per-test setenv works
+    # for tests that need a specific value; default is unset.
+    monkeypatch.delenv("KALSHI_BANKROLL_USD_LIVE", raising=False)
+    monkeypatch.delenv("KALSHI_BANKROLL_USD_PAPER", raising=False)
     # Mode + risk-cap env vars: explicitly pin to canonical defaults so
     # tests are insulated from operator overrides in .env.
     monkeypatch.setenv("KALSHI_MODE", "paper")
@@ -75,6 +80,23 @@ def _reset_env(monkeypatch):
     # (e.g. KALSHI_MODE=live after first live deploy). Stub out
     # load_dotenv at the module level so tests see only our setenv.
     monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: False)
+    # Audit-24: load_dotenv is also imported into src.core.config at
+    # module load time (`from dotenv import load_dotenv` line 26),
+    # so monkeypatching `dotenv.load_dotenv` doesn't reach the bound
+    # reference. Patch the bound name too. Same for project_dashboard.
+    try:
+        monkeypatch.setattr(
+            "src.core.config.load_dotenv", lambda *a, **k: False,
+        )
+    except (ImportError, AttributeError):
+        pass
+    try:
+        monkeypatch.setattr(
+            "src.live.project_dashboard.load_dotenv",
+            lambda *a, **k: False,
+        )
+    except (ImportError, AttributeError):
+        pass
     # Audit-23.13: redirect ALERTS_FILE to a tmp path so test runs
     # don't pollute the operator's real ALERTS.md. Pre-fix the
     # `first_live_order_kalshi` alert fired by ExecutionLayer in

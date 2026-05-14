@@ -942,9 +942,18 @@ class Runner:
         # mode-appropriate bankroll. Only meaningful for live/demo —
         # paper mode is by design a simulated leverage of arbitrary
         # paper capital against whatever real venue balance you have.
+        # Audit-24: when KALSHI_BANKROLL_USD_LIVE is UNSET, bankroll
+        # tracks venue cash by design — the mismatch check is
+        # tautological (1.0x), so skip the abort logic.
+        _uncapped_live = (
+            self.settings.mode in ("live", "demo")
+            and self.settings.bankroll_usd_live is None
+        )
         try:
             actual_k = await self.client.get_balance()
             ratio = float(active_bankroll / actual_k) if actual_k > 0 else float("inf")
+            if _uncapped_live:
+                ratio = 1.0  # bankroll IS venue cash; skip mismatch path
             # Audit-21 P5 / live-deployment H8: cold-start synchronous
             # seed of latest_live_balance_usd. Pre-fix the first 60s
             # of trading used env-configured bankroll because

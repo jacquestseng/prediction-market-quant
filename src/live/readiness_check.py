@@ -262,7 +262,6 @@ def _check_bankroll_vs_balance(*, want_live: bool) -> CheckResult:
         return CheckResult("bankroll_balance", "SKIP", "not live mode")
     from src.core.config import load_settings
     s = load_settings()
-    cfg = s.bankroll_for("live")
     try:
         from src.core import db
         # Audit-23.8: latest_live_balance_usd() already returns Decimal
@@ -278,6 +277,16 @@ def _check_bankroll_vs_balance(*, want_live: bool) -> CheckResult:
         return CheckResult("bankroll_balance", "WARN",
                            "no live balance heartbeat yet — runner will "
                            "seed on cold-start. Re-run after first heartbeat.")
+    # Audit-24: when KALSHI_BANKROLL_USD_LIVE is unset, bankroll IS
+    # the venue cash — no configured ceiling to compare against. The
+    # mismatch check below is meaningful only when the operator has
+    # set a self-imposed cap.
+    if s.bankroll_usd_live is None:
+        return CheckResult(
+            "bankroll_balance", "OK",
+            f"uncapped (full venue) · actual ${actual:.2f}",
+        )
+    cfg = s.bankroll_for("live")
     ratio = float(cfg / actual) if actual > 0 else float("inf")
     if ratio >= 5.0:
         return CheckResult("bankroll_balance", "FAIL",

@@ -128,34 +128,38 @@ class FLBResidualStrategy(Strategy):
     MIN_TIME_TO_RESOLUTION_MINUTES = TUNED_MIN_TTR_MINUTES
     MIN_ANNUALIZED_EV_PCT = TUNED_MIN_ANNUALIZED_EV_PCT
     EDGE_FLOOR_DOLLARS = TUNED_EDGE_FLOOR_DOLLARS
-    # Audit-23.11: per-ticker concentration cap calibrated to live
-    # bankroll. At $100 live × 5% per-event = $5 cap; at $0.78 favorite
-    # entry that's ~6 contracts before the per-event cap binds. At
-    # $1000 paper × 5% = $50, 12 × $0.78 = $9.36 leaves headroom.
-    # 12 lets paper accumulate up to a defensible cap while live caps
-    # bind first (per-event rules out further fills before reaching
-    # this cap). Pre-fix 30 was set for $1k+ bankroll with looser
-    # caps; would silently allow $25-of-cap risk at live size,
-    # MIAKSTOWERS28-class.
-    MAX_PER_TICKER_CONTRACTS = 12
-
-    # Audit-23.13: aggregate FLB inventory ceiling — the per-ticker
-    # cap is necessary but not sufficient. With ~50 eligible favorites
-    # in the universe at any time, FLB at MAX_PER_TICKER_CONTRACTS×N
-    # could theoretically exceed the runner's module cap (20% of
-    # bankroll). The MIAKSTOWERS28 disaster (audit-22b, 108 contracts
-    # on ONE ticker) was prevented by tightening MAX_PER_TICKER_CONTRACTS
-    # to 12, but the broader runaway class — many tickers each near cap —
-    # was only protected by the runner's module-level rollup. Audit-22b
-    # itself was triggered by a cap-rollup miscount; if a future
-    # regression broke that rollup again, FLB could accumulate freely.
-    # This strategy-level ceiling is defense-in-depth — at 200 contracts
-    # of aggregate exposure (~$170 of capital at $0.85 avg favorite,
-    # equivalent to ~85% of a 20% module cap on a $1k paper bankroll),
-    # it never binds in normal operation but catches the runaway class.
-    # On a $100 live bankroll the runner module cap (~25 contracts)
-    # binds long before this ceiling — correct behaviour.
-    MAX_AGGREGATE_CONTRACTS = 200
+    # Audit-24: per-ticker + aggregate caps are now BANKROLL-RELATIVE
+    # (computed by `_per_ticker_cap()` and `_aggregate_cap()` below
+    # from the dynamic bankroll fn). The class-level integers below
+    # are fallback constants used only when no `bankroll_fn` is wired
+    # — tests primarily.
+    #
+    # Why bankroll-relative: pre-audit-24 the per-ticker cap was 12
+    # contracts and aggregate was 200 — both hardcoded for a $100-$1000
+    # bankroll regime. With the $100 cap removed (operator now trades
+    # full venue), at $500 bankroll the per-event cap is $25 (~29
+    # contracts at $0.85), so the static 12 cap UNDERSIZES — capping
+    # FLB at $10 notional when the per-event policy allows $25. At
+    # higher bankroll the discrepancy widens.
+    #
+    # The new formulas:
+    #   per_ticker_cap = floor(per_event_cap_$ / avg_fav_price)
+    #   aggregate_cap  = floor(module_cap_$    / avg_fav_price) * 1.2
+    #     (the 1.2 multiplier gives ~20% headroom over the module cap
+    #      so the aggregate ceiling is true defense-in-depth, binding
+    #      only when the runner's module-level rollup misfires —
+    #      MIAKSTOWERS28-class regression class.)
+    #
+    # The avg_favorite_price assumption is 0.85 — the midpoint of the
+    # entry band [0.78, 0.97]. If the FLB universe materially shifts
+    # toward 0.97 favorites the caps overstate; toward 0.78 they
+    # understate. Both directions remain bounded by the runner's hard
+    # per-event/per-module cap rollup (collateral-aware in dollars).
+    MAX_PER_TICKER_CONTRACTS = 12  # fallback / test default
+    MAX_AGGREGATE_CONTRACTS = 200  # fallback / test default
+    _AVG_FAVORITE_PRICE_FOR_CAPS = Decimal("0.85")
+    # Aggregate cap as fraction of module cap (defense-in-depth headroom).
+    _AGGREGATE_CAP_HEADROOM = 1.2
 
     def __init__(
         self,
@@ -166,6 +170,9 @@ class FLBResidualStrategy(Strategy):
         kelly_fraction: float = TUNED_KELLY_FRACTION,
         position_fn: Optional[Callable[[str], int]] = None,
         aggregate_position_fn: Optional[Callable[[], int]] = None,
+        bankroll_fn: Optional[Callable[[], Decimal]] = None,
+        per_event_cap_pct: float = 0.05,
+        per_module_cap_pct: float = 0.20,
     ) -> None:
         super().__init__(module_id=module_id, capital_allocation=capital_allocation)
         self.calibrator = calibrator or get_default_calibrator()
@@ -184,6 +191,52 @@ class FLBResidualStrategy(Strategy):
         # DB on every book update. None disables the aggregate gate
         # (tests; can also be used to revert if it ever misfires).
         self.aggregate_position_fn = aggregate_position_fn
+        # Audit-24: bankroll-relative caps. When `bankroll_fn` is
+        # wired (production), per-ticker and aggregate caps scale
+        # with dynamic bankroll. When None (tests), fall back to the
+        # class-level integer constants.
+        self.bankroll_fn = bankroll_fn
+        self.per_event_cap_pct = per_event_cap_pct
+        self.per_module_cap_pct = per_module_cap_pct
+
+    def _per_ticker_cap_contracts(self) -> int:
+        """Audit-24: bankroll-relative per-ticker cap. Pre-audit-24 this
+        was a static 12-contract hardcap. Now it derives from the
+        per-event cap dollars + assumed avg favorite price.
+        """
+        if self.bankroll_fn is None:
+            return int(self.MAX_PER_TICKER_CONTRACTS)
+        try:
+            bankroll = float(self.bankroll_fn() or 0)
+        except Exception:
+            return int(self.MAX_PER_TICKER_CONTRACTS)
+        if bankroll <= 0:
+            return int(self.MAX_PER_TICKER_CONTRACTS)
+        per_event_dollars = bankroll * self.per_event_cap_pct
+        cap = int(per_event_dollars / float(self._AVG_FAVORITE_PRICE_FOR_CAPS))
+        # Floor at 1 so degenerate small bankrolls don't deadlock at 0.
+        # Ceiling at a sane upper bound to catch a runaway bankroll_fn.
+        return max(1, min(cap, 500))
+
+    def _aggregate_cap_contracts(self) -> int:
+        """Audit-24: bankroll-relative aggregate cap. Defense-in-depth
+        ceiling — should bind only when the runner's per-module cap
+        rollup misfires. Scales with module cap dollars × headroom.
+        """
+        if self.bankroll_fn is None:
+            return int(self.MAX_AGGREGATE_CONTRACTS)
+        try:
+            bankroll = float(self.bankroll_fn() or 0)
+        except Exception:
+            return int(self.MAX_AGGREGATE_CONTRACTS)
+        if bankroll <= 0:
+            return int(self.MAX_AGGREGATE_CONTRACTS)
+        module_dollars = bankroll * self.per_module_cap_pct
+        cap = int(
+            module_dollars * self._AGGREGATE_CAP_HEADROOM
+            / float(self._AVG_FAVORITE_PRICE_FOR_CAPS)
+        )
+        return max(10, min(cap, 5000))
 
     def domain_filter(self, market: Market) -> bool:
         # Skip Le 2026 opposite-bias categories for FLB-flavored signals.
@@ -464,7 +517,8 @@ class FLBResidualStrategy(Strategy):
             # 30 contracts ≈ $25-30 on a typical favorite at $0.85 —
             # roughly half the per-event cap at $1k bankroll, leaving
             # cap room for a different module on the same event.
-            if abs(existing_net_yes) >= self.MAX_PER_TICKER_CONTRACTS:
+            # Audit-24: bankroll-relative — see _per_ticker_cap_contracts.
+            if abs(existing_net_yes) >= self._per_ticker_cap_contracts():
                 return ()
 
         # Audit-23.13: aggregate-position ceiling. Defense-in-depth
@@ -481,7 +535,8 @@ class FLBResidualStrategy(Strategy):
                 aggregate_abs = int(self.aggregate_position_fn())
             except Exception:
                 aggregate_abs = 0
-            if aggregate_abs >= self.MAX_AGGREGATE_CONTRACTS:
+            # Audit-24: bankroll-relative — see _aggregate_cap_contracts.
+            if aggregate_abs >= self._aggregate_cap_contracts():
                 return ()
 
         # Quote at favorite_bid + MIN_TICK (kalshi-flb canonical post
@@ -727,12 +782,21 @@ def _make_flb_residual(runner: object) -> "FLBResidualStrategy":
     """Factory. Wires position lookups so FLB can refuse direction-
     flipping entries and enforce its hard-ceiling defense-in-depth on
     aggregate inventory.
+
+    Audit-24: also wires the dynamic bankroll fn + per-event/per-module
+    cap pcts so the per-ticker and aggregate caps scale with bankroll
+    (no more 12-contract / 200-contract hardcaps that broke at
+    higher-than-$100 sizes).
     """
+    s = runner.settings
     return FLBResidualStrategy(
         module_id="flb_residual",
         capital_allocation=0.20,
         position_fn=runner.risk.positions.net_yes,
         aggregate_position_fn=runner._flb_aggregate_position_cached,
+        bankroll_fn=runner.risk.dynamic_bankroll,
+        per_event_cap_pct=getattr(s, "per_event_cap_pct", 0.05),
+        per_module_cap_pct=getattr(s, "per_module_cap_pct", 0.20),
     )
 
 

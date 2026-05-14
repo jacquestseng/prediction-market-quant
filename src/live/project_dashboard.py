@@ -1987,14 +1987,33 @@ def _bankroll_dynamic_usd(mode: Optional[str] = None) -> Decimal:
             except (TypeError, ArithmeticError):
                 continue
     if effective_mode in ("live", "demo"):
-        # Live: effective_cap = configured + cum_realised, but never
-        # exceed actual venue cash (extra safety).
+        # Audit-24: when KALSHI_BANKROLL_USD_LIVE is UNSET, use venue
+        # cash directly (no self-imposed cap). When SET, the legacy
+        # behavior holds: clamp by the configured ceiling. Must match
+        # risk_manager.dynamic_bankroll() — operator sees the same
+        # number on the dashboard that the runner uses for sizing.
+        try:
+            from src.core.config import get_settings as _gs
+            _settings_live = _gs()
+            _configured_raw = _settings_live.bankroll_usd_live
+        except Exception:
+            _configured_raw = None
         live_bal = db.latest_live_balance_usd()
-        effective_cap = (static + cum).quantize(Decimal("0.01"))
-        if live_bal is not None and live_bal > Decimal("0"):
-            v = min(live_bal.quantize(Decimal("0.01")), effective_cap)
+        if _configured_raw is None:
+            # Uncapped path — bankroll IS the venue balance. Realised
+            # P&L is already reflected in venue cash so we don't add
+            # cum on top.
+            if live_bal is not None and live_bal > Decimal("0"):
+                v = live_bal.quantize(Decimal("0.01"))
+            else:
+                # Cold-start fallback before first heartbeat.
+                v = static.quantize(Decimal("0.01"))
         else:
-            v = effective_cap
+            effective_cap = (static + cum).quantize(Decimal("0.01"))
+            if live_bal is not None and live_bal > Decimal("0"):
+                v = min(live_bal.quantize(Decimal("0.01")), effective_cap)
+            else:
+                v = effective_cap
     else:
         # Paper / backtest: bankroll = configured + cum_realised.
         v = (static + cum).quantize(Decimal("0.01"))
@@ -3702,18 +3721,17 @@ def _page_now(query: dict | None = None) -> str:
     #     per-venue split so the operator still sees the breakdown
     #     without two cards saying the same thing.
     if is_live:
-        # Audit-23.15: bankroll IS the self-imposed cap (min(venue, cfg
-        # + realised)), NOT raw venue cash. The pre-fix sub said
-        # "venue API · K $X · hb 2s" which made it look like the
-        # headline number was venue cash. Now we spell out the cap
-        # structure explicitly and put venue cash in its own card on
-        # /positions. Per-venue breakdown still appears here too.
+        # Audit-24: render bankroll sub-line based on whether the
+        # operator capped the bankroll (KALSHI_BANKROLL_USD_LIVE set)
+        # or removed the cap (env var unset → bankroll = full venue).
         try:
             from src.core.config import get_settings as _gs_now
-            _cfg_cap_n = float(_gs_now().bankroll_for("live"))
+            _gs_settings = _gs_now()
+            _uncapped = _gs_settings.bankroll_usd_live is None
+            _cfg_cap_n = float(_gs_settings.bankroll_for("live"))
         except Exception:
+            _uncapped = False
             _cfg_cap_n = float(bankroll)
-        _cum_real_n = float(bankroll) - _cfg_cap_n
         bk_split_parts = []
         if bal_k is not None:
             bk_split_parts.append(f"K ${bal_k:,.0f}")
@@ -3723,10 +3741,16 @@ def _page_now(query: dict | None = None) -> str:
             " (venue cash " + " + ".join(bk_split_parts) + ")"
             if bk_split_parts else ""
         )
-        bankroll_sub_full = (
-            f"trading budget · cap ${_cfg_cap_n:,.0f} "
-            f"+ ${_cum_real_n:+,.2f} realised{bk_split}"
-        )
+        if _uncapped:
+            bankroll_sub_full = (
+                f"trading budget · UNCAPPED (full venue cash){bk_split}"
+            )
+        else:
+            _cum_real_n = float(bankroll) - _cfg_cap_n
+            bankroll_sub_full = (
+                f"trading budget · cap ${_cfg_cap_n:,.0f} "
+                f"+ ${_cum_real_n:+,.2f} realised{bk_split}"
+            )
     else:
         bankroll_sub_full = bankroll_sub  # paper: "paper · start $X · realised"
 
@@ -4647,12 +4671,15 @@ def _page_performance(query: dict | None = None) -> str:
     if flt_mode in ("live", "demo"):
         from src.core.config import get_settings as _gs_perf
         _s_perf = _gs_perf()
-        _cfg_cap_p = float(_s_perf.bankroll_for("live"))
-        _cum_real_p = float(bankroll) - _cfg_cap_p
-        bankroll_source = (
-            f"trading budget · cap ${_cfg_cap_p:,.0f} "
-            f"+ ${_cum_real_p:+,.2f} realised"
-        )
+        if _s_perf.bankroll_usd_live is None:
+            bankroll_source = "trading budget · UNCAPPED (full venue cash)"
+        else:
+            _cfg_cap_p = float(_s_perf.bankroll_for("live"))
+            _cum_real_p = float(bankroll) - _cfg_cap_p
+            bankroll_source = (
+                f"trading budget · cap ${_cfg_cap_p:,.0f} "
+                f"+ ${_cum_real_p:+,.2f} realised"
+            )
     else:
         bankroll_source = "paper notional + realised P&L"
     period_total = sum(_today_pnl_by_module(mode=flt_mode or None).values())
@@ -9143,12 +9170,18 @@ def _page_positions(query: dict | None = None) -> str:
     if flt_mode in ("live", "demo"):
         from src.core.config import get_settings as _gs
         _s = _gs()
-        _cfg_cap = float(_s.bankroll_for("live"))
-        _cum_real = float(bankroll) - _cfg_cap
-        bankroll_label_sub = (
-            f"{flt_mode} · trading budget · "
-            f"cap ${_cfg_cap:,.0f} + ${_cum_real:+,.2f} realised"
-        )
+        if _s.bankroll_usd_live is None:
+            # Audit-24: uncapped — bankroll IS the venue cash.
+            bankroll_label_sub = (
+                f"{flt_mode} · trading budget · UNCAPPED (full venue cash)"
+            )
+        else:
+            _cfg_cap = float(_s.bankroll_for("live"))
+            _cum_real = float(bankroll) - _cfg_cap
+            bankroll_label_sub = (
+                f"{flt_mode} · trading budget · "
+                f"cap ${_cfg_cap:,.0f} + ${_cum_real:+,.2f} realised"
+            )
     else:
         bankroll_label_sub = f"{flt_mode or 'active mode'} · paper notional + realised"
     # Positions (MTM) — matches Kalshi UI's "Positions" number exactly:
@@ -9896,6 +9929,186 @@ _STRATEGY_DOSSIER = {
 
 def _page_strategies(_query: dict | None = None) -> str:
     body = ""
+
+    # ---- Audit-24: module control center ----
+    # The /strategies tab is the operator's one-stop view of the
+    # strategy registry: which modules exist, their default capital,
+    # whether they're disabled, whether they have a per-module mode
+    # override, and how to act on them via CLI. New strategies added
+    # via the registry workflow (CLAUDE.md Section J) appear here
+    # automatically — no dashboard edit required.
+    try:
+        from src.strategies.registry import ALL_MANIFESTS
+        from src.core.kill_criteria import load_disabled_modules
+        from src.core.module_modes import load_module_modes
+        from src.core.config import get_settings as _gs
+        _disabled_map = load_disabled_modules()
+        _mode_overrides = load_module_modes()
+        _settings = _gs()
+        _global_kalshi_mode = _settings.mode
+        _global_pm_mode = _settings.polymarket_mode
+    except Exception:
+        ALL_MANIFESTS = ()
+        _disabled_map = {}
+        _mode_overrides = {}
+        _global_kalshi_mode = "?"
+        _global_pm_mode = "?"
+
+    body += (
+        '<div class="section-title">Module control center '
+        '<span class="caption">audit-24 P3 registry · '
+        f'KALSHI_MODE={_global_kalshi_mode} · '
+        f'POLYMARKET_MODE={_global_pm_mode}</span></div>'
+    )
+    if not ALL_MANIFESTS:
+        body += (
+            '<div class="surface p-3 text-sm text-red-400 mb-4">'
+            'Strategy registry failed to load — see logs. '
+            'This is the source of truth for which modules the runner '
+            'instantiates at startup; an empty registry means no '
+            'strategies will run.'
+            '</div>'
+        )
+    else:
+        n_disabled = len(_disabled_map)
+        n_overridden = len(_mode_overrides)
+        n_total = len(ALL_MANIFESTS)
+        n_active = sum(
+            1 for m in ALL_MANIFESTS
+            if m.module_id not in _disabled_map
+        )
+        body += (
+            '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">'
+            + _kpi_card(
+                "Registered", str(n_total),
+                sub="ALL_MANIFESTS in src/strategies/registry.py",
+            )
+            + _kpi_card(
+                "Active", str(n_active),
+                tone="good" if n_active > 0 else "bad",
+                sub=f"{n_active} will run on next restart",
+            )
+            + _kpi_card(
+                "Disabled", str(n_disabled),
+                tone="bad" if n_disabled > 0 else "",
+                sub=("logs/disabled_modules.json"
+                     if n_disabled > 0 else "none"),
+            )
+            + _kpi_card(
+                "Mode overrides", str(n_overridden),
+                tone="warn" if n_overridden > 0 else "",
+                sub=("logs/module_modes.json"
+                     if n_overridden > 0 else "none"),
+            )
+            + '</div>'
+        )
+
+        # The registry table — primary operator view
+        body += '<div class="surface overflow-x-auto mb-5"><table class="pmq">'
+        body += (
+            '<thead><tr>'
+            '<th>module_id</th>'
+            '<th>venue</th>'
+            '<th>default cap</th>'
+            '<th>effective mode</th>'
+            '<th>status</th>'
+            '<th>kill criterion</th>'
+            '<th>actions (CLI)</th>'
+            '</tr></thead><tbody>'
+        )
+        for m in ALL_MANIFESTS:
+            mid = m.module_id
+            venue = m.venue_kind
+            is_disabled = mid in _disabled_map
+            override_mode = _mode_overrides.get(mid)
+            # Effective mode the strategy WILL route through
+            venue_default = (
+                _global_kalshi_mode if venue == "kalshi"
+                else _global_pm_mode if venue == "polymarket"
+                else "mixed"
+            )
+            effective = override_mode or venue_default
+            mode_pill = (
+                f'<span class="pill warn">{html.escape(effective)}*</span>'
+                if override_mode else
+                f'<span class="pill muted">{html.escape(effective)}</span>'
+            )
+            if is_disabled:
+                status_pill = (
+                    f'<span class="pill bad">DISABLED</span>'
+                )
+                reason = _disabled_map[mid].get("reason", "")[:60]
+                status_sub = (
+                    f'<div class="text-xs text-gray-500 mt-1">'
+                    f'{html.escape(reason)}</div>'
+                )
+            elif m.default_capital_allocation == 0.0:
+                status_pill = '<span class="pill muted">observe</span>'
+                status_sub = (
+                    '<div class="text-xs text-gray-500 mt-1">'
+                    'capital=0 · callbacks fire · aggregator drops signals'
+                    '</div>'
+                )
+            else:
+                status_pill = '<span class="pill good">active</span>'
+                status_sub = ""
+            kill_label = (
+                f'<code class="text-xs">{html.escape(m.kill_criterion_name)}</code>'
+                if m.kill_criterion_name else
+                '<span class="text-gray-500">—</span>'
+            )
+            # CLI actions — copy-paste-ready
+            if is_disabled:
+                actions = (
+                    f'<code class="text-xs">pmq enable-module {mid}</code>'
+                )
+            else:
+                actions = (
+                    f'<code class="text-xs block">pmq disable-module {mid}</code>'
+                )
+                if override_mode:
+                    actions += (
+                        f'<code class="text-xs block">'
+                        f'pmq clear-module-mode {mid}</code>'
+                    )
+                else:
+                    actions += (
+                        f'<code class="text-xs block">'
+                        f'pmq set-module-mode {mid} paper</code>'
+                    )
+            body += (
+                f'<tr>'
+                f'<td><a href="/performance?module={mid}" '
+                f'class="mono">{html.escape(mid)}</a></td>'
+                f'<td>{html.escape(venue)}</td>'
+                f'<td class="num">{m.default_capital_allocation:.2f}</td>'
+                f'<td>{mode_pill}</td>'
+                f'<td>{status_pill}{status_sub}</td>'
+                f'<td>{kill_label}</td>'
+                f'<td class="text-xs">{actions}</td>'
+                f'</tr>'
+            )
+        body += '</tbody></table></div>'
+
+        # Legend + workflow note
+        body += (
+            '<div class="chart-hint mb-5">'
+            '<strong>Adding a new strategy:</strong> drop a file in '
+            '<code>src/strategies/</code>, declare a <code>MANIFEST: '
+            'StrategyManifest</code>, add one line to '
+            '<code>src/strategies/registry.py::ALL_MANIFESTS</code>. '
+            'See <code>CLAUDE.md §J</code> + <code>OPERATIONS.md</code> '
+            '"Adding a new module". '
+            '<strong>Effective mode</strong> with <code>*</code> means a '
+            'per-module override is in effect (<code>logs/module_modes.json'
+            '</code>); without <code>*</code> the module follows the '
+            'venue default. <strong>Disabled modules</strong> are skipped '
+            'at runner startup; the SignalAggregator\'s zero-capital '
+            'filter is the runtime safety net. <strong>RESTART the '
+            'runner after any disable/enable/mode change for it to '
+            'take effect.</strong>'
+            '</div>'
+        )
 
     # Strategy dossier — research backing + thesis rendered as cards.
     body += '<div class="section-title">Strategy dossier <span class="caption">research backing per module</span></div>'

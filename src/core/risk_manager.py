@@ -709,13 +709,38 @@ class RiskManager:
         except Exception:
             cum_realised = Decimal("0")
         if mode in ("live", "demo"):
-            configured = self.settings.bankroll_for("live").quantize(Decimal("0.01"))
-            effective_cap = (configured + cum_realised).quantize(Decimal("0.01"))
+            # Audit-24: when KALSHI_BANKROLL_USD_LIVE is UNSET (None),
+            # the operator wants to size against the full venue cash.
+            # No self-imposed cap; bankroll = venue balance compounded
+            # by realised. When SET, the legacy behavior holds: a
+            # self-imposed ceiling clamps any sudden venue-cash jump.
             live_bal = db.latest_live_balance_usd()
-            if live_bal is not None and live_bal > Decimal("0"):
-                v = min(live_bal.quantize(Decimal("0.01")), effective_cap)
+            configured_raw = self.settings.bankroll_usd_live
+            if configured_raw is None:
+                # No cap — use venue cash + realised P&L compounding.
+                # Realised P&L is already reflected IN venue cash
+                # (cash settled to the account), so we don't add it
+                # again. Just use the venue balance.
+                if live_bal is not None and live_bal > Decimal("0"):
+                    v = live_bal.quantize(Decimal("0.01"))
+                else:
+                    # Cold-start fallback before first heartbeat lands —
+                    # use the global bankroll_usd default to avoid
+                    # caps degenerating to 0.
+                    v = self.settings.bankroll_usd.quantize(Decimal("0.01"))
             else:
-                v = effective_cap
+                # Legacy capped path
+                configured = configured_raw.quantize(Decimal("0.01"))
+                effective_cap = (
+                    configured + cum_realised
+                ).quantize(Decimal("0.01"))
+                if live_bal is not None and live_bal > Decimal("0"):
+                    v = min(
+                        live_bal.quantize(Decimal("0.01")),
+                        effective_cap,
+                    )
+                else:
+                    v = effective_cap
         else:
             v = (self.settings.bankroll_for("paper") + cum_realised).quantize(
                 Decimal("0.01")
