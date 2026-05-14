@@ -2434,6 +2434,70 @@ class Runner:
         # paths (Kalshi RSA-PSS POST vs Polymarket.US Ed25519 POST) get
         # used correctly.
         order_venue = getattr(market, "venue", "kalshi") or "kalshi"
+        # Audit-23.18 F22 (CRITICAL): cancel-before-replace for maker
+        # quotes. Pre-F22 the bot placed each new maker quote without
+        # cancelling the prior order at the (now-stale) price. KXKLAR-
+        # 26MAYCONS-122000000 (2026-05-14): bot left bids at $0.14,
+        # $0.04, $0.01 stacked on the book as the YES mid crashed from
+        # $0.18 to $0.01 in ~2 hours. When the bid wave came through
+        # all three filled in 90s — 18 contracts bought into a falling
+        # knife, -$1.26 (-86%) realised on the run.
+        #
+        # The strategy's `last_quoted_bid` cache only suppresses
+        # SAME-price re-emits; it doesn't cancel the OLD order when
+        # the new price differs. Now: for maker (post_only) quotes,
+        # look up any existing same-(ticker, module, action, side)
+        # submitted-state orders with kalshi_order_id, cancel them
+        # synchronously before placing the new one. Sub-100ms latency
+        # is acceptable (Kalshi cancel returns fast); the win is the
+        # bot never leaks resting orders at stale prices.
+        if is_maker and order_venue == "kalshi" and self.settings.mode in ("live", "demo"):
+            try:
+                with db.cursor() as _c:
+                    _c.execute(
+                        "SELECT kalshi_order_id FROM orders "
+                        " WHERE mode = ? AND module_id = ? "
+                        "   AND market_ticker = ? AND action = ? AND side = ? "
+                        "   AND status = 'submitted' "
+                        "   AND kalshi_order_id IS NOT NULL "
+                        "   AND COALESCE(venue,'kalshi') = 'kalshi'",
+                        (
+                            self.settings.mode, primary_module,
+                            qr.market_ticker, qr_action, qr_side,
+                        ),
+                    )
+                    stale_ids = [r["kalshi_order_id"] for r in _c.fetchall()]
+            except Exception:
+                stale_ids = []
+            for _stale in stale_ids:
+                try:
+                    await self.client.cancel_order(_stale)
+                    with db.cursor() as _c:
+                        _c.execute(
+                            "UPDATE orders SET status='cancelled' "
+                            "WHERE kalshi_order_id = ?",
+                            (_stale,),
+                        )
+                    logger.info(
+                        "cancel_before_replace",
+                        extra={
+                            "ticker": qr.market_ticker,
+                            "module_id": primary_module,
+                            "side": qr_side, "action": qr_action,
+                            "cancelled_order_id": _stale,
+                        },
+                    )
+                except Exception as _exc:
+                    # Stale order may already be cancelled / filled —
+                    # warn but don't block the new placement.
+                    logger.warning(
+                        "cancel_before_replace_failed",
+                        extra={
+                            "ticker": qr.market_ticker,
+                            "order_id": _stale,
+                            "error": f"{type(_exc).__name__}: {_exc}",
+                        },
+                    )
         order = Order(
             market_ticker=qr.market_ticker,
             side=qr_side,  # type: ignore[arg-type]

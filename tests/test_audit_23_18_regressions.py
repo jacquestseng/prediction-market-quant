@@ -1043,6 +1043,109 @@ def test_sport_moneyline_reenabled_f15():
         )
 
 
+def test_cancel_before_replace_query_shape():
+    """Audit-23.18 F22 critical: the SQL that finds stale same-side
+    orders to cancel BEFORE placing a new maker quote.
+
+    KXKLAR-26MAYCONS-122000000 incident (2026-05-14): bot left bids
+    at $0.14, $0.04, $0.01 stacked on Kalshi as the mid crashed
+    from $0.18 to $0.01 over 2 hours. All three filled in a 90s
+    bid-wave, -$1.26 (-86%) on 18 contracts of falling-knife buys.
+
+    Pre-fix: each new maker quote was placed without cancelling the
+    prior at the now-stale price. The strategy's last_quoted_bid
+    cache only suppressed SAME-price re-emits.
+
+    Post-fix verified by this regression: the lookup query returns
+    the right set of stale order_ids for cancellation."""
+
+    # Seed: lip_mm bid at $0.14, then a stale order on different
+    # market (shouldn't be cancelled), then SELL on same market
+    # (different action — shouldn't be cancelled).
+    with db.cursor() as c:
+        # The stale BUY YES at $0.14 — must be cancelled
+        c.execute(
+            """INSERT INTO orders
+            (ts, mode, module_id, market_ticker, side, action, qty,
+             limit_price, client_order_id, status, kalshi_order_id,
+             order_group_id, raw_json, venue)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                "2026-05-14T09:04:23+00:00", "live", "lip_mm",
+                "KXKLAR-26MAYCONS-122000000",
+                "yes", "buy", 6, "0.14",
+                "pmq-lip-stale-buy", "submitted", "kal-stale-buy",
+                "grp1", "{}", "kalshi",
+            ),
+        )
+        # Other market — must NOT be cancelled
+        c.execute(
+            """INSERT INTO orders
+            (ts, mode, module_id, market_ticker, side, action, qty,
+             limit_price, client_order_id, status, kalshi_order_id,
+             order_group_id, raw_json, venue)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                "2026-05-14T09:00:00+00:00", "live", "lip_mm",
+                "KXOTHER-MARKET", "yes", "buy", 1, "0.50",
+                "pmq-lip-other-mkt", "submitted", "kal-other",
+                "grp1", "{}", "kalshi",
+            ),
+        )
+        # Same market, SELL side — must NOT be cancelled (different action)
+        c.execute(
+            """INSERT INTO orders
+            (ts, mode, module_id, market_ticker, side, action, qty,
+             limit_price, client_order_id, status, kalshi_order_id,
+             order_group_id, raw_json, venue)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                "2026-05-14T09:00:00+00:00", "live", "lip_mm",
+                "KXKLAR-26MAYCONS-122000000",
+                "yes", "sell", 1, "0.18",
+                "pmq-lip-opposite-side", "submitted", "kal-opposite",
+                "grp1", "{}", "kalshi",
+            ),
+        )
+        # Different module on same (ticker, side, action) — must NOT
+        # cancel another module's orders
+        c.execute(
+            """INSERT INTO orders
+            (ts, mode, module_id, market_ticker, side, action, qty,
+             limit_price, client_order_id, status, kalshi_order_id,
+             order_group_id, raw_json, venue)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                "2026-05-14T09:00:00+00:00", "live", "flb_residual",
+                "KXKLAR-26MAYCONS-122000000",
+                "yes", "buy", 1, "0.20",
+                "pmq-flb-different-mod", "submitted", "kal-different-mod",
+                "grp1", "{}", "kalshi",
+            ),
+        )
+
+    # Replicate the F22 lookup query
+    with db.cursor() as c:
+        c.execute(
+            "SELECT kalshi_order_id FROM orders "
+            " WHERE mode = ? AND module_id = ? "
+            "   AND market_ticker = ? AND action = ? AND side = ? "
+            "   AND status = 'submitted' "
+            "   AND kalshi_order_id IS NOT NULL "
+            "   AND COALESCE(venue,'kalshi') = 'kalshi'",
+            (
+                "live", "lip_mm",
+                "KXKLAR-26MAYCONS-122000000", "buy", "yes",
+            ),
+        )
+        stale_ids = [r["kalshi_order_id"] for r in c.fetchall()]
+
+    # Only the stale BUY YES on same ticker + module should be returned
+    assert stale_ids == ["kal-stale-buy"], (
+        f"F22 query mis-targeted; got {stale_ids}"
+    )
+
+
 def test_startup_repair_zero_drift_after_ingest():
     """When REST has the fill AND positions match after ingest, the
     pre-flight returns ok=True. End-to-end happy path."""
