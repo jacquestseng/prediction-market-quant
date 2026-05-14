@@ -336,6 +336,40 @@ signal, the SignalAggregator's zero-capital filter drops it
    adding/removing/disabling/promoting modules, verify it prints
    what the operator expects.
 
+### Audit-24 P9 (2026-05-14, FLB-optimized risk caps)
+
+Operator-driven retune for FLB-only sit-and-compound. At 91% hit
+rate / 0.85 avg favorite, full Kelly = 39.8%, 1/4 Kelly = ~10%.
+Current 5% per-event is more conservative than 1/4 Kelly.
+
+| Cap | Pre-P9 | Post-P9 | Rationale |
+|---|---|---|---|
+| per_event | 5% | **5%** | Kelly-conservative; UNCHANGED. One full-cap loss = 5% drawdown. |
+| per_module | 20% | **25%** | Lets FLB run 5 concurrent events at full cap (was 4). Re-tune to 15-20% when adding more modules so cross-module concentration stays bounded. |
+| per_category | 25% | **35%** | FLB sees mostly one category at a time. Raising lets FLB compound without category-cap binding. Lower to 20-25% when multi-module deploys add cross-strategy concentration. |
+| daily_loss | 5% | **10%** | Kill switch should catch SYSTEMATIC failure not normal variance. 5% tripped on every max-cap loss (30%/day prob). 10% trips on 2-loss day (4%/day, ~1x/month). |
+
+### Per-TTR cap (considered, rejected)
+
+FLB's existing constraints handle capital lockup:
+- Max TTR = 30 days
+- Annualized-EV gate (5% min) filters long-TTR low-edge markets
+- Per-module 25% cap means at most 25% locked at 30 days
+
+Adding a per-TTR cap would be redundant + add complexity without
+empirical evidence. Skip.
+
+### When to re-tune
+
+These numbers are optimized for FLB-only. Re-tune when:
+- Adding a 2nd or 3rd live module that competes for the per-module
+  + per-category budget → lower per_category back toward 20-25%
+- FLB realised hit rate drifts materially below 91% over 50+ fills
+  → lower per_event toward 3% (more conservative Kelly)
+- Bankroll grows past ~$2000 → consider lowering per_event to 3-4%
+  in absolute % since absolute $ amount per loss becomes meaningful
+
+
 ### Audit-24 P7 + P8 (2026-05-14, equity + stale-order fixes)
 
 **P7 — Equity math fix.** Bot reported Equity $482.33 vs Kalshi
