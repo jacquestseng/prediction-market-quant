@@ -219,10 +219,12 @@ def test_positions_page_does_not_label_cap_as_venue_balance(monkeypatch):
     )
     # The honest phrase must appear in the Bankroll card sub.
     assert "trading budget" in html.lower()
-    # Positions (MTM) card must be present.
-    # Audit-23.18 F14: renamed from "Positions (mark)" — MTM is the
-    # standard finance term and matches the table-column header.
-    assert "Positions (MTM)" in html
+    # Positions card must be present.
+    # Audit-23.18 F14: renamed from "Positions (mark)" → "Positions
+    # (MTM)" → "Positions" (F16). Final name matches Kalshi UI label;
+    # the MTM qualifier was redundant with Equity (MTM) → "Equity"
+    # rename (operator-flagged two-MTM-cards confusion).
+    assert ">Positions<" in html
     assert "matches Kalshi" in html
 
 

@@ -3525,10 +3525,10 @@ def _page_now(query: dict | None = None) -> str:
         _kpi_card("Bankroll", f"${bankroll:,.2f}",
                   tone=realised_tone if not is_live else "",
                   sub=bankroll_sub_full)
-        + _kpi_card("Equity (MTM)", f"${equity:,.2f}",
+        + _kpi_card("Equity", f"${equity:,.2f}",
                     tone=equity_tone,
                     sub=equity_sub)
-        + _kpi_card("Positions (MTM)",
+        + _kpi_card("Positions",
                     f"${positions_mark_value:,.2f}",
                     tone="good" if _eq_now["unrealised"] > 0 else "bad" if _eq_now["unrealised"] < 0 else "",
                     sub=(f"cost ${_eq_now['open_collateral']:,.2f} + "
@@ -4481,7 +4481,7 @@ def _page_performance(query: dict | None = None) -> str:
         '<div class="grid grid-cols-2 md:grid-cols-5 gap-3 mb-4">'
         + _kpi_card("Bankroll", f"${float(bankroll):,.2f}",
                     sub=f"{flt_mode or 'active mode'} · {bankroll_source}")
-        + _kpi_card("Equity (MTM)", f"${_eq['equity']:,.2f}",
+        + _kpi_card("Equity", f"${_eq['equity']:,.2f}",
                     tone="good" if _eq["equity"] - _eq["bankroll"] > 0 else "bad" if _eq["equity"] - _eq["bankroll"] < 0 else "",
                     sub=_eq_sub)
         + _kpi_card("Today P&L",
@@ -8778,7 +8778,7 @@ def _page_positions(query: dict | None = None) -> str:
     # they match." They don't match BY DESIGN — the bot self-caps at
     # KALSHI_BANKROLL_USD_LIVE to limit risk on the first $100 live
     # deploy. The label now spells that out, and we add separate
-    # "Venue cash" + "Positions (MTM)" cards so the operator can
+    # "Venue cash" + "Positions" cards so the operator can
     # cross-check against the Kalshi UI without confusion.
     if flt_mode in ("live", "demo"):
         from src.core.config import get_settings as _gs
@@ -8822,12 +8822,12 @@ def _page_positions(query: dict | None = None) -> str:
         '<div class="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-8 gap-3 mb-5">'
         + _kpi_card("Bankroll", f"${float(bankroll):,.2f}",
                     sub=bankroll_label_sub)
-        + _kpi_card("Equity (MTM)", f"${_eq_p['equity']:,.2f}",
+        + _kpi_card("Equity", f"${_eq_p['equity']:,.2f}",
                     tone="good" if _eq_p["equity"] - _eq_p["bankroll"] > 0.01 else "bad" if _eq_p["equity"] - _eq_p["bankroll"] < -0.01 else "",
                     sub=_eq_p_sub)
         + _kpi_card("Available", f"${_eq_p['available']:,.2f}",
                     sub=f"bankroll − deployed (${_eq_p['open_collateral']:,.2f})")
-        + _kpi_card("Positions (MTM)",
+        + _kpi_card("Positions",
                     f"${positions_mark_value:,.2f}",
                     tone="good" if _eq_p["unrealised"] > 0 else "bad" if _eq_p["unrealised"] < 0 else "",
                     sub=(f"cost ${_eq_p['open_collateral']:,.2f} + "
@@ -9008,7 +9008,7 @@ def _positions_open_section(open_pos: list, *, sort: str = "recent") -> str:
             # (2 -> 1), freeing space for the NEW Entry EV column.
             # Placed and To Resolve restored as SEPARATE columns per
             # operator request 2026-05-14.
-            ["Ticker", "Account", "Entry", "Size", "Mid", "MTM",
+            ["Ticker", "Account", "Entry", "Size", "Mid", "MTM %",
              "Expected EV", "Ann EV", "Fills / Posts", "Placed", "To Resolve"],
             num_cols={3, 4, 5, 6, 7, 8},
         )
@@ -9029,7 +9029,7 @@ def _positions_open_section(open_pos: list, *, sort: str = "recent") -> str:
         rows = [_position_row_html(p, show_mtm=True) for p in pending[:200]]
         out += _table(
             rows,
-            ["Ticker", "Account", "Entry", "Size", "Mid", "MTM",
+            ["Ticker", "Account", "Entry", "Size", "Mid", "MTM %",
              "Expected EV", "Ann EV", "Fills / Posts", "Placed", "To Resolve"],
             num_cols={3, 4, 5, 6, 7, 8},
         )
