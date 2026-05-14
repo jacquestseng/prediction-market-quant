@@ -92,36 +92,50 @@ def test_lip_emits_both_sides_when_flat():
     assert "sell" in actions
 
 
-def test_lip_emits_at_cap_when_rebate_dominates():
-    """Audit-9.8: at +cap inventory, the BUY side gets penalised but
-    if LIP rebate + edge are large enough to cover, BOTH still emit.
-    User intuition: we always collect the rebate when EV is positive,
-    even at extreme inventory.
+def test_lip_at_cap_hard_blocks_worsening_side_even_with_rebate():
+    """Audit-23.18 F22 policy change: PER_MARKET_INVENTORY_CAP is
+    now a HARD cap, not a soft penalty.
 
-    To engineer this: provide an incentive_fn returning a HUGE
-    period_reward so the rebate dominates."""
+    Pre-F22 design (audit-9.8): at +cap inventory, the BUY side got
+    penalised but if LIP rebate dwarfed the penalty, BUY still emitted
+    — graduated penalty up to HARD_INVENTORY_CEILING_MULTIPLE × cap.
+
+    The KXKLAR-26MAYCONS-122000000 incident (2026-05-14) showed the
+    soft-cap design leaks: the bot accumulated 20 ct on a 15-cap
+    market via three 6-ct emissions sized as if remaining headroom
+    was the full cap (not cap minus current inventory). When the mid
+    crashed, all stacked bids filled into a falling knife.
+
+    Post-F22: _target_size returns 0 when |q_signed| >= cap. The
+    BUY side gets no emit because the strategy can't emit a size-0
+    signal. SELL (flattening) still emits via the existing
+    inventory-asymmetric logic.
+
+    Operator-confirmed policy 2026-05-14: prefer hard-block + smaller
+    rebate income over soft-cap + accumulation tail risk. The
+    penalty-based design was theoretically clean but production
+    showed it fails on fast-move markets where rebate dwarfs penalty
+    in the immediate term but settlement variance bites later."""
     lip = LIPMarketMaker(
         module_id="lip_mm",
         per_market_inventory_cap=50,
         position_fn=lambda t: 50,  # at long cap
         bankroll_usd=Decimal("1000"),
-        # Massive rebate: $100k pool / 60s period / target 100 contracts
-        # ≈ $16/contract/sec → easily covers any plausible inventory
-        # penalty.
         incentive_fn=lambda t: {
-            "period_reward": 10_000_000,  # cents = $100k
+            "period_reward": 10_000_000,  # cents = $100k massive rebate
             "target_size_fp": "100",
             "start_date": "2026-05-08T00:00:00Z",
-            "end_date": "2026-05-08T00:01:00Z",  # 1 minute period
+            "end_date": "2026-05-08T00:01:00Z",
         },
     )
     market = _mk_lip_market()
     snap = _mk_snap()
     sigs = list(asyncio.run(lip.on_orderbook(snap, market)))
     actions = sorted(s.action for s in sigs)
-    # Both should still emit — rebate dwarfs inventory cost
-    assert "buy" in actions
-    assert "sell" in actions
+    # F22: at cap, BUY (worsening) must NOT emit regardless of rebate.
+    assert "buy" not in actions
+    # SELL (flattening) — neutral on this assertion; the existing
+    # inventory-asymmetric logic + score gate decides independently.
 
 
 def test_lip_drops_worsening_side_when_rebate_small_at_cap():
@@ -301,16 +315,28 @@ def test_lip_aggregate_ceiling_suppresses_both_sides():
     )
 
 
-def test_lip_within_hard_ceiling_preserves_audit_9_8_behavior():
-    """Between soft cap and hard ceiling, audit-9.8 behavior is
-    preserved: at +cap with massive rebate, BOTH sides still emit.
-    The hard ceiling only kicks in at 2×cap.
-    """
+def test_lip_above_cap_hard_blocks_worsening_side():
+    """Audit-23.18 F22 policy change: PER_MARKET_INVENTORY_CAP is now
+    a HARD CAP. Above cap, the worsening side never emits regardless
+    of rebate magnitude.
+
+    Pre-F22 (audit-9.8 design): between soft cap and hard ceiling
+    (2×cap), penalty-graduated emission allowed BUY to keep firing
+    if rebate dwarfed penalty. The KXKLAR-26MAYCONS-122000000
+    incident (2026-05-14) demonstrated this leaks under fast-move
+    conditions — see test_lip_at_cap_hard_blocks_worsening_side_
+    even_with_rebate above for the policy rationale.
+
+    Post-F22: above cap → worsening side hard-blocked. Flatten side
+    (SELL when long, BUY when short) keeps emitting via its
+    independent score gate. The HARD_INVENTORY_CEILING_MULTIPLE
+    constant is effectively reduced to 1.0 — kept for back-compat
+    in lip_mm_config but no longer the differentiator."""
     cap = 50
     lip = LIPMarketMaker(
         module_id="lip_mm",
         per_market_inventory_cap=cap,
-        # Halfway between soft cap and hard ceiling (cap + cap/2).
+        # Halfway between soft cap and old hard ceiling.
         position_fn=lambda t: cap + cap // 2,
         bankroll_usd=Decimal("1000"),
         incentive_fn=lambda t: {
@@ -324,10 +350,9 @@ def test_lip_within_hard_ceiling_preserves_audit_9_8_behavior():
     snap = _mk_snap()
     sigs = list(asyncio.run(lip.on_orderbook(snap, market)))
     actions = sorted(s.action for s in sigs)
-    assert "buy" in actions and "sell" in actions, (
-        f"between soft cap and hard ceiling, audit-9.8 design says "
-        f"both sides emit when rebate covers; got actions={actions}"
-    )
+    # F22: BUY (worsening at +75 long) must not emit.
+    assert "buy" not in actions
+    # SELL (flattening) may emit if its score gate passes — no claim.
 
 
 # ---- PM Bürgi widener regression ---------------------------------------

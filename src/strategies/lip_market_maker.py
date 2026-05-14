@@ -561,8 +561,30 @@ class LIPMarketMaker(Strategy):
         # quote cycles on a market that will be filtered out at the
         # next watchlist refresh — and worse, accumulate inventory
         # outside the rebate-density sweet spot.
-        if snap.mid is not None:
-            if snap.mid < self._lip_min_mid or snap.mid > self._lip_max_mid:
+        #
+        # Audit-23.18 F22 follow-up: the gate now ALSO checks
+        # market.last_price + snap.best_yes_bid as fallbacks. Pre-fix
+        # only `snap.mid` was checked; when `snap.mid is None` (book
+        # in a transient state with no two-sided liquidity) the gate
+        # was bypassed entirely. The downstream `fv = snap.mid or
+        # market.last_price or 0.5` then quoted on the stale
+        # last_price, which on KXKLAR-26MAYCONS-122000000 (2026-05-14)
+        # gave fv=$0.20 — still below LIP_MIN_MID=$0.22 but slipped
+        # past the missing-mid bypass. The strategy then quoted bids
+        # that filled into the falling knife when sellers swept the
+        # book. This guard now treats last_price (and even
+        # best_yes_bid) as honoring the same band so a transient
+        # missing mid can't punch through.
+        effective_mid = snap.mid
+        if effective_mid is None:
+            effective_mid = market.last_price
+        if effective_mid is None and snap.best_yes_bid is not None:
+            # Use the bid alone as a conservative lower bound — if the
+            # bid is below LIP_MIN_MID, the mid can't possibly be
+            # within band (mid ≥ bid).
+            effective_mid = snap.best_yes_bid
+        if effective_mid is not None:
+            if effective_mid < self._lip_min_mid or effective_mid > self._lip_max_mid:
                 return ()
         ms = self._state.get(market.ticker)
         if ms is None:
@@ -1347,51 +1369,55 @@ class LIPMarketMaker(Strategy):
     # ---- helpers ----
 
     def _target_size(self, market: Market) -> int:
-        """Audit-23.18 F13: rewritten for maker-volume sizing.
+        """Audit-23.18 F22: maker-volume sizing with REMAINING-HEADROOM
+        check on the per-market inventory cap.
 
-        Pre-F13 sized to 1% bankroll = $1 / $0.50 = 2 contracts.
-        Way too small — left 80-95% of LIP rebate volume on the
-        table. The right size for a maker quote is:
-          1) Per-event cap (CLAUDE.md §E: 5% bankroll on Kalshi)
-          2) Per-market inventory soft cap (LIP MM internal)
-          3) Reasonable upper bound to avoid quoting more than the
-             LIP qualifying target_size (where rebate share peaks)
+        Pre-F22 sized to the FULL per-market cap regardless of current
+        inventory — so at 14 ct held with cap=15, this returned 6
+        (per-event-cap derived). The runner then placed a 6-ct order
+        that filled into 20 ct, blowing past the cap.
 
-        Post-F13: size = min of:
-          * Per-event cap converted to contracts at current price
-          * PER_MARKET_INVENTORY_CAP (soft inventory ceiling)
-          * Available target_size_fp from incentive_programs when set
-        Floor of 1 so we always emit at least one contract.
+        Post-F22: returns min of:
+          * Per-event cap converted to contracts
+          * REMAINING headroom under PER_MARKET_INVENTORY_CAP given
+            current |q_signed| (returns 0 if at-or-above cap)
+          * Available target_size_fp from /incentive_programs
 
-        The runner clamps this further (per-event, per-module,
-        per-category) before placing — defense-in-depth.
+        Returns 0 when no headroom — caller treats as "don't emit
+        this side". The runner's per-event/module/category caps are
+        defense-in-depth on top.
         """
         bankroll = self.bankroll_usd
         # Per-event cap on Kalshi = 5% of bankroll (CLAUDE.md §E).
-        # Use the configured value if available; conservative default.
         per_event_pct = Decimal("0.05")
         cap_dollars = bankroll * per_event_pct
-        # Convert to contracts using a CONSERVATIVE per-contract cost.
-        # Use mid if available (yes_bid + yes_ask) / 2, else $0.50
-        # (the worst-case for collateral-aware sizing).
+        # Conservative per-contract cost — use the worse side so the
+        # cap_n estimate doesn't over-size on extreme prices.
         if (
             getattr(market, "yes_bid", None) is not None
             and getattr(market, "no_bid", None) is not None
         ):
             yes_ask = Decimal("1") - market.no_bid
             mid = (market.yes_bid + yes_ask) / Decimal(2)
-            # Conservative: use the WORSE side (higher cost-per-contract
-            # for collateral-aware sizing). For a buy at p, cost = p;
-            # for a sell at p, collateral = (1-p). Use max so a $0.80
-            # market sizes against $0.80 not $0.20.
             per_contract = max(mid, Decimal("1") - mid)
         else:
             per_contract = Decimal("0.50")
         if per_contract <= Decimal("0.01"):
             per_contract = Decimal("0.50")
         cap_n = int(cap_dollars / per_contract)
-        # Cap to LIP target_size_fp if available (quoting beyond doesn't
-        # earn more rebate — pool share is capped at target_size).
+        # Audit-23.18 F22: subtract current inventory from the
+        # per-market cap. Available headroom limits how many MORE
+        # contracts we can quote without blowing past PER_MARKET_
+        # INVENTORY_CAP on a single fill.
+        q_signed = 0
+        if self.position_fn is not None:
+            try:
+                q_signed = int(self.position_fn(market.ticker))
+            except Exception:
+                q_signed = 0
+        remaining = max(0, self.per_market_inventory_cap - abs(q_signed))
+        # LIP target_size_fp (the Kalshi pool's qualifying volume).
+        # Quoting beyond doesn't earn more rebate.
         target_size_fp: Optional[Decimal] = None
         try:
             if self.incentive_fn is not None:
@@ -1400,10 +1426,13 @@ class LIPMarketMaker(Strategy):
                     target_size_fp = Decimal(str(incentive["target_size_fp"]))
         except Exception:
             target_size_fp = None
-        candidates = [self.per_market_inventory_cap, max(1, cap_n)]
+        candidates = [remaining, max(1, cap_n)]
         if target_size_fp is not None and target_size_fp > 0:
             candidates.append(int(target_size_fp))
-        return max(1, min(candidates))
+        chosen = min(candidates)
+        # Return 0 (not 1) when remaining is 0 — at cap, don't emit a
+        # token 1-ct quote that would push us past it.
+        return max(0, chosen)
 
     def _t_remaining_seconds(self, market: Market) -> float:
         """Legacy helper, kept for any external callers. Prefer
