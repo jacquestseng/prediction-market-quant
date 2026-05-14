@@ -765,89 +765,38 @@ class Runner:
                 extra={"modules": list(self._disabled_modules.keys())},
             )
 
-        all_strategies: list[Strategy] = [
-            LIPMarketMaker(
-                module_id="lip_mm",
-                capital_allocation=0.25,
-                # Audit-10.5: pass the MODE-APPROPRIATE static bankroll,
-                # not the legacy `bankroll_usd` shared between paper
-                # and live. The bankroll_fn below also reads the
-                # right one via settings.bankroll_for(mode).
-                bankroll_usd=self.settings.bankroll_for(self.settings.mode),
-                # Audit-10.4: also wire DYNAMIC bankroll so per-quote
-                # Kelly sizing compounds with realised P&L. Without
-                # this LIP MM was sizing off the initial $1k forever
-                # even after net gains; per Kelly the right base
-                # is current wealth.
-                bankroll_fn=self.risk.dynamic_bankroll,
-                # Wire live realised adverse selection so the EV gate
-                # adapts to recent performance (S2.2 — single biggest
-                # lever on Module 0 lucrativity per the session-8 plan).
-                # LIP MM is Kalshi-only (per CLAUDE.md P4 — LIP is a
-                # Kalshi-specific incentive program). Bind to Kalshi-
-                # filtered adverse selection so PM fills don't pollute
-                # the widen-spread heuristic. Session-14 T2.
-                adverse_estimate_fn=lambda: self.risk.adverse.average_realised(venue="kalshi"),
-                # Wire net-position lookup so AS inventory skew kicks in
-                # when LIP MM accumulates one-sided fills (session-9 fix).
-                position_fn=self.risk.positions.net_yes,
-                # Audit-23.13: aggregate-position lookup for LIP MM hard
-                # ceiling defense-in-depth. Same 10s-cached pattern as
-                # the FLB lookup; symmetric protection against a runner
-                # cap-rollup regression.
-                aggregate_position_fn=self._lip_aggregate_position_cached,
-                # Audit-23.15: per-event_ticker correlation guard.
-                # Prevents accumulating opposing inventory across
-                # strikes in the same event (gas-ladder pattern).
-                # Same 10s TTL cache pattern as the aggregate lookup.
-                event_position_fn=self._lip_event_position_cached,
-                # Per-market LIP incentive lookup — replaces the constant
-                # $100 placeholder with real period_reward / target_size
-                # from /incentive_programs (session-10 fix).
-                incentive_fn=lambda t: self._lip_incentives.get(t),
-            ),
-            # FLB capital raised from 0.10 → 0.20 (session-12) — the
-            # validated alpha module absorbing IFF's freed allocation.
-            # Session-19: position_fn wired so FLB can refuse
-            # direction-flipping entries (don't whipsaw between long
-            # YES and short YES on the same market).
-            FLBResidualStrategy(
-                module_id="flb_residual",
-                capital_allocation=0.20,
-                position_fn=self.risk.positions.net_yes,
-                # Audit-23.13: aggregate-position lookup for FLB hard
-                # ceiling defense-in-depth. Cached at 10s TTL so the
-                # aggregate read doesn't hit the DB on every book
-                # update (FLB sees ~50 books/sec on a busy day).
-                aggregate_position_fn=self._flb_aggregate_position_cached,
-            ),
-            CMEMacroStrategy(module_id="cme_macro", capital_allocation=0.15),
-            # IFF disabled (capital_allocation=0) per session-12 decision:
-            # backtest produced Sortino=-30 on Becker — the "fade retail"
-            # thesis is INVERTED for Kalshi 2024 corpus (retail was
-            # directionally CORRECT). Strategy still runs on_trade so
-            # signals + MZ diagnostic can accumulate; reactivate
-            # capital_allocation > 0 once forward data shows positive edge.
-            InformedFlowFader(module_id="informed_flow_fader", capital_allocation=0.0),
-            CrossVenueLeadLagStrategy(
-                module_id="cross_venue_lead_lag",
-                capital_allocation=0.0,
-                enabled=False,
-                book_cache=self._cross_venue_cache,
-            ),
-            CrossVenueRetailFadeStrategy(
-                module_id="cross_venue_retail_fade",
-                capital_allocation=0.0,
-                enabled=False,
-                book_cache=self._cross_venue_cache,
-            ),
-            CrossVenueCalibrationResidualStrategy(
-                module_id="cross_venue_calibration_residual",
-                capital_allocation=0.0,
-                enabled=False,
-                book_cache=self._cross_venue_cache,
-            ),
-        ]
+        # Audit-24 P3: strategies are loaded from the registry instead
+        # of hand-instantiated. Each manifest's `make(runner)` factory
+        # wires up the closures (position_fn, aggregate_position_fn,
+        # bankroll_fn, incentive_fn, etc.) that the old hand-list used
+        # to inline. Adding a new strategy is now: drop a file with a
+        # MANIFEST + factory, add one line to
+        # src/strategies/registry.ALL_MANIFESTS — no runner.py edit.
+        #
+        # The previous (~80-line) hand-list lived here until 2026-05-14.
+        # See git log for the per-strategy wiring detail; comments now
+        # live next to each manifest in its strategy module.
+        from src.strategies.registry import ALL_MANIFESTS
+        all_strategies: list[Strategy] = []
+        for _manifest in ALL_MANIFESTS:
+            if _manifest.module_id in self._disabled_modules:
+                continue
+            try:
+                _strat = _manifest.make(self)
+            except Exception as exc:
+                # A factory crash is a configuration error, not a
+                # runtime fault — surface it so the operator can fix
+                # the manifest, but don't let one bad factory take
+                # down the whole runner cold-start.
+                logger.error(
+                    "strategy_factory_failed",
+                    extra={
+                        "module_id": _manifest.module_id,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    },
+                )
+                continue
+            all_strategies.append(_strat)
         # Filter out kill-criterion-disabled modules. We keep them out
         # of self.strategies entirely so they never receive book/trade
         # callbacks, never emit signals, and never appear in the

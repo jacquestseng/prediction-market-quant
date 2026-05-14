@@ -545,9 +545,86 @@ class CrossVenueCalibrationResidualStrategy(Strategy):
         return ()
 
 
+# ---- Manifests (audit-24 P3) ---------------------------------------------
+
+
+def _make_cross_venue_lead_lag(runner: object) -> "CrossVenueLeadLagStrategy":
+    return CrossVenueLeadLagStrategy(
+        module_id="cross_venue_lead_lag",
+        capital_allocation=0.0,
+        enabled=False,
+        book_cache=runner._cross_venue_cache,
+    )
+
+
+def _make_cross_venue_retail_fade(runner: object) -> "CrossVenueRetailFadeStrategy":
+    return CrossVenueRetailFadeStrategy(
+        module_id="cross_venue_retail_fade",
+        capital_allocation=0.0,
+        enabled=False,
+        book_cache=runner._cross_venue_cache,
+    )
+
+
+def _make_cross_venue_calibration_residual(
+    runner: object,
+) -> "CrossVenueCalibrationResidualStrategy":
+    return CrossVenueCalibrationResidualStrategy(
+        module_id="cross_venue_calibration_residual",
+        capital_allocation=0.0,
+        enabled=False,
+        book_cache=runner._cross_venue_cache,
+    )
+
+
+from src.core.strategy_manifest import StrategyManifest
+
+MANIFEST_LEAD_LAG = StrategyManifest(
+    module_id="cross_venue_lead_lag",
+    description="Module 7 — Kalshi/Polymarket lead-lag (Ng et al. "
+                "2026). Wired but capital=0 + enabled=False pending "
+                "outcome_mappings.yaml population.",
+    venue_kind="cross_venue",
+    default_capital_allocation=0.0,
+    default_enabled=True,  # instantiated; internal enabled=False
+    backtest_supported=False,
+    kill_criterion_name=None,
+    make=_make_cross_venue_lead_lag,
+)
+
+MANIFEST_RETAIL_FADE = StrategyManifest(
+    module_id="cross_venue_retail_fade",
+    description="Module 8 — cross-venue retail-flow fader. "
+                "Wired but capital=0 + enabled=False pending "
+                "outcome_mappings.yaml population.",
+    venue_kind="cross_venue",
+    default_capital_allocation=0.0,
+    default_enabled=True,
+    backtest_supported=False,
+    kill_criterion_name=None,
+    make=_make_cross_venue_retail_fade,
+)
+
+MANIFEST_CALIBRATION_RESIDUAL = StrategyManifest(
+    module_id="cross_venue_calibration_residual",
+    description="Module 9 — cross-venue calibration residual. "
+                "Wired but capital=0 + enabled=False pending "
+                "outcome_mappings.yaml population.",
+    venue_kind="cross_venue",
+    default_capital_allocation=0.0,
+    default_enabled=True,
+    backtest_supported=False,
+    kill_criterion_name=None,
+    make=_make_cross_venue_calibration_residual,
+)
+
+
 __all__ = [
     "CrossVenueLeadLagStrategy",
     "CrossVenueRetailFadeStrategy",
     "CrossVenueCalibrationResidualStrategy",
     "_CrossVenueBookCache",
+    "MANIFEST_LEAD_LAG",
+    "MANIFEST_RETAIL_FADE",
+    "MANIFEST_CALIBRATION_RESIDUAL",
 ]

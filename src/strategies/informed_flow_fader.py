@@ -263,4 +263,36 @@ class InformedFlowFader(Strategy):
         )]
 
 
-__all__ = ["InformedFlowFader"]
+# ---- Manifest (audit-24 P3) ----------------------------------------------
+
+
+def _make_iff(runner: object) -> "InformedFlowFader":
+    """Factory. IFF runs with capital_allocation=0.0 — callbacks still
+    fire (on_trade accumulates MZ diagnostic + signals) but the
+    aggregator drops its signals via zero-capital filter. Once
+    forward data shows positive edge the operator raises the capital
+    allocation (currently inverted on Kalshi 2024 per session-12)."""
+    return InformedFlowFader(
+        module_id="informed_flow_fader",
+        capital_allocation=0.0,
+    )
+
+
+from src.core.strategy_manifest import StrategyManifest
+
+MANIFEST = StrategyManifest(
+    module_id="informed_flow_fader",
+    description="Module 6 — fade-retail flow strategy (Akey 2026 + "
+                "Liu 2026). Currently capital=0 — backtest showed "
+                "thesis inverted on Kalshi 2024 corpus; awaiting "
+                "forward-data revalidation.",
+    venue_kind="kalshi",
+    default_capital_allocation=0.0,
+    default_enabled=True,
+    backtest_supported=False,
+    kill_criterion_name="check_informed_flow_fader",
+    make=_make_iff,
+)
+
+
+__all__ = ["InformedFlowFader", "MANIFEST"]

@@ -1659,9 +1659,52 @@ class LIPMarketMaker(Strategy):
         return (e_lip + savings + edge - adv).quantize(Decimal("0.000001"))
 
 
+# ---- Manifest (audit-24 P3) ----------------------------------------------
+
+
+def _make_lip_mm(runner: object) -> "LIPMarketMaker":
+    """Factory. LIP MM has the heaviest wiring of any strategy —
+    bankroll (static + dynamic), realised-adverse selection, per-ticker
+    position, aggregate-position cache, per-event correlation guard,
+    and the live LIP incentive lookup. Each closure references runner
+    state that's set up before _init_strategies is called.
+    """
+    return LIPMarketMaker(
+        module_id="lip_mm",
+        capital_allocation=0.25,
+        bankroll_usd=runner.settings.bankroll_for(runner.settings.mode),
+        bankroll_fn=runner.risk.dynamic_bankroll,
+        adverse_estimate_fn=lambda: runner.risk.adverse.average_realised(
+            venue="kalshi"
+        ),
+        position_fn=runner.risk.positions.net_yes,
+        aggregate_position_fn=runner._lip_aggregate_position_cached,
+        event_position_fn=runner._lip_event_position_cached,
+        incentive_fn=lambda t: runner._lip_incentives.get(t),
+    )
+
+
+from src.core.strategy_manifest import StrategyManifest
+
+MANIFEST = StrategyManifest(
+    module_id="lip_mm",
+    description="Module 0 — Kalshi maker. Post-at-inside with AS-"
+                "derived ceiling + skew floor. Earns spread + LIP "
+                "rebate. Currently subscale on $100 bankroll — "
+                "structural verdict pending real rebate data.",
+    venue_kind="kalshi",
+    default_capital_allocation=0.25,
+    default_enabled=True,
+    backtest_supported=True,
+    kill_criterion_name="check_lip_mm",
+    make=_make_lip_mm,
+)
+
+
 __all__ = [
     "LIPMarketMaker",
     "estimate_lip_reward_per_contract_per_second",
     "credit_maker_fill_lip_shadow",
     "MAKER_FILL_REST_SECONDS_ESTIMATE",
+    "MANIFEST",
 ]

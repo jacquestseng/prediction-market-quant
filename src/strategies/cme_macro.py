@@ -155,3 +155,31 @@ class CMEMacroStrategy(Strategy):
             return 24 * 3600
         now = datetime.now(timezone.utc)
         return max(60, int((market.expiration_time - now).total_seconds()))
+
+
+# ---- Manifest (audit-24 P3) ----------------------------------------------
+
+
+def _make_cme_macro(runner: object) -> CMEMacroStrategy:
+    """Factory. cme_macro has no runner-specific wiring — pure config."""
+    return CMEMacroStrategy(module_id="cme_macro", capital_allocation=0.15)
+
+
+from src.core.strategy_manifest import StrategyManifest
+
+MANIFEST = StrategyManifest(
+    module_id="cme_macro",
+    description="Module 1 — CME FedWatch vs Kalshi KXFED macro arb. "
+                "Fires when CME-Kalshi implied-prob gap > 5pp.",
+    venue_kind="kalshi",
+    default_capital_allocation=0.15,
+    default_enabled=True,
+    backtest_supported=True,
+    # CME-macro is gated by the standalone 5-FOMC-miss criterion in
+    # CLAUDE.md §I (discrete event count) not the weekly Sortino
+    # check, so no kill_criterion function here. run_all_checks
+    # still calls check_cme_macro by ID; that's fine.
+    kill_criterion_name="check_cme_macro",
+    make=_make_cme_macro,
+)
+

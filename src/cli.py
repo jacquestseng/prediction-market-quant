@@ -6,10 +6,10 @@ Invoked as `pmq <subcommand>` via scripts/profile.ps1, or directly via
 Run via:
     python -m src.cli <subcommand> [args]
 
-26 subcommands (per audit-23.8 prune + audit-24 module-control):
+27 subcommands (per audit-23.8 prune + audit-24 module-control):
   morning, doctor, readiness, predeploy, violations, status, trace,
   universe, metrics, report, backtest, alert-test, killcheck,
-  enable-module, disable-module, disabled-modules,
+  strategies, enable-module, disable-module, disabled-modules,
   set-module-mode, clear-module-mode, module-modes,
   panic-stop, stop, flatten, db-compact, ingest-settlements,
   resolutions, reconcile.
@@ -1055,6 +1055,56 @@ def cmd_module_modes(args) -> int:
     return 0
 
 
+def cmd_strategies(args) -> int:
+    """List every strategy in the registry plus its current state
+    (default capital, default enabled, disabled-modules flag,
+    per-module mode override). One-stop view for operators wanting to
+    understand which modules will run at next restart.
+    """
+    from src.strategies.registry import ALL_MANIFESTS
+    from src.core.kill_criteria import load_disabled_modules
+    from src.core.module_modes import load_module_modes
+    from src.core.config import get_settings
+    disabled = load_disabled_modules()
+    overrides = load_module_modes()
+    s = get_settings()
+    print(f"Venue defaults: KALSHI_MODE={s.mode}  "
+          f"POLYMARKET_MODE={s.polymarket_mode}")
+    print()
+    print(f"{'module_id':32s}  {'venue':12s}  {'cap':>5s}  "
+          f"{'mode':9s}  status")
+    print("-" * 90)
+    for m in ALL_MANIFESTS:
+        status_parts = []
+        if m.module_id in disabled:
+            status_parts.append(
+                f"DISABLED: {disabled[m.module_id].get('reason', '?')[:50]}"
+            )
+        if m.default_capital_allocation == 0.0:
+            status_parts.append("observe-only (capital=0)")
+        if not status_parts:
+            status_parts.append("active")
+        # Effective mode for this module on its primary venue
+        venue_default = (
+            s.mode if m.venue_kind == "kalshi"
+            else s.polymarket_mode if m.venue_kind == "polymarket"
+            else "mixed"  # cross_venue uses both
+        )
+        eff = overrides.get(m.module_id, venue_default)
+        eff_label = (
+            f"{eff}"
+            + ("*" if m.module_id in overrides else "")  # * = override
+        )
+        print(f"{m.module_id:32s}  {m.venue_kind:12s}  "
+              f"{m.default_capital_allocation:.2f}   "
+              f"{eff_label:9s}  {' · '.join(status_parts)}")
+        print(f"{'':32s}  {m.description[:88]}")
+        print()
+    print("Legend: cap=default_capital_allocation · "
+          "mode* = per-module override via logs/module_modes.json")
+    return 0
+
+
 def cmd_disabled_modules(args) -> int:
     """List currently disabled modules + when + why."""
     from src.core.kill_criteria import load_disabled_modules
@@ -1160,7 +1210,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_report)
 
     sp = sub.add_parser("backtest", help="re-run a module backtest")
-    sp.add_argument("module", choices=["lip_mm", "flb_residual", "cme_macro"])
+    # Audit-24 P3: choices come from the strategy registry, not a
+    # hardcoded list. Add a new backtest-capable strategy by declaring
+    # `backtest_supported=True` in its MANIFEST — no CLI edit needed.
+    from src.strategies.registry import backtest_supported_modules
+    sp.add_argument(
+        "module",
+        choices=[m.module_id for m in backtest_supported_modules()],
+    )
     sp.set_defaults(func=cmd_backtest)
 
     sp = sub.add_parser("metrics", help="full metric suite for one module")
@@ -1234,6 +1291,13 @@ def build_parser() -> argparse.ArgumentParser:
         "module-modes",
         help="list per-module mode overrides currently in effect",
     ).set_defaults(func=cmd_module_modes)
+
+    sub.add_parser(
+        "strategies",
+        help="list every strategy in the registry with its venue, "
+             "default capital, effective mode, and disabled/active "
+             "status (one-stop view; audit-24 P3)",
+    ).set_defaults(func=cmd_strategies)
 
     sp = sub.add_parser(
         "readiness",

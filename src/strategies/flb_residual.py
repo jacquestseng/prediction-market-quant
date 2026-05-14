@@ -718,3 +718,37 @@ class FLBResidualStrategy(Strategy):
             return 7 * 86400
         now = datetime.now(timezone.utc)
         return max(60, int((market.expiration_time - now).total_seconds()))
+
+
+# ---- Manifest (audit-24 P3) ----------------------------------------------
+
+
+def _make_flb_residual(runner: object) -> "FLBResidualStrategy":
+    """Factory. Wires position lookups so FLB can refuse direction-
+    flipping entries and enforce its hard-ceiling defense-in-depth on
+    aggregate inventory.
+    """
+    return FLBResidualStrategy(
+        module_id="flb_residual",
+        capital_allocation=0.20,
+        position_fn=runner.risk.positions.net_yes,
+        aggregate_position_fn=runner._flb_aggregate_position_cached,
+    )
+
+
+from src.core.strategy_manifest import StrategyManifest
+
+MANIFEST = StrategyManifest(
+    module_id="flb_residual",
+    description="Module 5 — Bürgi residual on Kalshi favorites. "
+                "Always BUY the favorite side. Validated alpha module "
+                "(91% hit rate, +$9.57 realised on 23 settled live "
+                "fills as of 2026-05-14).",
+    venue_kind="kalshi",
+    default_capital_allocation=0.20,
+    default_enabled=True,
+    backtest_supported=True,
+    kill_criterion_name="check_flb_residual",
+    make=_make_flb_residual,
+)
+
