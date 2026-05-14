@@ -345,6 +345,8 @@ LIP_EXCLUDED_SERIES_PREFIXES: tuple = (
     "KXNBAPTS",     # NBA points
     "KXNBAAST",     # NBA assists
     "KXNHLGOAL",    # NHL goals by player
+    "KXNHLFIRSTGOAL", # NHL first goal scorer (player prop)
+    "KXNHLLASTGOAL", # NHL last goal scorer (player prop)
     "KXNFLREC",     # NFL receptions
     "KXNFLPASS",    # NFL passing yards
     "KXNFLRUSH",    # NFL rushing yards
@@ -367,12 +369,15 @@ LIP_EXCLUDED_SERIES_PREFIXES: tuple = (
     "KXMLSTOTAL",   # MLS total
     "KXNCAAFSPREAD", "KXNCAAFTOTAL",
     "KXNCAABSPREAD", "KXNCAABTOTAL",
-    # In-play tennis (session 22b H2 — same gamma class as MLB)
-    "KXITFMATCH",
-    "KXITFWMATCH",
-    "KXATPMATCH",
-    "KXATPCHALLENGERMATCH",
-    "KXWTAMATCH",
+    # Audit-23.18 F15: pre-match tennis RE-ENABLED. Same reasoning as
+    # FLB F15 — no empirical evidence against, "leave the door open."
+    # In-PLAY tennis (single-set shocks) would still be a concern but
+    # Kalshi's MATCH markets settle on overall winner, not intra-set.
+    # "KXITFMATCH",
+    # "KXITFWMATCH",
+    # "KXATPMATCH",
+    # "KXATPCHALLENGERMATCH",
+    # "KXWTAMATCH",
     # Intraday crypto/index (defense-in-depth — also excluded for FLB)
     "KXBTC",
     "KXETH",

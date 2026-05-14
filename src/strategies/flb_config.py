@@ -359,6 +359,8 @@ EXCLUDED_SERIES_PREFIXES = (
     "KXMLB2B",       # MLB doubles
     "KXMLB3B",       # MLB triples
     "KXNHLGOAL",     # NHL goals by player
+    "KXNHLFIRSTGOAL", # NHL first goal scorer (player prop)
+    "KXNHLLASTGOAL", # NHL last goal scorer (player prop)
     "KXNBAREB",      # NBA rebounds by player
     "KXNBAPTS",      # NBA points by player
     "KXNBAAST",      # NBA assists by player
@@ -369,12 +371,20 @@ EXCLUDED_SERIES_PREFIXES = (
     "KXPGAR1LEAD",   # PGA round-1 lead (single-event variance)
     "KXPGAR2LEAD",   # PGA round-2 lead
     "KXPGAR3LEAD",   # PGA round-3 lead
-    # In-play tennis matches — single-set-or-game shocks dominate:
-    "KXITFMATCH",
-    "KXITFWMATCH",
-    "KXATPMATCH",
-    "KXATPCHALLENGERMATCH",
-    "KXWTAMATCH",
+    # Audit-23.18 F15: tennis matches RE-ENABLED for FLB. Original
+    # session-22b exclusion was theoretical ("single-set shocks") with
+    # no empirical evidence in the bot's fill history. Pre-match
+    # outright winner is binary, settles at end of match, Bürgi
+    # favorite-longshot residual SHOULD apply. Operator (2026-05-14)
+    # explicitly: "only exclude if you are pretty sure they're
+    # unprofitable. otherwise, leave the door open for trial."
+    # If a tennis loss pattern emerges (look at /analyze breakdown by
+    # category=sports after ~30 settled fills), re-add and document.
+    # "KXITFMATCH",
+    # "KXITFWMATCH",
+    # "KXATPMATCH",
+    # "KXATPCHALLENGERMATCH",
+    # "KXWTAMATCH",
     # ----------------------------------------------------------------
     # Audit-23.10: news-driven energy + commodity series + LLM-eval +
     # avg-gas weekly. These are NOT mean-reverting under Bürgi's model
@@ -440,20 +450,32 @@ EXCLUDED_SERIES_PREFIXES = (
     "KXEPLGOAL",
     "KXMLSGOAL",
     # ----------------------------------------------------------------
-    # Audit-23.13 (post-deep-sweep): additional gaps surfaced.
-    # ----------------------------------------------------------------
-    # Game-result moneylines (NFL, NBA, EPL, MLS, NCAA). The favorite
-    # at $0.85 a 3-hour game has 3+ hours of swings; single play can
-    # flip mid 15¢ in 30s. Same variance class as player props but
-    # at game-result level. Match-result soccer included.
-    "KXNFLGAME",
-    "KXNBAGAME",
-    "KXNHLGAME",
-    "KXMLBGAME",
-    "KXEPLMATCH",
-    "KXMLSMATCH",
-    "KXNCAAFGAME",
-    "KXNCAABGAME",
+    # Audit-23.18 F15: game moneylines RE-ENABLED. The audit-23.13
+    # exclusion was inference ("3 hours of swings, single play can
+    # flip mid 15¢"), not empirical. Empirical sports review
+    # 2026-05-14 found:
+    #   * KXMLBKS player prop: -$40.56 (single trade, dominates losses)
+    #   * Spread/total: re-confirmed excluded (single-play whipsaw on
+    #     continuous quantity — F14)
+    #   * Game winners (KXNBA1HWINNER, KXMLBHIT, etc.): MIXED, mostly
+    #     small wins
+    #   * No KXNFLGAME / KXMLBGAME fills in history yet — no evidence
+    #     against
+    # Per operator 2026-05-14: "only exclude if you are pretty sure
+    # they're unprofitable; leave the door open for trial." Game-
+    # winner binary outcomes have research-backed Bürgi residual; the
+    # variance critique applies to PLAYER PROPS and SPREAD/TOTAL
+    # (still excluded) more than to moneylines. If empirical evidence
+    # turns up against moneylines (look at /analyze category=sports
+    # breakdown after ~30 settled fills), re-add to this list.
+    # "KXNFLGAME",
+    # "KXNBAGAME",
+    # "KXNHLGAME",
+    # "KXMLBGAME",
+    # "KXEPLMATCH",
+    # "KXMLSMATCH",
+    # "KXNCAAFGAME",
+    # "KXNCAABGAME",
     # Perpetual / continuous markets. Bürgi's residual model is
     # undefined for non-binary settlement, and KXOPEN-prefix
     # markets typically have rolling close_time that passes the

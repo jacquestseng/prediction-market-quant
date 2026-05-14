@@ -299,13 +299,20 @@ async def test_flb_excludes_sports_player_props():
     """Audit-22b P0-Fix3: FLB must skip player-prop sports markets.
     These have lottery-ticket microstructure (single-event variance
     flips price 0.14 → 0.99) and don't satisfy Bürgi's
-    mean-reversion-on-favorites assumption."""
+    mean-reversion-on-favorites assumption.
+
+    Audit-23.18 F15 update: tennis MATCH outright winners
+    re-enabled (binary pre-match outcome, no empirical evidence
+    against). Player props (HR/K/hit/rebound/goal-scorer) and
+    in-play single-event markets stay excluded."""
     from src.strategies.flb_config import is_excluded_series
-    # Sample of the audit-22b additions
+    # Player props — STILL EXCLUDED (clear evidence: KXMLBKS -$40.56)
     assert is_excluded_series("KXMLBHR-26MAY091610WSHMIA-MIAKSTOWERS28-1")
     assert is_excluded_series("KXNHLGOAL-26MAY09VGKBOS-PLAYER1")
+    assert is_excluded_series("KXNHLFIRSTGOAL-26MAY09-PLAYER1")
     assert is_excluded_series("KXNBAREB-26MAY09LALDEN-LBJ10")
-    assert is_excluded_series("KXATPMATCH-26MAY09-XYZ")
+    # Audit-23.18 F15: tennis MATCH is now RE-ENABLED
+    assert not is_excluded_series("KXATPMATCH-26MAY09-XYZ")
     # Politics / macro should NOT be excluded
     assert not is_excluded_series("PRES-2028-TRUMP")
     assert not is_excluded_series("KXFED-26JUN-25BP")

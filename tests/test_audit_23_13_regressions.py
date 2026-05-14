@@ -136,8 +136,23 @@ def test_flb_excludes_esports_dota2():
 
 
 def test_flb_excludes_nfl_game_moneyline():
-    """KXNFLGAME — game-result moneylines, 3+h of swings."""
-    assert is_excluded_series("KXNFLGAME-26OCT15-DALPHI-DAL")
+    """Audit-23.13 originally excluded KXNFLGAME for 3+h of swings.
+
+    Audit-23.18 F15 (2026-05-14): RE-ENABLED. The exclusion was
+    inference, not empirical. No FLB fills on game moneylines in
+    bot history; operator wants trial. The empirical -$40.56 loss
+    came from KXMLBKS (player prop), which stays excluded.
+
+    Game moneylines are pre-match binary outcomes — Bürgi residual
+    SHOULD apply. If empirical data later shows them unprofitable
+    (look at /analyze category=sports after ~30 settled fills),
+    re-add to EXCLUDED_SERIES_PREFIXES."""
+    assert not is_excluded_series("KXNFLGAME-26OCT15-DALPHI-DAL"), (
+        "F15: NFL game moneylines re-enabled — operator wants trial"
+    )
+    # But the SPREAD variant stays excluded (F14 — continuous quantity)
+    assert is_excluded_series("KXNFLSPREAD-26OCT15-X")
+    assert is_excluded_series("KXNFLTOTAL-26OCT15-X")
 
 
 def test_flb_excludes_kxopen_continuous():

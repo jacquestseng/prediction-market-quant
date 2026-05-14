@@ -1000,6 +1000,49 @@ def test_sport_spread_exclusions_f14():
         assert is_lip_excluded(ticker) is True, f"LIP MM missed {ticker}"
 
 
+def test_sport_moneyline_reenabled_f15():
+    """Audit-23.18 F15: game moneylines + pre-match tennis
+    re-enabled. No empirical evidence against them in the bot's
+    fill history; Bürgi residual is research-backed on binary
+    game-winner outcomes. Player props + spread/total + in-play
+    stay excluded (clear evidence: KXMLBKS -$40.56)."""
+    from src.strategies.flb_config import is_excluded_series
+    from src.strategies.lip_mm_config import is_lip_excluded
+
+    # NOW eligible (re-enabled in F15)
+    for ticker in [
+        "KXNFLGAME-X", "KXNBAGAME-X", "KXNHLGAME-X", "KXMLBGAME-X",
+        "KXEPLMATCH-X", "KXMLSMATCH-X",
+        "KXNCAAFGAME-X", "KXNCAABGAME-X",
+        "KXATPMATCH-X", "KXATPCHALLENGERMATCH-X",
+        "KXITFMATCH-X", "KXITFWMATCH-X", "KXWTAMATCH-X",
+    ]:
+        assert is_excluded_series(ticker) is False, (
+            f"F15: {ticker} should be re-enabled for FLB"
+        )
+        assert is_lip_excluded(ticker) is False, (
+            f"F15: {ticker} should be re-enabled for LIP MM"
+        )
+
+    # STILL excluded (clear empirical or structural evidence)
+    for ticker in [
+        # Player props — KXMLBKS lost -$40.56
+        "KXMLBHR-X", "KXMLBKS-X", "KXMLBHIT-X", "KXNBAREB-X",
+        "KXNHLFIRSTGOAL-X",  # F15 patched gap
+        "KXNHLLASTGOAL-X",   # F15 patched gap
+        # Spread/total — F14 single-play-whipsaw class
+        "KXNBASPREAD-X", "KXNFLTOTAL-X",
+        # In-play single-event
+        "KXUFCFIGHT-X", "KXMMAFIGHT-X",
+        "KXSOCCERGOAL-X", "KXEPLGOAL-X",
+        # Esports — operator-flagged 99:1 risk:reward
+        "KXDOTA2-X", "KXLOL-X", "KXCSGO-X",
+    ]:
+        assert is_excluded_series(ticker) is True, (
+            f"F15: {ticker} should STILL be excluded"
+        )
+
+
 def test_startup_repair_zero_drift_after_ingest():
     """When REST has the fill AND positions match after ingest, the
     pre-flight returns ok=True. End-to-end happy path."""

@@ -323,6 +323,26 @@ class FLBResidualStrategy(Strategy):
         if yes_bid >= yes_ask or no_bid >= no_ask:
             return ()
 
+        # FLB SYMMETRIC COVERAGE NOTE (audit-23.18 F15 clarification):
+        #
+        # This branch covers BOTH sides of the favorite-longshot spectrum.
+        # The favorite is whichever side has the HIGHER ASK. So:
+        #
+        #   Market with YES@$0.85 / NO@$0.20 (YES is favorite at $0.85):
+        #     → fav_side='yes', BUY YES at fav_bid+1¢
+        #     → This is the "buy favorite" trade at price ≥ 0.78
+        #
+        #   Market with YES@$0.10 / NO@$0.95 (NO is favorite at $0.95):
+        #     → fav_side='no', BUY NO at no_bid+1¢
+        #     → This is the SAME Bürgi residual on the opposite side
+        #
+        # The universe selector (runner._build_watchlist) qualifies a
+        # market when EITHER yes_ask ∈ [0.78, 0.99] OR yes_bid ∈
+        # [0.01, 0.22]. Both ranges describe the same physical market
+        # from opposite perspectives. The strategy then routes to BUY
+        # FAVORITE (NEVER buy longshot — Bürgi shows longshots are
+        # OVERPRICED, buying them would be -EV).
+        #
         # Determine favorite side. Use the ASK (conservative reference
         # price — what we'd actually pay as a taker, and what we calibrate
         # against). The favorite is whichever side has the higher ask.

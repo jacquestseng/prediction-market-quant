@@ -142,7 +142,7 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of audit-23.18 (2026-05-13):
 
 - **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq`. Polymarket added as second venue per revised P5.
-- **~28,000 LOC src + 10,000 LOC tests, 523 tests (all passing).** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~55s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
+- **~28,000 LOC src + 10,000 LOC tests, 524 tests (all passing).** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~55s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
 - **Modules** (current optimized config — see `flb_config.py` + `lip_mm_config.py` for tuned constants):
   - **Module 0 lip_mm** — Kalshi-only market maker. Post-at-inside with AS-derived ceiling + skew floor (NOT canonical Avellaneda-Stoikov — see `lip_mm_canonical_form` memory). Cap=15 per market, hard ceiling 2×cap, aggregate 100. **Audit-23.15 EV gates**: two-sided rebate gate (single-sided fills back off to no-rebate score), cross-strike correlation guard (`event_position_fn`), annualized-return gate `MIN_LIP_ANNUALIZED_RETURN_PCT=2%`, realistic `LIP_QUALIFYING_FRACTION=0.65` discount on rebate accrual, hard horizon `MAX_HORIZON_DAYS=45`. Excluded series: sports player props (KXMLBHR/HIT/KS/etc), in-play (KXNHLFIRSTGOAL, KXNBASPREAD), intraday crypto/index, news-driven (KXLLM*, KXALBUMEQUIV), and all daily/weekly/monthly oil+gas (KXAAAGASD/M, KXWTID/M, KXBRENT*).
   - **Module 5 flb_residual** — favorite-longshot residual; **session-19 canonical form: always BUY the favorite side** (no SELL paths). Tuned: favorite band `[0.78, 0.97]`, longshot `[0.01, 0.22]`, max TTR 30d, Kelly 0.25, edge floor $0.003, min annualized EV 5%, min TTR 60min. Per-ticker cap 12, aggregate 200. **Audit-23.16**: per-Bürgi-band realised win rate tracking via `analytics.flb_band_breakdown` — surfaces band-specific underperformance before aggregate kill criterion trips.
@@ -837,6 +837,63 @@ and flb_config.
 Also: renamed dashboard KPI card "Positions (mark)" → "Positions
 (MTM)" to match operator's preference + the standard finance
 term + the table-column header naming.
+
+**F15 — Sports exclusion deep-dive + FLB symmetric coverage clarification.**
+Operator-prompted 2026-05-14 audit of the sports exclusion list.
+Empirical data showed:
+  * Player props: KXMLBKS lost -$40.56 in a single trade
+    (dominates lifetime losses). Mixed wins on KXNHLFIRSTGOAL
+    (+$0.36), KXMLBHIT (+$4.60). Clear evidence for exclusion.
+  * Spread/total (F14 addition): single-play whipsaw on
+    continuous quantity. Confirmed excluded.
+  * Game moneylines (KXNFLGAME, KXNBAGAME, etc.): NO bot fill
+    history → no empirical evidence for or against.
+  * Pre-match tennis (KXATPMATCH, KXITFMATCH, KXWTAMATCH, etc.):
+    same — theoretical exclusion only.
+
+Operator: "only exclude if you are pretty sure they're
+unprofitable; otherwise leave the door open for trial." Decision:
+
+  * **Re-enabled** (8+5 prefixes commented out, not deleted, so
+    audit trail stays):
+    - Game moneylines: KXNFLGAME, KXNBAGAME, KXNHLGAME,
+      KXMLBGAME, KXEPLMATCH, KXMLSMATCH, KXNCAAFGAME, KXNCAABGAME
+    - Pre-match tennis: KXATPMATCH, KXATPCHALLENGERMATCH,
+      KXITFMATCH, KXITFWMATCH, KXWTAMATCH
+  * **Still excluded** (clear evidence or structural variance):
+    - All player props (HR/K/hits/points/rebounds/goal-scorer/
+      first-goal/last-goal) — KXMLBKS evidence + single-event variance
+    - Spread/total (F14) — single-play whipsaw on margin/total
+    - In-play single-event (UFC fight, soccer goal, EPL goal,
+      MLS goal) — single-event flips
+    - Esports (DOTA2/LoL/CSGO/etc.) — operator-flagged 99:1 risk:reward
+    - Intraday crypto/index — news-driven
+    - Oil/gas (F9) — news-driven
+
+If empirical data later shows game moneylines or tennis are
+unprofitable (look at /analyze category=sports after ~30 settled
+fills), re-add to EXCLUDED_SERIES_PREFIXES. The commented-out
+entries make this trivial to revert.
+
+**F15 also added** (gap caught during the audit):
+  * KXNHLFIRSTGOAL and KXNHLLASTGOAL to the exclusion list — these
+    are first-goal-scorer / last-goal-scorer player props that
+    don't match the generic KXNHLGOAL prefix because of the
+    FIRST/LAST infix.
+
+**FLB symmetric coverage clarification:**
+Confirmed (and documented inline at flb_residual.py:326+) that
+FLB BUYS the favorite REGARDLESS of which side (YES or NO) is the
+favorite. The universe selector qualifies markets where either
+`yes_ask ∈ [0.78, 0.99]` OR `yes_bid ∈ [0.01, 0.22]` — same
+physical market from opposite perspectives. Last 24h: 942
+YES-favorite signals + 1361 NO-favorite signals = symmetric
+coverage. NEVER buys the longshot (Bürgi shows longshots are
+overpriced; buying them would be -EV).
+
+`TUNED_FAVORITE_MAX_PRICE` stays at 0.97 (audit-23.13 setting) —
+already accounts for spread+fee margin below 0.99. Edge_lo floor
+$0.003 catches anything thinner.
 
 ### Operator note: existing 1-3 ct LIP positions
 

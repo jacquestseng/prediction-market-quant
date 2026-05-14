@@ -8791,7 +8791,7 @@ def _page_positions(query: dict | None = None) -> str:
         )
     else:
         bankroll_label_sub = f"{flt_mode or 'active mode'} · paper notional + realised"
-    # Positions (mark) — matches Kalshi UI's "Positions" number exactly:
+    # Positions (MTM) — matches Kalshi UI's "Positions" number exactly:
     # cost basis + unrealised. The /now page already has this card; we
     # add it here too so cross-checking against Kalshi works on either
     # page without page-switching.
