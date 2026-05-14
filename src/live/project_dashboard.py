@@ -739,12 +739,30 @@ def _resolve_hours(query: dict, *, default: int = 168) -> int:
 def _filter_persistence_script() -> str:
     """JS that hydrates the filter bar from localStorage, applies
     selections to the current URL, and rewrites in-app nav links so
-    filters travel between tabs."""
+    filters travel between tabs.
+
+    Audit-23.18 F21:
+      * DEFAULTS.mode = 'live' (was 'all') — operator's explicit
+        request: live should be the default.
+      * Mode-toggle click handlers use EVENT DELEGATION on document.body
+        instead of per-button addEventListener. Pre-F21 the soft-refresh
+        swap of `pmq-header` every 5s replaced the toggle DOM, leaving
+        the new buttons with no click handlers — clicking Paper after
+        the first swap would either fail to register or do something
+        unexpected. With delegation the handler stays on body and
+        catches clicks on any descendant `.mode-toggle-btn`, even after
+        swaps.
+      * After each soft-refresh, re-apply `data-mode-view` from server's
+        rendered active state. Without this the body tint can stay on
+        the prior mode after a swap.
+    """
     return '''
     <script>
     (function() {
       const KEY = 'pmq_filters_v1';
-      const DEFAULTS = {mode: 'all', venue: 'all', period: '30'};
+      // Audit-23.18 F21: default mode is 'live'. Operator's primary
+      // use is live trading; paper is the explicit opt-in.
+      const DEFAULTS = {mode: 'live', venue: 'all', period: '30'};
       function load() {
         try { return Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem(KEY) || '{}')); }
         catch(e) { return Object.assign({}, DEFAULTS); }
@@ -757,7 +775,7 @@ def _filter_persistence_script() -> str:
           const u = new URL(url, window.location.origin);
           if (!u.pathname.startsWith('/')) return url;
           // Only inject for routes we know support these params.
-          const filterable = ['/now','/positions','/fills','/funnel','/performance','/markets','/trace','/risk','/system','/alerts','/analyze'];
+          const filterable = ['/overview','/now','/positions','/fills','/funnel','/performance','/markets','/trace','/risk','/system','/alerts','/analyze'];
           if (!filterable.includes(u.pathname)) return url;
           for (const k of Object.keys(state)) {
             if (state[k] && state[k] !== 'all') u.searchParams.set(k, state[k]);
@@ -775,28 +793,64 @@ def _filter_persistence_script() -> str:
       }
       save(state);
 
-      // Apply to mode toggle (segmented control in app header)
-      const toggle = document.querySelector('[data-mode-toggle]');
-      if (toggle) {
+      // Apply visual `active` class to whichever toggle button matches
+      // the current state. Server already renders this correctly on
+      // first paint; this is a no-op fallback that ALSO runs after
+      // each soft-refresh swap.
+      function syncToggleActive() {
+        const toggle = document.querySelector('[data-mode-toggle]');
+        if (!toggle) return;
         toggle.querySelectorAll('.mode-toggle-btn').forEach(btn => {
           const m = btn.getAttribute('data-mode');
-          if (m === state.mode) btn.classList.add('active');
-          btn.addEventListener('click', (e) => {
-            e.preventDefault();
-            state.mode = m;
-            save(state);
-            const params = new URLSearchParams(window.location.search);
-            if (m !== 'all') params.set('mode', m);
-            else params.delete('mode');
-            window.location.search = '?' + params.toString();
-          });
+          // Live and demo both light up the "live" button (demo = real
+          // orders against the demo env, conceptually still live-class).
+          const matches = (m === state.mode) ||
+                          (m === 'live' && state.mode === 'demo');
+          btn.classList.toggle('active', matches);
         });
       }
+      syncToggleActive();
+
+      // Audit-23.18 F21: EVENT DELEGATION so clicks survive DOM swaps.
+      // Bind ONCE on document.body; the handler catches every
+      // mode-toggle-btn click regardless of when its DOM node was
+      // inserted. Without this, the 5s soft-refresh of `pmq-header`
+      // replaced the buttons and the per-element listeners were lost.
+      document.body.addEventListener('click', (e) => {
+        const btn = e.target && e.target.closest && e.target.closest('.mode-toggle-btn');
+        if (!btn) return;
+        const m = btn.getAttribute('data-mode');
+        if (!m) return;
+        e.preventDefault();
+        state.mode = m;
+        save(state);
+        const params = new URLSearchParams(window.location.search);
+        if (m !== 'all') params.set('mode', m);
+        else params.delete('mode');
+        window.location.search = '?' + params.toString();
+      });
 
       // Tint the page chrome based on mode — paper subdued, live red,
       // demo amber. Visual reinforcement so the operator always knows
       // what bucket they're inspecting.
-      document.body.setAttribute('data-mode-view', state.mode);
+      function syncBodyTint() {
+        document.body.setAttribute('data-mode-view', state.mode);
+      }
+      syncBodyTint();
+
+      // After every soft-refresh swap (driven by the polling code
+      // below), re-sync the toggle active state + body tint. Using
+      // MutationObserver on pmq-header catches the replaceWith.
+      const headerObserver = new MutationObserver(() => {
+        syncToggleActive();
+        syncBodyTint();
+      });
+      const headerEl = document.getElementById('pmq-header');
+      if (headerEl && headerEl.parentNode) {
+        headerObserver.observe(headerEl.parentNode, {
+          childList: true, subtree: false,
+        });
+      }
 
       // Apply to in-page filter bar selects (venue + period)
       const bar = document.querySelector('[data-filter-bar]');
