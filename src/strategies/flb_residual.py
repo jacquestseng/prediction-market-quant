@@ -662,12 +662,33 @@ class FLBResidualStrategy(Strategy):
         disaster class can recur on data-quality regressions where
         Kalshi serves a market without expiration_time. Now: fall back
         to close_time; if BOTH missing, refuse to trade (fail-CLOSED).
+
+        Audit-24 P14 (2026-05-15): use ``close_time`` as the PRIMARY
+        deadline, falling back to ``expiration_time`` only if
+        close_time is missing. close_time = trading stops + position
+        locks; expiration_time = Kalshi's hard deadline to determine
+        the outcome (often DAYS later for daily political markets).
+        Pre-fix, KXVOTEHUBTRUMPUPDOWN-26MAY14 displayed "6.3d horizon"
+        and passed all TTR checks even though trading had already
+        closed — close_time was May 15 03:59 but expiration_time was
+        May 21 14:00. The bot was placing post-only orders against
+        a closed market. close_time is the right "tradeable until"
+        signal.
+
+        Status check: explicitly refuse markets not in active/open
+        state. Pre-fix relied on the universe selector's status
+        check, but FLB's per-quote filter never re-verified once a
+        market was in the active set — so a mid-session close
+        transition would leak orders.
         """
-        deadline = market.expiration_time or market.close_time
+        # Audit-24 P14: status gate. If trading has stopped, no entry.
+        if market.status not in ("active", "open"):
+            return False
+        # Prefer close_time (trading stops) over expiration_time
+        # (Kalshi's outcome-determination deadline, often days later).
+        deadline = market.close_time or market.expiration_time
         if deadline is None:
-            # Fail-CLOSED: refuse to trade markets with no expiry data.
-            # Conservative — better to skip a few markets than risk
-            # the sports-prop adverse-selection class.
+            # Fail-CLOSED: refuse to trade markets with no deadline data.
             return False
         now = datetime.now(timezone.utc)
         seconds = (deadline - now).total_seconds()
@@ -695,12 +716,10 @@ class FLBResidualStrategy(Strategy):
 
         Returns True if the market passes ALL tier gates.
         """
-        # Compute time-to-close in hours. Audit-23.13: fall back to
-        # close_time when expiration_time is missing so the per-tier
-        # TTC floor still applies (pre-fix ttc_hours=None skipped the
-        # TIER_MIN_TTC_MINUTES check at line 637 below, leaving a hole
-        # in the long-term 120-min floor).
-        deadline = market.expiration_time or market.close_time
+        # Compute time-to-close in hours. Audit-24 P14: prefer
+        # close_time over expiration_time (trading-stop deadline, not
+        # outcome-determination deadline). See _time_horizon_acceptable.
+        deadline = market.close_time or market.expiration_time
         if deadline is not None:
             now = datetime.now(timezone.utc)
             ttc_hours = max(0, (deadline - now).total_seconds() / 3600.0)
@@ -773,16 +792,19 @@ class FLBResidualStrategy(Strategy):
         comparison.
 
         Audit-23.13: fail-CLOSED when expiration_time is None, matching
-        `_time_horizon_acceptable`'s posture. Pre-fix this returned True
-        (= allow) while time-horizon returned False (= reject), so if
-        call order ever changed the EV gate would silently wave through
-        markets with no resolution time. Consistent fail-closed across
-        all time-derived gates.
+        `_time_horizon_acceptable`'s posture.
+        Audit-24 P14: use close_time as the "capital lockup" deadline
+        (when the position locks). expiration_time can be days later
+        than close_time for daily political markets; using it
+        understated the annualized EV by a 6x factor for KXVOTEHUB-
+        TRUMPUPDOWN-class markets, letting marginal trades through
+        the 5% gate when their true lockup was actually 1 day.
         """
-        if market.expiration_time is None:
+        deadline = market.close_time or market.expiration_time
+        if deadline is None:
             return False
         now = datetime.now(timezone.utc)
-        days = (market.expiration_time - now).total_seconds() / 86400.0
+        days = (deadline - now).total_seconds() / 86400.0
         if days <= 0:
             return False
         if cost <= Decimal("0"):
@@ -797,10 +819,12 @@ class FLBResidualStrategy(Strategy):
         # Tight SE => high base confidence; SE 0.005 -> 0.95, SE 0.05 -> 0.5
         se = cal.win_rate_se
         base = max(0.4, min(0.95, 1.0 - 5.0 * se))
-        if market.expiration_time is None:
+        # Audit-24 P14: prefer close_time over expiration_time.
+        deadline = market.close_time or market.expiration_time
+        if deadline is None:
             return base
         now = datetime.now(timezone.utc)
-        secs = (market.expiration_time - now).total_seconds()
+        secs = (deadline - now).total_seconds()
         if secs <= 0:
             return 0.0
         if secs < 3600:
@@ -812,10 +836,12 @@ class FLBResidualStrategy(Strategy):
         return base
 
     def _horizon(self, market: Market) -> int:
-        if market.expiration_time is None:
+        # Audit-24 P14: prefer close_time over expiration_time.
+        deadline = market.close_time or market.expiration_time
+        if deadline is None:
             return 7 * 86400
         now = datetime.now(timezone.utc)
-        return max(60, int((market.expiration_time - now).total_seconds()))
+        return max(60, int((deadline - now).total_seconds()))
 
 
 # ---- Manifest (audit-24 P3) ----------------------------------------------

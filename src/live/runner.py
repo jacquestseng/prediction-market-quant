@@ -3560,12 +3560,17 @@ class Runner:
                     continue
                 yes_ask = Decimal("1") - no_bid
                 mid = ((yes_bid + yes_ask) / Decimal("2")).quantize(Decimal("0.0001"))
-                # Session-18: persist expiration so dashboard "time to
-                # resolve" works for open positions. Use expiration_time
-                # if set, else fall back to close_time.
+                # Audit-24 P14: persist close_time (trading deadline)
+                # not expiration_time (Kalshi's outcome-determination
+                # deadline, can be days later). The dashboard's "time
+                # to resolve" should reflect when the POSITION LOCKS,
+                # not when Kalshi might finalize the outcome.
+                # KXVOTEHUBTRUMPUPDOWN-26MAY14 had close=May 15 but
+                # expiration=May 21; dashboard showed "6.3d horizon"
+                # for a position that was actually about to lock in 1h.
                 expires_dt = (
-                    getattr(market, "expiration_time", None)
-                    or getattr(market, "close_time", None)
+                    getattr(market, "close_time", None)
+                    or getattr(market, "expiration_time", None)
                 )
                 expires_ts = expires_dt.isoformat() if expires_dt else None
                 db.upsert_market_mid(
