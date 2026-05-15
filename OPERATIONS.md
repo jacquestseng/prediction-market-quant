@@ -10,6 +10,32 @@ the live state. This file tells you *what to do*; STATE tells you
 
 ---
 
+## Audit-25 quick reference
+
+**Active strategy**: `flb_residual` (the alpha, live on Kalshi).
+**Paper-mode override**: `triangular_arb` (new, paper-only until
+forward-test gate clears with 30 settled fills + positive CLV).
+**Disabled**: `lip_mm`, `informed_flow_fader`, `cross_venue_*` (3).
+
+**Verify audit-25 is live** (the runner is using the new code path):
+```powershell
+venv\Scripts\python.exe scripts\check_audit25_live.py
+```
+Expects: `[OK] All recent FLB signals carry the audit-25 marker`.
+Look for `ttr=Xd kelly_mult=Y` in any FLB signal's rationale.
+
+**Explore alternative tunings** (without changing prod):
+- Open dashboard → `/lab` tab → adjust curve params → re-run
+- Or CLI: `venv\Scripts\python.exe scripts\ab_test_audit25.py`
+
+**Promote triangular_arb to live** (after ≥30 paper fills + positive CLV):
+```powershell
+pmq clear-module-mode triangular_arb
+pmq stop; pmq start
+```
+
+---
+
 ## External data — what to provide and where
 
 **1. CME FedWatch** (unblocks Module 1 `cme_macro` — currently deferred)

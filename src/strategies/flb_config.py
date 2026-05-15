@@ -125,6 +125,201 @@ TUNED_EDGE_FLOOR_DOLLARS = Decimal("0.003")
 # locking $50 for 30d earning <1% = $0.04 EV: not worth the variance.
 TUNED_MIN_ANNUALIZED_EV_PCT = 0.05
 
+
+# ---- Audit-25 RETURN-INCREASE: TTR-aware edge floor ----
+#
+# The Bayesian calibrator's `edge_lo` (95% CI lower bound) is
+# systematically conservative — see the audit-23.11 empirical
+# TTR-bucketed data:
+#
+#   1-6h:  realized ROI +0.89%, avg fill $0.85 ⇒ realised cents ≈ $0.008
+#   6-24h: realized ROI +12.28% ⇒ realised cents ≈ $0.104
+#   1-7d:  realized ROI +15.72% ⇒ realised cents ≈ $0.133
+#
+# All three buckets had edge_lo passing the $0.003 floor at entry,
+# but the REALIZED edge on long-TTR markets was 15-40x larger than
+# the floor. This means the calibrator is most conservative on the
+# highest-ROI bucket — and the static $0.003 floor blocks marginal
+# long-TTR opportunities that would have realised ~$0.13/contract.
+#
+# Della Vedova 2026 (research/papers/dellavedova_2026_execution_not_information.pdf
+# §4) confirms the structural cause: 70% of bot edge is lifecycle
+# timing — early entry has more residual mispricing because price
+# discovery hasn't compressed it yet. A long-TTR favorite with
+# edge_lo=$0.0018 is empirically a BETTER trade than a 1h favorite
+# with edge_lo=$0.005.
+#
+# Implementation: keep the $0.003 floor for short-TTR (where the
+# audit-23.11 ROI was marginal) and relax to $0.0015 for the
+# sweet-spot bucket (≥ LIFECYCLE_FULL_SIZE_DAYS = 5d). The midband
+# (1-5d) interpolates linearly.
+#
+# Safety properties:
+#   - Floor never goes BELOW $0.0015 (50% of base). The calibrator's
+#     SE is the deeper safety — edge_lo is CI-lower already.
+#   - Sweet-spot relaxation only kicks in beyond 1d TTR. The 1h-1d
+#     band keeps the full floor (audit-23.11 showed this band is
+#     marginal even with the current threshold).
+#   - lifecycle_multiplier still SHRINKS short-TTR size, so the
+#     combined effect is: short-TTR trades stay rare (high bar
+#     to enter) AND small when they do; long-TTR trades become
+#     more accessible AND full-sized.
+EDGE_FLOOR_SWEET_SPOT_DOLLARS = Decimal("0.0015")  # half base
+EDGE_FLOOR_RELAX_START_DAYS = 1.0   # below 1d ⇒ full floor
+EDGE_FLOOR_RELAX_FULL_DAYS = 5.0    # at/above 5d ⇒ relaxed floor
+
+
+def edge_floor_for(ttr_days):
+    """Return the per-TTR edge floor as a Decimal.
+
+    < EDGE_FLOOR_RELAX_START_DAYS  → TUNED_EDGE_FLOOR_DOLLARS (full)
+    ≥ EDGE_FLOOR_RELAX_FULL_DAYS   → EDGE_FLOOR_SWEET_SPOT_DOLLARS (50%)
+    between                        → linear interpolation
+
+    Bad input (None / negative / NaN) → full floor (fail-CLOSED on
+    edge floor; the lifecycle_multiplier already fails-OPEN on size
+    so the two policies are intentionally asymmetric — be tight on
+    entry, lenient on size).
+    """
+    if ttr_days is None:
+        return TUNED_EDGE_FLOOR_DOLLARS
+    try:
+        d = float(ttr_days)
+    except (TypeError, ValueError):
+        return TUNED_EDGE_FLOOR_DOLLARS
+    if d != d or d <= EDGE_FLOOR_RELAX_START_DAYS:
+        return TUNED_EDGE_FLOOR_DOLLARS
+    if d >= EDGE_FLOOR_RELAX_FULL_DAYS:
+        return EDGE_FLOOR_SWEET_SPOT_DOLLARS
+    # Linear interpolation between the two floors
+    span = EDGE_FLOOR_RELAX_FULL_DAYS - EDGE_FLOOR_RELAX_START_DAYS
+    frac = (d - EDGE_FLOOR_RELAX_START_DAYS) / span
+    base = float(TUNED_EDGE_FLOOR_DOLLARS)
+    sweet = float(EDGE_FLOOR_SWEET_SPOT_DOLLARS)
+    interp = base + (sweet - base) * frac
+    return Decimal(str(round(interp, 6)))
+
+
+# ---- Della Vedova lifecycle-timing multiplier (audit-25) ----
+#
+# Della Vedova 2026 (research/papers/dellavedova_2026_execution_not_information.pdf)
+# decomposes Polymarket bot edge into ~70% lifecycle timing (entering
+# BEFORE the discovery-phase compression) and ~30% spread capture. The
+# median profitable bot trade is 8.1 days before resolution; trades
+# entered <1 day before resolution have markedly lower realized edge
+# even when the Bayesian calibrator emits the same `edge_lo`.
+#
+# Empirical TTR-bucketed FLB ROI from the audit-23.11 changelog
+# (the same data that drove the 60-min lower bound + 30-day upper
+# bound):
+#     <1h:    ROI -1.65%   (blocked by MIN_TTR_MINUTES=60)
+#     1-6h:   ROI +0.89%   (kept but marginal)
+#     6-24h:  ROI +12.28%
+#     1-7d:   ROI +15.72%  (the Della Vedova sweet spot)
+#     7-30d:  unobserved at the time but capped by MAX_TTR_DAYS
+#
+# The implementation strategy: leave the calibrator's `edge_lo`
+# untouched (it's the canonical edge estimate, used by both the
+# annualized-EV gate and downstream sizing), and apply a separate
+# multiplier to Kelly sizing for short-TTR markets. This is the
+# safest possible integration:
+#
+#   - Never INCREASES position size beyond what Kelly would deploy.
+#   - Sweet-spot trades (TTR ≥ LIFECYCLE_FULL_SIZE_DAYS) are unchanged
+#     (multiplier = 1.0).
+#   - Shorter-TTR trades get a proportional size reduction matching
+#     the empirical ROI gap.
+#   - Does not change which markets pass filters (no feedback into
+#     the annualized-EV gate or edge floor).
+#   - Reverts trivially: set LIFECYCLE_SIZE_FLOOR = 1.0 to disable.
+#
+# Curve choice: piecewise linear from a floor at the lower end of the
+# kept band (1-6h) to 1.0 at the sweet spot. Continuous (no cliff at
+# bucket boundaries) so a market with TTR right at the boundary
+# doesn't get a 0.4 vs 1.0 step jump.
+#
+# Tuned constants below are calibrated to the empirical ROI gap:
+#   ROI(1-6h) / ROI(1-7d) ≈ 0.89 / 15.72 ≈ 0.057, but the sample is
+#   small (n=64 at 1-6h vs n=7 at 1-7d). A floor of 0.40 is more
+#   conservative than the raw ratio — we don't want to reduce position
+#   size to a point where it never accumulates statistical evidence.
+#   At 0.40 floor + per-event cap, a short-TTR trade still earns
+#   meaningful per-contract economics while sizing reflects the
+#   weaker empirical confidence.
+
+# Below this TTR the multiplier hits its FLOOR. Matches the existing
+# MIN_TIME_TO_RESOLUTION_MINUTES (60 min = 1/24 day).
+LIFECYCLE_SHORT_TTR_DAYS = 1.0 / 24.0  # 1 hour
+
+# At or above this TTR the multiplier is 1.0 (no reduction). Della
+# Vedova's median profitable bot trade is 8.1d — using 5d as the
+# "full size" floor captures the bulk of the sweet spot without
+# being so high that most FLB candidates get penalised. The
+# annualized-EV gate already filters thin-edge long-TTR markets.
+LIFECYCLE_FULL_SIZE_DAYS = 5.0
+
+# Minimum multiplier at the short end. 0.4 = -60% size reduction for
+# 1-hour-TTR markets. See empirical justification above.
+LIFECYCLE_SIZE_FLOOR = 0.40
+
+# Universe-ranker bonus exponent. When the watchlist is bandwidth-
+# limited (LIP universe probe = 200 markets), FLB's universe
+# contributor sorts candidates by `edge_lo × lifecycle_priority(ttr)`
+# so longer-TTR favorites get scheduled first WITHIN the same edge
+# band. Exponent < 1.0 dampens the effect so a tiny-edge long-TTR
+# market doesn't crowd out a fat-edge short-TTR one. Pinned to the
+# multiplier curve so the priority sort is consistent with the
+# sizing curve.
+LIFECYCLE_PRIORITY_EXPONENT = 0.5
+
+
+def lifecycle_multiplier(ttr_days: float) -> float:
+    """Della Vedova (2026) lifecycle-timing Kelly multiplier.
+
+    Returns a scalar in ``[LIFECYCLE_SIZE_FLOOR, 1.0]`` that callers
+    multiply by their Kelly-derived contract count. The multiplier is
+    NEVER >1.0 — short-TTR trades shrink, sweet-spot trades stay at
+    the Kelly target.
+
+    Curve:
+      ttr_days <= LIFECYCLE_SHORT_TTR_DAYS  ⇒ LIFECYCLE_SIZE_FLOOR
+      ttr_days >= LIFECYCLE_FULL_SIZE_DAYS  ⇒ 1.0
+      between  ⇒ linear interpolation
+
+    NaN / negative / None inputs return 1.0 (no penalty — fail-OPEN
+    on bad input is intentional; the existing MIN_TIME_TO_RESOLUTION
+    gate already handled the malformed-data class).
+    """
+    if ttr_days is None:
+        return 1.0
+    try:
+        d = float(ttr_days)
+    except (TypeError, ValueError):
+        return 1.0
+    if d != d:  # NaN check
+        return 1.0
+    if d <= LIFECYCLE_SHORT_TTR_DAYS:
+        return float(LIFECYCLE_SIZE_FLOOR)
+    if d >= LIFECYCLE_FULL_SIZE_DAYS:
+        return 1.0
+    # Linear interpolate from FLOOR @ SHORT_TTR_DAYS to 1.0 @ FULL_DAYS
+    span = LIFECYCLE_FULL_SIZE_DAYS - LIFECYCLE_SHORT_TTR_DAYS
+    frac = (d - LIFECYCLE_SHORT_TTR_DAYS) / span
+    return float(LIFECYCLE_SIZE_FLOOR + (1.0 - LIFECYCLE_SIZE_FLOOR) * frac)
+
+
+def lifecycle_priority(ttr_days: float) -> float:
+    """Universe-ranker companion to ``lifecycle_multiplier``. Returns
+    a value in ``[0, 1]`` derived from the same curve but with a
+    dampening exponent so the universe sort doesn't completely
+    crowd out short-TTR opportunities — they still get scheduled,
+    just after longer-TTR siblings in the same edge band."""
+    base = lifecycle_multiplier(ttr_days)
+    if base <= 0:
+        return 0.0
+    return float(base ** LIFECYCLE_PRIORITY_EXPONENT)
+
+
 # ---- Near-expiry filter (session-19 audit) ----
 # Skip new entries on markets resolving within this many MINUTES.
 #

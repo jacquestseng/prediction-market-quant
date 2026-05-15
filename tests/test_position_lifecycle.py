@@ -409,3 +409,98 @@ def test_summary_avg_capital_locked_uses_dollar_days():
     avg = summary["avg_capital_locked_usd"]
     assert avg is not None
     assert 95.0 < avg < 105.0  # tolerance for clock skew
+
+
+
+# ---- Audit-25: multi-entry price tracking ------------------------------
+
+
+def test_single_entry_has_n_entry_prices_one():
+    """A position with one fill has exactly one entry price."""
+    _wipe_test_data()
+    _seed_fill(ticker="POS-1E", action="buy", qty=10, price="0.55")
+    pos = [p for p in list_positions() if p.market_ticker == "POS-1E"]
+    assert len(pos) == 1
+    p = pos[0]
+    assert p.n_entry_prices == 1
+    assert p.min_open_price == Decimal("0.5500")
+    assert p.max_open_price == Decimal("0.5500")
+
+
+def test_multi_entry_same_price_collapses_to_one():
+    """Two fills at IDENTICAL price → n_entry_prices=1, since the
+    tooltip cares about distinct prices, not distinct fills."""
+    _wipe_test_data()
+    _seed_fill(ticker="POS-SAME", action="buy", qty=5, price="0.55")
+    _seed_fill(ticker="POS-SAME", action="buy", qty=8, price="0.55")
+    pos = [p for p in list_positions() if p.market_ticker == "POS-SAME"]
+    assert len(pos) == 1
+    p = pos[0]
+    assert p.n_fills == 2
+    assert p.n_entry_prices == 1, (
+        "identical-price fills should not look like multi-entry"
+    )
+
+
+def test_multi_entry_different_prices_tracked():
+    """Two fills at DIFFERENT prices → n_entry_prices=2 + min/max."""
+    _wipe_test_data()
+    _seed_fill(ticker="POS-MULTI", action="buy", qty=24, price="0.81")
+    _seed_fill(ticker="POS-MULTI", action="buy", qty=5,  price="0.88")
+    pos = [p for p in list_positions() if p.market_ticker == "POS-MULTI"]
+    assert len(pos) == 1
+    p = pos[0]
+    assert p.net_yes == 29
+    assert p.n_entry_prices == 2
+    assert p.min_open_price == Decimal("0.8100")
+    assert p.max_open_price == Decimal("0.8800")
+    # Weighted avg = (24*0.81 + 5*0.88) / 29 = (19.44 + 4.40) / 29 = 0.82207
+    assert abs(p.avg_fill_price - Decimal("0.8221")) < Decimal("0.0002")
+
+
+def test_partial_close_shrinks_entry_prices_via_fifo():
+    """FIFO close removes the oldest open lot first — partial close
+    of the cheapest entry should leave the more-expensive entry
+    visible as the open price."""
+    _wipe_test_data()
+    base_ts = "2026-05-15T12:00:00+00:00"
+    later_ts = "2026-05-15T13:00:00+00:00"
+    close_ts = "2026-05-15T14:00:00+00:00"
+    _seed_fill(ticker="POS-FIFO", action="buy",  qty=10, price="0.50",
+               ts=base_ts)
+    _seed_fill(ticker="POS-FIFO", action="buy",  qty=10, price="0.60",
+               ts=later_ts)
+    # Sell 10 — FIFO closes the $0.50 lot first
+    _seed_fill(ticker="POS-FIFO", action="sell", qty=10, price="0.65",
+               ts=close_ts)
+    pos = [p for p in list_positions() if p.market_ticker == "POS-FIFO"]
+    assert len(pos) == 1
+    p = pos[0]
+    assert p.net_yes == 10
+    assert p.n_entry_prices == 1, (
+        f"FIFO should leave only the $0.60 lot open; "
+        f"got n_entry_prices={p.n_entry_prices}"
+    )
+    assert p.min_open_price == Decimal("0.6000")
+    assert p.max_open_price == Decimal("0.6000")
+    assert p.avg_fill_price == Decimal("0.6000")
+
+
+def test_no_axis_position_yes_equivalent_range():
+    """A BUY NO @ $0.85 has yes_eq = $0.15. Two NO fills at $0.80
+    and $0.85 → yes_eq ranges [0.15, 0.20]. The Position stores
+    YES-equivalent prices so the dashboard's de-conversion math
+    works consistently."""
+    _wipe_test_data()
+    _seed_fill(ticker="POS-NO", side="no", action="buy", qty=10,
+               price="0.80")
+    _seed_fill(ticker="POS-NO", side="no", action="buy", qty=10,
+               price="0.85")
+    pos = [p for p in list_positions() if p.market_ticker == "POS-NO"]
+    assert len(pos) == 1
+    p = pos[0]
+    assert p.net_yes == -20  # short YES = long NO
+    assert p.n_entry_prices == 2
+    # yes-eq of NO @ $0.80 = 0.20; yes-eq of NO @ $0.85 = 0.15
+    assert p.min_open_price == Decimal("0.1500")
+    assert p.max_open_price == Decimal("0.2000")

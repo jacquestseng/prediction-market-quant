@@ -20,10 +20,13 @@ if PROJECT_ROOT not in sys.path:
 
 
 def test_registry_lists_all_seven_strategies():
-    """Audit-24 P3: the registry must export exactly the 7 strategies
-    that existed at refactor time. Adding a new strategy means adding
-    to ALL_MANIFESTS; deletions go through a PR that explicitly removes
-    BOTH the strategy file AND its registry entry."""
+    """Audit-24 P3 (updated audit-25): the registry exports the
+    canonical strategy set. Adding a new strategy means adding to
+    ALL_MANIFESTS; deletions go through a PR that explicitly removes
+    BOTH the strategy file AND its registry entry.
+
+    Audit-25 added triangular_arb (Module 11). The test name is
+    preserved for git-blame continuity even though the set is now 8."""
     from src.strategies.registry import ALL_MANIFESTS
     ids = [m.module_id for m in ALL_MANIFESTS]
     assert set(ids) == {
@@ -31,6 +34,7 @@ def test_registry_lists_all_seven_strategies():
         "flb_residual",
         "cme_macro",
         "informed_flow_fader",
+        "triangular_arb",  # Audit-25
         "cross_venue_lead_lag",
         "cross_venue_retail_fade",
         "cross_venue_calibration_residual",

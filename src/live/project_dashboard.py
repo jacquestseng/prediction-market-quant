@@ -410,6 +410,55 @@ input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px 
   background: var(--bg-2); color: var(--fg-1); border: 1px solid var(--border);
   font-family: 'JetBrains Mono', monospace;
 }
+/* Audit-25: exposure-cap bars (per-event, per-category, per-module).
+ * The pre-audit-25 bars were 8px tall with no cap-line indicator
+ * and tight spacing — over-cap positions were hard to spot. New
+ * bars are 12px, have a vertical 100%-cap marker, and use a more
+ * visible gradient. */
+.cap-bar-row {
+  display: flex; align-items: center; gap: 12px;
+  padding: 4px 0; border-bottom: 1px solid var(--border);
+}
+.cap-bar-row:last-child { border-bottom: 0; }
+.cap-bar-row .cap-label {
+  font-size: 11px; color: var(--fg-1);
+  font-family: 'JetBrains Mono', monospace;
+  width: 8rem; flex-shrink: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.cap-bar-track {
+  position: relative; flex: 1;
+  height: 12px; background: var(--bg-2);
+  border-radius: 6px; overflow: hidden;
+  border: 1px solid var(--border);
+}
+.cap-bar-fill {
+  height: 100%; border-radius: 5px;
+  transition: width 200ms ease-out;
+  background-image: linear-gradient(180deg,
+    rgba(255,255,255,0.10) 0%, rgba(0,0,0,0.10) 100%);
+}
+/* 100%-of-cap marker line — sits above the fill so it's visible
+ * even when bar is at 0%. Slightly inset to feel like an axis mark. */
+.cap-bar-track::after {
+  content: "";
+  position: absolute; top: -2px; bottom: -2px; right: 0;
+  width: 1px; background: var(--fg-3);
+  opacity: 0.45;
+}
+.cap-bar-amount {
+  font-size: 11px; color: var(--fg-1);
+  font-family: 'JetBrains Mono', monospace;
+  width: 5.5rem; text-align: right; flex-shrink: 0;
+}
+.cap-bar-pct {
+  font-size: 11px; color: var(--fg-1);
+  font-family: 'JetBrains Mono', monospace;
+  min-width: 3rem; text-align: right;
+  display: flex; align-items: center; gap: 4px; justify-content: flex-end;
+}
+.cap-bar-pct.over { color: var(--bad); font-weight: 600; }
+.cap-bar-pct.warn { color: var(--warn); }
 /* Better chart annotation hint (replaces awkward inline subtitle text) */
 .chart-hint {
   font-size: 11px; color: var(--fg-2); font-weight: 400;
@@ -523,6 +572,10 @@ _NAV_ITEMS = [
     ("/markets", "Markets", "configure"),
     ("/strategies", "Strategies", "configure"),
     ("/promotion", "Gates", "ops"),
+    # Audit-25: /lab — A/B simulator for the audit-25 lifecycle
+    # multiplier + TTR-aware edge floor. Lets the operator explore
+    # alternative tunings before changing flb_config.py.
+    ("/lab", "Lab", "ops"),
     ("/system", "System", "ops"),
 ]
 # Audit-23.13: /backtests removed from primary nav (still accessible
@@ -937,13 +990,26 @@ def _health_beacon() -> str:
             fills_today = c.fetchone()["n"] or 0
     except Exception:
         pass
-    # Recent critical alerts
+    # Recent critical alerts.
+    # Audit-25: was using SQLite `datetime('now','-1 hour')` for the
+    # cutoff, which returns `2026-05-15 07:35:00` (space separator)
+    # while alert ts is stored as ISO 8601 with `T` (e.g.
+    # `2026-05-15T01:34:51+00:00`). String comparison then treats
+    # `T` > ` ` lexicographically, so EVERY alert from the same date
+    # matched `ts > cutoff` regardless of actual time. Result: the
+    # "CRITICAL · N alerts (1h)" beacon stayed lit indefinitely
+    # showing the cumulative same-day count. Use a Python-side ISO
+    # cutoff that lexicographically aligns with the stored format.
     n_crit = 0
     try:
+        cutoff_iso = (
+            datetime.now(timezone.utc) - timedelta(hours=1)
+        ).isoformat()
         with db.cursor() as c:
             c.execute(
                 "SELECT COUNT(*) AS n FROM alerts "
-                "WHERE severity='critical' AND ts > datetime('now','-1 hour')"
+                "WHERE severity='critical' AND ts > ?",
+                (cutoff_iso,),
             )
             n_crit = c.fetchone()["n"] or 0
     except Exception:
@@ -2480,6 +2546,15 @@ def _reconciliation_drift_summary() -> Optional[dict]:
             note_txt = (r.get("note") or "")
             # Skip self-capped balance rows entirely
             if "self-capped" in note_txt:
+                continue
+            # Audit-25: skip balance-source baseline rows (bot_value is
+            # NULL ⇒ uncapped mode where there's nothing meaningful to
+            # compare against; reconcile_balance records a baseline
+            # row without alerting). Also skip rows explicitly tagged
+            # "baseline".
+            if r.get("source") == "balance" and r.get("bot_value") is None:
+                continue
+            if "baseline" in note_txt.lower():
                 continue
             non_zero = False
             try:
@@ -4210,26 +4285,92 @@ def _page_now(query: dict | None = None) -> str:
         worst = recon.get("worst") or {}
         d_src = worst.get("source", "unknown")
         d_drift = worst.get("drift", "")
+        d_kalshi = worst.get("kalshi_value", "")
+        d_bot = worst.get("bot_value", "")
         d_ts = _fmt_pt_short(worst.get("ts"))
+        # Audit-25: source-specific explanations so the operator
+        # understands what the drift number means + what to do.
+        _explain_map = {
+            "balance": (
+                "Venue cash vs bot's internal cash-tracking model. "
+                "Means a fill landed on the venue that the bot hasn't "
+                "ingested OR a manual deposit/withdrawal."
+            ),
+            "fills": (
+                "Count of REST fills vs local fills table. The 5-min "
+                "reconcile_fills_fast backfills missing rows; "
+                "persistent drift means the backfill is failing."
+            ),
+            "positions": (
+                "Per-ticker position count vs Kalshi REST. CRITICAL "
+                "when the bot is blind to a real exposure. Check "
+                "scripts/audit_23_18_repair.py and STOP_FOR_USER.md."
+            ),
+            "orders": (
+                "Resting orders mismatch with Kalshi REST. Usually "
+                "self-heals within 5 min reconcile cycle."
+            ),
+        }
+        _explain = _explain_map.get(d_src, "")
+        _values_line = ""
+        if d_kalshi or d_bot:
+            _values_line = (
+                f'<span class="mono">venue={d_kalshi or "—"}</span> · '
+                f'<span class="mono">internal={d_bot or "—"}</span> · '
+            )
         drift_banner_html = (
             f'<div class="surface p-3 mb-3" '
             f'style="border-left:4px solid var(--bad,#e11d48);">'
+            f'<div class="flex items-baseline justify-between">'
             f'<div class="text-sm bad" style="font-weight:600;">'
-            f'⚠ Reconciliation drift detected'
+            f'⚠ Reconciliation drift · '
+            f'<span class="mono">{html.escape(str(d_src))}</span>'
             f'</div>'
-            f'<div class="text-xs" style="color:var(--fg-2);">'
-            f'source <span class="mono">{d_src}</span>: '
-            f'<span class="mono">{d_drift}</span> (last seen {d_ts}) · '
-            f'<a href="/system">/system</a> for full reconciliation table'
+            f'<div class="text-xs" style="color:var(--fg-3);">'
+            f'last seen {d_ts}</div>'
+            f'</div>'
+            f'<div class="text-xs" style="color:var(--fg-2); margin-top:0.25rem;">'
+            f'{_values_line}'
+            f'drift <span class="mono">{html.escape(str(d_drift))}</span>'
+            f'</div>'
+            f'<div class="text-xs" style="color:var(--fg-3); margin-top:0.25rem;">'
+            f'{html.escape(_explain)} '
+            f'<a href="/system">/system →</a>'
             f'</div></div>'
         )
 
-    # Per-module status grid (mode-filtered)
-    module_cards: list[str] = []
-    for mid in (
+    # Per-module status grid (mode-filtered).
+    # Audit-25: filter to ACTIVE modules — show a card only if the module
+    # has fills in the last 14d OR is the FLB alpha (always show). The
+    # previous hardcoded 5-tuple painted "no data" / "$+0.00" cards for
+    # observe-only (capital=0) + disabled (lip_mm) modules every render,
+    # cluttering the at-a-glance view with information that doesn't act.
+    # Inactive modules collapse into a one-line footer below the grid.
+    _ALL_MODULES = (
         "lip_mm", "flb_residual", "informed_flow_fader",
         "cme_macro", "cross_venue_retail_fade",
-    ):
+    )
+    try:
+        from src.core import kill_criteria as _kc
+        _disabled = set(_kc.load_disabled_modules().keys())
+    except Exception:
+        _disabled = set()
+    _active_mids: list[str] = []
+    _inactive_mids: list[tuple[str, str]] = []  # (mid, reason)
+    for mid in _ALL_MODULES:
+        m_check = _per_module_metrics(mid, days=14, mode=flt_mode)
+        has_recent_fills = m_check is not None and int(m_check.get("n_fills") or 0) > 0
+        if mid == "flb_residual":
+            _active_mids.append(mid)  # alpha — always visible
+        elif has_recent_fills:
+            _active_mids.append(mid)
+        elif mid in _disabled:
+            _inactive_mids.append((mid, "disabled"))
+        else:
+            _inactive_mids.append((mid, "no fills 14d"))
+
+    module_cards: list[str] = []
+    for mid in _active_mids:
         mtoday = today_pnl_by_mod.get(mid, 0.0)
         m = _per_module_metrics(mid, days=14, mode=flt_mode)
         pnl_series = _module_pnl_series(mid, mode=flt_mode)
@@ -4334,9 +4475,29 @@ def _page_now(query: dict | None = None) -> str:
             f'</div></div>'
         )
     modules_html = (
-        '<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 mb-4">'
+        '<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 mb-2">'
         + "".join(module_cards) + "</div>"
     )
+    # Audit-25: one-line footer for inactive modules so they're still
+    # discoverable without painting empty cards.
+    if _inactive_mids:
+        _items = []
+        for mid, reason in _inactive_mids:
+            tone = "warn" if reason == "disabled" else "muted"
+            _items.append(
+                f'<span class="pill pill-{tone} mono">{html.escape(mid)}</span>'
+                f'<span class="text-xs" style="color:var(--fg-3);">'
+                f'{html.escape(reason)}</span>'
+            )
+        modules_html += (
+            '<div class="surface p-2 mb-4 text-xs flex flex-wrap '
+            'items-center gap-x-3 gap-y-1" style="color:var(--fg-2);">'
+            '<span class="uppercase tracking-wider" '
+            'style="color:var(--fg-3);">Inactive</span>'
+            + " ".join(_items) +
+            ' · <a href="/strategies" class="ml-auto">manage →</a>'
+            '</div>'
+        )
 
     # Active alerts — session-19: filter to last 24h on the Overview
     # page. Stale alerts (>24h old) get hidden behind a one-line link
@@ -4873,15 +5034,27 @@ def _page_performance(query: dict | None = None) -> str:
     if labels and per_module:
         body += _pnl_attribution_stacked_html(labels, per_module)
 
-    # Sortino comparison bar — live vs backtest, per module
+    # Sortino comparison bar — live vs backtest, per module.
+    # Audit-25: pull module list from registry (matches the rest of
+    # /performance) and skip modules with no settled fills + no backtest.
+    # Pre-audit the chart painted zero-bars for 5 modules even when 4
+    # of them had no data, dominating screen space with noise.
+    try:
+        from src.strategies.registry import all_module_ids as _amids
+        _mod_list = _amids()
+    except Exception:
+        _mod_list = ("flb_residual", "lip_mm", "cme_macro",
+                     "informed_flow_fader", "cross_venue_retail_fade")
     sort_labels = []
     sort_live = []
     sort_bt = []
-    for mid in ("lip_mm", "flb_residual", "informed_flow_fader",
-                "cme_macro", "cross_venue_retail_fade"):
+    for mid in _mod_list:
         m = _per_module_metrics(mid, days=30, mode=flt_mode or None)
         bt = _backtest_status(mid)
-        if m is None and bt is None:
+        has_live = m is not None and (m.get("sortino") is not None)
+        has_bt = bt is not None and (
+            bt.get("sortino") is not None or bt.get("sharpe") is not None)
+        if not has_live and not has_bt:
             continue
         sort_labels.append(mid)
         sort_live.append(round(m.get("sortino") or 0, 3) if m else 0)
@@ -4904,15 +5077,31 @@ def _page_performance(query: dict | None = None) -> str:
             x_title="module", y_title="annualised Sortino",
         )
 
-    # Per-module summary cards
+    # Per-module summary cards.
+    # Audit-25: only render cards for modules with actual live fills in
+    # the 30d window. Inactive modules (capital=0 / disabled / no fills)
+    # collapse to a one-line footer below the grid.
     body += '<div class="section-title">Per-module risk-adjusted <span class="caption">last 30d · live vs backtest comparison</span></div>'
     cards: list[str] = []
-    for mid in (
+    _perf_all = (
         "lip_mm", "flb_residual", "informed_flow_fader",
         "cme_macro", "cross_venue_retail_fade",
-    ):
+    )
+    try:
+        from src.core import kill_criteria as _kc
+        _perf_disabled = set(_kc.load_disabled_modules().keys())
+    except Exception:
+        _perf_disabled = set()
+    _perf_inactive: list[tuple[str, str]] = []
+    for mid in _perf_all:
         m = _per_module_metrics(mid, days=30, mode=flt_mode or None)
         bt = _backtest_status(mid)
+        has_fills = m is not None and int(m.get("n_fills") or 0) > 0
+        # Always render FLB (the alpha). Otherwise require fills.
+        if mid != "flb_residual" and not has_fills:
+            reason = "disabled" if mid in _perf_disabled else "no live fills 30d"
+            _perf_inactive.append((mid, reason))
+            continue
         spark = _spark_html(_module_pnl_series(mid, days=30, mode=flt_mode or None), color="#5fb3ff", height=32)
         if m is None:
             live_block = '<div class="text-xs text-gray-500">no live fills</div>'
@@ -4950,6 +5139,26 @@ def _page_performance(query: dict | None = None) -> str:
             + live_block + bt_block + "</div>"
         )
     body += '<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">' + "".join(cards) + '</div>'
+
+    # Audit-25: inactive-module footer (mirrors /overview pattern).
+    if _perf_inactive:
+        _items = []
+        for mid, reason in _perf_inactive:
+            tone = "warn" if reason == "disabled" else "muted"
+            _items.append(
+                f'<span class="pill pill-{tone} mono">{html.escape(mid)}</span>'
+                f'<span class="text-xs" style="color:var(--fg-3);">'
+                f'{html.escape(reason)}</span>'
+            )
+        body += (
+            '<div class="surface p-2 mt-3 text-xs flex flex-wrap '
+            'items-center gap-x-3 gap-y-1" style="color:var(--fg-2);">'
+            '<span class="uppercase tracking-wider" '
+            'style="color:var(--fg-3);">Inactive</span>'
+            + " ".join(_items) +
+            ' · <a href="/strategies" class="ml-auto">manage →</a>'
+            '</div>'
+        )
 
     body += (
         '<div class="text-xs text-gray-500 mt-5">'
@@ -5515,9 +5724,10 @@ def _lip_drilldown_html() -> str:
                 "SELECT f.ts, f.action, f.fill_price, f.qty, f.market_ticker"
                 " FROM fills f"
                 " WHERE f.module_id='lip_mm'"
-                "   AND f.ts >= datetime('now', '-7 days')"
+                "   AND f.ts >= ?"
                 " ORDER BY f.ts DESC"
-                " LIMIT 200"
+                " LIMIT 200",
+                ((datetime.now(timezone.utc) - timedelta(days=7)).isoformat(),)
             )
             fill_rows = c.fetchall()
             for fr in fill_rows:
@@ -6439,8 +6649,9 @@ def _flb_term_histogram_html() -> str:
                 "  FROM fills f "
                 "  LEFT JOIN market_resolutions r ON r.market_ticker = f.market_ticker "
                 " WHERE f.module_id = 'flb_residual' "
-                "   AND f.ts >= datetime('now', '-180 days') "
+                "   AND f.ts >= ? "
                 " LIMIT 1000",
+                ((datetime.now(timezone.utc) - timedelta(days=180)).isoformat(),),
             )
             rows = list(c.fetchall())
     except Exception:
@@ -6542,7 +6753,32 @@ def _lip_shadow_rebate_section(*, mode: Optional[str] = None) -> str:
     fence kept the operator blind to running LIP earn estimates between
     Kalshi payout cycles. Kalshi has no per-user accrued-rewards
     endpoint, so the bot's estimate is the only running visibility.
+
+    Audit-25: suppress when lip_mm is operator-disabled. Pre-fix,
+    /performance kept rendering 7d-total shadow rebate ($26.66) and
+    today's estimate ($0.37) from quote-seconds that LIP MM hadn't
+    earned since being disabled — the row had simply not been wiped.
     """
+    # Suppress entirely when lip_mm is in disabled_modules.json.
+    # Mirrors the audit-24 P4 treatment of /overview, /analyze,
+    # /performance LIP cards. We still keep the historical
+    # `lip_estimates` rows for forensic audit, but stop surfacing
+    # them as if they represent ongoing income.
+    try:
+        from src.core import kill_criteria as _kc
+        if "lip_mm" in _kc.load_disabled_modules():
+            return (
+                '<div class="surface p-3 mb-4 text-sm" '
+                'style="color:var(--fg-2);">'
+                '<strong>LIP shadow rebate</strong>: '
+                '<span class="pill pill-warn">DISABLED</span> · '
+                'lip_mm is operator-disabled — no fresh rebate accruing. '
+                'Re-enable via <code>pmq enable-module lip_mm</code>.'
+                '</div>'
+            )
+    except Exception:
+        pass
+
     from datetime import date, timedelta as _td
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     week_ago = (datetime.now(timezone.utc) - _td(days=7)).strftime("%Y-%m-%d")
@@ -7395,8 +7631,17 @@ def _page_analyze(query: dict | None = None) -> str:
     except (TypeError, ValueError):
         flt_days = 30
     flt_days = max(1, min(365, flt_days))
+    # Audit-25: module filter pulls from the registry instead of a
+    # hardcoded tuple. Pre-audit-25 only flb_residual + lip_mm were
+    # selectable; new modules added via the manifest workflow could
+    # not be analysed from the UI.
+    try:
+        from src.strategies.registry import all_module_ids
+        _valid_modules = frozenset(all_module_ids())
+    except Exception:
+        _valid_modules = frozenset({"flb_residual", "lip_mm"})
     flt_module = (query.get("module") or "").strip().lower() or None
-    if flt_module not in (None, "flb_residual", "lip_mm"):
+    if flt_module is not None and flt_module not in _valid_modules:
         flt_module = None
 
     from src.core.analytics import (
@@ -7498,6 +7743,9 @@ def _page_analyze(query: dict | None = None) -> str:
         )
 
     # ---- Filter form ----
+    # Audit-25: module dropdown now pulls from registry, so any module
+    # added via the manifest workflow appears automatically.
+    _module_options = [""] + sorted(_valid_modules)
     body = (
         '<form class="flex gap-2 items-center mb-4 text-sm" method="get">'
         '<label class="text-xs" style="color:var(--fg-2);">window (days):</label>'
@@ -7506,8 +7754,8 @@ def _page_analyze(query: dict | None = None) -> str:
         '<select name="module" class="bg-transparent">'
         + ''.join(
             f'<option value="{v}" {("selected" if (flt_module or "") == v else "")}>'
-            f'{v or "all"}</option>'
-            for v in ("", "flb_residual", "lip_mm")
+            f'{html.escape(v or "all")}</option>'
+            for v in _module_options
         )
         + '</select>'
         '<button type="submit" class="btn">apply</button>'
@@ -7932,13 +8180,65 @@ def _direction_pill(p) -> str:
         (No SELL paths shown — FLB canonical form per session-19
         unification, and any non-FLB SELL path is rare enough that
         the runner can render it via the inverse mapping if needed.)
-    Color: green long, red short."""
+    Color: green long, red short.
+
+    Audit-25: when a position has multiple distinct entry prices
+    (FLB sometimes adds to a position across 2-3 fills as the
+    bid wobbles), show "$0.81–$0.88 wavg $0.85 (3 entries)" in a
+    tooltip + a subtle "(N entries)" suffix in the cell. Single-
+    entry positions display unchanged.
+    """
     yes_eq_px = float(p.avg_fill_price)
+    n_entries = int(getattr(p, "n_entry_prices", 0) or 0)
+    min_px = getattr(p, "min_open_price", None)
+    max_px = getattr(p, "max_open_price", None)
+
+    def _range_tip(side: str) -> str:
+        """Tooltip showing entry-price range + weighted average.
+        Empty string when single-entry (n_entries ≤ 1)."""
+        if n_entries <= 1 or min_px is None or max_px is None:
+            return ""
+        if side == "no":
+            # NO axis = 1 − YES; flip min/max
+            lo = 1.0 - float(max_px)
+            hi = 1.0 - float(min_px)
+            wavg = 1.0 - yes_eq_px
+            axis = "NO"
+        else:
+            lo = float(min_px)
+            hi = float(max_px)
+            wavg = yes_eq_px
+            axis = "YES"
+        return (
+            f"{n_entries} distinct entries on {axis} axis: "
+            f"${lo:.4f}–${hi:.4f}, weighted avg ${wavg:.4f}. "
+            f"FIFO-filtered to open lots only (closed legs excluded)."
+        )
+
+    def _multi_suffix() -> str:
+        """Small suffix appended when multi-entry."""
+        if n_entries <= 1:
+            return ""
+        return (
+            f'<span style="color:var(--fg-3); font-size:10px;"> · '
+            f'{n_entries} entries</span>'
+        )
+
     if p.net_yes > 0:
-        return f'<span class="mono good">BUY · YES @ ${yes_eq_px:.4f}</span>'
+        tip = _range_tip("yes")
+        return (
+            f'<span class="mono good" '
+            f'title="{html.escape(tip)}">BUY · YES @ ${yes_eq_px:.4f}'
+            f'{_multi_suffix()}</span>'
+        )
     if p.net_yes < 0:
         no_px = 1.0 - yes_eq_px
-        return f'<span class="mono bad">BUY · NO @ ${no_px:.4f}</span>'
+        tip = _range_tip("no")
+        return (
+            f'<span class="mono bad" '
+            f'title="{html.escape(tip)}">BUY · NO @ ${no_px:.4f}'
+            f'{_multi_suffix()}</span>'
+        )
     return '<span class="mono" style="color:var(--fg-2);">flat</span>'
 
 
@@ -9164,8 +9464,14 @@ def _page_positions(query: dict | None = None) -> str:
     # 24h window matches the kill-switch reset cadence and is the
     # right operator timescale for "how busy was the bot today".
     try:
-        fills_where = "WHERE ts >= datetime('now', '-24 hours')"
-        fills_params: list = []
+        # Audit-25: use ISO cutoff (Python-side) instead of SQLite
+        # `datetime('now')` to avoid the T-vs-space lexicographic
+        # comparison bug — see _engine_health_pill comment.
+        _fills_cutoff_iso = (
+            datetime.now(timezone.utc) - timedelta(hours=24)
+        ).isoformat()
+        fills_where = "WHERE ts >= ?"
+        fills_params: list = [_fills_cutoff_iso]
         if flt_mode:
             fills_where += " AND mode = ?"
             fills_params.append(flt_mode)
@@ -9598,6 +9904,58 @@ def _page_system(_query: dict | None = None) -> str:
         '</div>'
     )
 
+    # Audit-25: runner uptime banner — shows the operator how long the
+    # current runner process has been alive. Reconciliation rows older
+    # than the restart timestamp are pre-restart artifacts and shouldn't
+    # be interpreted as ongoing drift.
+    try:
+        hb = _last_heartbeat()
+    except Exception:
+        hb = None
+    runner_pid = None
+    runner_uptime_str = "—"
+    runner_started_str = "—"
+    if hb is not None:
+        try:
+            raw = json.loads(hb.get("raw_json") or "{}")
+        except Exception:
+            raw = {}
+        runner_pid = raw.get("runner_pid")
+        # `runner_uptime_seconds` is on heartbeats.raw_json when the
+        # runner is alive. Falls back to "—" when bot is stopped.
+        ups = raw.get("runner_uptime_seconds")
+        if isinstance(ups, (int, float)) and ups > 0:
+            mins = int(ups // 60)
+            if mins < 60:
+                runner_uptime_str = f"{mins}m"
+            elif mins < 60 * 24:
+                runner_uptime_str = f"{mins // 60}h {mins % 60}m"
+            else:
+                d = mins // (60 * 24)
+                h = (mins // 60) % 24
+                runner_uptime_str = f"{d}d {h}h"
+            try:
+                hb_ts = datetime.fromisoformat(
+                    hb["ts"].replace("Z", "+00:00"))
+                if hb_ts.tzinfo is None:
+                    hb_ts = hb_ts.replace(tzinfo=timezone.utc)
+                started = hb_ts - timedelta(seconds=ups)
+                runner_started_str = _fmt_pt_short(started.isoformat())
+            except Exception:
+                pass
+    body += (
+        '<div class="surface p-2 mb-4 text-xs flex flex-wrap gap-x-4 '
+        'gap-y-1" style="color:var(--fg-2);">'
+        '<span class="uppercase tracking-wider" '
+        'style="color:var(--fg-3);">Runner</span>'
+        f'<span>pid <span class="mono">{html.escape(str(runner_pid or "—"))}</span></span>'
+        f'<span>uptime <span class="mono">{runner_uptime_str}</span></span>'
+        f'<span>started <span class="mono">{runner_started_str}</span></span>'
+        '<span style="margin-left:auto; color:var(--fg-3);">'
+        'reconciliation rows older than start are pre-restart artifacts</span>'
+        '</div>'
+    )
+
     counters = _pipeline_counters()
     body += (
         '<div class="grid grid-cols-2 md:grid-cols-5 gap-3 mb-4">'
@@ -9683,8 +10041,9 @@ def _page_system(_query: dict | None = None) -> str:
         with db.cursor() as c:
             c.execute(
                 "SELECT severity, COUNT(*) AS n FROM alerts "
-                "  WHERE ts >= datetime('now', '-30 days') "
-                "  GROUP BY severity"
+                "  WHERE ts >= ? "
+                "  GROUP BY severity",
+                ((datetime.now(timezone.utc) - timedelta(days=30)).isoformat(),)
             )
             sev_rows = list(c.fetchall())
     except Exception:
@@ -9740,7 +10099,13 @@ def _page_system(_query: dict | None = None) -> str:
             recon_rows = list(c.fetchall())
     except Exception:
         recon_rows = []
-    body += '<div class="section-title">Reconciliation drift <span class="caption">bot vs venue · 6h cadence</span></div>'
+    body += (
+        '<div class="section-title">Reconciliation drift '
+        '<span class="caption">bot vs venue · 6h cadence · '
+        '<span style="color:var(--fg-3);">baseline rows are informational '
+        '(no internal value to compare against — e.g. first reconcile '
+        'after restart or uncapped-bankroll mode)</span></span></div>'
+    )
     if recon_rows:
         rr = []
         for r in recon_rows:
@@ -9749,17 +10114,31 @@ def _page_system(_query: dict | None = None) -> str:
             venue = "polymarket" if src.startswith("pm_") else "kalshi"
             venue_pill = _venue_pill(venue)
             drift_val = r["drift"]
+            note_txt = (r["note"] or "")
+            is_baseline = (
+                drift_val is None
+                or "baseline" in note_txt.lower()
+                or "self-capped" in note_txt
+                or r["bot_value"] is None
+            )
             try:
                 drift_f = float(drift_val) if drift_val is not None else 0.0
             except (TypeError, ValueError):
                 drift_f = 0.0
-            tone = ("bad" if abs(drift_f) >= 1.0
-                    else "warn" if abs(drift_f) > 0 else "")
-            drift_str = (
-                f'<span class="mono {tone}">{drift_val}</span>'
-                if drift_val is not None
-                else '<span class="text-gray-600">baseline</span>'
-            )
+            if is_baseline:
+                tone = ""
+                drift_str = (
+                    '<span class="pill pill-muted" '
+                    'style="font-size:0.62rem;" '
+                    'title="Informational row — no actionable drift">'
+                    'baseline</span>'
+                )
+            else:
+                tone = ("bad" if abs(drift_f) >= 1.0
+                        else "warn" if abs(drift_f) > 0 else "")
+                drift_str = (
+                    f'<span class="mono {tone}">{drift_val}</span>'
+                )
             # Prefer venue_value (new); fall back to kalshi_value (legacy)
             value_str = (
                 str(r["venue_value"]) if r["venue_value"] is not None
@@ -10045,25 +10424,19 @@ def _page_strategies(_query: dict | None = None) -> str:
             + '</div>'
         )
 
-        # The registry table — primary operator view
-        body += '<div class="surface overflow-x-auto mb-5"><table class="pmq">'
-        body += (
-            '<thead><tr>'
-            '<th>module_id</th>'
-            '<th>venue</th>'
-            '<th>default cap</th>'
-            '<th>effective mode</th>'
-            '<th>status</th>'
-            '<th>kill criterion</th>'
-            '<th>actions (CLI)</th>'
-            '</tr></thead><tbody>'
-        )
-        for m in ALL_MANIFESTS:
+        # Audit-25: split into ACTIVE + DISABLED tables. Operator's
+        # primary view is "what's actually running"; disabled modules
+        # collapse to a smaller table below so the registry is still
+        # discoverable without dominating the page.
+        active_manifests = [m for m in ALL_MANIFESTS
+                            if m.module_id not in _disabled_map]
+        disabled_manifests = [m for m in ALL_MANIFESTS
+                              if m.module_id in _disabled_map]
+
+        def _render_row(m, *, is_disabled: bool) -> str:
             mid = m.module_id
             venue = m.venue_kind
-            is_disabled = mid in _disabled_map
             override_mode = _mode_overrides.get(mid)
-            # Effective mode the strategy WILL route through
             venue_default = (
                 _global_kalshi_mode if venue == "kalshi"
                 else _global_pm_mode if venue == "polymarket"
@@ -10076,13 +10449,18 @@ def _page_strategies(_query: dict | None = None) -> str:
                 f'<span class="pill muted">{html.escape(effective)}</span>'
             )
             if is_disabled:
-                status_pill = (
-                    f'<span class="pill bad">DISABLED</span>'
-                )
-                reason = _disabled_map[mid].get("reason", "")[:60]
+                status_pill = '<span class="pill bad">DISABLED</span>'
+                reason = _disabled_map[mid].get("reason", "")
+                since = _disabled_map[mid].get("disabled_at", "")
                 status_sub = (
-                    f'<div class="text-xs text-gray-500 mt-1">'
-                    f'{html.escape(reason)}</div>'
+                    f'<div class="text-xs text-gray-500 mt-1" '
+                    f'title="{html.escape(reason)}">'
+                    f'{html.escape(reason[:80])}'
+                    f'{"…" if len(reason) > 80 else ""}'
+                    + (f' <span style="color:var(--fg-3);">· '
+                       f'{html.escape(_fmt_pt_short(since))}</span>'
+                       if since else "")
+                    + '</div>'
                 )
             elif m.default_capital_allocation == 0.0:
                 status_pill = '<span class="pill muted">observe</span>'
@@ -10099,7 +10477,6 @@ def _page_strategies(_query: dict | None = None) -> str:
                 if m.kill_criterion_name else
                 '<span class="text-gray-500">—</span>'
             )
-            # CLI actions — copy-paste-ready
             if is_disabled:
                 actions = (
                     f'<code class="text-xs">pmq enable-module {mid}</code>'
@@ -10118,7 +10495,7 @@ def _page_strategies(_query: dict | None = None) -> str:
                         f'<code class="text-xs block">'
                         f'pmq set-module-mode {mid} paper</code>'
                     )
-            body += (
+            return (
                 f'<tr>'
                 f'<td><a href="/performance?module={mid}" '
                 f'class="mono">{html.escape(mid)}</a></td>'
@@ -10130,7 +10507,57 @@ def _page_strategies(_query: dict | None = None) -> str:
                 f'<td class="text-xs">{actions}</td>'
                 f'</tr>'
             )
+
+        # ---- ACTIVE table (primary view) ----
+        body += (
+            '<div class="text-xs uppercase tracking-wider mb-2" '
+            'style="color:var(--fg-2);">Active modules '
+            f'<span style="color:var(--fg-3);">'
+            f'{len(active_manifests)} will run on next restart</span></div>'
+        )
+        body += '<div class="surface overflow-x-auto mb-5"><table class="pmq">'
+        body += (
+            '<thead><tr>'
+            '<th>module_id</th><th>venue</th><th>default cap</th>'
+            '<th>effective mode</th><th>status</th>'
+            '<th>kill criterion</th><th>actions (CLI)</th>'
+            '</tr></thead><tbody>'
+        )
+        if active_manifests:
+            body += "".join(
+                _render_row(m, is_disabled=False) for m in active_manifests
+            )
+        else:
+            body += (
+                '<tr><td colspan="7" class="text-xs" '
+                'style="color:var(--fg-3); padding:1rem; text-align:center;">'
+                'No active modules — every registered strategy is disabled. '
+                'See "Disabled modules" below.</td></tr>'
+            )
         body += '</tbody></table></div>'
+
+        # ---- DISABLED table (collapsed below) ----
+        if disabled_manifests:
+            body += (
+                '<details class="mb-5"><summary class="text-xs '
+                'uppercase tracking-wider cursor-pointer" '
+                'style="color:var(--fg-2);">'
+                f'Disabled modules <span style="color:var(--fg-3);">'
+                f'{len(disabled_manifests)} suspended · '
+                'logs/disabled_modules.json · click to expand</span>'
+                '</summary>'
+                '<div class="surface overflow-x-auto mt-2"><table class="pmq">'
+                '<thead><tr>'
+                '<th>module_id</th><th>venue</th><th>default cap</th>'
+                '<th>effective mode</th><th>status</th>'
+                '<th>kill criterion</th><th>actions (CLI)</th>'
+                '</tr></thead><tbody>'
+                + "".join(
+                    _render_row(m, is_disabled=True)
+                    for m in disabled_manifests
+                )
+                + '</tbody></table></div></details>'
+            )
 
         # Legend + workflow note
         body += (
@@ -10544,6 +10971,16 @@ def _page_risk(query: dict | None = None) -> str:
     bankroll_static = float(_bankroll_static_usd(mode=flt_mode or None))
     bankroll = float(_bankroll_dynamic_usd(mode=flt_mode or None))
     cum_realised = bankroll - bankroll_static
+    # Audit-25: equity = cash + positions_MTM. Engine uses this
+    # (RiskManager.dynamic_equity) as the cap-sizing base per
+    # audit-24 P7 — equity stays stable as positions open / close,
+    # whereas cash shrinks with deployment. /risk now displays caps
+    # against equity so over/under-cap classification matches what
+    # the runner actually enforces at order-emit time.
+    _eq = _equity_components(mode=flt_mode or None)
+    equity = float(_eq.get("equity") or bankroll)
+    open_collateral = float(_eq.get("open_collateral") or 0.0)
+    unrealised = float(_eq.get("unrealised") or 0.0)
     # Today P&L for daily-loss-cap display only.
     realised_today_paper = sum(_today_pnl_by_module(mode="paper").values())
     realised_today_live = sum(_today_pnl_by_module(mode="live").values())
@@ -10565,10 +11002,13 @@ def _page_risk(query: dict | None = None) -> str:
         per_event_pct = 0.05
         per_category_pct = 0.25
         per_module_pct = 0.20
-    # Caps are pct × DYNAMIC bankroll (compounds with gains).
-    per_event_cap = bankroll * per_event_pct
-    per_category_cap = bankroll * per_category_pct
-    per_module_cap = bankroll * per_module_pct
+    # Audit-25: caps are pct × DYNAMIC EQUITY (matches engine /
+    # `RiskManager.dynamic_equity()`). Daily-loss cap stays on cash
+    # (`bankroll`) per audit-24 P7 — a sudden MTM drop shouldn't
+    # make the kill threshold un-trippable.
+    per_event_cap = equity * per_event_pct
+    per_category_cap = equity * per_category_pct
+    per_module_cap = equity * per_module_pct
 
     # Open exposure from list_positions — canonical source. Each open
     # position contributes |notional| (cost basis) to the per-event /
@@ -10612,24 +11052,36 @@ def _page_risk(query: dict | None = None) -> str:
         cat = "uncategorised"  # populated below if we have the Market
         by_category[cat] = by_category.get(cat, 0.0) + notional_abs
 
-    # KPI strip — bankroll, dynamic equity, total exposure, headroom.
+    # KPI strip — bankroll (cash), equity (cash + MTM), total exposure,
+    # daily P&L. Audit-25: equity is now first-class because that's
+    # what caps actually derive from. Headroom is reported against
+    # equity for the same reason.
     total_exposure = sum(by_event.values())
     headroom_pct = (
-        100.0 * (1.0 - total_exposure / bankroll)
-        if bankroll > 0 else 0.0
+        100.0 * (1.0 - total_exposure / equity)
+        if equity > 0 else 0.0
     )
     realised_tone = "good" if cum_realised > 0 else "bad" if cum_realised < 0 else ""
+    eq_tone = "good" if unrealised > 0 else "bad" if unrealised < 0 else ""
     body += (
-        '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">'
+        '<div class="grid grid-cols-2 md:grid-cols-5 gap-3 mb-4">'
         + _kpi_card("Bankroll", f"${bankroll:,.2f}",
                     tone=realised_tone,
-                    sub=f"start ${bankroll_static:,.0f} · {cum_realised:+,.2f} realised")
+                    sub=(f'cash · daily-loss cap base · '
+                         f'{cum_realised:+,.2f} realised'))
+        + _kpi_card("Equity", f"${equity:,.2f}",
+                    tone=eq_tone,
+                    sub=(f'cash + MTM · '
+                         '<span title="Caps derive from equity per '
+                         'audit-24 P7 — equity stays stable as positions '
+                         'open and close, whereas cash shrinks with '
+                         'deployment.">cap base ⓘ</span>'))
         + _kpi_card("Open exposure",
                     f"${total_exposure:,.2f}",
                     sub=f"{len(positions)} positions")
         + _kpi_card("Headroom",
                     f"{headroom_pct:.0f}%",
-                    sub="bankroll un-deployed",
+                    sub="equity un-deployed",
                     tone="warn" if headroom_pct < 20 else "good")
         + _kpi_card("Today P&L", f"${realised_today:+,.2f}",
                     tone="good" if realised_today > 0
@@ -10640,32 +11092,56 @@ def _page_risk(query: dict | None = None) -> str:
 
     body += (
         '<div class="section-title">Exposure caps '
-        f'<span class="caption">CLAUDE.md §E · '
+        f'<span class="caption">CLAUDE.md §E · % × equity (cash + MTM) · '
         f'event {per_event_pct*100:.0f}% / '
         f'category {per_category_pct*100:.0f}% / '
         f'module {per_module_pct*100:.0f}%</span></div>'
     )
 
-    # Per-event bars (cap from settings)
+    # Per-event bars (cap from settings).
+    # Audit-25: caps gate ORDER ENTRY at the time of emission using the
+    # bankroll-at-that-moment. A position that opens within cap can
+    # later exceed the cap if (a) bankroll drops after entry, (b) a
+    # short-window cache lag let two same-event orders slip through
+    # the rollup before the first fill landed, or (c) MTM moves
+    # against the position (notional measured at the avg fill price).
+    # The over-cap label is informational, not "broken."
+    over_cap_events = sum(
+        1 for n in by_event.values() if n > per_event_cap and per_event_cap > 0
+    )
     body += '<div class="surface p-4 mb-4">'
     body += (
-        '<div class="text-xs uppercase tracking-wider text-gray-500 mb-3">'
-        f'Per-event · {per_event_pct*100:.0f}% bankroll cap = ${per_event_cap:,.2f}</div>'
+        '<div class="flex items-baseline justify-between mb-2">'
+        '<div class="text-xs uppercase tracking-wider text-gray-500">'
+        f'Per-event · {per_event_pct*100:.0f}% equity cap = ${per_event_cap:,.2f}</div>'
     )
+    if over_cap_events:
+        body += (
+            f'<div class="text-xs" style="color:var(--warn);" '
+            f'title="Caps gate ORDER ENTRY at emit-time. A position can '
+            f'exceed cap later if bankroll drops, MTM moves, or a fill '
+            f'lands after the rollup cache stale-window. Not a bug — '
+            f'the cap is a soft ceiling on new exposure, not on holdings.">'
+            f'{over_cap_events} over cap <span class="caption">ⓘ</span></div>'
+        )
+    body += '</div>'
     if by_event:
         for evt, notional in sorted(by_event.items(), key=lambda kv: -kv[1])[:20]:
             pct = (notional / per_event_cap * 100) if per_event_cap > 0 else 0
             color = ("var(--bad)" if pct >= 100
                      else "var(--warn)" if pct >= 80
                      else "var(--good)")
+            pct_class = ("over" if pct >= 100
+                         else "warn" if pct >= 80 else "")
             body += (
-                f'<div class="flex items-center gap-3 mb-1">'
-                f'<div class="text-xs mono w-32 truncate">{html.escape(evt)}</div>'
-                f'<div class="flex-1 bg-gray-800 h-2 rounded-full overflow-hidden">'
-                f'<div style="width: {min(100, pct):.1f}%; height: 100%; background: {color};"></div>'
+                f'<div class="cap-bar-row">'
+                f'<div class="cap-label" title="{html.escape(evt)}">{html.escape(evt)}</div>'
+                f'<div class="cap-bar-track">'
+                f'<div class="cap-bar-fill" style="width: {min(100, pct):.1f}%; '
+                f'background-color: {color};"></div>'
                 f'</div>'
-                f'<div class="text-xs mono w-24 text-right">${notional:,.0f}</div>'
-                f'<div class="text-xs mono w-12 text-right">{pct:.0f}%</div>'
+                f'<div class="cap-bar-amount">${notional:,.0f}</div>'
+                f'<div class="cap-bar-pct {pct_class}">{pct:.0f}%</div>'
                 f'</div>'
             )
     else:
@@ -10676,7 +11152,7 @@ def _page_risk(query: dict | None = None) -> str:
     body += '<div class="surface p-4 mb-4">'
     body += (
         '<div class="text-xs uppercase tracking-wider text-gray-500 mb-3">'
-        f'Per-category · {per_category_pct*100:.0f}% bankroll cap = ${per_category_cap:,.2f}</div>'
+        f'Per-category · {per_category_pct*100:.0f}% equity cap = ${per_category_cap:,.2f}</div>'
     )
     if by_category:
         per_cat_cap = per_category_cap
@@ -10685,14 +11161,17 @@ def _page_risk(query: dict | None = None) -> str:
             color = ("var(--bad)" if pct >= 100
                      else "var(--warn)" if pct >= 80
                      else "var(--good)")
+            pct_class = ("over" if pct >= 100
+                         else "warn" if pct >= 80 else "")
             body += (
-                f'<div class="flex items-center gap-3 mb-1">'
-                f'<div class="text-xs mono w-24">{html.escape(cat)}</div>'
-                f'<div class="flex-1 bg-gray-800 h-2 rounded-full overflow-hidden">'
-                f'<div style="width: {min(100, pct):.1f}%; height: 100%; background: {color};"></div>'
+                f'<div class="cap-bar-row">'
+                f'<div class="cap-label" title="{html.escape(cat)}">{html.escape(cat)}</div>'
+                f'<div class="cap-bar-track">'
+                f'<div class="cap-bar-fill" style="width: {min(100, pct):.1f}%; '
+                f'background-color: {color};"></div>'
                 f'</div>'
-                f'<div class="text-xs mono w-24 text-right">${notional:,.0f}</div>'
-                f'<div class="text-xs mono w-12 text-right">{pct:.0f}%</div>'
+                f'<div class="cap-bar-amount">${notional:,.0f}</div>'
+                f'<div class="cap-bar-pct {pct_class}">{pct:.0f}%</div>'
                 f'</div>'
             )
     else:
@@ -10703,7 +11182,7 @@ def _page_risk(query: dict | None = None) -> str:
     body += '<div class="surface p-4 mb-4">'
     body += (
         '<div class="text-xs uppercase tracking-wider text-gray-500 mb-3">'
-        f'Per-module · {per_module_pct*100:.0f}% bankroll cap = ${per_module_cap:,.2f}</div>'
+        f'Per-module · {per_module_pct*100:.0f}% equity cap = ${per_module_cap:,.2f}</div>'
     )
     if by_module:
         per_mod_cap = per_module_cap
@@ -10712,14 +11191,17 @@ def _page_risk(query: dict | None = None) -> str:
             color = ("var(--bad)" if pct >= 100
                      else "var(--warn)" if pct >= 80
                      else "var(--good)")
+            pct_class = ("over" if pct >= 100
+                         else "warn" if pct >= 80 else "")
             body += (
-                f'<div class="flex items-center gap-3 mb-1">'
-                f'<div class="text-xs mono w-32">{html.escape(mid)}</div>'
-                f'<div class="flex-1 bg-gray-800 h-2 rounded-full overflow-hidden">'
-                f'<div style="width: {min(100, pct):.1f}%; height: 100%; background: {color};"></div>'
+                f'<div class="cap-bar-row">'
+                f'<div class="cap-label" title="{html.escape(mid)}">{html.escape(mid)}</div>'
+                f'<div class="cap-bar-track">'
+                f'<div class="cap-bar-fill" style="width: {min(100, pct):.1f}%; '
+                f'background-color: {color};"></div>'
                 f'</div>'
-                f'<div class="text-xs mono w-24 text-right">${notional:,.0f}</div>'
-                f'<div class="text-xs mono w-12 text-right">{pct:.0f}%</div>'
+                f'<div class="cap-bar-amount">${notional:,.0f}</div>'
+                f'<div class="cap-bar-pct {pct_class}">{pct:.0f}%</div>'
                 f'</div>'
             )
     else:
@@ -10782,20 +11264,102 @@ def _page_risk(query: dict | None = None) -> str:
     except Exception:
         pass
     if pnl_labels:
+        # Audit-25: overlay a cumulative-P&L line on top of the daily
+        # bars so the operator sees both the per-day swing AND the
+        # running total at a glance. Cumulative is computed from the
+        # same daily series (sum of pos + neg).
+        cum_running = 0.0
+        cum_series: list[float] = []
+        for p, n in zip(pnl_pos, pnl_neg):
+            cum_running += p + n
+            cum_series.append(round(cum_running, 2))
         body += _chart_block(
             chart_id="risk-daily-pnl",
             title="Daily realized P&L · last 14d",
-            height=180, chart_kind="bar",
+            sub="green = winning day, red = losing day · line = running total",
+            height=200, chart_kind="bar",
             labels=pnl_labels,
             datasets=[
                 {"label": "gain", "data": pnl_pos,
-                 "backgroundColor": "rgba(74, 222, 128, 0.6)",
-                 "borderColor": "#4ade80", "borderWidth": 1},
+                 "backgroundColor": "rgba(74, 222, 128, 0.65)",
+                 "borderColor": "#4ade80", "borderWidth": 1,
+                 "borderRadius": 3},
                 {"label": "loss", "data": pnl_neg,
-                 "backgroundColor": "rgba(248, 113, 113, 0.6)",
-                 "borderColor": "#f87171", "borderWidth": 1},
+                 "backgroundColor": "rgba(248, 113, 113, 0.65)",
+                 "borderColor": "#f87171", "borderWidth": 1,
+                 "borderRadius": 3},
+                {"label": "cumulative",
+                 "type": "line",
+                 "data": cum_series,
+                 "borderColor": "#5fb3ff",
+                 "backgroundColor": "transparent",
+                 "borderWidth": 2,
+                 "pointRadius": 0, "pointHoverRadius": 4,
+                 "tension": 0.25,
+                 "yAxisID": "y",
+                 "fill": False},
             ],
             stacked=True, y_format="$",
+        )
+
+    # Audit-25: bankroll-over-time line chart. Heartbeats land every
+    # ~60s with kalshi_balance_usd in raw_json. Plotting it surfaces
+    # deployment vs idle cycles and makes "compounding over time"
+    # visually obvious — directly tied to the cap-base question
+    # (caps scale with equity, equity tracks cash + MTM).
+    _bk_labels: list[str] = []
+    _bk_data: list[float] = []
+    try:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+        with db.cursor() as c:
+            c.execute(
+                "SELECT ts, raw_json FROM heartbeats "
+                "  WHERE ts >= ? ORDER BY ts LIMIT 2000",
+                (cutoff,),
+            )
+            _rows = list(c.fetchall())
+        # Down-sample to one point per 30-min bin so 7d × 60/min = 10K
+        # points doesn't melt the browser.
+        bin_secs = 1800
+        last_bin = None
+        for r in _rows:
+            try:
+                ts = datetime.fromisoformat(r["ts"].replace("Z", "+00:00"))
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=timezone.utc)
+                bin_key = int(ts.timestamp() // bin_secs)
+                if last_bin is not None and bin_key == last_bin:
+                    continue
+                last_bin = bin_key
+                raw = json.loads(r["raw_json"] or "{}")
+                bal = raw.get("kalshi_balance_usd")
+                if bal is None:
+                    continue
+                _bk_labels.append(_fmt_pt_short(r["ts"]))
+                _bk_data.append(float(bal))
+            except Exception:
+                continue
+    except Exception:
+        pass
+    if _bk_data:
+        body += _chart_block(
+            chart_id="risk-bankroll",
+            title="Kalshi cash · last 7d",
+            sub="Heartbeat-sampled at 30-min bins · drops = deployment, rises = settlement",
+            height=180, chart_kind="line",
+            labels=_bk_labels,
+            datasets=[{
+                "label": "Kalshi cash USD",
+                "data": _bk_data,
+                "borderColor": "#5fb3ff",
+                "backgroundColor": "rgba(95, 179, 255, 0.18)",
+                "borderWidth": 2,
+                "pointRadius": 0, "pointHoverRadius": 4,
+                "tension": 0.25,
+                "fill": True,
+            }],
+            y_format="$",
+            use_gradient_fill=True,
         )
 
     # Cross-venue lock activations (recent)
@@ -10816,6 +11380,246 @@ def _page_risk(query: dict | None = None) -> str:
     )
 
     return _layout("Risk", body, active_path="/risk", refresh_seconds=15)
+
+
+def _page_lab(query: dict | None = None) -> str:
+    """Audit-25: A/B simulator tab. Lets the operator adjust the
+    audit-25 lifecycle multiplier + TTR-aware edge floor curves
+    and re-run the simulation interactively to see the projected
+    impact on capital deployed, trades taken, and P&L.
+
+    Uses the empirical TTR-bucketed ROI from audit-23.11 (real live
+    fills) as ground truth. The simulator only varies which trades
+    pass the filter chain and how Kelly sizing is shrunk — the
+    per-bucket ROI is held fixed at the empirical numbers.
+
+    All params are query-string driven so the operator can bookmark
+    a specific scenario. Defaults match the audit-25 live config.
+    """
+    from src.core.ab_simulator import ABParams, compare
+
+    query = query or {}
+
+    def _f(key: str, default: float) -> float:
+        try:
+            return float(query.get(key, default))
+        except (TypeError, ValueError):
+            return default
+
+    def _i(key: str, default: int) -> int:
+        try:
+            return int(query.get(key, default))
+        except (TypeError, ValueError):
+            return default
+
+    p = ABParams(
+        base_floor_dollars=_f("base_floor", ABParams.base_floor_dollars),
+        sweet_floor_dollars=_f("sweet_floor", ABParams.sweet_floor_dollars),
+        relax_start_days=_f("relax_start", ABParams.relax_start_days),
+        relax_full_days=_f("relax_full", ABParams.relax_full_days),
+        lifecycle_floor=_f("lc_floor", ABParams.lifecycle_floor),
+        lifecycle_short_days=_f("lc_short", ABParams.lifecycle_short_days),
+        lifecycle_full_days=_f("lc_full", ABParams.lifecycle_full_days),
+        n_iterations=_i("n", ABParams.n_iterations),
+        seed=_i("seed", ABParams.seed),
+        bankroll=_f("bankroll", ABParams.bankroll),
+        avg_cost=_f("avg_cost", ABParams.avg_cost),
+        flb_hit_rate=_f("hit_rate", ABParams.flb_hit_rate),
+        kelly_fraction=_f("kelly", ABParams.kelly_fraction),
+        per_event_cap_pct=_f("per_event_pct", ABParams.per_event_cap_pct),
+    )
+    result = compare(p)
+    baseline = result["baseline"]
+    audit25 = result["audit25"]
+    delta = result["delta"]
+
+    body = ""
+
+    # ---- Header explanation ----
+    body += (
+        '<div class="surface p-3 mb-4 text-sm" style="color:var(--fg-2);">'
+        '<strong style="color:var(--fg-1);">A/B simulator</strong>: '
+        'compare the audit-25 design (TTR-aware edge floor + Della Vedova '
+        'lifecycle multiplier) against the pre-audit-25 baseline '
+        '(static $0.003 floor, no size shrink). Uses '
+        '<a href="https://github.com/anthropics/claude-code">audit-23.11</a> '
+        'empirical TTR-bucketed ROI from your actual live fills as '
+        'ground truth — the simulator only varies which trades pass the '
+        'filter chain. Adjust the knobs below to explore alternative '
+        'tunings; defaults match the audit-25 live config.'
+        '</div>'
+    )
+
+    # ---- KPI strip (delta) ----
+    pnl_tone = "good" if delta["pnl"] >= 0 else "bad"
+    trades_tone = "good" if delta["trades"] >= 0 else "warn"
+    deployed_tone = (
+        "good" if delta["deployed"] <= 0 else "warn"
+    )  # Less deployed is GOOD (capital efficiency)
+    roi_tone = "good" if delta["roi_pp"] >= 0 else "bad"
+    body += (
+        '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">'
+        + _kpi_card(
+            "Δ Trades",
+            f"{delta['trades']:+d}",
+            tone=trades_tone,
+            sub=f"baseline {baseline.trades_taken:,} → audit-25 {audit25.trades_taken:,}",
+        )
+        + _kpi_card(
+            "Δ Capital deployed",
+            f"${delta['deployed']:+,.0f}",
+            tone=deployed_tone,
+            sub=(
+                f"baseline ${baseline.total_deployed_dollars:,.0f} → "
+                f"audit-25 ${audit25.total_deployed_dollars:,.0f}"
+            ),
+        )
+        + _kpi_card(
+            "Δ Total P&L",
+            f"${delta['pnl']:+,.2f}",
+            tone=pnl_tone,
+            sub=(
+                f"baseline ${baseline.total_pnl_dollars:+,.2f} → "
+                f"audit-25 ${audit25.total_pnl_dollars:+,.2f}"
+            ),
+        )
+        + _kpi_card(
+            "Δ ROI",
+            f"{delta['roi_pp']:+.2f}pp",
+            tone=roi_tone,
+            sub=(
+                f"baseline {baseline.overall_roi_pct:.2f}% → "
+                f"audit-25 {audit25.overall_roi_pct:.2f}%"
+            ),
+        )
+        + '</div>'
+    )
+
+    # ---- Parameter form (GET) ----
+    body += '<div class="section-title">Parameters <span class="caption">adjust + re-run · all params are URL-bookmarkable</span></div>'
+    body += (
+        '<form method="get" class="surface p-3 mb-4">'
+        '<div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-sm">'
+        # Edge floor curve
+        '<div>'
+        '<div class="text-xs uppercase tracking-wider mb-1" '
+        'style="color:var(--fg-2);">Edge floor curve</div>'
+        '<label class="block text-xs">base ($/ct, applied for TTR &lt; relax_start)</label>'
+        f'<input class="block w-full bg-transparent border rounded px-2 py-1 mono" '
+        f'name="base_floor" type="text" value="{p.base_floor_dollars:.4f}">'
+        '<label class="block text-xs mt-2">sweet ($/ct, applied for TTR ≥ relax_full)</label>'
+        f'<input class="block w-full bg-transparent border rounded px-2 py-1 mono" '
+        f'name="sweet_floor" type="text" value="{p.sweet_floor_dollars:.4f}">'
+        '<label class="block text-xs mt-2">relax_start (days)</label>'
+        f'<input class="block w-full bg-transparent border rounded px-2 py-1 mono" '
+        f'name="relax_start" type="text" value="{p.relax_start_days:.2f}">'
+        '<label class="block text-xs mt-2">relax_full (days)</label>'
+        f'<input class="block w-full bg-transparent border rounded px-2 py-1 mono" '
+        f'name="relax_full" type="text" value="{p.relax_full_days:.2f}">'
+        '</div>'
+        # Lifecycle multiplier curve
+        '<div>'
+        '<div class="text-xs uppercase tracking-wider mb-1" '
+        'style="color:var(--fg-2);">Lifecycle multiplier curve</div>'
+        '<label class="block text-xs">floor (size at TTR ≤ short)</label>'
+        f'<input class="block w-full bg-transparent border rounded px-2 py-1 mono" '
+        f'name="lc_floor" type="text" value="{p.lifecycle_floor:.3f}">'
+        '<label class="block text-xs mt-2">short (days, below = floor)</label>'
+        f'<input class="block w-full bg-transparent border rounded px-2 py-1 mono" '
+        f'name="lc_short" type="text" value="{p.lifecycle_short_days:.4f}">'
+        '<label class="block text-xs mt-2">full (days, above = 1.0)</label>'
+        f'<input class="block w-full bg-transparent border rounded px-2 py-1 mono" '
+        f'name="lc_full" type="text" value="{p.lifecycle_full_days:.2f}">'
+        '</div>'
+        # Simulation control
+        '<div>'
+        '<div class="text-xs uppercase tracking-wider mb-1" '
+        'style="color:var(--fg-2);">Simulation control</div>'
+        '<label class="block text-xs">iterations</label>'
+        f'<input class="block w-full bg-transparent border rounded px-2 py-1 mono" '
+        f'name="n" type="text" value="{p.n_iterations}">'
+        '<label class="block text-xs mt-2">seed</label>'
+        f'<input class="block w-full bg-transparent border rounded px-2 py-1 mono" '
+        f'name="seed" type="text" value="{p.seed}">'
+        '<label class="block text-xs mt-2">bankroll ($)</label>'
+        f'<input class="block w-full bg-transparent border rounded px-2 py-1 mono" '
+        f'name="bankroll" type="text" value="{p.bankroll:.0f}">'
+        '<label class="block text-xs mt-2">FLB hit rate</label>'
+        f'<input class="block w-full bg-transparent border rounded px-2 py-1 mono" '
+        f'name="hit_rate" type="text" value="{p.flb_hit_rate:.2f}">'
+        '</div>'
+        '</div>'
+        '<div class="mt-3 flex gap-2 items-center">'
+        '<button type="submit" class="btn">Re-run</button>'
+        '<a href="/lab" class="btn">Reset to defaults</a>'
+        '<span class="text-xs ml-3" style="color:var(--fg-3);">'
+        'Defaults are the audit-25 live config. Adjust to see the impact '
+        'of alternative tunings before changing flb_config.py.'
+        '</span>'
+        '</div>'
+        '</form>'
+    )
+
+    # ---- Per-bucket comparison table ----
+    body += (
+        '<div class="section-title">Per-bucket breakdown '
+        '<span class="caption">audit-23.11 empirical buckets · '
+        'sized by historical fill frequency</span></div>'
+    )
+    body += '<div class="surface overflow-x-auto mb-4"><table class="pmq">'
+    body += (
+        '<thead><tr>'
+        '<th>Bucket (TTR)</th>'
+        '<th>Empirical ROI</th>'
+        '<th>Baseline taken</th>'
+        '<th>Baseline deployed</th>'
+        '<th>Baseline P&L</th>'
+        '<th>Audit-25 taken</th>'
+        '<th>Audit-25 deployed</th>'
+        '<th>Audit-25 P&L</th>'
+        '<th>Δ P&L</th>'
+        '</tr></thead><tbody>'
+    )
+    for bucket_label in baseline.by_bucket:
+        b = baseline.by_bucket[bucket_label]
+        a = audit25.by_bucket.get(bucket_label, b)
+        d_pnl = a["pnl"] - b["pnl"]
+        d_tone = "good" if d_pnl >= 0 else "bad"
+        roi = b.get("roi", 0.0) * 100
+        body += (
+            f'<tr>'
+            f'<td><code class="text-xs">{html.escape(bucket_label)}</code></td>'
+            f'<td class="num mono">{roi:+.2f}%</td>'
+            f'<td class="num">{b["n_taken"]}</td>'
+            f'<td class="num mono">${b["deployed"]:,.0f}</td>'
+            f'<td class="num mono">${b["pnl"]:+,.2f}</td>'
+            f'<td class="num">{a["n_taken"]}</td>'
+            f'<td class="num mono">${a["deployed"]:,.0f}</td>'
+            f'<td class="num mono">${a["pnl"]:+,.2f}</td>'
+            f'<td class="num mono {d_tone}">${d_pnl:+,.2f}</td>'
+            f'</tr>'
+        )
+    body += '</tbody></table></div>'
+
+    # ---- Caveats ----
+    body += (
+        '<div class="chart-hint mb-4">'
+        '<strong>Caveats</strong>: '
+        '(1) The per-bucket ROI numbers are from audit-23.11 — they '
+        'reflect 75 fills across a 4-week window in early-2026 and '
+        'are noisy at small N (especially 6-24h bucket with n=4). '
+        '(2) The simulator assumes the audit-25 floor relaxation '
+        'admits trades with the SAME bucket ROI — in reality marginal '
+        'trades may have somewhat lower ROI than the bucket mean. '
+        'A 10-20% haircut on the audit-25 sweet-spot delta is '
+        'reasonable as a conservative read. '
+        '(3) Capital lockup variance not modelled here — see '
+        '<a href="/analyze">/analyze</a> for live capital-on-locked '
+        'metrics.'
+        '</div>'
+    )
+
+    return _layout("Lab", body, active_path="/lab")
 
 
 def _page_logs(_query: dict | None = None) -> str:
@@ -10840,23 +11644,204 @@ def _page_logs(_query: dict | None = None) -> str:
     return _layout("Logs", body, active_path="/logs")
 
 
-def _page_alerts(_query: dict | None = None) -> str:
+def _page_alerts(query: dict | None = None) -> str:
+    """Alerts table with severity filter + group-by-code rollup.
+
+    Audit-25: the pre-audit page was a flat list of the last 50 rows
+    with no filtering or rollup. When the runner fires the same alert
+    (e.g. ``reconciliation_drift`` or ``news_killswitch_fired``) every
+    reconcile cycle or every news fetch, the operator saw "19 alerts"
+    on /overview but couldn't tell from /alerts that they were 1 unique
+    incident repeated 19 times. The rollup banner now shows
+    "N alerts in M codes (window)" and a per-code rollup table lists
+    each unique code with count + first/last timestamps. A severity
+    chip-strip filters the underlying row table.
+    """
+    query = query or {}
+    sev_filter = (query.get("severity") or "").lower()
+    if sev_filter not in ("critical", "warning", "info"):
+        sev_filter = ""
+    hours = 24
     try:
-        rows = db.alerts_recent(limit=50)
+        hours = int(query.get("hours") or 24)
+        hours = max(1, min(168, hours))
+    except Exception:
+        hours = 24
+
+    try:
+        rows = db.alerts_recent(limit=500)
     except Exception:
         rows = []
-    pdr = []
+
+    # Time-window + severity filter.
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+    in_window: list[dict] = []
     for r in rows:
+        try:
+            ts = datetime.fromisoformat(r["ts"].replace("Z", "+00:00"))
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+        except Exception:
+            ts = None
+        if ts is None or ts < cutoff:
+            continue
+        if sev_filter and r["severity"] != sev_filter:
+            continue
+        in_window.append(dict(r))
+
+    # Rollup by code: count + first/last + severity.
+    rollup: dict[str, dict] = {}
+    for r in in_window:
+        c = r["code"]
+        cur = rollup.setdefault(c, {
+            "count": 0, "severity": r["severity"],
+            "first": r["ts"], "last": r["ts"],
+            "sample_message": r["message"] or "",
+        })
+        cur["count"] += 1
+        # `rows` come back DESC by ts; first occurrence in iteration
+        # is the LATEST. Update first/last so first <= last.
+        if r["ts"] < cur["first"]:
+            cur["first"] = r["ts"]
+        if r["ts"] > cur["last"]:
+            cur["last"] = r["ts"]
+
+    n_total = len(in_window)
+    n_codes = len(rollup)
+    n_critical = sum(1 for r in in_window if r["severity"] == "critical")
+    n_warning = sum(1 for r in in_window if r["severity"] == "warning")
+    n_info = sum(1 for r in in_window if r["severity"] == "info")
+
+    # ---- Top banner: rollup KPIs ----
+    body = (
+        '<div class="section-title">Alerts '
+        f'<span class="caption">last {hours}h · '
+        f'{"all" if not sev_filter else sev_filter} severity</span></div>'
+    )
+    crit_tone = "bad" if n_critical else "good"
+    warn_tone = "warn" if n_warning else "muted"
+    body += (
+        '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">'
+        + _kpi_card("Total alerts", str(n_total),
+                    sub=f"in {n_codes} distinct codes")
+        + _kpi_card("CRITICAL", str(n_critical), tone=crit_tone,
+                    sub="needs operator action")
+        + _kpi_card("WARNING", str(n_warning), tone=warn_tone,
+                    sub="informational")
+        + _kpi_card("INFO", str(n_info), tone="muted",
+                    sub="audit log")
+        + '</div>'
+    )
+
+    # ---- Severity chip-strip ----
+    def _chip(label: str, key: str, count: int, tone: str) -> str:
+        active = (key == sev_filter) or (key == "" and sev_filter == "")
+        href = (
+            f'?hours={hours}' if not key else f'?severity={key}&hours={hours}'
+        )
+        cls = "pill pill-strong" if active else f"pill pill-{tone}"
+        return (
+            f'<a href="{href}" class="{cls}" style="text-decoration:none;">'
+            f'{label} <span class="caption" '
+            f'style="margin-left:4px;">{count}</span></a>'
+        )
+    body += (
+        '<div class="surface p-2 mb-4 text-xs flex flex-wrap gap-2 '
+        'items-center">'
+        '<span class="uppercase tracking-wider" '
+        'style="color:var(--fg-3); margin-right:4px;">Filter</span>'
+        + _chip("All", "", len(in_window) + (
+            sum(1 for r in rows
+                if r["severity"] not in (sev_filter,) and sev_filter)
+            if sev_filter else 0), "muted")
+        + _chip("CRITICAL", "critical",
+                sum(1 for r in rows
+                    if r["severity"] == "critical"
+                    and _within(r["ts"], cutoff)), "bad")
+        + _chip("WARNING", "warning",
+                sum(1 for r in rows
+                    if r["severity"] == "warning"
+                    and _within(r["ts"], cutoff)), "warn")
+        + _chip("INFO", "info",
+                sum(1 for r in rows
+                    if r["severity"] == "info"
+                    and _within(r["ts"], cutoff)), "muted")
+        + '<span style="margin-left:auto; color:var(--fg-3);">'
+        f'Window: <a href="?severity={sev_filter}&hours=1">1h</a> · '
+        f'<a href="?severity={sev_filter}&hours=24">24h</a> · '
+        f'<a href="?severity={sev_filter}&hours=168">7d</a>'
+        '</span>'
+        '</div>'
+    )
+
+    # ---- Per-code rollup table ----
+    if rollup:
+        body += (
+            '<div class="section-title">By code '
+            '<span class="caption">unique alert codes · sorted by count</span>'
+            '</div>'
+        )
+        rollup_rows = []
+        for code, info in sorted(rollup.items(), key=lambda kv: -kv[1]["count"]):
+            sev = info["severity"]
+            sev_cls = ("bad" if sev == "critical"
+                       else "warn" if sev == "warning" else "muted")
+            count_tone = ("bad" if info["count"] >= 5
+                          else "warn" if info["count"] >= 2 else "")
+            sample = (info["sample_message"] or "")[:120]
+            if len(info["sample_message"] or "") > 120:
+                sample += "…"
+            rollup_rows.append([
+                f'<span class="pill {sev_cls}">{html.escape(sev)}</span>',
+                f'<code class="text-xs">{html.escape(code)}</code>',
+                f'<span class="mono {count_tone}">{info["count"]}</span>',
+                f'<span class="mono text-xs">{html.escape(_fmt_pt_short(info["first"]))}</span>',
+                f'<span class="mono text-xs">{html.escape(_fmt_pt_short(info["last"]))}</span>',
+                f'<span class="text-xs" style="color:var(--fg-2);">{html.escape(sample)}</span>',
+            ])
+        body += _table(rollup_rows, ["sev", "code", "count", "first", "last", "sample message"])
+    else:
+        body += (
+            '<div class="empty"><div class="empty-title">No alerts in window</div>'
+            f'<div class="text-xs" style="color:var(--fg-2);">'
+            f'No {sev_filter or "any"} alerts in the last {hours}h. '
+            f'Healthy quiet — or try a longer window.</div></div>'
+        )
+
+    # ---- Raw timeline (last 100 in window) ----
+    body += (
+        '<div class="section-title">Raw timeline '
+        '<span class="caption">last 100 in window · newest first</span></div>'
+    )
+    pdr = []
+    for r in in_window[:100]:
         sev = r["severity"]
-        sev_pill_cls = "bad" if sev == "critical" else "warn" if sev == "warning" else "muted"
+        sev_pill_cls = ("bad" if sev == "critical"
+                        else "warn" if sev == "warning" else "muted")
         pdr.append([
-            f'<span class="mono text-xs">{html.escape(r["ts"])}</span>',
+            f'<span class="mono text-xs">{html.escape(_fmt_pt_short(r["ts"]))}</span>',
             f'<span class="pill {sev_pill_cls}">{html.escape(sev)}</span>',
             f'<code class="text-xs">{html.escape(r["code"])}</code>',
-            html.escape(r["message"]),
+            html.escape(r["message"] or ""),
         ])
-    body = _table(pdr, ["ts", "severity", "code", "message"])
+    if pdr:
+        body += _table(pdr, ["ts", "severity", "code", "message"])
+    else:
+        body += '<div class="text-xs text-gray-500">(no rows in window)</div>'
+
     return _layout("Alerts", body, active_path="/alerts")
+
+
+def _within(ts_str: str, cutoff: datetime) -> bool:
+    """True if `ts_str` (ISO) is at/after `cutoff`. Used by _page_alerts
+    severity chip counts."""
+    try:
+        ts = datetime.fromisoformat((ts_str or "").replace("Z", "+00:00"))
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        return ts >= cutoff
+    except Exception:
+        return False
 
 
 def _page_research(_query: dict | None = None) -> str:
@@ -11105,6 +12090,7 @@ _ROUTES = {
     "/system": _page_system,
     "/strategies": _page_strategies,
     "/backtests": _page_backtests,
+    "/lab": _page_lab,           # Audit-25: A/B simulator
     # Off-nav but still reachable (linked from inside other pages, the
     # header search bar, or a typed URL):
     "/alerts": _page_alerts,

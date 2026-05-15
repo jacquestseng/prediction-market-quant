@@ -218,6 +218,17 @@ class SignalAggregator:
         sized = [s.desired_size for s in sigs if s.desired_size is not None]
         desired_size = max(sized) if sized else None
 
+        # Audit-25: kelly_multiplier — take MIN across contributors.
+        # Asymmetric to desired_size on purpose: desired_size is an
+        # explicit "I want at least N contracts" floor (maker volume
+        # gate), so MAX preserves the strongest claim. kelly_multiplier
+        # is a size-REDUCTION lever for sub-Kelly conviction, so MIN
+        # preserves the strongest caution. The default of 1.0 means a
+        # single legacy contributor doesn't drag the multiplier below
+        # 1.0 — only an explicit shrink request lowers it.
+        multipliers = [getattr(s, "kelly_multiplier", 1.0) for s in sigs]
+        kelly_multiplier = min(multipliers) if multipliers else 1.0
+
         return QuoteRequest(
             market_ticker=ticker,
             fair_value=weighted_fv.quantize(Decimal("0.0001")),
@@ -229,4 +240,5 @@ class SignalAggregator:
             side=side,  # type: ignore[arg-type]
             action=action,  # type: ignore[arg-type]
             desired_size=desired_size,
+            kelly_multiplier=kelly_multiplier,
         )

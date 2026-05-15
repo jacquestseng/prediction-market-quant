@@ -1444,12 +1444,16 @@ class Runner:
             # silently produced fewer signals than it could.
             from src.strategies.flb_config import (
                 TUNED_FAVORITE_MIN_PRICE, TUNED_FAVORITE_MAX_PRICE,
-                TUNED_LONGSHOT_MAX_PRICE, TUNED_MAX_TTR_DAYS,
+                TUNED_LONGSHOT_MAX_PRICE, TUNED_LONGSHOT_MIN_PRICE,
+                TUNED_MAX_TTR_DAYS,
+                lifecycle_priority,
             )
             flb_min_fav = TUNED_FAVORITE_MIN_PRICE
             flb_max_fav = TUNED_FAVORITE_MAX_PRICE
             flb_max_lng = TUNED_LONGSHOT_MAX_PRICE
-            flb_min_lng = Decimal("0.01")  # legal-range floor
+            # Symmetric mirror of favorite band (1-max_fav = 0.03);
+            # below this is structurally negative-EV per Bürgi Table 4.
+            flb_min_lng = TUNED_LONGSHOT_MIN_PRICE
             flb_max_horizon = timedelta(days=TUNED_MAX_TTR_DAYS)
 
             # Session-19: ported kalshi-flb operational gates onto the
@@ -1515,11 +1519,38 @@ class Runner:
                     return int(float(oi)) + vol * 2
                 except (TypeError, ValueError):
                     return vol
-            def _flb_rank_key(m: Market) -> tuple[int, int]:
-                """Lower is better. Sort key: (fee_tier_rank, -volume_score)."""
+            def _ttr_days_for(m: Market) -> float:
+                """TTR in days for ranker — same logic as
+                FLBResidualStrategy._ttr_days but inline + tolerant
+                (returns 0 instead of None on missing-deadline so
+                the sort doesn't crash; the strategy's per-signal
+                gate will fail-CLOSED on those markets later)."""
+                deadline = m.close_time or m.expiration_time
+                if deadline is None:
+                    return 0.0
+                try:
+                    return max(
+                        0.0,
+                        (deadline - now).total_seconds() / 86400.0,
+                    )
+                except (TypeError, AttributeError):
+                    return 0.0
+            def _flb_rank_key(m: Market) -> tuple[int, float, int]:
+                """Lower is better. Audit-25: 3-component sort —
+                  (1) fee_tier_rank (direct EV impact — fee paid)
+                  (2) -lifecycle_priority (Della Vedova: longer TTR
+                      has materially higher realized ROI)
+                  (3) -volume_score (ability to fill)
+                Fee tier wins first because maker fee directly hits
+                per-contract EV. Within the same fee tier, lifecycle
+                priority favors longer-TTR favorites. Within the same
+                fee × lifecycle, volume tiebreaks toward markets we
+                can actually fill into.
+                """
                 fee_rank = _FEE_TIER_RANK.get(m.fee_type or "quadratic", 1)
-                # Negate so descending volume sorts as ascending value.
-                return (fee_rank, -_oi_or_vol(m))
+                # Negate so descending lifecycle/volume sort as ascending.
+                lp = lifecycle_priority(_ttr_days_for(m))
+                return (fee_rank, -lp, -_oi_or_vol(m))
             flb_eligible.sort(key=_flb_rank_key)
             flb_watch = self._diversify_by_event_ticker(
                 flb_eligible, target_size=self.DEFAULT_FLB_WATCHLIST_SIZE,
@@ -1661,6 +1692,34 @@ class Runner:
                 self.ws.mirror.subscribe(t, self._on_book)
             except Exception:
                 logger.debug("mirror_subscribe_failed", extra={"ticker": t})
+
+        # Audit-25 (triangular arb): rebuild event-siblings index from
+        # the current Kalshi universe. Indexed by event_ticker; each
+        # entry is the list of sibling Market objects from
+        # ``self._markets``. Triangular arb's hot path looks up by
+        # event_ticker on every book update; we want the lookup to be
+        # O(1) dict access, not a per-call scan of self._markets.
+        # Cleared + rebuilt on every watchlist refresh (~5min cadence).
+        # NOTE: only includes markets currently in self._markets — this
+        # naturally excludes settled / inactive markets dropped from
+        # the watchlist on the previous refresh.
+        try:
+            siblings_idx: dict[str, list[Market]] = {}
+            for tkr, mkt in self._markets.items():
+                if getattr(mkt, "venue", "kalshi") != "kalshi":
+                    continue
+                evt = getattr(mkt, "event_ticker", None)
+                if not evt:
+                    continue
+                siblings_idx.setdefault(evt, []).append(mkt)
+            self._kalshi_event_siblings_index = siblings_idx
+        except Exception as exc:
+            logger.warning(
+                "event_siblings_index_build_failed",
+                extra={"error": f"{type(exc).__name__}: {exc}"},
+            )
+            self._kalshi_event_siblings_index = {}
+
         logger.info(
             "watchlist_built",
             extra={
@@ -1673,6 +1732,11 @@ class Runner:
                 ),
                 "n_position_held_added": len(missing),
                 "n_subscribed_total": len(all_tickers),
+                "n_event_siblings_indexed": sum(
+                    1 for legs in (
+                        getattr(self, "_kalshi_event_siblings_index", {})
+                    ).values() if len(legs) >= 3
+                ),
             },
         )
 
@@ -1822,6 +1886,29 @@ class Runner:
             per_event = {}
         self._lip_event_cache = (now, per_event)
         return int(per_event.get(event_ticker, 0))
+
+    def _kalshi_event_siblings_cached(
+        self, event_ticker: str,
+    ) -> list[Market]:
+        """Audit-25 (triangular arb): all Kalshi markets in the same
+        event as `event_ticker`, drawn from the current universe cache.
+
+        Triangular arb is event-driven — it needs ALL sibling legs
+        visible to compute Σ yes_ask. The cache is rebuilt at
+        ``_build_watchlist`` time and stored on
+        ``self._kalshi_event_siblings_index``. Returns an empty list
+        when the event isn't in the current universe.
+
+        We DO NOT hit Kalshi REST per-call here — that would be
+        ~10 RPC/sec on a busy event and burn the rate budget. The
+        cache is fine even if a leg's mid is briefly stale; the
+        strategy's edge gate (3¢ basket underprice) is much larger
+        than mid-update lag.
+        """
+        index: dict[str, list[Market]] = getattr(
+            self, "_kalshi_event_siblings_index", {},
+        )
+        return list(index.get(event_ticker, []))
 
     # ---- handlers ------------------------------------------------------
 
@@ -2360,6 +2447,19 @@ class Runner:
         kelly_n = self.risk.kelly_size(
             edge=kelly_edge, price=kelly_cash_per_contract,
         )
+        # Audit-25: Della Vedova lifecycle multiplier. Strategies set
+        # qr.kelly_multiplier ∈ (0, 1] to encode out-of-band conviction
+        # adjustments the calibrator can't see (e.g. short-TTR FLB
+        # markets where empirical realized ROI is materially below
+        # what edge_lo predicts). MIN-merged across contributors by
+        # the aggregator. Default 1.0 = unchanged Kelly.
+        try:
+            _kelly_mult = float(getattr(qr, "kelly_multiplier", 1.0) or 1.0)
+        except (TypeError, ValueError):
+            _kelly_mult = 1.0
+        if not (0.0 < _kelly_mult <= 1.0):
+            _kelly_mult = 1.0
+        kelly_n = max(1, int(round(kelly_n * _kelly_mult))) if kelly_n > 0 else kelly_n
         max_n_by_cap = self._max_contracts_under_caps(
             market=market, module_id=primary_module,
             price=limit_price, action=qr_action,
@@ -2807,9 +2907,10 @@ class Runner:
         # representative cross-section of PM's liquid book.
         from src.strategies.flb_config import (
             TUNED_FAVORITE_MIN_PRICE, TUNED_FAVORITE_MAX_PRICE,
-            TUNED_LONGSHOT_MAX_PRICE,
+            TUNED_LONGSHOT_MAX_PRICE, TUNED_LONGSHOT_MIN_PRICE,
         )
-        flb_lng_min = Decimal("0.01")
+        # Symmetric mirror of favorite band (1-max_fav = 0.03).
+        flb_lng_min = TUNED_LONGSHOT_MIN_PRICE
 
         def _is_flb_extreme(m: Market) -> bool:
             if m.yes_ask is not None and (
@@ -2825,17 +2926,35 @@ class Runner:
         flb_pool = [m for m in liquid if _is_flb_extreme(m)]
         general_pool = [m for m in liquid if not _is_flb_extreme(m)]
 
-        # Within each pool, sort by tighter spread first, then by
-        # close-time proximity (near-term events get more flow).
-        def _sort_key(m: Market) -> tuple:
+        # Within each pool, sort by tighter spread first. Audit-25:
+        # FLB pool tiebreaks by Della Vedova lifecycle priority
+        # (LONGER TTR wins — early entry has materially higher
+        # realized ROI per the audit-23.11 TTR-bucketed data + Della
+        # Vedova 2026 §4). General pool keeps the original
+        # close-soon-first heuristic — those are for liquidity-
+        # sensitive future strategies (cross-venue retail fade,
+        # informed-flow fader) where near-close events have heavier
+        # flow.
+        from src.strategies.flb_config import lifecycle_priority
+
+        def _flb_pm_sort_key(m: Market) -> tuple:
+            close_secs = (
+                int((m.close_time - now).total_seconds())
+                if m.close_time is not None else 10 ** 9
+            )
+            ttr_days = close_secs / 86400.0
+            # Negate lifecycle priority so descending sorts ascending.
+            return (_spread_cents(m), -lifecycle_priority(ttr_days))
+
+        def _general_pm_sort_key(m: Market) -> tuple:
             close_secs = (
                 int((m.close_time - now).total_seconds())
                 if m.close_time is not None else 10 ** 9
             )
             return (_spread_cents(m), close_secs)
 
-        flb_pool.sort(key=_sort_key)
-        general_pool.sort(key=_sort_key)
+        flb_pool.sort(key=_flb_pm_sort_key)
+        general_pool.sort(key=_general_pm_sort_key)
 
         # Allocate up to PM_FLB_TIER_SHARE of the watchlist to FLB
         # candidates (rounded up). The rest goes to the general
@@ -4138,7 +4257,17 @@ class Runner:
         Kalshi-side state to compare against."""
         from src.core.reconcile import reconcile_loop as _reconcile_loop
 
-        def _balance_fn() -> Decimal:
+        def _balance_fn() -> Optional[Decimal]:
+            # Audit-25: in uncapped mode (KALSHI_BANKROLL_USD_LIVE
+            # UNSET, audit-24 P5) there is no configured starting
+            # bankroll, so the "internal balance = cap − fills" estimate
+            # falls back to the generic bankroll_usd default ($1000)
+            # and produces phantom drift of roughly ($1000 − venue
+            # cash). Return None so reconcile_balance records a
+            # baseline row but doesn't alert. Fills + positions
+            # reconciliation remain the canonical drift detectors.
+            if getattr(self.settings, "bankroll_usd_live", None) is None:
+                return None
             return self._venue_internal_balance("kalshi")
 
         def _position_book() -> dict[str, int]:

@@ -40,6 +40,9 @@ def _seed_daily_pnl(module_id: str, weeks_back: int, daily_pnl_per_week: list[fl
     with db.cursor() as c:
         for w_idx, weekly_pnl in enumerate(daily_pnl_per_week):
             base = date.today() - timedelta(days=(weeks_back - w_idx - 1) * 7)
+            # Snap to Monday so the 5-day window stays in one ISO week
+            # regardless of today's day-of-week (see test_flb_kill_band_threshold).
+            base = base - timedelta(days=base.weekday())
             for day_offset in range(5):  # 5 trading days/week
                 d = base + timedelta(days=day_offset)
                 c.execute(
@@ -103,10 +106,16 @@ def test_check_informed_flow_fader_no_data():
 
 
 def test_run_all_checks_returns_one_per_module():
+    """Audit-25: 5 strategies have kill criteria (lip_mm, flb_residual,
+    cme_macro, informed_flow_fader, triangular_arb). cross_venue_*
+    are observe-only so they don't have kill criteria yet."""
     results = run_all_checks()
-    assert len(results) == 4  # lip_mm, flb_residual, cme_macro, iff
+    assert len(results) == 5
     module_ids = {r.module_id for r in results}
-    assert module_ids == {"lip_mm", "flb_residual", "cme_macro", "informed_flow_fader"}
+    assert module_ids == {
+        "lip_mm", "flb_residual", "cme_macro",
+        "informed_flow_fader", "triangular_arb",
+    }
 
 
 # ---- Audit P0-24: actual breach scenarios (not just no-data) ----
@@ -118,6 +127,8 @@ def _seed_lossy_pnl(module_id: str, weeks_back: int, *, mean: float = -10.0, spr
     with db.cursor() as c:
         for w_idx in range(weeks_back):
             base = date.today() - timedelta(days=(weeks_back - w_idx - 1) * 7)
+            # Snap to Monday — see test_flb_kill_band_threshold for rationale.
+            base = base - timedelta(days=base.weekday())
             for d_idx in range(5):
                 # Vary day to give the std calculation room to compute
                 pnl = mean + (spread if d_idx % 2 else -spread)

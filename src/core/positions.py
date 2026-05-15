@@ -20,7 +20,7 @@ fill volume we expect (≤10k/day live).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Optional
 
@@ -99,6 +99,16 @@ class Position:
     # net 6" is unambiguous; raw "19 fills" alone reads as "19
     # contracts" to the eye.
     n_contracts_traded: int = 0
+    # Audit-25: entry-price range across the OPEN lots (FIFO-
+    # filtered, in YES-equivalent units to match avg_fill_price).
+    # Lets the dashboard show "$0.81–$0.88 (3 entries)" when a
+    # position has multiple distinct fill prices, without requiring
+    # per-row DB queries. None on flat positions. n_entry_prices
+    # counts DISTINCT prices among open lots — 1 means single
+    # entry, >1 means multi-entry (worth showing the spread).
+    min_open_price: Optional[Decimal] = None
+    max_open_price: Optional[Decimal] = None
+    n_entry_prices: int = 0
 
 
 def _row_decimal(row: dict, key: str, default: str = "0") -> Decimal:
@@ -199,12 +209,18 @@ def list_positions(
     # we'd rather show "no mid" than a wrong mid.
     mids: dict[tuple[str, str], dict] = {}
     try:
+        # Audit-25: ISO cutoff (Python-side) to avoid SQLite T-vs-space
+        # lexicographic bug — see project_dashboard.py:_engine_health_pill.
+        _mids_cutoff = (
+            datetime.now(timezone.utc) - timedelta(hours=1)
+        ).isoformat()
         with db.cursor() as c:
             c.execute(
                 "SELECT market_ticker, venue, mid, yes_bid, yes_ask, "
                 "       last_price, expires_ts, ts "
                 "FROM market_mids "
-                "WHERE ts >= datetime('now', '-1 hour')",
+                "WHERE ts >= ?",
+                (_mids_cutoff,),
             )
             for m in c.fetchall():
                 mids[(m["market_ticker"], m["venue"])] = dict(m)
@@ -399,6 +415,28 @@ def list_positions(
                 ).quantize(Decimal("0.0001"))
         first = min(fill_rows, key=lambda r: r["ts"])
         last = max(fill_rows, key=lambda r: r["ts"])
+
+        # Audit-25: entry-price range across the OPEN lots (FIFO-
+        # filtered, in YES-equivalent units to match avg_fill_price).
+        # Lets the dashboard show "$0.81–$0.88 (3 entries)" when
+        # a position has multiple distinct fill prices, without
+        # requiring per-row DB queries. open_lots may be empty for
+        # fully-flat positions (caught above by remaining_qty<=0
+        # branch); the n_entry_prices==0 case is rendered as "—".
+        try:
+            _open_prices = [lot[1] for lot in open_lots if lot[0] > 0]
+            if _open_prices:
+                _min_open = min(_open_prices).quantize(Decimal("0.0001"))
+                _max_open = max(_open_prices).quantize(Decimal("0.0001"))
+                _n_entry_prices = len(set(_open_prices))
+            else:
+                _min_open = None
+                _max_open = None
+                _n_entry_prices = 0
+        except Exception:
+            _min_open = None
+            _max_open = None
+            _n_entry_prices = 0
 
         # Settlement (any row in the group has the same resolution
         # because the join is by market_ticker; pick the first that
@@ -622,6 +660,9 @@ def list_positions(
             annualized_return_pct=annualized_return_pct,
             realised_return_pct=realised_return_pct,
             event_ticker=position_event_ticker,
+            min_open_price=_min_open,
+            max_open_price=_max_open,
+            n_entry_prices=_n_entry_prices,
         ))
 
     # Audit-23.18 follow-up: cross-module offset detection.

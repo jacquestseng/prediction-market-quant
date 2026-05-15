@@ -2344,11 +2344,17 @@ def cmd_morning(args) -> int:
 
     # --- Recent alerts (last 24h) -------------------------------------
     try:
+        # Audit-25: ISO cutoff (Python-side) to avoid SQLite T-vs-space
+        # lexicographic bug — see project_dashboard.py:_engine_health_pill.
+        _alerts_cutoff = (
+            datetime.now(timezone.utc) - timedelta(days=1)
+        ).isoformat()
         with db.cursor() as c:
             c.execute(
                 "SELECT ts, severity, code, message FROM alerts "
-                " WHERE ts >= datetime('now', '-1 day') "
-                " ORDER BY ts DESC LIMIT 10"
+                " WHERE ts >= ? "
+                " ORDER BY ts DESC LIMIT 10",
+                (_alerts_cutoff,),
             )
             recent_alerts = list(c.fetchall())
     except Exception:

@@ -772,12 +772,18 @@ def _lip_net_edge_provisional(
             mids: dict[str, float] = {}
             if tickers:
                 placeholders = ",".join(["?"] * len(tickers))
+                # Audit-25: ISO cutoff (Python-side) to avoid
+                # SQLite T-vs-space lexicographic bug — see
+                # project_dashboard.py:_engine_health_pill.
+                _mid_cutoff = (
+                    datetime.now(timezone.utc) - timedelta(hours=1)
+                ).isoformat()
                 c.execute(
                     f"""SELECT market_ticker, mid
                           FROM market_mids
                          WHERE market_ticker IN ({placeholders})
-                           AND ts >= datetime('now', '-1 hour')""",
-                    tickers,
+                           AND ts >= ?""",
+                    list(tickers) + [_mid_cutoff],
                 )
                 for r in c.fetchall():
                     if r["mid"] is not None:

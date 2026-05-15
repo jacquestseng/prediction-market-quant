@@ -34,6 +34,7 @@ from src.strategies.lip_market_maker import MANIFEST as LIP_MM_MANIFEST
 from src.strategies.flb_residual import MANIFEST as FLB_RESIDUAL_MANIFEST
 from src.strategies.cme_macro import MANIFEST as CME_MACRO_MANIFEST
 from src.strategies.informed_flow_fader import MANIFEST as IFF_MANIFEST
+from src.strategies.triangular_arb import MANIFEST as TRIANGULAR_ARB_MANIFEST
 from src.strategies.cross_venue import (
     MANIFEST_LEAD_LAG,
     MANIFEST_RETAIL_FADE,
@@ -49,6 +50,7 @@ ALL_MANIFESTS: tuple[StrategyManifest, ...] = (
     FLB_RESIDUAL_MANIFEST,
     CME_MACRO_MANIFEST,
     IFF_MANIFEST,
+    TRIANGULAR_ARB_MANIFEST,
     MANIFEST_LEAD_LAG,
     MANIFEST_RETAIL_FADE,
     MANIFEST_CALIBRATION_RESIDUAL,

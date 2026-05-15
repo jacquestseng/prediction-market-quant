@@ -1,11 +1,20 @@
 # Adding a new strategy
 
-Quick reference for adding a new strategy module to the bot. Use this
-as a checklist; the system has 5 strategy modules already (lip_mm,
-flb_residual, cme_macro, informed_flow_fader, cross_venue) so the
-pattern is well-established.
+Audit-24 P3 introduced the StrategyManifest registry. Adding a new
+strategy is one new file + one new line in `registry.py` + (optional)
+one new kill-criteria function. **You never edit `runner.py`.**
 
-Estimated time: 2-4 hours for a competent strategy + tests.
+The current roster (`pmq strategies`):
+
+- `lip_mm` — Kalshi maker (currently disabled by operator)
+- `flb_residual` — Kalshi favorite-longshot residual (the alpha — LIVE)
+- `cme_macro` — Kalshi FOMC vs CME ZQ futures gap
+- `informed_flow_fader` — venue-agnostic retail-flow fader
+- `cross_venue_lead_lag` / `cross_venue_retail_fade` /
+  `cross_venue_calibration_residual` — gated on
+  `config/outcome_mappings.yaml`
+
+Estimated time: 2–4 hours for a competent strategy + tests.
 
 ---
 
@@ -16,6 +25,7 @@ Estimated time: 2-4 hours for a competent strategy + tests.
 ```python
 from src.strategies.base import StrategyBase
 from src.core.domain import Signal
+from src.core.strategy_manifest import StrategyManifest
 
 class YourStrategy(StrategyBase):
     module_id = "your_strategy"
@@ -27,102 +37,136 @@ class YourStrategy(StrategyBase):
         )
 
     async def on_orderbook(self, snap, market) -> Iterable[Signal]:
-        # Your strategy logic. Return Signal(...) when you want to trade.
+        # Strategy logic. Return Signal(...) when you want to trade.
         ...
+
+
+def _make_your_strategy(runner):
+    """Factory closure — receives the runner so callbacks can read
+    runner state (positions, equity, caches). The runner attributes
+    you can wire to: runner.risk (RiskManager), runner.settings,
+    runner.risk.dynamic_equity (for bankroll-relative caps)."""
+    return YourStrategy(
+        capital_allocation=runner.settings.cap_your_strategy_pct,
+        # ... any other runner-state wiring
+    )
+
+
+MANIFEST: StrategyManifest = StrategyManifest(
+    module_id="your_strategy",
+    description="One-line summary of the thesis",
+    venue_kind="kalshi",                # or "polymarket" or "cross_venue"
+    default_capital_allocation=0.10,
+    default_enabled=True,
+    backtest_supported=False,           # True if you add a backtest runner
+    kill_criterion_name="check_your_strategy",
+    make=_make_your_strategy,
+)
 ```
 
-**Don't put magic numbers in the strategy file**. Create
+**Don't put magic numbers in the strategy file.** Create
 `src/strategies/<your_strategy>_config.py` for tunable constants
-(price bands, edge floors, capital allocation defaults). FLB and
-LIP MM both follow this pattern — copy `flb_config.py` as a template.
+(price bands, edge floors, capital defaults). FLB and LIP MM both
+follow this pattern — copy `flb_config.py` as a template.
 
-## 2. Wire it into the runner
+## 2. Register the manifest
 
-`src/live/runner.py` — find where `self.strategies` is populated
-(search for `flb_residual` to find the location). Add your strategy
-to the list. Confirm:
-- `capital_allocation` reads from env if you want per-deploy overrides
-- Your strategy's `on_orderbook` is called for both Kalshi and PM
-  markets, OR add a venue gate inside the strategy if Kalshi-only
+`src/strategies/registry.py` — one import + one entry in `ALL_MANIFESTS`.
+That's the whole runner wiring. The runner reads `ALL_MANIFESTS` at
+startup, calls `manifest.make(self)` for each, and respects
+`disabled_modules.json` + `module_modes.json` overrides.
 
-## 3. Add kill criteria
+## 3. Add a kill criterion (if the strategy can be auto-disabled)
 
-`src/core/kill_criteria.py` — add a `check_<your_strategy>` function
+`src/core/kill_criteria.py` — add a `check_your_strategy()` function
 following the pattern of `check_flb_residual` or `check_lip_mm`.
-The check should:
-- Read recent fill rows for your module
-- Compute the relevant metric (Sortino, CLV, win rate, etc.)
-- Return `True` if the strategy should be auto-disabled
+Wire its name into the manifest's `kill_criterion_name` field. No
+dispatch-table edit needed — `kill_criteria.py` reads
+`kill_criterion_name` from each manifest.
 
-Wire it into the dispatch at the bottom of `kill_criteria.py`.
+## 4. Paper-mode override BEFORE restarting the runner
 
-## 4. Add the forward-test gate
+This is the critical safety step that protects FLB (and any other
+live module) from a new strategy's regression:
 
-`src/live/runner.py` — find `_GATED_KALSHI_MODULES` (or equivalent
-gate list) and add your module_id if it should be gated on
-forward-test pass before live promotion.
+```powershell
+pmq set-module-mode <your_strategy> paper
+```
 
-Decide whether the gate is `clv` (directional) or `maker_net_edge`
-(LIP-style maker). If maker, also add to `MAKER_MODULES` set in
-runner.py.
+Writes to `logs/module_modes.json`. Even if `KALSHI_MODE=live`, the
+new module's orders route through the paper simulator. Existing live
+modules are unaffected.
 
-## 5. Add a backtest
+## 5. Add a backtest (optional)
 
 `src/backtest/run_<your_strategy>.py` — let an operator run
-`pmq backtest <your_strategy>` and see the strategy's historic
-performance on the Becker dataset.
+`pmq backtest <your_strategy>` and see historic performance on the
+Becker dataset. Set `backtest_supported=True` on the manifest;
+the CLI's argparse `choices=` reads from
+`backtest_supported_modules()`.
 
 ## 6. Add tests
 
 `tests/test_<your_strategy>.py` — minimum:
-- Test that the strategy emits when conditions are met
-- Test that the strategy skips when conditions are not met
-- Test the edge calc / decision math directly
-- Test the kill criteria function
+- Strategy emits when conditions are met
+- Strategy skips when conditions are not met
+- Edge calc / decision math directly
+- Kill criteria function
 
-Pattern: copy `tests/test_strategies.py` test cases for FLB or LIP.
+Pattern: copy FLB test cases from `tests/test_strategies.py` and
+`tests/test_flb_kill_band_threshold.py`.
 
-## 7. Update CLAUDE.md
-
-Section B's module list — add a one-line entry for your strategy.
-
-## 8. (Optional) Dashboard support
-
-If you want module-specific KPIs on `/now` (Overview), `/performance`,
-or `/analyze`, see the `_gate_pill` / `_clv_summary` /
-`_maker_forward_test_summary` patterns in
-`src/live/project_dashboard.py`. For settled-fill breakdowns,
-prefer adding a section to `_page_analyze` (data helpers in
-`src/core/analytics.py`) over inventing a new tab.
-
-## 9. Promote to paper, then live
+## 7. Restart and validate
 
 ```powershell
-# Paper deploy: just start the bot; the new module trades alongside others
 pmq stop && pmq start
-
-# Live promotion: requires the forward-test gate to pass (n>=30 settled
-# paper fills + positive CLV/net edge per contract).
-# pmq readiness --mode=live will surface FAIL if your module hasn't
-# accrued enough paper history.
+pmq strategies          # confirm the new module appears with mode `paper*`
+                        # (the `*` indicates the per-module override)
 ```
 
-If you need to live-promote before the gate naturally passes, set
-`PMQ_FORWARD_TEST_GATE_OVERRIDE=<your_strategy>` in `.env`. This
-fires a CRITICAL alert at every startup so you can't deploy live
-without seeing the bypass.
+FLB continues live. The new module quotes paper.
+
+## 8. Promote to live (when ready)
+
+After ≥30 settled paper fills with positive average CLV:
+
+```powershell
+pmq clear-module-mode <your_strategy>
+pmq stop && pmq start
+```
+
+The runner's forward-test gate (CLAUDE.md §P6.c) is checked at
+startup; it refuses to start if the gate fails (rc=86). If you need
+to live-promote before the gate naturally passes, set
+`PMQ_FORWARD_TEST_GATE_OVERRIDE=<your_strategy>` in `.env`. Fires
+CRITICAL alert at every startup so you can't deploy live without
+seeing the bypass.
+
+## Defense-in-depth: how FLB is protected
+
+If your new module misbehaves, three independent layers protect FLB:
+
+1. **Manifest gate** (`runner._init_strategies`) — only manifests in
+   `ALL_MANIFESTS` are instantiated. A factory exception is logged
+   and the module is skipped; other modules continue.
+2. **Module modes** (`logs/module_modes.json` via `pmq set-module-mode`)
+   — `effective_mode_for_module()` in `execution.py` routes orders
+   to the paper simulator regardless of `KALSHI_MODE`.
+3. **Kill criteria** (`src/core/kill_criteria.py`) — if your strategy
+   breaches its kill criterion, it's auto-disabled at the next
+   runner restart and a CRITICAL alert fires.
 
 ## Common pitfalls
 
-- **Axis confusion**: `qr.fair_value` is side-axis (NO price for BUY NO).
-  `live_mid` is YES-axis. Convert one before subtracting them. The
-  audit-23.13 Kelly axis bug was exactly this — see runner.py:2123
-  for the canonical fix.
+- **Axis confusion**: `qr.fair_value` is side-axis (NO price for
+  BUY NO). `live_mid` is YES-axis. Convert one before subtracting.
+  The audit-23.13 Kelly axis bug was exactly this — see
+  `runner.py` Kelly sizing for the canonical fix.
 - **Fractional contracts**: Kalshi V2 sends `count_fp` as fixed-point
   with fractions (e.g. "18.75"). Always `ROUND_HALF_UP`, never `int()`
   truncate.
 - **Mode safety**: any new venue-write call MUST go through
-  `_assert_writable` in the venue client. Never bypass this — the
+  `_assert_writable` in the venue client. Never bypass — the
   three-layer mode gate (env → execution.py → venue) is the
   difference between safe paper and accidental live.
 - **Cap-aware sizing**: never trust Kelly alone. Always clamp to
@@ -131,10 +175,13 @@ without seeing the bypass.
 
 ## Files this strategy touches
 
-- `src/strategies/<your_strategy>.py` + `<your_strategy>_config.py`
-- `src/live/runner.py` (one or two additions)
-- `src/core/kill_criteria.py` (one function)
-- `src/backtest/run_<your_strategy>.py`
+- `src/strategies/<your_strategy>.py` (+ `<your_strategy>_config.py`)
+- `src/strategies/registry.py` (one import + one line)
+- `src/core/kill_criteria.py` (one function, only if auto-disable wanted)
+- `src/backtest/run_<your_strategy>.py` (optional)
 - `tests/test_<your_strategy>.py`
-- `CLAUDE.md` Section B (one line)
-- Optionally `src/live/project_dashboard.py` for module-specific UI
+- `CLAUDE.md` Section B (one line in the module roster — optional but recommended)
+
+You do **not** edit `src/live/runner.py`. The
+`test_strategy_manifest_registry::test_runner_init_uses_registry`
+regression test guards this.

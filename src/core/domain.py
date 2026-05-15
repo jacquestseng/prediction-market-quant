@@ -185,6 +185,26 @@ class Signal:
     maker quote = half-spread ~1¢, Kelly cash budget = $0.50, sized
     to 1 contract. The bot was leaving 80-95% of available LIP rebate
     volume on the table."""
+    kelly_multiplier: float = 1.0
+    """Audit-25: Della Vedova lifecycle-timing scale on Kelly sizing.
+    Strategies can request a fraction of the Kelly-derived size — never
+    a multiple — to encode out-of-band intuitions the calibrator doesn't
+    have access to. FLB uses this to shrink positions in short-TTR
+    markets (1h–24h) where the empirical realized ROI is materially
+    lower than the calibrated edge_lo would suggest (Della Vedova
+    2026 §4: ~70% of bot edge is lifecycle timing).
+
+    Must be in (0, 1]. The runner multiplies kelly_n by this BEFORE
+    clamping by per-event/per-module/per-category caps; values >1.0
+    are rejected at __post_init__ time to keep this strictly a
+    size-reduction lever (no strategy can size LARGER than Kelly via
+    this path — caps are the only legitimate upper bound).
+
+    The aggregator takes MIN across contributors: if two strategies
+    fire on the same (ticker, side, action) and one wants 0.5× while
+    the other wants 1.0×, the conservative 0.5× wins. Matches the
+    project's defense-in-depth posture (the LEAST permissive opinion
+    among contributors carries the day for cap-affecting fields)."""
 
     def __post_init__(self) -> None:
         if not (0.0 <= self.confidence <= 1.0):
@@ -194,6 +214,10 @@ class Signal:
         if self.desired_size is not None and self.desired_size <= 0:
             raise ValueError(
                 f"desired_size must be positive when set, got {self.desired_size!r}"
+            )
+        if not (0.0 < self.kelly_multiplier <= 1.0):
+            raise ValueError(
+                f"kelly_multiplier must be in (0, 1], got {self.kelly_multiplier!r}"
             )
 
 
@@ -444,6 +468,11 @@ class QuoteRequest:
     action), it takes MAX of their desired_size values — the most
     aggressive maker wins. The runner clamps to per-event /
     per-module / per-category caps before placing the order."""
+    kelly_multiplier: float = 1.0
+    """Audit-25: forwarded from Signal.kelly_multiplier. Aggregator
+    takes the MIN across contributors (most-conservative wins). Runner
+    multiplies kelly_n by this before clamping caps. Strictly in (0, 1]
+    — see Signal.kelly_multiplier docstring."""
 
 
 __all__ = [

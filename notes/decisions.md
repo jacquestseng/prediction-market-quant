@@ -202,3 +202,72 @@ until B1 (user-fill ingestion via /v1/ws/private) is implemented.
 - `pmq morning` shows real numbers ('paper today \$+65.65 (46 fills)').
 - Dashboard shows zero stale-mid spans, zero critical alerts after the
   session-20 critical-fix restart.
+
+---
+
+## 2026-05-15 · audit-25 · disable 4 dormant modules + dashboard polish
+
+- **Decision**: Disable 4 modules that have no realistic path to live
+  trading at current project state. Keeps the registry intact (so the
+  modules remain documented and re-enablable via `pmq enable-module`)
+  but removes them from the runner instantiation path and the active
+  /strategies table.
+- **Modules disabled**:
+  - `informed_flow_fader` — thesis inverted on Kalshi 2024 corpus
+    (session-12 finding). capital=0, observe-only, no realistic
+    re-enable path absent a major rework using PM data.
+  - `cross_venue_lead_lag` — blocked on empty
+    `config/outcome_mappings.yaml` (Stage 2 deferred per session-13).
+    enabled=False inside the strategy class.
+  - `cross_venue_retail_fade` — same blocker as lead_lag.
+  - `cross_venue_calibration_residual` — same blocker.
+- **Modules kept active**: `flb_residual` (the alpha, LIVE) +
+  `cme_macro` (FOMC-event-driven, sparse but real).
+- **Outcome**: 5 of 7 registered modules now show DISABLED in
+  `pmq strategies`. Dashboard tabs (/overview, /performance,
+  /analyze, /strategies) no longer paint "no data" / "$+0.00"
+  cards for dormant modules — they collapse into a separate
+  Inactive section or footer pill.
+- **Re-enable criteria**:
+  - `informed_flow_fader`: re-enable when PM private-WS data has
+    matured (n>=30 settled PM fills) AND the calibrator has been
+    re-fit on PM retail-flow signatures. Run `pmq backtest
+    informed_flow_fader` first on the new dataset.
+  - `cross_venue_*`: re-enable when `config/outcome_mappings.yaml`
+    has >= 20 verified entries AND PM is post-B1.
+- **Reference**: CLAUDE.md §J (audit-24 P3 manifest workflow);
+  `pmq disable-module` writes `logs/disabled_modules.json`.
+
+### Audit-25 dashboard fixes (same session)
+- Fixed phantom reconciliation drift WARN (uncapped-mode internal
+  balance was $1000 fallback vs venue $425 → phantom $540 drift
+  every reconcile cycle). Root-caused at `runner._balance_fn`:
+  returns `None` in uncapped mode so reconcile_balance records a
+  baseline row without alerting.
+- Suppressed phantom LIP shadow rebate display when `lip_mm` is
+  disabled (the rebate accumulator was painting a 7d total of
+  $26 of stale quote-seconds).
+- /risk now displays caps as `% × equity` (cash + MTM) instead of
+  `% × bankroll` (cash only). Matches what the engine actually uses
+  per audit-24 P7 — positions that looked "over cap" against cash
+  were sized correctly against equity at order-emit time. Added
+  a new Equity KPI card alongside Bankroll.
+- /alerts rewrite: rollup KPIs (total / CRITICAL / WARNING / INFO),
+  severity chip-strip filter, by-code group view (so "19 alerts"
+  shows as "1 unique code ×19" not 19 separate incidents), time-
+  window selector (1h / 24h / 7d).
+- /strategies split into Active + Disabled tables (Disabled in
+  collapsed `<details>`).
+- /system: added runner uptime banner; reconciliation table flags
+  baseline rows visually so they're not confused with drift.
+- Added bankroll-over-time line chart on /risk (7d, 30-min binned
+  from heartbeats). Overlaid cumulative-P&L line on the existing
+  daily-P&L bar chart so per-day swing + running total are both
+  visible at a glance.
+- Symmetric FLB longshot band: imports `TUNED_LONGSHOT_MIN_PRICE`
+  (= 1 − `TUNED_FAVORITE_MAX_PRICE` = 0.03) in both
+  `flb_residual.py` and the runner's universe selector — was
+  literal `0.01` which structurally negative-EV per Bürgi Table 4.
+- Fixed 5 baseline kill_criteria test failures (day-of-week ISO-
+  week-straddle in seed helpers; snap base to Monday). **571
+  tests passing, 0 failures.**

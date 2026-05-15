@@ -44,6 +44,8 @@ def test_killcheck_breach_returns_nonzero_exit():
     with db.cursor() as c:
         for w_idx in range(3):
             base = date.today() - timedelta(days=(3 - w_idx - 1) * 7)
+            # Snap to Monday — see test_flb_kill_band_threshold for rationale.
+            base = base - timedelta(days=base.weekday())
             for d_idx in range(5):
                 pnl = -10.0 + (5.0 if d_idx % 2 else -5.0)
                 d = base + timedelta(days=d_idx)

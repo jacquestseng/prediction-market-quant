@@ -437,11 +437,69 @@ def check_informed_flow_fader() -> KillCheck:
     )
 
 
+def check_triangular_arb() -> KillCheck:
+    """Module 11 (triangular_arb). Audit-25.
+
+    Same triple-condition shape as FLB residual:
+    3 consecutive weeks where ALL of
+      (a) weekly hit_rate < 80%
+      (b) weekly Sortino < 0
+      (c) ann_return_on_locked_capital_pct < 1%
+    must hold for breach.
+
+    Hit-rate floor at 80% — slightly more permissive than FLB's
+    85% because basket trades have asymmetric outcomes (each leg
+    independently wins/loses; basket "hit" only requires ANY leg
+    to settle YES, which structurally inflates hit rate on K≥3
+    baskets). 80% leaves headroom for genuine variance without
+    masking calibration drift.
+
+    Capital-lockup return floor (1%/week) matches FLB —
+    multi-outcome events span weeks-to-months so the lockup
+    cost is comparable.
+    """
+    rates = _weekly_hit_rates("triangular_arb")
+    sortinos = _weekly_sortinos("triangular_arb")
+    ann_returns = _weekly_ann_return_on_locked_capital("triangular_arb")
+    if (
+        len(rates) < 3 or len(sortinos) < 3 or len(ann_returns) < 3
+    ):
+        return KillCheck(
+            "triangular_arb", False, 3, "insufficient data",
+            {"rates": rates, "sortinos": sortinos,
+             "ann_returns": ann_returns},
+        )
+    last3_r = rates[-3:]
+    last3_s = sortinos[-3:]
+    last3_a = ann_returns[-3:]
+    n_breach = sum(
+        1 for r, s, a in zip(last3_r, last3_s, last3_a)
+        if (r < 0.80 and s < 0 and a < 1.0)
+    )
+    breached = n_breach == 3
+    return KillCheck(
+        "triangular_arb",
+        breached=breached,
+        distance=3 - n_breach,
+        reason=(
+            "3 consecutive weeks: hit<80% AND Sortino<0 AND ann_ret<1%"
+            if breached
+            else f"{n_breach}/3 triple-breach weeks"
+        ),
+        snapshot={
+            "last3_rates": last3_r,
+            "last3_sortinos": last3_s,
+            "last3_ann_returns": last3_a,
+        },
+    )
+
+
 CHECKS = {
     "lip_mm": check_lip_mm,
     "flb_residual": check_flb_residual,
     "cme_macro": check_cme_macro,
     "informed_flow_fader": check_informed_flow_fader,
+    "triangular_arb": check_triangular_arb,
 }
 
 
@@ -583,6 +641,7 @@ __all__ = [
     "check_flb_residual",
     "check_cme_macro",
     "check_informed_flow_fader",
+    "check_triangular_arb",
     "run_all_checks",
     "evaluate_and_apply",
     "load_disabled_modules",

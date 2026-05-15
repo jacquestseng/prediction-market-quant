@@ -57,6 +57,11 @@ def _seed_week_with_band(
     ts + fill_price + module_id from the fills table and
     realized_pnl_dollars from daily_pnl."""
     base = date.today() - timedelta(days=(weeks_back - week_index - 1) * 7)
+    # Snap to Monday so the 5-day fill window stays within one ISO week
+    # regardless of today's day-of-week. Without this, Thu–Sun runs produce
+    # 4 ISO weeks of data instead of 3 and the triple-condition gate breaks
+    # (one partial week mismatches its weekly_target row).
+    base = base - timedelta(days=base.weekday())
     with db.cursor() as c:
         for day_offset in range(5):
             d = base + timedelta(days=day_offset)

@@ -51,10 +51,13 @@ from src.strategies.flb_config import (
     TUNED_KELLY_FRACTION,
     TUNED_LONGSHOT_GUARD_MIN_PRICE,
     TUNED_LONGSHOT_MAX_PRICE,
+    TUNED_LONGSHOT_MIN_PRICE,
     TUNED_MAX_TTR_DAYS,
     TUNED_MIN_ANNUALIZED_EV_PCT,
     TUNED_MIN_TTR_MINUTES,
+    edge_floor_for,
     is_excluded_series,
+    lifecycle_multiplier,
     tier_from_ttc_hours,
 )
 
@@ -122,6 +125,7 @@ class FLBResidualStrategy(Strategy):
     # changes the eligible universe. Pull the tuned values now so the
     # strategy actually runs the grid-searched configuration.
     LONGSHOT_MAX_PRICE = TUNED_LONGSHOT_MAX_PRICE
+    LONGSHOT_MIN_PRICE = TUNED_LONGSHOT_MIN_PRICE
     FAVORITE_MIN_PRICE = TUNED_FAVORITE_MIN_PRICE
     FAVORITE_MAX_PRICE = TUNED_FAVORITE_MAX_PRICE
     LONGSHOT_GUARD_MIN_PRICE = TUNED_LONGSHOT_GUARD_MIN_PRICE
@@ -265,9 +269,13 @@ class FLBResidualStrategy(Strategy):
         return not is_le_opposite_direction_bias_category(market.category)
 
     # ---- Universe contribution (audit-9.6) ----
-    # FLB wants markets in [TUNED_FAVORITE_MIN_PRICE, FAVORITE_MAX_PRICE]
-    # OR [0.01, TUNED_LONGSHOT_MAX_PRICE], excluded from weather /
-    # entertainment, with TTR <= MAX_TIME_TO_RESOLUTION_DAYS.
+    # FLB wants markets in [FAVORITE_MIN_PRICE, FAVORITE_MAX_PRICE]
+    # OR the symmetric mirror [LONGSHOT_MIN_PRICE, LONGSHOT_MAX_PRICE]
+    # (= [1-FAVORITE_MAX_PRICE, 1-FAVORITE_MIN_PRICE]), excluded from
+    # weather / entertainment, with TTR <= MAX_TIME_TO_RESOLUTION_DAYS.
+    # Symmetry matters: yes_bid=0.02 means NO favorite is at 0.98, which
+    # is above FAVORITE_MAX_PRICE=0.97 — structurally negative-EV per
+    # Bürgi Table 4 (0.97-0.99 band has paper_wr=98%, breakeven at 0.98).
     def _is_flb_eligible(self, m: Market) -> bool:
         if not self.domain_filter(m):
             return False
@@ -288,7 +296,7 @@ class FLBResidualStrategy(Strategy):
             return True
         # Longshot band (yes_bid low → NO favorite high)
         if m.yes_bid is not None and (
-            Decimal("0.01") <= m.yes_bid <= self.LONGSHOT_MAX_PRICE
+            self.LONGSHOT_MIN_PRICE <= m.yes_bid <= self.LONGSHOT_MAX_PRICE
         ):
             return True
         return False
@@ -502,7 +510,19 @@ class FLBResidualStrategy(Strategy):
         # but NOT applied here. KXLLM1-class thin-edge trades are
         # filtered via EXCLUDED_SERIES_PREFIXES + FAVORITE_MIN_PRICE
         # (raised to 0.85), which empirically blocks the losing bands.
-        if fav_edge_lo_after_fee <= self.EDGE_FLOOR_DOLLARS:
+        #
+        # Audit-25 RETURN-INCREASE: TTR-aware edge floor. Long-TTR
+        # markets (5-30d) have empirically much higher REALIZED ROI
+        # than short-TTR markets at the same edge_lo (audit-23.11:
+        # 1-7d bucket realised +15.72% ROI). The calibrator's
+        # edge_lo is systematically conservative on long-TTR — the
+        # static $0.003 floor blocks marginal long-TTR trades that
+        # would have realised ~$0.13/contract. edge_floor_for(ttr)
+        # returns $0.0015 for ≥5d, $0.003 for <1d, interpolated.
+        # See flb_config.edge_floor_for docstring for full curve.
+        _ttr_for_floor = self._ttr_days(market)
+        _floor = edge_floor_for(_ttr_for_floor)
+        if fav_edge_lo_after_fee <= _floor:
             return ()
         if not self._annualized_ev_acceptable(
             edge=fav_edge_lo_after_fee, cost=fav_ask, market=market,
@@ -597,6 +617,17 @@ class FLBResidualStrategy(Strategy):
         self._last_emit_ts[market.ticker] = now_ts
         self._last_quote[market.ticker] = new_quote
 
+        # Audit-25: Della Vedova lifecycle multiplier — shrinks Kelly
+        # sizing for short-TTR markets where empirical realized ROI is
+        # materially below what edge_lo alone predicts (~70% of bot edge
+        # is timing per Della Vedova 2026 §4). Sweet-spot trades
+        # (TTR ≥ LIFECYCLE_FULL_SIZE_DAYS = 5d) are unchanged at 1.0.
+        # See flb_config.lifecycle_multiplier docstring + curve.
+        ttr_days = self._ttr_days(market)
+        kelly_mult = (
+            lifecycle_multiplier(ttr_days) if ttr_days is not None else 1.0
+        )
+
         return [
             Signal(
                 module_id=self.module_id,
@@ -610,9 +641,16 @@ class FLBResidualStrategy(Strategy):
                 rationale=(
                     f"FLB favorite-buy {fav_side.upper()} @ {quote_price} "
                     f"(bid+1¢) fav_ask={fav_ask} fav_true_wr={fav_true_wr:.4f} "
-                    f"edge_lo={fav_edge_lo:.4f} dom={cal.domain}"
+                    f"edge_lo={fav_edge_lo:.4f} dom={cal.domain} "
+                    f"ttr={ttr_days:.2f}d kelly_mult={kelly_mult:.2f}"
+                    if ttr_days is not None else
+                    f"FLB favorite-buy {fav_side.upper()} @ {quote_price} "
+                    f"(bid+1¢) fav_ask={fav_ask} fav_true_wr={fav_true_wr:.4f} "
+                    f"edge_lo={fav_edge_lo:.4f} dom={cal.domain} "
+                    f"ttr=? kelly_mult={kelly_mult:.2f}"
                 ),
                 source_paper="research/papers/burgi_deng_whelan_2025_makers_takers_kalshi.pdf",
+                kelly_multiplier=kelly_mult,
             )
         ]
 
@@ -782,6 +820,22 @@ class FLBResidualStrategy(Strategy):
                 return False
 
         return True
+
+    def _ttr_days(self, market: Market) -> Optional[float]:
+        """Time-to-resolution in days from now. Audit-25: shared by
+        the annualized-EV gate and the Della Vedova lifecycle
+        multiplier. Returns None if no deadline can be resolved
+        (matches the fail-CLOSED posture of the annualized-EV gate).
+        Uses close_time first (capital lockup deadline per audit-24 P14)
+        and falls back to expiration_time."""
+        deadline = market.close_time or market.expiration_time
+        if deadline is None:
+            return None
+        now = datetime.now(timezone.utc)
+        days = (deadline - now).total_seconds() / 86400.0
+        if days <= 0:
+            return None
+        return float(days)
 
     def _annualized_ev_acceptable(
         self, *, edge: Decimal, cost: Decimal, market: Market
