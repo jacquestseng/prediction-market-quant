@@ -425,18 +425,29 @@ def _has_forward_test_passed(
                     f"avg_clv=${s['avg_clv_per_contract']:+.4f}/ct"
                 )
             continue
-        # Audit-24: when the module has accumulated LIVE evidence
-        # already (n>=30 settled live fills + positive avg CLV), the
-        # paper-mode gate is bypassable on its own merits. The original
-        # P6.c paper requirement protects the FIRST live promotion;
-        # once live data exists and is positive, it IS the validation.
-        # Pre-fix, a strategy could pass the gate, go live, do well live,
-        # but a stale-paper drag (legacy markets, since-excluded series)
-        # would cause readiness to flunk on subsequent restarts —
-        # blocking the live runner from re-starting after a stop.
+        # Audit-24 P11: paper-mode forward-test is for FIRST promotion
+        # ONLY. Once a module is already trading live, the operator has
+        # accepted live risk and the gate's purpose (validate paper
+        # data before risking real money) is moot. The real safety
+        # envelope IS the live risk caps (per-event 5%, per-module 25%,
+        # daily-loss 10%, kill switches).
+        #
+        # Definition of "already live": >= 30 settled LIVE fills exist.
+        # That's the same n threshold as the paper gate — once the
+        # module has accumulated 30 real-world data points, paper
+        # validation is redundant.
+        #
+        # If live CLV is negative, the kill-criteria evaluator
+        # (CLAUDE.md §I — weekly Sortino) will auto-disable. That's
+        # the right gate for ongoing trading; paper-CLV is not.
+        #
+        # Pre-fix, a single bad live trade could flip live CLV
+        # negative AND paper drag could keep paper CLV negative,
+        # blocking the runner from restarting (rc=86) on a strategy
+        # the operator wants to keep running with cap-bounded risk.
         s_live = _forward_test_summary(venue=venue, module_id=mid, mode="live")
-        if s_live.get("meets_threshold"):
-            continue
+        if s_live.get("n_fills_settled", 0) >= MIN_FORWARD_FILLS_PER_MODULE:
+            continue  # already live with enough data — skip paper gate
         s = _forward_test_summary(venue=venue, module_id=mid)
         if s["meets_threshold"]:
             continue

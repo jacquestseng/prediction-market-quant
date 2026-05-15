@@ -148,20 +148,18 @@ def _check_forward_test(*, venue: str, modules: list[str], want_live: bool) -> C
             f"ALSO BYPASSED: {'; '.join(bypassed)} (override env-var)",
         )
     if passed:
-        # Audit-23.10: label by metric type. Pre-fix every module
-        # printed `avg_clv=$X` even when the metric was maker_net_edge
-        # (which lumps in shadow rebate and counts round-trips not
-        # fills). Now we print "n=N fills clv=$X" for directional and
-        # "rt=N net=$X (real-only $Y)" for makers.
-        # Audit-24: prefer live-mode evidence when present (matches
-        # runner's _has_forward_test_passed live-first logic).
+        # Audit-24 P11: paper gate is for FIRST promotion only.
+        # Modules already trading live (>= 30 settled live fills)
+        # skip the paper gate. The live risk envelope (caps + kill
+        # criteria) is the right gate for ongoing trading; paper
+        # CLV is not relevant once you have real-world data.
+        from src.live.runner import MIN_FORWARD_FILLS_PER_MODULE
         per_mod = []
         for m in modules:
-            # Try live first; fall back to paper if no live evidence.
             s_live = _forward_test_summary(
                 venue=venue, module_id=m, mode="live",
             )
-            if s_live.get("meets_threshold"):
+            if s_live.get("n_fills_settled", 0) >= MIN_FORWARD_FILLS_PER_MODULE:
                 src_label = "live"
                 s = s_live
             else:

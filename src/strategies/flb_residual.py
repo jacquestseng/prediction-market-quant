@@ -27,6 +27,7 @@ References:
 """
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -451,6 +452,12 @@ class FLBResidualStrategy(Strategy):
             category=market.category,
             venue=getattr(market, "venue", None),
         )
+        # Audit-24 P12: null-safety. A corrupt model file or transient
+        # calibrator error returning None would crash on the next
+        # `cal.win_rate_mean` access. Reject the market quietly — the
+        # next book update will retry the calibrator.
+        if cal is None:
+            return ()
 
         # Compute the edge for buying the FAVORITE side. The calibrator
         # returns true_yes_wr; convert to the favorite-side win rate +
@@ -583,8 +590,7 @@ class FLBResidualStrategy(Strategy):
         # 1¢ bid jitter without losing meaningful price moves. Dedup
         # above catches the exact-same-price case; this catches the
         # "bid wobbled but the new quote is just 1¢ different" case.
-        import time as _time
-        now_ts = _time.time()
+        now_ts = time.time()
         last_emit = self._last_emit_ts.get(market.ticker, 0.0)
         if (now_ts - last_emit) < self.QUOTE_REFRESH_SECONDS:
             return ()
