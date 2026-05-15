@@ -485,14 +485,39 @@ async def reconcile_positions(
     except Exception:
         bot_known_tickers = set(bot_positions.keys())
 
+    # Audit-24 P13: tickers with a settlement row are EXCLUDED from
+    # drift checks. Kalshi clears settled positions to 0 server-side
+    # (so kalshi_view[ticker] = 0), but the bot's raw fill-sum still
+    # shows the pre-settlement quantity (e.g. -32 on a losing
+    # KXWTAMATCH SVI trade). Without this filter, every settled
+    # ticker fires a CRITICAL drift alert every reconcile cycle
+    # forever — operator audit caught 13 false alerts on the same
+    # SVI ticker post-settlement.
+    settled_tickers: set[str] = set()
+    try:
+        with db.cursor() as c:
+            c.execute(
+                "SELECT DISTINCT market_ticker FROM market_resolutions "
+                "WHERE market_result IS NOT NULL"
+            )
+            settled_tickers = {r["market_ticker"] for r in c.fetchall()}
+    except Exception:
+        pass
+
     # Symmetric difference: every ticker either side knows about.
     all_tickers = set(kalshi_view) | set(bot_positions)
     bot_drifts: list[tuple[str, int, int, int]] = []
     manual_only: list[tuple[str, int]] = []
+    settled_skipped: list[str] = []
     for t in all_tickers:
         k = kalshi_view.get(t, 0)
         b = bot_positions.get(t, 0)
         if k == b:
+            continue
+        # Audit-24 P13: skip settled markets — Kalshi clears positions
+        # post-settlement, bot's fill-sum doesn't, drift is by design.
+        if t in settled_tickers:
+            settled_skipped.append(t)
             continue
         # Manual-only: bot has no fill history on this ticker, the only
         # source must be operator manual activity. Don't fire CRITICAL.
