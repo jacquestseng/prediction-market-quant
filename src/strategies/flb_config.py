@@ -155,8 +155,15 @@ TUNED_MIN_ANNUALIZED_EV_PCT = 0.05
 # At 1h floor we capture $22.6 EV on $570 deployed (n=75) — same edge
 # % but 4x the volume = 4x the compound growth. The 1h floor surgically
 # blocks just the negative-EV <1h bucket where adverse selection
-# from informed traders dominates (Bürgi Phase-3 compression). User
-# directive: "things aren't too safe — need volume to compound edge."
+# from informed traders dominates (Bürgi Phase-3 compression).
+#
+# Audit-24 P10 (2026-05-15) considered + REJECTED a 24h floor. The
+# intraday bucket showed n=59, -$16, BUT the entire loss was 1 trade
+# (KXWTAMATCH-26MAY14SWISVI-SVI -$24.38 single position). Ex that
+# trade: n=58, +$8 realised. Operator directive: "one trade shouldn't
+# completely change anything; intraday still seems profitable." The
+# per-event cap (5%) correctly limited the SVI loss to 5% of equity =
+# normal variance at 91% hit rate. Stay at 60min.
 TUNED_MIN_TTR_MINUTES = 60
 
 
@@ -378,8 +385,14 @@ EXCLUDED_SERIES_PREFIXES = (
     # favorite-longshot residual SHOULD apply. Operator (2026-05-14)
     # explicitly: "only exclude if you are pretty sure they're
     # unprofitable. otherwise, leave the door open for trial."
-    # If a tennis loss pattern emerges (look at /analyze breakdown by
-    # category=sports after ~30 settled fills), re-add and document.
+    #
+    # Audit-24 P10 (2026-05-15) considered exclusion after KXWTAMATCH
+    # -$24.38 single trade. Operator directive: "one trade shouldn't
+    # completely change anything." Tennis stats ex-SVI: 37 fills,
+    # -$1.78 (essentially break-even with normal variance). Not enough
+    # data to justify category exclusion. Per-event cap (5%) correctly
+    # limited SVI loss to 5% of equity — that's the right protection
+    # against single-trade outliers. Trial continues.
     # "KXITFMATCH",
     # "KXITFWMATCH",
     # "KXATPMATCH",

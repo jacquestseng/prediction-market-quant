@@ -336,6 +336,73 @@ signal, the SignalAggregator's zero-capital filter drops it
    adding/removing/disabling/promoting modules, verify it prints
    what the operator expects.
 
+### Audit-24 P10 (2026-05-15, FLB filter audit — no changes)
+
+Operator-flagged single trade KXWTAMATCH-26MAY14SWISVI-SVI -$24.38
+loss (32 ct × $0.76 cost basis, settled YES). Asked: anything to
+learn? barriers for intraday / intraweek / <30d set?
+
+**Audit conclusion: no filter changes warranted.**
+
+#### Was the trade +EV at entry?
+
+Calibrator output: fav_ask=$0.78, true_wr=0.82, edge_lo=$0.0363.
+EV = 0.82×$1 - $0.78 = +$0.04/ct. Edge_lo (95% CI lower bound) =
++$0.036 — confirmed +EV by conservative measure. Settled YES = the
+~18-22% longshot won. That's the 9% loss case of a 91% strategy.
+
+#### Did the caps work?
+
+Per-event cap at the time: 5% × ~$500 equity = $25. Bot deployed
+32 ct × $0.76 = $24.23. Right at the cap. Loss = $24.38 = 4.85% of
+equity. **Cap worked as designed.** 5% drawdown at 91% hit rate is
+expected variance ~30%/day (one max-cap loss per ~3 trading days).
+
+#### Filter barriers (user-asked):
+
+All in place + research-backed:
+- max TTR = 30 days (Bürgi 2025: capital lockup is dominant cost)
+- min TTR = 60 min (audit-23.11 empirical: <1h has ROI -1.65%,
+  blocked; 1-6h +0.89%, kept; volume × edge math)
+- market age >= 2-6h per tier (price discovery floor)
+- favorite price ∈ [0.78, 0.97] (Bürgi sweet spot, spread+fee margin)
+- spread <= 3¢ per tier (one-sided book = adverse selection)
+- edge_lo >= $0.003/ct (95% CI conservative)
+- annualized EV >= 5% (capital lockup hurdle)
+- Kelly fraction = 0.25 (1/4 Kelly, proven safe)
+
+#### Tennis analysis (operator: "decide and analyze. think deeply")
+
+Initial reaction was to exclude main-tour tennis after -$26 total.
+Deeper look:
+- KXWTAMATCH 12 fills = ALL ON ONE TRADE (SVI). That one trade's
+  loss = -$24.23.
+- Ex-SVI: tennis is 37 fills, -$1.78. Essentially break-even with
+  normal binary-contract variance.
+- KXATPCHALLENGERMATCH +$0.15, KXWTACHALLENGERMATCH +$0.24 —
+  challengers slightly positive.
+- No research evidence that tennis is structurally unprofitable.
+
+**Decision: tennis stays enabled.** Tagging one bad trade as a
+category-wide failure would be a textbook overreaction. The
+per-event cap is the right protection against single-trade outliers.
+If a real loss pattern emerges across MANY tennis trades (not just
+one), revisit then.
+
+#### Intraday markets analysis
+
+Initial bucket: <1d, 59 fills, 76% hit, -$16.14. Ex-SVI: 58 fills,
++$8 realised. The intraday bucket is NET POSITIVE without the
+outlier. No structural problem with intraday — just normal variance.
+
+#### What to actually do
+
+Nothing. The system is working as designed. The SVI loss is normal
+variance, +EV at entry, properly cap-limited. "5% down loses 6 days
+of compounding if edge is 1%" — true and unfortunate, but that's
+the binary-contract distribution. Don't change strategy on one trade.
+
+
 ### Audit-24 P9.1 (2026-05-14, FLB-optimized risk caps)
 
 Operator-driven retune for FLB-only sit-and-compound. At 91% hit
