@@ -161,6 +161,15 @@ class FLBResidualStrategy(Strategy):
     # Aggregate cap as fraction of module cap (defense-in-depth headroom).
     _AGGREGATE_CAP_HEADROOM = 1.2
 
+    # Audit-24 P11: per-ticker quote refresh floor (seconds).
+    # FLB quotes at fav_bid + 1¢ as a maker. The bid jitters every
+    # book update; the dedup memo only catches exact-price re-emits,
+    # so a $0.73 ↔ $0.74 oscillation bypasses dedup and triggers
+    # cancel-before-replace every tick. 30s is short enough we don't
+    # miss legitimate price moves (5¢+ moves are the EV-changing
+    # ones) but long enough to drop 90%+ of jitter churn.
+    QUOTE_REFRESH_SECONDS = 30.0
+
     def __init__(
         self,
         *,
@@ -198,6 +207,18 @@ class FLBResidualStrategy(Strategy):
         self.bankroll_fn = bankroll_fn
         self.per_event_cap_pct = per_event_cap_pct
         self.per_module_cap_pct = per_module_cap_pct
+        # Audit-24 P11: per-ticker quote-rate limit to dampen the
+        # cancel-before-replace churn LIP MM already has via
+        # QUOTE_REFRESH_SECONDS=5. FLB dedup is exact-match on
+        # (side, action, price); a 1¢ flicker on the bid bypasses
+        # dedup and triggers a fresh order + cancel-replace of the
+        # prior. Observed: 7522 orders on KXVOTEHUBTRUMPUPDOWN in
+        # 3h on a market with bid oscillating $0.73-$0.90. The rate
+        # limit caps emissions per ticker to once per N seconds,
+        # eliminating jitter chases without losing meaningful moves
+        # (1¢ wobble doesn't change EV; a 5¢ move does, and 30s is
+        # short enough we won't miss the next 5¢ move).
+        self._last_emit_ts: dict[str, float] = {}
 
     def _per_ticker_cap_contracts(self) -> int:
         """Audit-24: bankroll-relative per-ticker cap. Pre-audit-24 this
@@ -557,6 +578,17 @@ class FLBResidualStrategy(Strategy):
         new_quote = (fav_side, "buy", quote_price)
         if prior is not None and prior == new_quote:
             return ()
+        # Audit-24 P11: per-ticker rate limit. Skip if last emit was
+        # within QUOTE_REFRESH_SECONDS — caps cancel-replace churn from
+        # 1¢ bid jitter without losing meaningful price moves. Dedup
+        # above catches the exact-same-price case; this catches the
+        # "bid wobbled but the new quote is just 1¢ different" case.
+        import time as _time
+        now_ts = _time.time()
+        last_emit = self._last_emit_ts.get(market.ticker, 0.0)
+        if (now_ts - last_emit) < self.QUOTE_REFRESH_SECONDS:
+            return ()
+        self._last_emit_ts[market.ticker] = now_ts
         self._last_quote[market.ticker] = new_quote
 
         return [
@@ -586,6 +618,11 @@ class FLBResidualStrategy(Strategy):
         before = len(self._last_quote)
         self._last_quote = {
             t: q for t, q in self._last_quote.items() if t in active_tickers
+        }
+        # Audit-24 P11: also prune emit-time tracker so it doesn't grow
+        # unboundedly across long-running sessions.
+        self._last_emit_ts = {
+            t: ts for t, ts in self._last_emit_ts.items() if t in active_tickers
         }
         return before - len(self._last_quote)
 
