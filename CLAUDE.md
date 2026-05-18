@@ -766,6 +766,33 @@ load-bearing for any LIP-related work).
   news-killswitch concerns — empirical signal supports keeping
   them, contradicting the theoretical news-driven concern.
 
+  **PER-TICKER CONCENTRATION CAP — root-cause fix.** Operator
+  flagged that the cap supposedly added in audit-22b H2 didn't
+  prevent the KStowers (108ct), SVI (32ct), or ANSKUB (51ct)
+  concentrations. Root cause: the strategy-level check used
+  ``abs(position_fn(ticker)) >= cap`` where ``position_fn``
+  returned only FILLED contracts. Multiple maker quotes could rest
+  simultaneously and all fill between on_orderbook cycles —
+  filled=0 still passed the check while 50+ contracts sat in the
+  book waiting.
+
+  **Fix (audit-26):** added ``outstanding_qty_fn(ticker)`` to the
+  strategy interface. Combined check now uses
+  ``effective = abs(filled) + abs(outstanding) ; refuse if
+  effective >= cap``. The runner provides
+  ``_flb_outstanding_on_ticker_cached(ticker)`` — a 10s TTL cache
+  on ``SELECT market_ticker, qty FROM orders WHERE status =
+  'submitted' AND kalshi_order_id NOT NULL AND module_id =
+  'flb_residual' AND mode = ?``. Cache rebuilds the full
+  {ticker: outstanding_qty} map per cycle and indexes per-call.
+  Fail-open returns 0 on DB hiccups (the strategy still has the
+  filled-position check and the runner has per-event/module
+  dollar caps).
+
+  New regression test ``test_flb_per_ticker_cap_counts_outstanding_orders``
+  pins the contract. **643 tests passing** (1 pre-existing flaky
+  in test_adverse_selection_persist passes in isolation).
+
 - **audit-25 (2026-05-15)** — Dashboard polish + dormant-module
   cleanup + Della Vedova lifecycle overlay + TTR-aware edge floor.
   4 modules disabled (informed_flow_fader, cross_venue_*); /risk

@@ -184,6 +184,7 @@ class FLBResidualStrategy(Strategy):
         kelly_fraction: float = TUNED_KELLY_FRACTION,
         position_fn: Optional[Callable[[str], int]] = None,
         aggregate_position_fn: Optional[Callable[[], int]] = None,
+        outstanding_qty_fn: Optional[Callable[[str], int]] = None,
         bankroll_fn: Optional[Callable[[], Decimal]] = None,
         per_event_cap_pct: float = 0.05,
         per_module_cap_pct: float = 0.20,
@@ -205,6 +206,18 @@ class FLBResidualStrategy(Strategy):
         # DB on every book update. None disables the aggregate gate
         # (tests; can also be used to revert if it ever misfires).
         self.aggregate_position_fn = aggregate_position_fn
+        # Audit-26 (concentration cap fix): outstanding-order qty
+        # lookup. Returns the sum of |qty| for in-flight orders
+        # (status='submitted' AND kalshi_order_id NOT NULL) on a
+        # given ticker, scoped to this module. Combined with the
+        # filled position from `position_fn`, the concentration cap
+        # check counts EFFECTIVE position (filled + resting), not
+        # just filled. Pre-fix, multiple maker quotes could rest
+        # simultaneously and all fill before the next on_orderbook
+        # cycle saw any fill — that's how KStowers accumulated 108
+        # contracts past the 12-contract cap. Wired by the runner
+        # in production; tests pass None.
+        self.outstanding_qty_fn = outstanding_qty_fn
         # Audit-24: bankroll-relative caps. When `bankroll_fn` is
         # wired (production), per-ticker and aggregate caps scale
         # with dynamic bankroll. When None (tests), fall back to the
@@ -577,20 +590,34 @@ class FLBResidualStrategy(Strategy):
                 return ()  # would flip a short into long — skip
             if (not new_direction_long_yes) and existing_long_yes:
                 return ()  # would flip a long into short — skip
-            # Audit-22b H2: per-ticker concentration cap. Even if the
-            # direction matches, refuse to ADD to a position once it
-            # exceeds a threshold. The MIAKSTOWERS28 disaster
-            # (2026-05-09) had FLB add 4 times to a BUY NO position,
-            # going from 7 → 57 → 107 → 108 contracts on the same
-            # market because the cap rollup was under-counting (P0-Fix1
-            # in audit-22b). The cap fix prevents the rollup bypass,
-            # but a defense-in-depth strategy-level cap means even a
-            # future cap-math regression can't repeat the disaster.
-            # 30 contracts ≈ $25-30 on a typical favorite at $0.85 —
-            # roughly half the per-event cap at $1k bankroll, leaving
-            # cap room for a different module on the same event.
-            # Audit-24: bankroll-relative — see _per_ticker_cap_contracts.
-            if abs(existing_net_yes) >= self._per_ticker_cap_contracts():
+            # Audit-22b H2 / audit-26: per-ticker concentration cap.
+            # The MIAKSTOWERS28 disaster (2026-05-09) had FLB
+            # accumulate 108 contracts on one ticker because the cap
+            # check counted only FILLED contracts. Multiple maker
+            # quotes could rest simultaneously and all fill before the
+            # next on_orderbook saw any fill — bypassing the cap. Same
+            # pattern hit KXWTAMATCH-SVI (32 ct on one event) and
+            # KXITFWMATCH-ANSKUB (51 ct on one event).
+            #
+            # Audit-26 fix: include in-flight maker-order qty in the
+            # cap check. EFFECTIVE position = |filled| + outstanding,
+            # where outstanding is the sum of qty on submitted orders
+            # for this ticker. Combined check refuses new emission if
+            # filled+resting >= cap, so a fresh quote can't widen the
+            # exposure past the cap even if every resting quote fills
+            # at once.
+            outstanding_on_ticker = 0
+            if self.outstanding_qty_fn is not None:
+                try:
+                    outstanding_on_ticker = int(
+                        self.outstanding_qty_fn(market.ticker)
+                    )
+                except Exception:
+                    outstanding_on_ticker = 0
+            effective_position = (
+                abs(existing_net_yes) + abs(outstanding_on_ticker)
+            )
+            if effective_position >= self._per_ticker_cap_contracts():
                 return ()
 
         # Audit-23.13: aggregate-position ceiling. Defense-in-depth
@@ -943,6 +970,11 @@ def _make_flb_residual(runner: object) -> "FLBResidualStrategy":
         capital_allocation=0.20,
         position_fn=runner.risk.positions.net_yes,
         aggregate_position_fn=runner._flb_aggregate_position_cached,
+        # Audit-26: outstanding-order qty per ticker for the
+        # concentration cap. Closes the maker-quote accumulation
+        # hole (KStowers/SVI/ANSKUB class). Cached on the runner
+        # with 10s TTL — see _flb_outstanding_on_ticker_cached.
+        outstanding_qty_fn=runner._flb_outstanding_on_ticker_cached,
         bankroll_fn=runner.risk.dynamic_equity,
         per_event_cap_pct=getattr(s, "per_event_cap_pct", 0.05),
         per_module_cap_pct=getattr(s, "per_module_cap_pct", 0.20),

@@ -259,6 +259,71 @@ async def test_flb_per_ticker_concentration_cap():
 
 
 @pytest.mark.asyncio
+async def test_flb_per_ticker_cap_counts_outstanding_orders():
+    """Audit-26: per-ticker concentration cap must count in-flight
+    maker orders, not just filled contracts.
+
+    Pre-fix the check was ``abs(filled) >= cap``, so multiple maker
+    quotes could rest at the same time, all fill before the next
+    on_orderbook cycle saw any fill, and the position blew past the
+    cap (KStowers 108ct on a 12-ct cap; SVI 32ct; ANSKUB 51ct).
+
+    Post-fix: effective = abs(filled) + abs(outstanding) ; emission
+    refused when effective >= cap. Even with 0 filled, an
+    accumulated 12ct of resting quotes blocks the next emit."""
+    from src.strategies.flb_residual import FLBResidualStrategy
+    cap = FLBResidualStrategy.MAX_PER_TICKER_CONTRACTS
+    # Filled=0, outstanding=cap (all in flight, none filled yet).
+    # Pre-fix this would pass (filled=0 < cap); post-fix it blocks.
+    s = FLBResidualStrategy(
+        position_fn=lambda t: 0,
+        outstanding_qty_fn=lambda t: cap,
+    )
+    sigs = list(await s.on_orderbook(
+        _snap(yes_bid="0.93", no_bid="0.05"), _market(),
+    ))
+    assert sigs == [], (
+        f"FLB must block at filled=0 + outstanding={cap} = {cap} >= "
+        f"cap={cap}"
+    )
+    # Filled+outstanding straddles the cap: 5+8=13 >= cap=12 → block.
+    s2 = FLBResidualStrategy(
+        position_fn=lambda t: 5,
+        outstanding_qty_fn=lambda t: 8,
+    )
+    sigs2 = list(await s2.on_orderbook(
+        _snap(yes_bid="0.93", no_bid="0.05"), _market(),
+    ))
+    assert sigs2 == [], (
+        f"FLB must block at filled=5 + outstanding=8 = 13 >= "
+        f"cap={cap}"
+    )
+    # Filled+outstanding just under the cap: 5+5=10 < 12 → allow.
+    s3 = FLBResidualStrategy(
+        position_fn=lambda t: 5,
+        outstanding_qty_fn=lambda t: 5,
+    )
+    sigs3 = list(await s3.on_orderbook(
+        _snap(yes_bid="0.93", no_bid="0.05"), _market(),
+    ))
+    assert len(sigs3) >= 1, (
+        f"FLB must allow emit at filled=5 + outstanding=5 = 10 < "
+        f"cap={cap}: got {len(sigs3)}"
+    )
+    # outstanding_qty_fn=None → back-compat (treats outstanding as 0).
+    s4 = FLBResidualStrategy(
+        position_fn=lambda t: 0,
+        outstanding_qty_fn=None,
+    )
+    sigs4 = list(await s4.on_orderbook(
+        _snap(yes_bid="0.93", no_bid="0.05"), _market(),
+    ))
+    assert len(sigs4) >= 1, (
+        "outstanding_qty_fn=None should not block (back-compat)"
+    )
+
+
+@pytest.mark.asyncio
 async def test_flb_aggregate_ceiling_blocks_emission_at_cap():
     """Audit-23.13: FLB must stop emitting once aggregate |net_yes|
     across ALL FLB-owned tickers >= MAX_AGGREGATE_CONTRACTS.

@@ -1835,6 +1835,63 @@ class Runner:
         self._flb_agg_cache = (now, total)
         return total
 
+    def _flb_outstanding_on_ticker_cached(self, ticker: str) -> int:
+        """Audit-26: cached |outstanding qty| on a given ticker for
+        FLB. Powers the strategy's concentration cap check.
+
+        Why it exists: positions.net_yes returns FILLED contracts
+        only. With maker quotes, multiple orders can rest at once
+        and all fill before the next on_orderbook sees any fill.
+        Pre-fix, the strategy's cap check passed because filled=0
+        even with 50ct of resting quotes — KStowers accumulated 108
+        contracts past the 12-contract cap that way. Same pattern
+        hit KXWTAMATCH-SVI (32 ct) and KXITFWMATCH-ANSKUB (51 ct).
+
+        Implementation: rebuild a full {ticker: outstanding_qty} map
+        every 10s from one indexed query, then look up per ticker.
+        Same pattern as _lip_event_position_cached. 10s TTL is
+        short enough to catch new resting quotes within ~3 quote
+        cycles (assuming the bot quotes every 30s).
+
+        Returns 0 on DB hiccup (fail-open is fine — the strategy
+        still has the filled-position check and the runner has the
+        per-event/module dollar caps).
+        """
+        import time
+        cache: tuple[float, dict[str, int]] = getattr(
+            self, "_flb_outstanding_cache", (0.0, {}),
+        )
+        now = time.monotonic()
+        if now - cache[0] < 10.0:
+            return int(cache[1].get(ticker, 0))
+        # Rebuild the per-ticker outstanding map. status='submitted'
+        # AND kalshi_order_id NOT NULL matches the same set
+        # _outstanding_order_notional uses — orders that genuinely
+        # represent venue exposure right now. Mode-scoped so live
+        # bot doesn't see paper-mode resting orders.
+        from src.core import db
+        outstanding: dict[str, int] = {}
+        try:
+            mode = str(self.settings.mode)
+            with db.cursor() as c:
+                c.execute(
+                    "SELECT market_ticker, qty FROM orders "
+                    "WHERE status = 'submitted' "
+                    "  AND kalshi_order_id IS NOT NULL "
+                    "  AND module_id = 'flb_residual' "
+                    "  AND mode = ?",
+                    (mode,),
+                )
+                for row in c.fetchall():
+                    t = row["market_ticker"]
+                    outstanding[t] = (
+                        outstanding.get(t, 0) + abs(int(row["qty"]))
+                    )
+        except Exception:
+            outstanding = {}
+        self._flb_outstanding_cache = (now, outstanding)
+        return int(outstanding.get(ticker, 0))
+
     def _lip_aggregate_position_cached(self) -> int:
         """Symmetric cache for LIP MM. Same 10s TTL + fail-open
         semantics as the FLB cache — see `_flb_aggregate_position_cached`.
