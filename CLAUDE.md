@@ -825,6 +825,40 @@ load-bearing for any LIP-related work).
   OPERATIONS.md updated with audit-26 quick reference + `pmq
   restart` checklist for activating audit-26 changes.
 
+  **Cross-strike preference (audit-26 follow-up).** Operator
+  flagged the KXIPLPLAYOFF-26-PBKS fill at $0.64 NO (2 ct, the
+  spread bug residual) and asked for cross-strike preference. The
+  pre-fix gap: when multiple strikes in the same event qualify for
+  FLB simultaneously, the per-event cap (shared across all strikes)
+  is consumed by whichever book updates first — even if a different
+  strike has materially more alpha. With 3 strikes carrying
+  edge_lo of 3¢/5¢/2¢, the bot might fill the 3¢ strike just
+  because its book ticked first, leaving the 5¢ alpha on the
+  table.
+
+  Implementation: new `best_sibling_edge_fn` parameter on
+  `FLBResidualStrategy` + new `runner._flb_best_sibling_edge_cached`
+  helper. Per call: one dict lookup. Per 10s: one full rebuild
+  that runs the Bayesian calibrator on every in-band market in
+  the universe, grouped by event_ticker, indexed by ticker. The
+  strategy defers emission on STRICT inequality (sibling edge >
+  this edge); ties allowed so two equal-edge strikes don't
+  deadlock. Fail-open if the helper raises — the per-event cap
+  envelope is still the safety net.
+
+  PBKS audit findings:
+    - Fill #1 (2026-05-18T07:39:32, 2ct @ $0.64 NO): pre-fix
+      spread-bug residual. fav_ask=$0.78 at signal time but live
+      spread was 14¢. Audit-26 P1 fix prevents recurrence.
+    - Fill #2 (2026-05-18T11:38:30, 3ct @ $0.77 NO): properly
+      in-band. Correct.
+    - Two other $0.74 fills (KXTRUTHSOCIAL-T220, KXAPRPOTUS-40.0):
+      maker bid sat at $0.74 while market drifted down to it.
+      Signal-time fav_ask was $0.76 (in band) and spread was 3¢
+      (at cap). Inherent maker mechanics — not a bug.
+
+  Total tests: 644 (+1 for cross-strike preference).
+
 - **audit-25 (2026-05-15)** — Dashboard polish + dormant-module
   cleanup + Della Vedova lifecycle overlay + TTR-aware edge floor.
   4 modules disabled (informed_flow_fader, cross_venue_*); /risk

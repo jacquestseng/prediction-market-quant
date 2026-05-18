@@ -259,6 +259,66 @@ async def test_flb_per_ticker_concentration_cap():
 
 
 @pytest.mark.asyncio
+async def test_flb_cross_strike_preference_defers_to_higher_edge_sibling():
+    """Audit-26: when a sibling strike in the same event has STRICTLY
+    higher edge_lo, the strategy must defer (return no signal) so the
+    sibling can fire first and consume the per-event cap. Pre-fix the
+    per-event cap was consumed by whichever strike's book updated
+    first; the highest-alpha strike could get starved.
+
+    Tied edges are allowed (no deadlock — strict inequality only).
+    None sibling_edge means "no sibling found" → emit normally.
+    """
+    from src.strategies.flb_residual import FLBResidualStrategy
+    # Sibling has higher edge → skip
+    s = FLBResidualStrategy(
+        position_fn=lambda t: 0,
+        best_sibling_edge_fn=lambda ev, t: 0.99,
+    )
+    m = _market()  # default test market
+    sigs = list(await s.on_orderbook(_snap(yes_bid="0.93", no_bid="0.05"), m))
+    assert sigs == [], (
+        "FLB must defer to higher-edge sibling: got "
+        f"{len(sigs)} signal(s)"
+    )
+    # Sibling has lower edge → emit normally
+    s2 = FLBResidualStrategy(
+        position_fn=lambda t: 0,
+        best_sibling_edge_fn=lambda ev, t: 0.0001,
+    )
+    sigs2 = list(await s2.on_orderbook(_snap(yes_bid="0.93", no_bid="0.05"), m))
+    assert len(sigs2) >= 1, (
+        "FLB must emit when this strike has higher edge than siblings"
+    )
+    # No sibling found → emit normally
+    s3 = FLBResidualStrategy(
+        position_fn=lambda t: 0,
+        best_sibling_edge_fn=lambda ev, t: None,
+    )
+    sigs3 = list(await s3.on_orderbook(_snap(yes_bid="0.93", no_bid="0.05"), m))
+    assert len(sigs3) >= 1, (
+        "FLB must emit when no sibling exists"
+    )
+    # Fn raises → fail-open, emit normally
+    def _broken(ev, t):
+        raise RuntimeError("sibling lookup broke")
+    s4 = FLBResidualStrategy(
+        position_fn=lambda t: 0,
+        best_sibling_edge_fn=_broken,
+    )
+    sigs4 = list(await s4.on_orderbook(_snap(yes_bid="0.93", no_bid="0.05"), m))
+    assert len(sigs4) >= 1, (
+        "FLB must fail-open when sibling helper raises"
+    )
+    # best_sibling_edge_fn=None (default) → emit normally (back-compat)
+    s5 = FLBResidualStrategy(position_fn=lambda t: 0)
+    sigs5 = list(await s5.on_orderbook(_snap(yes_bid="0.93", no_bid="0.05"), m))
+    assert len(sigs5) >= 1, (
+        "FLB must emit normally when best_sibling_edge_fn=None"
+    )
+
+
+@pytest.mark.asyncio
 async def test_flb_per_ticker_cap_counts_outstanding_orders():
     """Audit-26: per-ticker concentration cap must count in-flight
     maker orders, not just filled contracts.

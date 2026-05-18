@@ -1835,6 +1835,108 @@ class Runner:
         self._flb_agg_cache = (now, total)
         return total
 
+    def _flb_best_sibling_edge_cached(
+        self, event_ticker: str, this_ticker: str,
+    ) -> Optional[float]:
+        """Audit-26: best in-band sibling edge_lo for cross-strike
+        preference.
+
+        Returns the highest edge_lo among ALL FLB-eligible sibling
+        strikes in the given event (i.e., same event_ticker prefix),
+        EXCLUDING ``this_ticker``. Returns None if no qualifying
+        sibling exists.
+
+        Why this matters: the per-event cap is shared across strikes
+        in the same event. Without cross-strike ranking, whichever
+        strike's book updates first emits and consumes the cap, even
+        if a different strike has materially more alpha. With this
+        helper, FLB defers emission when a sibling has STRICTLY
+        higher edge — the sibling will fire on its own next book
+        update.
+
+        Implementation: rebuild a per-event edge map every 10s by
+        iterating all watched markets, running the Bayesian
+        calibrator once per market, and recording (ticker, edge_lo)
+        per event. Per-call cost is one dict lookup + a max() over
+        the event's strikes.
+
+        Fail-open: any exception during rebuild returns None for
+        the calling strategy (= emit normally). The per-event cap
+        envelope is the safety net.
+        """
+        import time
+        from decimal import Decimal
+        cache: tuple[float, dict[str, dict[str, float]]] = getattr(
+            self, "_flb_event_edge_cache", (0.0, {}),
+        )
+        now = time.monotonic()
+        if now - cache[0] < 10.0:
+            event_map = cache[1].get(event_ticker, {})
+        else:
+            # Rebuild full map across all events in the universe.
+            from src.strategies.flb_config import (
+                TUNED_FAVORITE_MIN_PRICE, TUNED_FAVORITE_MAX_PRICE,
+                is_excluded_series,
+            )
+            from src.core.bayesian_calibration import get_default_calibrator
+            cal = get_default_calibrator()
+            new_map: dict[str, dict[str, float]] = {}
+            for tk, m in list(self._markets.items()):
+                try:
+                    if is_excluded_series(tk):
+                        continue
+                    ev = getattr(m, "event_ticker", None)
+                    if not ev:
+                        continue
+                    if m.yes_bid is None or m.no_bid is None:
+                        continue
+                    yes_ask = Decimal("1") - m.no_bid
+                    no_ask = Decimal("1") - m.yes_bid
+                    if yes_ask >= no_ask:
+                        fav_ask = yes_ask
+                        cal_price = yes_ask
+                        fav_is_yes = True
+                    else:
+                        fav_ask = no_ask
+                        cal_price = m.yes_bid
+                        fav_is_yes = False
+                    if not (TUNED_FAVORITE_MIN_PRICE <= fav_ask
+                            <= TUNED_FAVORITE_MAX_PRICE):
+                        continue
+                    result = cal.estimate(
+                        price=cal_price,
+                        category=getattr(m, "category", None),
+                        venue=getattr(m, "venue", None),
+                    )
+                    if result is None:
+                        continue
+                    if fav_is_yes:
+                        edge_lo = float(result.edge_ci_lower_95)
+                    else:
+                        # Mirror flb_residual's NO-side edge_lo logic.
+                        edge_lo = float(
+                            (Decimal("1")
+                             - Decimal(str(result.win_rate_ci_upper_95)))
+                            - fav_ask
+                        )
+                    if edge_lo <= 0:
+                        continue
+                    new_map.setdefault(ev, {})[tk] = edge_lo
+                except Exception:
+                    continue
+            self._flb_event_edge_cache = (now, new_map)
+            event_map = new_map.get(event_ticker, {})
+        if not event_map:
+            return None
+        # Best sibling = max edge_lo over strikes != this_ticker.
+        best = None
+        for tk, e in event_map.items():
+            if tk == this_ticker:
+                continue
+            if best is None or e > best:
+                best = e
+        return best
+
     def _flb_outstanding_on_ticker_cached(self, ticker: str) -> int:
         """Audit-26: cached |outstanding qty| on a given ticker for
         FLB. Powers the strategy's concentration cap check.

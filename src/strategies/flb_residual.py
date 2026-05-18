@@ -185,6 +185,7 @@ class FLBResidualStrategy(Strategy):
         position_fn: Optional[Callable[[str], int]] = None,
         aggregate_position_fn: Optional[Callable[[], int]] = None,
         outstanding_qty_fn: Optional[Callable[[str], int]] = None,
+        best_sibling_edge_fn: Optional[Callable[[str, str], Optional[float]]] = None,
         bankroll_fn: Optional[Callable[[], Decimal]] = None,
         per_event_cap_pct: float = 0.05,
         per_module_cap_pct: float = 0.20,
@@ -218,6 +219,16 @@ class FLBResidualStrategy(Strategy):
         # contracts past the 12-contract cap. Wired by the runner
         # in production; tests pass None.
         self.outstanding_qty_fn = outstanding_qty_fn
+        # Audit-26 (cross-strike preference): given (event_ticker,
+        # this_ticker), returns the BEST in-band sibling's edge_lo
+        # if it's strictly higher than what `this_ticker` could
+        # achieve, else None. The strategy uses this to defer
+        # emission when a sibling strike in the same event has more
+        # alpha — without explicit ranking the per-event cap is
+        # consumed by whichever strike's book updates first, leaving
+        # higher-edge strikes starved. Wired by the runner; tests
+        # pass None to disable.
+        self.best_sibling_edge_fn = best_sibling_edge_fn
         # Audit-24: bankroll-relative caps. When `bankroll_fn` is
         # wired (production), per-ticker and aggregate caps scale
         # with dynamic bankroll. When None (tests), fall back to the
@@ -565,6 +576,35 @@ class FLBResidualStrategy(Strategy):
             edge=fav_edge_lo_after_fee, cost=fav_ask, market=market,
         ):
             return ()
+
+        # Audit-26: cross-strike preference. If a sibling strike in
+        # the same event has STRICTLY HIGHER edge_lo and is currently
+        # band-eligible, defer to it — the per-event cap is shared
+        # across strikes in the same event, so without ranking the
+        # cap gets consumed by whichever book updates first instead
+        # of the highest-alpha strike. Conservative: only defer on
+        # STRICT inequality (not >=) so ties between strikes don't
+        # deadlock (both think the other is "best"); also fails-OPEN
+        # if the helper raises (sibling check unavailable → emit
+        # normally). The helper consults the runner's market cache +
+        # the Bayesian calibrator with a 10s TTL so the per-tick cost
+        # is one dict lookup. The deferred sibling will fire on its
+        # own next book update.
+        if (
+            self.best_sibling_edge_fn is not None
+            and getattr(market, "event_ticker", None)
+        ):
+            try:
+                sibling_edge = self.best_sibling_edge_fn(
+                    market.event_ticker, market.ticker,
+                )
+            except Exception:
+                sibling_edge = None
+            if (
+                sibling_edge is not None
+                and sibling_edge > float(fav_edge_lo_after_fee)
+            ):
+                return ()
 
         # Session-19 direction-conflict guard. If we already have a
         # position on this ticker AND the new signal would trade
@@ -975,6 +1015,12 @@ def _make_flb_residual(runner: object) -> "FLBResidualStrategy":
         # hole (KStowers/SVI/ANSKUB class). Cached on the runner
         # with 10s TTL — see _flb_outstanding_on_ticker_cached.
         outstanding_qty_fn=runner._flb_outstanding_on_ticker_cached,
+        # Audit-26: cross-strike preference. When multiple strikes
+        # in the same event qualify, defer to the highest-edge_lo
+        # sibling so the per-event cap doesn't get consumed by
+        # whichever book updates first. Cached with 10s TTL — see
+        # _flb_best_sibling_edge_cached.
+        best_sibling_edge_fn=runner._flb_best_sibling_edge_cached,
         bankroll_fn=runner.risk.dynamic_equity,
         per_event_cap_pct=getattr(s, "per_event_cap_pct", 0.05),
         per_module_cap_pct=getattr(s, "per_module_cap_pct", 0.20),
