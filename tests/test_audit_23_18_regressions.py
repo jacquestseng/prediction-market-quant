@@ -462,20 +462,25 @@ def test_lip_band_excludes_flb_favorite_zone():
     so LIP MM stops where FLB starts. Empirical motivation: KXTOPMODEL
     @ $0.84 lip_mm round-trip had +$0.32 spread+rebate income vs
     -$0.34 expected settlement loss = -$0.02 net EV. Tightening the
-    band removes this failure mode without coupling the strategies."""
-    from src.strategies.lip_mm_config import LIP_MIN_MID, LIP_MAX_MID
-    from decimal import Decimal
+    band removes this failure mode without coupling the strategies.
 
-    assert LIP_MIN_MID == Decimal("0.22")
-    assert LIP_MAX_MID == Decimal("0.78")
-    # Bürgi favorite-zone start (0.78) and FLB longshot-zone end
-    # (0.22) should match LIP MM's band edges so the strategies
-    # don't compete for inventory.
+    Audit-26 (2026-05-18): FLB floor lowered 0.78 → 0.75 (volume-
+    compounding, Bürgi Table 4 supports 0.75 within [0.70, 0.80)
+    bin). LIP MM bands updated symmetrically to 0.25/0.75 to keep
+    the strategies-don't-compete invariant. The test now enforces
+    the equality, not the specific values.
+    """
+    from src.strategies.lip_mm_config import LIP_MIN_MID, LIP_MAX_MID
     from src.strategies.flb_config import (
         TUNED_FAVORITE_MIN_PRICE, TUNED_LONGSHOT_MAX_PRICE,
     )
+    # The invariant: LIP MM's band edges meet FLB's band edges so
+    # there is no overlap and no gap.
     assert LIP_MAX_MID == TUNED_FAVORITE_MIN_PRICE
     assert LIP_MIN_MID == TUNED_LONGSHOT_MAX_PRICE
+    # Sanity-check the actual values are inside the legal Kalshi
+    # price range and the band is non-empty.
+    assert 0 < LIP_MIN_MID < LIP_MAX_MID < 1
 
 
 # ---- 6. Startup-repair pre-flight ----------------------------------

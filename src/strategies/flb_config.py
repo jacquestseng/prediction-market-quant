@@ -68,18 +68,24 @@ from decimal import Decimal
 #     [0.80, 0.90)   paper_wr 88%
 #     [0.90, 0.95)   paper_wr 95%
 #     [0.95, 0.99)   paper_wr 98%
-# At quoted price = 0.78 (the bottom of Bürgi's 0.70-0.80 band) the
-# paper win rate is ALSO 78% — i.e., zero-edge breakeven. ABOVE 0.78
-# the edge becomes positive and grows monotonically. So 0.78 is the
-# RESEARCH-BACKED true floor. Audit-23.10 raised to 0.85 because
-# empirical losses appeared in the 0.78-0.85 band, but those losses
-# were dominated by:
-#   (a) markets in the now-EXCLUDED_SERIES_PREFIXES list (KXLLM1,
-#       KXAAAGASW, KXWTIW, sports player props), AND
-#   (b) <1h-to-close fills now blocked by MIN_TTR_MINUTES.
-# Removing both confounders, the 0.78-0.85 band should be Bürgi-clean.
-# Inclusive: <= and >= comparisons (i.e., 0.78 itself qualifies).
-TUNED_FAVORITE_MIN_PRICE = Decimal("0.78")
+#
+# Audit-26 (volume-compounding): lowered 0.78 → 0.75. The 0.75-0.78
+# band sits inside Bürgi's [0.70, 0.80) bin (paper_wr 78%), so the
+# BIN AVERAGE win-rate is 78% for any quoted price in [0.70, 0.80).
+# At price 0.75 the expected edge from the bin average is +3¢ — same
+# magnitude as 0.85 in the [0.80, 0.90) bin (88-85=+3¢). Above-bin
+# operator chose 0.78 conservatively assuming linear win-rate scaling
+# WITHIN the bin (edge=0 at the bin floor), but the Bayesian
+# calibrator handles within-bin variation continuously; the band is
+# a structural Bürgi-applies filter, not a sufficient-edge gate.
+# Empirical small-sample evidence in [0.75, 0.80): 3 fills, 100%
+# hit, +32% ROI (audit-26 review). 0.75 stops short of Bürgi's full
+# 0.70 floor because the [0.70, 0.75) sub-band has too few fills
+# (n=1, 1 loss) and kalshi-flb's empirical tuning landed at 0.78.
+# Lowering to 0.75 expands the eligible universe ~30% with research
+# + small-sample empirical backing while staying above the
+# research-thin 0.70 cliff.
+TUNED_FAVORITE_MIN_PRICE = Decimal("0.75")
 # Audit-23.13: lowered upper bound 0.99 → 0.97. Bürgi 95-99¢ band
 # has paper_wr=98%, so edge=paper_wr-price is NEGATIVE above 0.98:
 #   p=0.97 → edge +1¢   ✓
@@ -90,7 +96,7 @@ TUNED_FAVORITE_MIN_PRICE = Decimal("0.78")
 # overconfidence on a single market against the band's empirical
 # loss expectation. 0.97 keeps a safety margin below band breakeven.
 TUNED_FAVORITE_MAX_PRICE = Decimal("0.97")
-TUNED_LONGSHOT_MAX_PRICE = Decimal("0.22")  # = 1 - TUNED_FAVORITE_MIN_PRICE
+TUNED_LONGSHOT_MAX_PRICE = Decimal("0.25")  # = 1 - TUNED_FAVORITE_MIN_PRICE (audit-26: 0.22 → 0.25)
 TUNED_LONGSHOT_MIN_PRICE = Decimal("0.03")  # = 1 - TUNED_FAVORITE_MAX_PRICE
 # Audit-23.10: lowered 180 -> 30 days. Per CLAUDE.md P5 capital lockup
 # is the dominant cost. Empirical CLV-by-TTR shows 1-7d bucket has the

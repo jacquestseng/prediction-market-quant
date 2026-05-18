@@ -295,8 +295,15 @@ FAST_MOVE_SUPPRESSION_SECONDS: int = 300
 #
 # Per research/kalshi_docs/incentive_programs/kalshi_lip_scoring_formula.md
 # and research/papers/burgi_deng_whelan_2025_makers_takers_kalshi.pdf §4.
-LIP_MIN_MID: Decimal = Decimal("0.22")
-LIP_MAX_MID: Decimal = Decimal("0.78")
+# Audit-26 (2026-05-18): widened 0.22/0.78 → 0.25/0.75 to track the
+# matching audit-26 change to TUNED_FAVORITE_MIN_PRICE (0.78 → 0.75).
+# The strategies-don't-compete invariant requires
+# LIP_MAX_MID == TUNED_FAVORITE_MIN_PRICE (and symmetric on the
+# longshot side). Note: lip_mm is currently disabled (audit-24), so
+# this change is invariant maintenance, not an operational config
+# change for live trading.
+LIP_MIN_MID: Decimal = Decimal("0.25")
+LIP_MAX_MID: Decimal = Decimal("0.75")
 
 # Maximum natural-book spread we'll consider. Above this the inside is
 # so wide that our maker quote sits inside it but doesn't actually

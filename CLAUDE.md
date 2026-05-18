@@ -724,6 +724,48 @@ load-bearing for any LIP-related work).
   should fix it (different process tree). Observability degraded;
   trading unaffected.
 
+  **Volume-compounding band relaxation (audit-26 follow-up).**
+  Operator-flagged low trade rate (~1 fill/day). Empirical band
+  breakdown:
+    [0.70, 0.75): n=1 (1 loss, edge of band — small)
+    [0.75, 0.80): n=3, hit=100%, ROI=+32% (+$1.70)  ← positive
+    [0.80, 0.85): n=2, hit=0%, ROI=-100% (-$21.87) ← SVI/concentration
+    [0.85, 0.90): n=9, hit=78%, ROI=+2.1%
+    [0.90, 0.95): n=25, hit=100%, ROI=+8.3%  ← sweet spot
+    [0.95, 1.00): n=21, hit=100%, ROI=+3.2%
+  Lowered TUNED_FAVORITE_MIN_PRICE 0.78 → 0.75 (and
+  TUNED_LONGSHOT_MAX_PRICE 0.22 → 0.25 for symmetry). The Bürgi
+  [0.70, 0.80) bin has paper_wr=78%, so the BIN AVERAGE edge at
+  p=0.75 is +3¢ — same magnitude as p=0.85 in the [0.80, 0.90) bin.
+  The Bayesian calibrator handles within-bin variation continuously;
+  the band is a structural Bürgi-applies filter, not a sufficient-
+  edge gate. Adds ~30% more eligible markets without crossing into
+  research-thin territory (which would be a 0.70 floor where data
+  is too thin: n=1, 1 loss). 0.80-0.85 band losses are the
+  concentration disasters (SVI, KStowers, ANSKUB), not a band issue
+  — the per-event cap is the right fix there.
+
+  LIP MM bands updated symmetrically to [0.25, 0.75] to preserve
+  the strategies-don't-compete invariant
+  (LIP_MAX_MID == TUNED_FAVORITE_MIN_PRICE). lip_mm is currently
+  disabled (audit-24), so this is invariant maintenance not a live
+  config change.
+
+  **Empirical reassessment of NON-excluded series:**
+    KXATPCHALLENGERMATCH  n=14  86%  +17.3% ROI  +$11.37  ✓ keep
+    KXTRUMPMENTION        n=11 100%  +20.2% ROI   +$6.56  ✓ keep
+    KXITFMATCH            n=15 100%   +8.4% ROI   +$6.53  ✓ keep
+    KXATPMATCH            n=5  100%   +3.5% ROI   +$2.79  ✓ keep
+    KXTRUMPMENTIONB       n=5  100%  +18.7% ROI   +$1.42  ✓ keep
+    KXWTAMATCH            n=12   0%      ~SVI~   -$24.38  ✓ keep
+                                  (1 concentration event, not microstructure)
+    KXITFWMATCH           n=8   62%  -55.8% ROI  -$26.56  ✓ keep
+                                  (1 concentration event: ANSKUB
+                                   51 contracts, not microstructure)
+  Politics MENTION markets are SURPRISINGLY profitable despite
+  news-killswitch concerns — empirical signal supports keeping
+  them, contradicting the theoretical news-driven concern.
+
 - **audit-25 (2026-05-15)** — Dashboard polish + dormant-module
   cleanup + Della Vedova lifecycle overlay + TTR-aware edge floor.
   4 modules disabled (informed_flow_fader, cross_venue_*); /risk
