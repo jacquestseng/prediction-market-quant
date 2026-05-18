@@ -793,6 +793,38 @@ load-bearing for any LIP-related work).
   pins the contract. **643 tests passing** (1 pre-existing flaky
   in test_adverse_selection_persist passes in isolation).
 
+  **Supervisor stdout redirect — hardened.** Pre-fix the wscript-
+  launched supervisor's `sys.stdout` redirect to
+  `logs/supervisor.out.log` silently failed in two scenarios: (1)
+  `sys.stdout is None` (no inherited console) raised AttributeError
+  on `.isatty()` and was caught by the outer try/except, redirect
+  skipped; (2) reassigning Python's `sys.stdout` didn't change OS
+  fd 1, so the runner subprocess inheriting fd 1 from the
+  supervisor still wrote to NUL. Result: supervisor.out.log
+  mtime stuck while the supervisor was verifiably alive
+  (heartbeats + health.json fine). Fix at supervisor.py:1062-1141:
+  defensive `needs_redirect` check that handles None / AttributeError
+  / OSError, plus `os.dup2(_f.fileno(), 1)` and `dup2 ... 2` to
+  also swap OS-level fds (covered by an inner try for the case
+  where dup2 isn't supported — Python-level print still works).
+
+  **STATE.md refresh — stuck-retry fix.** Pre-fix the 5-min
+  scheduler at supervisor.py:849 only advanced `last_state_refresh`
+  on successful writes; a timeout or exception left the timestamp
+  unchanged and every subsequent 60s heartbeat retried the refresh,
+  draining the executor's default 5-thread pool until the
+  supervisor's main loop wedged. Fix: ALWAYS advance
+  `last_state_refresh = time.monotonic()` after any attempt
+  (success / TimeoutError / Exception). Streak counter + alert
+  still fire on persistent failure. Tightened timeout 30s → 15s.
+
+  **Cleanup:** removed 18MB stale rotated log
+  `logs/supervisor.out.out.log.1` from 2026-05-14 (no value once
+  forensics complete).
+
+  OPERATIONS.md updated with audit-26 quick reference + `pmq
+  restart` checklist for activating audit-26 changes.
+
 - **audit-25 (2026-05-15)** — Dashboard polish + dormant-module
   cleanup + Della Vedova lifecycle overlay + TTR-aware edge floor.
   4 modules disabled (informed_flow_fader, cross_venue_*); /risk

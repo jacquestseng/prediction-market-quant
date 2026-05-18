@@ -851,20 +851,38 @@ async def _runner_lifecycle() -> None:
                         from src.live.state_writer import write_state
                         # Audit-23.13: write_state hits the DB AND
                         # disk — a slow query or AV-locked file can
-                        # stall it. Wrap in executor + 30s timeout.
+                        # stall it. Wrap in executor + 15s timeout.
+                        #
+                        # Audit-26: tightened 30s → 15s, and ALWAYS
+                        # update last_state_refresh after a refresh
+                        # attempt (success OR timeout OR exception).
+                        # Pre-fix the timestamp was only updated on
+                        # success — so a timeout caused EVERY
+                        # subsequent 60s heartbeat to retry, draining
+                        # the executor's default 5-thread pool until
+                        # the supervisor's whole loop wedged. The
+                        # 15s timeout keeps tight bounds on a
+                        # transient stall; the always-update keeps
+                        # the scheduler honest at 5-min cadence.
                         await asyncio.wait_for(
                             loop.run_in_executor(None, write_state),
-                            timeout=30.0,
+                            timeout=15.0,
                         )
                         last_state_refresh = time.monotonic()
                         _SUPERVISOR_RUNTIME_STATE["state_refresh_streak"] = 0
                     except asyncio.TimeoutError:
+                        last_state_refresh = time.monotonic()
                         print(
-                            "[supervisor] STATE.md refresh exceeded 30s; "
-                            "next tick will retry",
+                            "[supervisor] STATE.md refresh exceeded 15s; "
+                            "next scheduled tick will retry in 5 min",
                             flush=True,
                         )
                     except Exception as exc:
+                        # Audit-26: also update timestamp on exception
+                        # so failed refreshes don't hammer the executor
+                        # every 60s. The streak counter + alert still
+                        # surface persistent failure.
+                        last_state_refresh = time.monotonic()
                         print(f"[supervisor] STATE.md refresh failed: {exc}", flush=True)
                         streak = _SUPERVISOR_RUNTIME_STATE.get(
                             "state_refresh_streak", 0,
@@ -1063,16 +1081,42 @@ def main() -> int:
     ap.add_argument("--once", action="store_true", help="Run runner once; do not restart on crash")
     args = ap.parse_args()
 
-    # Audit-23.17: when launched via wscript (hidden, no console),
-    # supervisor's stdout/stderr have nowhere to go and the runner's
-    # SystemExit messages are lost. The 2026-05-13 04:15 crash storm
-    # was undiagnosable from on-disk artifacts because of this. When
-    # stdout isn't a TTY we tee it to logs/supervisor.out.log so
-    # post-mortem is possible without `pmq watch`. Foreground modes
-    # (pmq watch, direct `python -m src.live.supervisor`) keep TTY
-    # output as before.
+    # Audit-23.17 / audit-26: when launched via wscript (hidden, no
+    # console), supervisor's stdout/stderr have nowhere to go and the
+    # runner's SystemExit messages are lost. The 2026-05-13 04:15
+    # crash storm was undiagnosable from on-disk artifacts because of
+    # this. When stdout isn't a TTY we tee it to
+    # logs/supervisor.out.log so post-mortem is possible without
+    # `pmq watch`. Foreground modes (pmq watch, direct `python -m
+    # src.live.supervisor`) keep TTY output as before.
+    #
+    # Audit-26 hardening: pre-fix, the redirect used
+    # `if not sys.stdout.isatty()` and was wrapped in a bare
+    # `except: pass`. Under wscript, two failure modes silently
+    # skipped the redirect entirely:
+    #   1. sys.stdout could be None (Python with no inherited
+    #      console handle) — `sys.stdout.isatty()` raises
+    #      AttributeError, caught, redirect skipped.
+    #   2. The runner subprocess inherits its own stdout from the
+    #      supervisor's `sys.stdout`, but reassigning Python's
+    #      `sys.stdout` doesn't change OS file descriptor 1, so the
+    #      runner's child stdout still goes to the original NUL.
+    #
+    # Fix: (a) handle sys.stdout = None explicitly, (b) use os.dup2
+    # to ALSO swap the OS-level fd so child processes inherit the
+    # redirected fd, (c) wrap each step in narrow exception handlers
+    # so a partial setup still gets us SOMETHING in the log.
+    import io as _io
     try:
-        if not sys.stdout.isatty():
+        # Determine if redirect is needed. None / no-attr / OSError
+        # all imply no real TTY — redirect.
+        _needs_redirect = True
+        if sys.stdout is not None:
+            try:
+                _needs_redirect = not sys.stdout.isatty()
+            except (AttributeError, ValueError, OSError):
+                _needs_redirect = True
+        if _needs_redirect:
             from src.core.config import LOGS_DIR as _LOGS
             _log_path = _LOGS / "supervisor.out.log"
             _log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1086,11 +1130,31 @@ def main() -> int:
                     if rotated.exists():
                         rotated.unlink()
                     _log_path.rename(rotated)
-            except Exception:
+            except OSError:
                 pass
             _f = open(_log_path, "a", buffering=1, encoding="utf-8", errors="replace")
+            # Python-level redirect (covers print() / sys.stdout.write).
             sys.stdout = _f
             sys.stderr = _f
+            # OS-level redirect via dup2: replaces fd 1 + 2 so the
+            # runner subprocess (spawned via create_subprocess_exec
+            # with stdout=PIPE) and any C-level writes also land in
+            # the log. Without this, a Python-level `print(...,
+            # flush=True)` works but a child process inheriting fd 1
+            # before subprocess.PIPE redirect setup writes to NUL.
+            try:
+                _fileno = _f.fileno()
+                # Only dup2 if the file descriptors are valid; on
+                # wscript-launched Python sys.stdin/out/err may not
+                # have real underlying fds, in which case dup2
+                # raises and we keep the Python-level redirect only.
+                import os as _os
+                _os.dup2(_fileno, 1)
+                _os.dup2(_fileno, 2)
+            except (OSError, AttributeError, _io.UnsupportedOperation):
+                # Python-level redirect still in force — that's
+                # enough for print() output from this process.
+                pass
             print(
                 f"[supervisor] log redirected to {_log_path} at "
                 f"{__import__('datetime').datetime.now().isoformat()}",
