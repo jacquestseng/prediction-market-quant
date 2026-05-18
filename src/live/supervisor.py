@@ -45,6 +45,73 @@ STATE_REFRESH_SECONDS = 5 * 60   # STATE.md refresh interval (P3.1)
 # heartbeat loop notices within ~5s. The supervisor deletes the sentinel
 # before exiting so a follow-up `pmq start` doesn't re-trigger shutdown.
 SHUTDOWN_SENTINEL_PATH = LOGS_DIR / "_shutdown_requested.tmp"
+# Audit-25 follow-up: remote (off-device) shutdown via a OneDrive-synced
+# FOLDER. The user's $PROFILE already lives under
+# C:\Users\Owner\OneDrive\... so the same OneDrive account is on their
+# phone (iOS/Android OneDrive app). Drop ANYTHING into the folder below
+# from the phone (any file, any name, any photo, even a new sub-folder)
+# and the supervisor triggers a graceful shutdown within ~5s of OneDrive
+# syncing it to the laptop. After stopping, the supervisor empties the
+# folder so the next `pmq start` isn't re-tripped.
+#
+# Why a folder and not a single file: dropping any item into a folder is
+# 2-3 taps in the OneDrive app (Upload → pick a photo → done) with no
+# precise filename needed. The user only has to remember which folder.
+#
+# The folder is created lazily on first poll if it doesn't exist —
+# OneDrive's "Files On-Demand" can leave it as a placeholder.
+#
+# Set PMQ_REMOTE_STOP_DIR to override (e.g. to Dropbox / Google Drive).
+# Disable by setting it to "".
+_DEFAULT_REMOTE_STOP_DIR = (
+    Path(os.environ.get("USERPROFILE", "C:/Users/Owner"))
+    / "OneDrive" / "PMQ_STOP"
+)
+_remote_stop_override = os.environ.get("PMQ_REMOTE_STOP_DIR")
+if _remote_stop_override is None:
+    REMOTE_STOP_SENTINEL_DIR: Optional[Path] = _DEFAULT_REMOTE_STOP_DIR
+elif _remote_stop_override.strip() == "":
+    REMOTE_STOP_SENTINEL_DIR = None
+else:
+    REMOTE_STOP_SENTINEL_DIR = Path(_remote_stop_override)
+
+
+def _remote_stop_tripped() -> bool:
+    """True if the remote-stop folder has any contents (file or
+    sub-folder). Tolerates the folder not existing yet — supervisor
+    creates it lazily so OneDrive starts syncing it down to the phone.
+    """
+    if REMOTE_STOP_SENTINEL_DIR is None:
+        return False
+    try:
+        if not REMOTE_STOP_SENTINEL_DIR.exists():
+            REMOTE_STOP_SENTINEL_DIR.mkdir(parents=True, exist_ok=True)
+            return False
+        # any() is short-circuit so we exit on first entry.
+        return any(REMOTE_STOP_SENTINEL_DIR.iterdir())
+    except OSError:
+        return False
+
+
+def _empty_remote_stop_dir() -> None:
+    """Clear all contents from the remote-stop folder after a triggered
+    shutdown so the next `pmq start` isn't immediately re-tripped.
+    Tolerates OneDrive sync-in-progress + read-only entries.
+    """
+    if REMOTE_STOP_SENTINEL_DIR is None:
+        return
+    try:
+        for entry in REMOTE_STOP_SENTINEL_DIR.iterdir():
+            try:
+                if entry.is_dir():
+                    import shutil as _sh
+                    _sh.rmtree(entry, ignore_errors=True)
+                else:
+                    entry.unlink()
+            except OSError:
+                continue
+    except OSError:
+        pass
 # Audit-22 P0: PID lockfile prevents two supervisors farming the same DB.
 # Pre-fix, an accidental second `pmq start` would launch a second runner;
 # both would post orders on the same Kalshi account → potential double-fill.
@@ -415,8 +482,16 @@ async def _runner_lifecycle() -> None:
                 # _SHUTDOWN_EVENT path that SIGINT/SIGTERM use, so the
                 # main task sequence (graceful runner termination,
                 # cancel-all watchdog, db close) runs unchanged.
-                if SHUTDOWN_SENTINEL_PATH.exists():
-                    print("[supervisor] shutdown sentinel detected — initiating graceful stop", flush=True)
+                _remote_trip = _remote_stop_tripped()
+                if SHUTDOWN_SENTINEL_PATH.exists() or _remote_trip:
+                    source = "remote (OneDrive folder)" if _remote_trip else "local sentinel"
+                    print(
+                        f"[supervisor] shutdown sentinel detected ({source}) — "
+                        f"initiating graceful stop",
+                        flush=True,
+                    )
+                    if _remote_trip:
+                        _empty_remote_stop_dir()
                     if _SHUTDOWN_EVENT is not None:
                         _SHUTDOWN_EVENT.set()
                     return  # exit _emit_health; outer wait sees shutdown

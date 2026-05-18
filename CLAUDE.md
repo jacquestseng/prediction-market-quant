@@ -179,6 +179,19 @@ Test command: `venv/Scripts/python.exe -m pytest tests/ -q` (492 tests; ~50s on 
 
 `research/datasets/becker/` is a separately-managed third-party project (uv + Make based) with its own `pyproject.toml`, `Makefile`, and `data/` cache. Treat it as a vendored dataset/tool, not part of this project's build. Its commands (`uv sync`, `make setup`, `make index`, `make analyze`) only apply inside that subdirectory.
 
+### Env-var loading contract (machine-wide)
+
+Credentials and per-project configuration live in **two separate files**:
+
+1. **`C:\dev\keys\.env.master`** — machine-wide secrets, shared by every project in `C:\dev\projects\`. Loaded automatically by the user's PowerShell `$PROFILE` (`C:\Users\Owner\OneDrive\Documents\PowerShell\Microsoft.PowerShell_profile.ps1`, ~L480) on every shell startup, which sets each `KEY=VALUE` line into `$env:KEY`. Contains: `KALSHI_API_KEY_ID`, `KALSHI_PRIVATE_KEY_PATH`, `KALSHI_DEMO_*`, `POLYMARKET_API_KEY_ID`, `POLYMARKET_API_SECRET_PATH`, plus other third-party API keys. **Never duplicated into the project tree.**
+2. **`<project>/.env`** — per-project runtime config only. For this project, exactly three vars: `KALSHI_ENV`, `KALSHI_MODE`, `POLYMARKET_MODE`. `python-dotenv` does NOT override existing env vars, so the master-loaded secrets stay authoritative; project `.env` only sets the mode/env switches that vary per-project.
+
+**Consequence for Claude sessions**: do not be surprised that `.env` looks "incomplete" — credentials are inherited from the shell environment. `load_dotenv()` in `src/core/config.py` works because the shell parent already exported them. If you're adding a new secret, add it to `C:\dev\keys\.env.master` (and update the PowerShell profile if a new key needs special handling); do NOT put secrets in the project `.env`.
+
+**Setup on a new device**: (a) confirm `C:\dev\keys\.env.master` exists with the required keys; (b) confirm `$PROFILE` sources it (the user's profile already does — never duplicate that loader in this project); (c) confirm the private key files referenced by `KALSHI_PRIVATE_KEY_PATH` / `POLYMARKET_API_SECRET_PATH` exist on disk; (d) `pmq readiness` will report any missing piece.
+
+**User home path note**: this machine uses `C:\Users\Owner\` (NOT `C:\Users\There\`). The project tree itself contains no hardcoded user-home paths — paths are derived from `$PROFILE`, `%USERPROFILE%`, or `Path(__file__).resolve().parents[*]`. If you ever see a hardcoded user-home path, that's a bug.
+
 ## Section D — Planned architecture
 
 `src/` is organized as five decoupled modules: `core/` (shared primitives —
@@ -581,6 +594,135 @@ MM earned $0 actual rebate at $100 bankroll" — not a test, but
 load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
+
+- **audit-26 (2026-05-18)** — Post-device-switch hardening + filter
+  coherence + remote-stop UX. New device verified (`C:\Users\Owner\`,
+  not the broken-laptop `C:\Users\There\`); env-loading contract
+  documented in Section C (secrets in `C:\dev\keys\.env.master`
+  loaded by PowerShell `$PROFILE`; project `.env` holds only
+  `KALSHI_ENV`/`KALSHI_MODE`/`POLYMARKET_MODE`).
+
+  **Failed-trade post-mortem + filter sweep.** Operator-flagged two
+  back-to-back full-cap losses (KXWTAMATCH-SVI -$24.38 from audit-24
+  P10 plus KXTRUEV-26MAY15-T1266.85 -$23.84). KXWTAMATCH was +EV at
+  entry (audit-24 P10 already analyzed); KXTRUEV revealed a filter
+  gap — intraday spot-price strike-ladder market unrecognized by
+  `EXCLUDED_SERIES_PREFIXES`. Per-event cap (5%) bounded both losses
+  to ~$24 each, as designed.
+
+  **Universe-wide sweep + 35 new exclusions.** Audited all 316
+  distinct series the bot has ever seen; 272 were non-excluded. Of
+  those, 28 matched an already-excluded microstructure class (spot
+  ladder / in-play / player prop / single-fight UFC / single-round
+  PGA). Added: KXTRUEV, KXGOLDD/W, KXSILVERD/W, KXCOPPERD,
+  KXNATGASD/W, KXNGASMIN, KXINXMAXM (spot ladders); KXMLBF5/F5TOTAL/
+  TEAMTOTAL, KXNBA1H*/2H*, KXWNBA1H* (in-play); KXNBA3D/3PT/BLK/STL,
+  KXNHLAST/PTS, KXWNBA3PT/AST/REB (player props); KXPGA3BALL/
+  ROUNDSCORE; KXUFCMOF/MOV/ROUNDS/VICROUND. Then a coherence pass
+  added 7 more: KX10Y2Y/10Y3M (yield-curve spreads), KXLIGAMXSPREAD/
+  TOTAL (Liga MX in-play, sister of KXEPL), KXHIGH/KXLOW/KXRAIN
+  (weather — Le 2026 opposite-direction bias, defense-in-depth at
+  series level since the aggregator domain classifier
+  mis-labelled KXTRUEV as 'macro').
+
+  **Excluded-list empirical review.** Computed realized P&L on all
+  107 excluded prefixes (post-bugfix to the YES-axis P&L formula —
+  first pass had inverted side=no math). 18 had non-zero fills. The
+  only material positives were KXMLBHR (n=59, 92% hit, +$30 paper)
+  and KXBTC (n=15, 100% hit, +$7 paper). **All kept excluded**:
+  KXMLBHR's +$30 hangs on KStowers being the only -$92 concentration
+  event (paper sim assumes maker quotes fill, live likely differs);
+  KXBTC sample too small to overturn the well-established
+  continuous-spot exclusion class. Decision framework: re-inclusion
+  requires theory says Bürgi applies AND n≥30 settled with positive
+  net even after the worst observed loss. Nothing met that bar.
+
+  **News killswitch raised to MIN_KEYWORD_MATCHES=3** (was 2).
+  Empirical review of 8,359 fires (2026-05-10 → 2026-05-18) found
+  ZERO actually cancelled orders — every single fire was "cancelled
+  0". The previous threshold of 2 killed 3 valid +EV FLB signals on
+  2026-05-18T03:18 from a generic "Politics chat: Takeaways from
+  Trump's trip to China" headline (`trump` + `politics` = 2 kws).
+  Three-keyword bar requires multiple specific subjects → closer to
+  the Mitts-Ofir threat model (regulator/agency/named-action
+  announcements) and away from generic news-aggregator headlines.
+  Kept the mechanism because the Mitts-Ofir $143M insider-profit
+  threat is real and defense-in-depth is cheap; the issue was
+  sensitivity, not concept.
+
+  **OneDrive remote-stop folder.** Supervisor watches
+  `C:\Users\Owner\OneDrive\PMQ_STOP\` every 5s (alongside the
+  existing local `_shutdown_requested.tmp` sentinel). Dropping ANY
+  file/sub-folder into PMQ_STOP via the phone OneDrive app triggers
+  graceful shutdown within ~30s of sync. Supervisor empties the
+  folder after stop so the next `pmq start` isn't re-tripped.
+  Override path via `PMQ_REMOTE_STOP_DIR`; empty string disables.
+  See `src/live/supervisor.py:REMOTE_STOP_SENTINEL_DIR`.
+
+  **Dashboard "supervisor down" beacon.** Added heartbeat-staleness
+  gate in `_pipeline_counters()`: if the latest heartbeat is older
+  than 180s, the function returns `supervisor_down=True` and zeros
+  the WS/activity flags. Pre-fix the dashboard showed green
+  'healthy · alive' for ~2.6 days after the supervisor died because
+  it was reading stale last-known-good values. Red beacon now
+  surfaces with "last heartbeat Xs ago" — operator sees the truth
+  at a glance.
+
+  **Process-tree clarification.** Every venv Python process appears
+  as two PIDs on Windows: a ~4MB launcher stub + the actual ~50MB
+  process running the venv environment. Documented in
+  `scripts/profile.ps1` L133-134 but easy to misread as "duplicate
+  supervisor". Mis-killed both pairs once in this session
+  investigating; restarted cleanly afterwards.
+
+  **Settlement backfill restored startup.** Supervisor refused to
+  start (rc=86) because 4 ticker positions in DB didn't match
+  Kalshi REST (all settled while bot offline: KXTRUEV-26MAY15-
+  T1266.85, KXTRUMPTIME-26MAY16-H5, KXVOTEHUBTRUMPUPDOWN-26MAY14,
+  KXWTI-26MAY14-T94.99). `pmq ingest-settlements` brought in 11
+  settlement rows; drift cleared to 0; supervisor started cleanly.
+
+  Total `EXCLUDED_SERIES_PREFIXES`: 79 → 114. **642 tests
+  passing.** 7 files modified; not yet committed at time of writing.
+
+  **STALE-DATA SPREAD FILTER BUG (FIXED).** Operator-flagged the
+  2026-05-18 KXIPLPLAYOFF-26-PBKS trade: BUY NO @ $0.64 when
+  fav_ask=$0.78 (14¢ spread). Root cause: `_tier_gates_pass` checked
+  spread against `market.yes_bid` / `market.no_bid` — Market
+  dataclass fields refreshed periodically from REST, NOT the live WS
+  snap. When the live book widened past the 3¢ tier ceiling, the
+  filter still saw the stale tight spread and admitted the market.
+  The strategy then quoted at fav_bid+1¢ = $0.64; someone selling
+  into the falling knife hit our bid. Adverse-selection by design
+  of the bug.
+
+  **Fix (audit-26):** moved the spread check INTO `on_orderbook`
+  AFTER the snap-based bid/ask derivation. The check now reads
+  `snap.best_yes_bid` / `snap.best_no_bid` (live WS data), recomputes
+  `yes_ask = 1 - snap.best_no_bid`, and rejects if
+  `(yes_ask - yes_bid) > TIER_MAX_SPREAD_CENTS[tier]`. The
+  pre-existing crossed-book guard at the same call-site already used
+  snap data, so the bug was the ONLY remaining stale-data filter in
+  FLB. `_tier_gates_pass` retains volume/age/TTC gates (those data
+  fields update slowly and stale lag is acceptable).
+
+  **Reassessment of excluded list (114 prefixes): keep as-is.**
+  Bucketed by class — 14 spot-price ladders, ~30 player props, ~20
+  in-play continuous, 7 single-fight UFC/MMA, 12 esports, 4
+  news-driven, 3 weather, 1 perpetual, 3 in-play soccer. Every
+  category is research-backed (Bürgi residual undefined for
+  continuous-flip / single-event-variance / news-driven
+  microstructure; Le 2026 P3 explicit on weather). Empirical
+  positives (KXMLBHR +$30, KXBTC +$7) are paper-only with caveats
+  (concentration risk, sample size); not enough to overturn theory.
+
+  **Known issue (NOT fixed):** the current supervisor instance's
+  `sys.stdout` redirect to `logs/supervisor.out.log` isn't writing
+  — file mtime stuck at 07:32 UTC while supervisor is verifiably
+  alive (heartbeats + db writes confirmed). Likely the
+  wscript-launched stdout never connected properly. `pmq restart`
+  should fix it (different process tree). Observability degraded;
+  trading unaffected.
 
 - **audit-25 (2026-05-15)** — Dashboard polish + dormant-module
   cleanup + Della Vedova lifecycle overlay + TTR-aware edge floor.

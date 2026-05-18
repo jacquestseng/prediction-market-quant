@@ -64,11 +64,20 @@ RE_QUOTE_PAUSE_SECONDS = 60
 # (e.g. "trump" appearing in a generic article triggered every Trump-
 # mention market in the watchlist). Production data: 7971 fires over
 # 6 days ≈ 1/minute, mostly spurious cross-topic overlaps like
-# "Short flights are popular" matching KXALBUMSTREAMSU. Requiring ≥2
-# distinct keyword hits collapses that to genuine topical alignment
-# without losing the Mitts-Ofir target of agency / regulator action
-# announcements (those almost always mention multiple subject words).
-MIN_KEYWORD_MATCHES = 2
+# "Short flights are popular" matching KXALBUMSTREAMSU.
+#
+# Audit-25 follow-up (2026-05-18): empirical-effectiveness review of
+# 8,359 fires (2026-05-10 → 2026-05-18) found ZERO actually cancelled
+# orders — every single fire was "cancelled 0". The previous threshold
+# of 2 was still too sensitive: a generic "Politics chat: Takeaways from
+# Trump's trip to China" headline killed 3 valid +EV FLB signals on
+# 2026-05-18T03:18 within 1 second of firing (trump + politics = 2 kws,
+# enough to trip every politics market in the watchlist). Raising to 3
+# requires the headline to name multiple SPECIFIC subjects — closer to
+# the Mitts-Ofir threat model (agency / regulator / named-entity action
+# announcements, which always name multiple subject words) and away
+# from generic news-cycle aggregator headlines.
+MIN_KEYWORD_MATCHES = 3
 
 # Audit-23.16: per-headline alert cooldown. Even with stricter
 # matching, a viral headline trending across multiple feeds can match

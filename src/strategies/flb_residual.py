@@ -406,6 +406,30 @@ class FLBResidualStrategy(Strategy):
         if yes_bid >= yes_ask or no_bid >= no_ask:
             return ()
 
+        # Audit-26: spread filter on LIVE snap data, NOT stale
+        # market.yes_bid/no_bid. Pre-fix `_tier_gates_pass` checked
+        # spread against the Market dataclass fields (refreshed
+        # periodically from REST) — these lag the live WS book during
+        # fast moves. The 2026-05-18 KXIPLPLAYOFF-26-PBKS trade
+        # (BUY NO @ $0.64 with fav_ask=$0.78 = 14¢ spread on live
+        # book) passed the tier filter because market.* still showed
+        # the tight pre-move spread, then the bot quoted at fav_bid+1¢
+        # = $0.64 and got filled by someone selling into the falling
+        # knife. A live-snap spread check rejects the market BEFORE
+        # the quote is computed. Tier ceiling is TIER_MAX_SPREAD_CENTS
+        # (uniform 3¢) per BDW p.27 maker-return math.
+        from src.strategies.flb_config import TIER_MAX_SPREAD_CENTS
+        deadline = market.close_time or market.expiration_time
+        if deadline is not None:
+            now = datetime.now(timezone.utc)
+            ttc_hours = max(0, (deadline - now).total_seconds() / 3600.0)
+        else:
+            ttc_hours = None
+        tier = tier_from_ttc_hours(ttc_hours)
+        spread_cents = int((yes_ask - yes_bid) * Decimal(100))
+        if spread_cents > TIER_MAX_SPREAD_CENTS[tier]:
+            return ()
+
         # FLB SYMMETRIC COVERAGE NOTE (audit-23.18 F15 clarification):
         #
         # This branch covers BOTH sides of the favorite-longshot spectrum.
@@ -805,12 +829,12 @@ class FLBResidualStrategy(Strategy):
         except (TypeError, ValueError, AttributeError):
             pass
 
-        # Spread gate. yes_ask = 1 - no_bid (Kalshi orderbook convention).
-        if market.yes_bid is not None and market.no_bid is not None:
-            yes_ask = Decimal("1") - market.no_bid
-            spread_cents = int((yes_ask - market.yes_bid) * Decimal(100))
-            if spread_cents > TIER_MAX_SPREAD_CENTS[tier]:
-                return False
+        # Spread gate moved to on_orderbook (audit-26): uses live snap
+        # (snap.best_yes_bid / snap.best_no_bid) instead of the stale
+        # market.yes_bid/no_bid REST-cached fields. Pre-move the filter
+        # falsely accepted markets whose live spread had widened past
+        # the tier ceiling while market.* still showed the tight pre-
+        # move spread. See on_orderbook for the live check.
 
         # TTC floor (per-tier override of the global MIN_TTR_MINUTES;
         # we keep this here in case future tuning differentiates tiers).

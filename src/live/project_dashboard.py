@@ -1018,6 +1018,27 @@ def _health_beacon() -> str:
         return ('<span class="health-beacon bad" title="critical alerts in last hour">'
                 '<span class="pulse"></span>'
                 f'CRITICAL · {n_crit} alert{"s" if n_crit!=1 else ""} (1h)</span>')
+    # Audit-25 follow-up: distinguish "supervisor down" from "WS down".
+    # Pre-fix, a stale heartbeat showed `ws_connected=True` from the
+    # last-known-good run (days old), so the beacon read 'healthy' even
+    # while no python process was alive. The supervisor-down case is now
+    # surfaced explicitly so the operator sees red as soon as they open
+    # the dashboard with the bot stopped.
+    if counters.get("supervisor_down"):
+        age_s = counters.get("heartbeat_age_s")
+        if age_s is None:
+            sub = "no heartbeat ever recorded"
+        elif age_s >= 86400:
+            sub = f"last heartbeat {age_s/86400:.1f}d ago"
+        elif age_s >= 3600:
+            sub = f"last heartbeat {age_s/3600:.1f}h ago"
+        else:
+            sub = f"last heartbeat {int(age_s)}s ago"
+        return ('<span class="health-beacon bad" '
+                f'title="supervisor not emitting heartbeats — {sub}. '
+                f'Run pmq start.">'
+                '<span class="pulse"></span>'
+                f'supervisor down · {sub}</span>')
     if not ws_ok:
         return ('<span class="health-beacon bad" title="websocket disconnected">'
                 '<span class="pulse"></span>WS down</span>')
@@ -2393,17 +2414,57 @@ def _paper_clock_days(venue: str) -> int:
     return len(days)
 
 
+_HEARTBEAT_STALE_AFTER_SECONDS = 180
+
+
 def _pipeline_counters() -> dict[str, Any]:
     """Pull session-7's pipeline observability counters from the latest
     heartbeat's raw_json. Distinguishes 'quiet market' from 'broken
-    pipeline'."""
+    pipeline'.
+
+    Audit-25 follow-up: if the latest heartbeat is older than
+    ``_HEARTBEAT_STALE_AFTER_SECONDS``, the runner is not actually
+    alive — return a counters dict with ws_connected=False and
+    ``supervisor_down=True`` so the health beacon shows RED
+    'supervisor down' instead of a green 'healthy' beacon driven by
+    multi-day-old data. The runner emits a heartbeat every ~60s, so a
+    180s window catches one missed cycle without flapping.
+    """
     hb = _last_heartbeat()
     if hb is None:
-        return {}
+        return {"supervisor_down": True}
+    hb_age_s: Optional[float] = None
+    hb_ts = hb.get("ts")
+    if hb_ts:
+        try:
+            hb_dt = datetime.fromisoformat(hb_ts.replace("Z", "+00:00"))
+            hb_age_s = (datetime.now(timezone.utc) - hb_dt).total_seconds()
+        except (TypeError, ValueError):
+            hb_age_s = None
+    supervisor_down = bool(
+        hb_age_s is not None and hb_age_s > _HEARTBEAT_STALE_AFTER_SECONDS
+    )
     try:
         raw = json.loads(hb.get("raw_json") or "{}")
     except Exception:
-        return {}
+        return {"supervisor_down": supervisor_down, "heartbeat_age_s": hb_age_s}
+    if supervisor_down:
+        # Stale heartbeat — explicitly null out the alive flags so the
+        # rest of the dashboard reads "down" rather than reusing the
+        # last-known-good values from days ago.
+        return {
+            "book_updates_60s": 0,
+            "public_trades_60s": 0,
+            "signals_60s": 0,
+            "fills_60s": 0,
+            "ws_connected": False,
+            "kalshi_ws_alive": False,
+            "pm_ws_alive": False,
+            "pm_enabled": bool(raw.get("pm_enabled")),
+            "supervisor_down": True,
+            "heartbeat_age_s": hb_age_s,
+            "raw": raw,
+        }
     return {
         "book_updates_60s": raw.get("n_book_updates_last_60s", 0) or 0,
         "public_trades_60s": raw.get("n_public_trades_last_60s", 0) or 0,
@@ -2416,6 +2477,8 @@ def _pipeline_counters() -> dict[str, Any]:
         "kalshi_ws_alive": bool(raw.get("kalshi_ws_alive")),
         "pm_ws_alive": bool(raw.get("pm_ws_alive")),
         "pm_enabled": bool(raw.get("pm_enabled")),
+        "supervisor_down": False,
+        "heartbeat_age_s": hb_age_s,
         "raw": raw,
     }
 

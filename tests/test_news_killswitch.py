@@ -57,33 +57,45 @@ def test_normalize_keywords_empty():
 
 
 def test_matches_returns_market_tickers_for_hit():
-    """Audit-23.16: matcher requires ≥2 distinct keyword hits per
-    market (was: any single substring overlap). The old loose
-    matcher fired ~1/minute in production on spurious cross-topic
-    overlaps; the new gate requires multiple subject-word alignment.
+    """Audit-25 follow-up (2026-05-18): matcher requires ≥3 distinct
+    keyword hits per market (was 2, was 1 originally). Empirical
+    review of 8,359 fires showed zero actually cancelled orders +
+    one false-positive that killed 3 valid FLB signals on a generic
+    'Politics chat' headline (trump + politics = 2 kws, enough to
+    trip every Trump-related market). The 3-keyword bar requires
+    multiple specific subjects, closer to the Mitts-Ofir threat
+    model (regulator / agency / named-action announcements).
     """
     watches = [
         _MarketWatch(
             market_ticker="PRES-TRUMP-2028",
-            title="Will Trump win 2028",
-            keywords=("trump", "2028", "election"),
+            title="Will Trump win 2028 election Republican",
+            keywords=("trump", "2028", "election", "republican"),
         ),
         _MarketWatch(
             market_ticker="WEATHER-NYC",
-            title="Will it rain in NYC tomorrow",
-            keywords=("rain", "nyc", "tomorrow"),
+            title="Will it rain heavily in NYC tomorrow morning",
+            keywords=("rain", "nyc", "tomorrow", "heavily"),
         ),
     ]
-    # Single-keyword overlap should NOT fire post-audit-23.16:
-    # "trump" alone is too generic (every Trump article on the planet).
+    # Single-keyword overlap should NOT fire (audit-23.16 floor):
     hits_single = _matches("Trump indicted in NYC court", watches)
-    assert "PRES-TRUMP-2028" not in hits_single  # only 'trump' matched
-    assert "WEATHER-NYC" not in hits_single      # only 'nyc' matched
-    # Two-keyword overlap DOES fire — distinct topical alignment:
-    hits_double_pres = _matches("Trump leads 2028 polls", watches)
-    assert "PRES-TRUMP-2028" in hits_double_pres
-    hits_double_wx = _matches("NYC rain tomorrow forecast", watches)
-    assert "WEATHER-NYC" in hits_double_wx
+    assert "PRES-TRUMP-2028" not in hits_single
+    assert "WEATHER-NYC" not in hits_single
+    # Two-keyword overlap should NOT fire post-audit-25:
+    # too generic — Trump + 2028 together still appears in any
+    # year-end-prediction roundup.
+    hits_double = _matches("Trump leads 2028 polls", watches)
+    assert "PRES-TRUMP-2028" not in hits_double
+    # Three-keyword overlap DOES fire — distinct subject alignment:
+    hits_triple_pres = _matches(
+        "Trump 2028 election Republican primary preview", watches,
+    )
+    assert "PRES-TRUMP-2028" in hits_triple_pres
+    hits_triple_wx = _matches(
+        "Rain heavily forecast for NYC tomorrow morning", watches,
+    )
+    assert "WEATHER-NYC" in hits_triple_wx
 
 
 def test_matches_legacy_single_keyword_via_threshold_override():

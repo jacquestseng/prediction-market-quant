@@ -695,6 +695,101 @@ EXCLUDED_SERIES_PREFIXES = (
     # same dynamic).
     "KXAAAGASD",
     "KXWTID",
+    # ----------------------------------------------------------------
+    # Audit-25 follow-up (2026-05-17): thorough-sweep exclusions
+    # discovered after user-flagged KXTRUEV failed-trade analysis.
+    # The 272-prefix sweep identified sister-class series that match
+    # already-excluded microstructure classes but slipped through
+    # because their ticker prefix wasn't on the list. None of these
+    # have a profitable fill history; KXTRUEV had 2 live fills
+    # (-$24 unrealised), KXNBA1HWINNER had 6 fills with 2 settled
+    # losses, KXNBA2HSPREAD had 1 settled loss, the rest had zero
+    # fills (universe selector saw them but bot never traded).
+    # ----------------------------------------------------------------
+    # Spot-price strike-ladder markets (KXBTC / KXSPX / KXWTID class).
+    # Continuous intraday price discovery on the underlying means the
+    # "favorite" flips on news, not on probability re-rating. Bürgi
+    # residual is undefined for this microstructure class.
+    # KXTRUEV-26MAY15-T1266.85 was the canonical user-flagged failure:
+    # bought favorite YES @ avg $0.82, underlying moved through strike
+    # within hours, ~$24 loss at per-event cap. Same dynamic as
+    # KXBTC-class markets already excluded since session-23.10.
+    "KXTRUEV",         # TruePulse spot-price ladder (intraday)
+    "KXGOLDD",         # gold spot daily
+    "KXGOLDW",         # gold spot weekly
+    "KXSILVERD",       # silver spot daily
+    "KXSILVERW",       # silver spot weekly
+    "KXCOPPERD",       # copper spot daily
+    "KXNATGASD",       # natural gas daily (distinct from KXAAAGAS family)
+    "KXNATGASW",       # natural gas weekly
+    "KXNGASMIN",       # natural gas minimum-over-period (price tracking)
+    "KXINXMAXM",       # index maximum monthly — spot-tracking ladder
+    # ----------------------------------------------------------------
+    # In-play sports — half-game / partial-game markets that settle
+    # mid-game. Same single-play whipsaw class as KXMLBSPREAD /
+    # KXNBASPREAD already excluded (audit-23.18 F14).
+    # ----------------------------------------------------------------
+    "KXMLBF5",         # MLB first-5-innings winner (in-play, ~mid-game)
+    "KXMLBF5TOTAL",    # MLB first-5-innings total runs
+    "KXMLBTEAMTOTAL",  # MLB team-level total runs (single-play swings)
+    "KXNBA1HSPREAD",   # NBA first-half spread (in-play continuous)
+    "KXNBA1HWINNER",   # NBA first-half winner (in-play state)
+    "KXNBA2HSPREAD",   # NBA second-half spread (in-play continuous)
+    "KXWNBA1HSPREAD",  # WNBA first-half spread
+    "KXWNBA1HWINNER",  # WNBA first-half winner
+    # ----------------------------------------------------------------
+    # Player-prop variance class (KXNBAPTS / KXNBAREB / KXNHLGOAL
+    # already excluded). Single-player single-stat outcomes whip the
+    # favorite on every possession/shift; the $0.86 favorite is a
+    # mathematical favorite but microstructurally a lottery counterparty.
+    # ----------------------------------------------------------------
+    "KXNBA3D",         # NBA player 3-point-related prop
+    "KXNBA3PT",        # NBA player 3-pointers made
+    "KXNBABLK",        # NBA player blocks
+    "KXNBASTL",        # NBA player steals
+    "KXNHLAST",        # NHL player assists
+    "KXNHLPTS",        # NHL player points (sister of KXNHLGOAL)
+    "KXWNBA3PT",       # WNBA player 3-pointers
+    "KXWNBAAST",       # WNBA player assists
+    "KXWNBAREB",       # WNBA player rebounds
+    # ----------------------------------------------------------------
+    # PGA single-round variance (KXPGAR1LEAD / R2 / R3 class).
+    # ----------------------------------------------------------------
+    "KXPGA3BALL",      # PGA 3-ball matchup (single-round)
+    "KXPGAROUNDSCORE", # PGA player round score
+    # ----------------------------------------------------------------
+    # UFC single-fight variance (KXUFCFIGHT class). 5-25 min fights;
+    # one punch flips the favorite.
+    # ----------------------------------------------------------------
+    "KXUFCMOF",        # UFC method-of-finish
+    "KXUFCMOV",        # UFC method-of-victory
+    "KXUFCROUNDS",     # UFC number of rounds
+    "KXUFCVICROUND",   # UFC victory round
+    # ----------------------------------------------------------------
+    # Audit-25 follow-up (2026-05-18): coherence completion based on
+    # empirical-data review. Three additional classes the prior list
+    # missed:
+    #
+    # (a) Yield-curve spreads — continuous spot ladder (same class as
+    #     KXBTC / KXSPX): the "favorite" flips on every Fed-speak /
+    #     CPI / NFP headline tick, so Bürgi's mean-reversion model is
+    #     undefined. Bot has seen KX10Y2Y + KX10Y3M in universe scans.
+    # (b) Liga MX in-play (KXLIGAMXSPREAD/TOTAL) — sister of the
+    #     already-excluded KXEPL/KXMLS in-play family. Same single-
+    #     play whipsaw on a continuous quantity.
+    # (c) Weather (KXHIGH/KXLOW/KXRAIN) — CLAUDE.md P3 / Le 2026 cites
+    #     opposite-direction bias for weather markets. Currently only
+    #     filtered at the signal-aggregator domain layer; if the Le
+    #     domain classifier mis-labels (it labelled KXTRUEV as 'macro'
+    #     yesterday), defense-in-depth at the series level catches it.
+    # ----------------------------------------------------------------
+    "KX10Y2Y",         # yield curve 10Y-2Y spread (continuous spot)
+    "KX10Y3M",         # yield curve 10Y-3M spread (continuous spot)
+    "KXLIGAMXSPREAD",  # Liga MX in-play spread (sister of KXEPLSPREAD)
+    "KXLIGAMXTOTAL",   # Liga MX in-play total
+    "KXHIGH",          # city daily high temperature (weather; Le 2026 P3)
+    "KXLOW",           # city daily low temperature
+    "KXRAIN",          # city daily rain markets
 )
 
 

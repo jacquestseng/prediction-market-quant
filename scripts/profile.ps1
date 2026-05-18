@@ -74,6 +74,10 @@ function pmq {
             # supervisor polls $sentinel every 5s and triggers the same
             # graceful path SIGINT would: terminate runner with
             # SHUTDOWN_GRACE_SECONDS=10, flush DB, close WS, then exit.
+            #
+            # NOTE: stops supervisor + runner ONLY. Dashboard is a
+            # separate process tree; use `pmq stop-all` to take down
+            # everything (e.g. before backup or system shutdown).
             $sentinel = Join-Path $proj "logs\_shutdown_requested.tmp"
             $sv = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.supervisor*" -or $_.CommandLine -like "*src.live.runner*" }
             if (-not $sv) {
@@ -107,6 +111,22 @@ function pmq {
             # acquire it cleanly.
             $pidFile = Join-Path $proj "logs\_supervisor.pid"
             if (Test-Path $pidFile) { Remove-Item $pidFile -Force -ErrorAction SilentlyContinue }
+        }
+        "stop-all" {
+            # Graceful stop of supervisor/runner, then kill dashboard.
+            # Use before backups, system shutdown, or any time you need
+            # the pmq sqlite db unlocked. Dashboard is direct-killed
+            # because it has no sentinel-based shutdown path; safe since
+            # it holds no trading state — only reads from db + serves UI.
+            & $MyInvocation.MyCommand.Name "stop"
+            $dh = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.project_dashboard*" }
+            if ($dh) {
+                $procIds = ($dh | ForEach-Object { $_.ProcessId }) -join ', '
+                $dh | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+                Write-Host "Dashboard stopped (PID $procIds)."
+            } else {
+                Write-Host "Dashboard was not running."
+            }
         }
         "status" {
             # Each Python process on Windows venv shows up as TWO PIDs:
@@ -215,8 +235,9 @@ function pmq {
             Write-Host "  start         background supervisor (detached; close shell ok)"
             Write-Host "  watch         FOREGROUND supervisor (Ctrl+C to stop; see logs live)"
             Write-Host "  restart       stop then start"
-            Write-Host "  stop          graceful shutdown via sentinel"
-            Write-Host "  status        supervisor + runner process status"
+            Write-Host "  stop          graceful shutdown of supervisor + runner (dashboard stays up)"
+            Write-Host "  stop-all      stop + kill dashboard (use before backups or system shutdown)"
+            Write-Host "  status        supervisor + runner + dashboard process status"
             Write-Host "  dashboard     start dashboard (kills duplicates first)"
             Write-Host "  logs          tail latest session log"
             Write-Host "  alerts        tail ALERTS.md"
@@ -251,4 +272,3 @@ function pmq {
         }
     }
 }
-
