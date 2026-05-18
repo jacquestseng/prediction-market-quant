@@ -859,6 +859,33 @@ load-bearing for any LIP-related work).
 
   Total tests: 644 (+1 for cross-strike preference).
 
+  **Spread cap tier-differentiation (audit-26 follow-up).** Operator
+  asked to optimize the spread cap. Pre-fix: uniform 3¢ across all
+  TTC tiers. Universe scan 2026-05-18 over 319 in-band markets:
+    1¢ spread: 61% of markets
+    2¢ spread: 9%
+    3¢ spread: 4%       ← cumulative 86% at the 3¢ cap
+    4¢ spread: 4%       ← +12 markets if cap raised
+    5¢ spread: 3%
+
+  Research synthesis:
+    - BDW p.27: maker return achievable up to ~5¢ (empirical ceiling).
+    - Della Vedova 2026 §4: long-TTR markets are the realized-ROI
+      sweet spot for FLB (audit-23.11 empirical: 1-7d bucket
+      +15.72% ROI, edge_lo systematically conservative there).
+    - Short-TTR markets with wide spreads tend to be illiquid /
+      news-driven — exactly where adverse selection compresses
+      realized edge fastest.
+
+  Decision: tier-differentiated cap
+    short_term (≤24h):  3¢ → 2¢   (tighten — danger zone)
+    medium_term (1-7d): 3¢        (default, where 86% live)
+    long_term (>7d):    3¢ → 4¢   (loosen — sweet spot, +12 mkts)
+
+  Conservatively stops short of BDW's 5¢ ceiling. The new live-snap
+  spread filter (audit-26 baseline) enforces the cap at signal time
+  against the actual WS book, not the stale market.* cache.
+
 - **audit-25 (2026-05-15)** — Dashboard polish + dormant-module
   cleanup + Della Vedova lifecycle overlay + TTR-aware edge floor.
   4 modules disabled (informed_flow_fader, cross_venue_*); /risk

@@ -458,14 +458,49 @@ TIER_MIN_VOLUME_24H_CONTRACTS = {
 
 # Per-tier maximum spread in cents. Wide spreads imply one-sided book
 # activity — quoting wide gives us low fill probability and high
-# adverse-selection cost when we DO fill. Uniform 3¢ across tiers per
-# the BDW p.27 +2.6% maker-return benchmark math.
+# adverse-selection cost when we DO fill. Pre-audit-26: uniform 3¢
+# across tiers per BDW p.27 +2.6% maker-return benchmark math.
 #
-# Source: kalshi-flb/config/strategy.yaml:217-228.
+# Audit-26 (volume-compounding follow-up): tier-differentiated to
+# 2¢ / 3¢ / 4¢ based on the research synthesis below.
+#
+# (a) Short-term (≤24h TTC): TIGHTER. 3¢ → 2¢. Short-TTR markets
+#     with wide spreads are typically illiquid or news-driven —
+#     exactly the regime where adverse selection is worst (fast
+#     price moves, news asymmetry). Bürgi residual still applies
+#     in principle but the realized edge net of adverse cost
+#     compresses fastest here. Empirical: ~99% of short-TTR
+#     observed markets are at ≤2¢ already, so the tightening
+#     loses few opportunities and removes the most-dangerous tail.
+#
+# (b) Medium-term (1-7d): UNCHANGED at 3¢. Default tier where
+#     the bulk of FLB candidates sit. 86% of in-band markets are
+#     captured at this cap (universe scan 2026-05-18).
+#
+# (c) Long-term (>7d): LOOSER. 3¢ → 4¢. Della Vedova 2026 §4
+#     identifies long-TTR as the sweet spot for FLB realized ROI
+#     (audit-23.11 empirical: 1-7d bucket +15.72% ROI, with
+#     edge_lo systematically conservative). Wider spreads are
+#     normal at long TTRs because outcome uncertainty is higher
+#     — the bid-ask is wider but the alpha is also bigger. The
+#     lifecycle_multiplier does NOT shrink size in this tier, so
+#     the absolute realized edge ($0.10+/contract empirically)
+#     covers the ~1-2¢ max adverse-selection cost from a 4¢
+#     spread. Stops short of BDW's empirical 5¢ ceiling to leave
+#     adverse-selection headroom.
+#
+# Universe-scan validation (2026-05-18, 319 in-band markets):
+#   3¢ cap (pre-fix):  273 markets (86%)
+#   4¢ on long-term:   +12 markets in the highest-alpha tier
+#   2¢ on short-term:  ~0 market loss (short-TTR is tight by default)
+#
+# Source: kalshi-flb/config/strategy.yaml:217-228 (base),
+# research/papers/burgi_deng_whelan_2025_makers_takers_kalshi.pdf p.27,
+# research/papers/dellavedova_2026_execution_not_information.pdf §4.
 TIER_MAX_SPREAD_CENTS = {
-    "short_term": 3,
+    "short_term": 2,
     "medium_term": 3,
-    "long_term": 3,
+    "long_term": 4,
 }
 
 # Per-tier MIN time-to-close (seconds before expiry below which we
