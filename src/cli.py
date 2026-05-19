@@ -198,6 +198,9 @@ def cmd_prune_logs(args) -> int:
     `logs/` accumulates session JSONL logs at ~1-5 MB/day. After a
     few weeks the directory can be 150+ MB. This command prunes
     anything older than the retention window. Default 7 days.
+
+    Audit-28: walks logs/ recursively (was top-level only); per-mode
+    session files live in logs/{live,paper,demo,backtest}/.
     """
     import pathlib, time
     days = max(1, int(getattr(args, "days", 7) or 7))
@@ -210,7 +213,7 @@ def cmd_prune_logs(args) -> int:
     bytes_freed = 0
     # Only delete session_*.jsonl and *.log files; preserve state
     # files like adverse_selection_window.json + disabled_modules.json
-    for p in logs_dir.iterdir():
+    for p in logs_dir.rglob("*"):
         if not p.is_file():
             continue
         if not (p.name.startswith("session_") or p.suffix == ".log"):
@@ -307,6 +310,265 @@ def cmd_alert_test(args) -> int:
     from src.live import alerts
     alerts.info("cli_alert_test", "smoke alert from CLI")
     print("alert sent (push fires only if NTFY_TOPIC is set)")
+    return 0
+
+
+def cmd_triarb(args) -> int:
+    """Audit-28: triangular_arb readiness diagnostic.
+
+    Probes Kalshi for all open events in the strategy's allowlist,
+    computes per-event Σ yes_ask, applies the audit-28 guards
+    (settlement asymmetry, basket mass, fee-aware underprice), and
+    reports which events WOULD fire signals — so the operator can
+    see at a glance whether the strategy is capital-starved or has
+    real opportunities pending. Also lists recent signals/fills.
+
+    Costs ~1-2 Kalshi REST calls per allowlist series (cheap, read-only).
+    """
+    import asyncio
+    import sys as _sys
+    from collections import defaultdict
+    from datetime import datetime, timedelta, timezone
+    from decimal import Decimal
+    try:
+        _sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+
+    from src.core import db
+    from src.core.venues.kalshi import KalshiClient
+    from src.core.config import get_settings
+    from src.strategies.triangular_arb_config import (
+        ALLOWED_EVENT_SERIES_PREFIXES,
+        MAX_BASKET_LEGS,
+        MAX_LEG_PRICE,
+        MIN_BASKET_MASS_FRACTION,
+        MIN_BASKET_UNDERPRICE_DOLLARS,
+        MIN_EVENT_LEGS,
+        MIN_FULL_EVENT_SUM_DOLLARS,
+        MIN_LEG_PRICE,
+        TRIANGULAR_MAX_TTR_DAYS,
+        TRIANGULAR_MIN_ANN_RETURN_PCT,
+        TRIANGULAR_MIN_TTR_HOURS,
+        underprice_threshold_for,
+    )
+
+    print("=" * 72)
+    print("triangular_arb readiness diagnostic")
+    print("=" * 72)
+    print()
+    print(f"Filters: legs >= {MIN_EVENT_LEGS}, "
+          f"TTR {TRIANGULAR_MIN_TTR_HOURS}h-{TRIANGULAR_MAX_TTR_DAYS}d, "
+          f"leg price [{float(MIN_LEG_PRICE):.2f}, {float(MAX_LEG_PRICE):.2f}], "
+          f"Σ_all >= {float(MIN_FULL_EVENT_SUM_DOLLARS):.2f}")
+    print(f"Underprice floor: {float(MIN_BASKET_UNDERPRICE_DOLLARS):.3f} "
+          f"(quadratic) / {float(underprice_threshold_for(None)):.3f} (high-fee)")
+    print(f"Basket-mass-fraction floor: {MIN_BASKET_MASS_FRACTION:.2f}  "
+          f"Annualized-return floor: {TRIANGULAR_MIN_ANN_RETURN_PCT:.1f}%")
+    print()
+    print(f"Allowlist: {len(ALLOWED_EVENT_SERIES_PREFIXES)} prefixes")
+    print()
+
+    async def _probe() -> dict:
+        # Audit-28: query Kalshi per-series rather than scanning all open
+        # markets. The full-universe scan misses our targets in pagination
+        # (Kalshi has 50k+ open markets, mostly esports parlays).
+        s = get_settings()
+        client = KalshiClient(s)
+        try:
+            by_event: dict[str, list[dict]] = defaultdict(list)
+            for series in ALLOWED_EVENT_SERIES_PREFIXES:
+                try:
+                    data = await client.get(
+                        "/markets",
+                        params={
+                            "series_ticker": series,
+                            "status": "open",
+                            "limit": 200,
+                        },
+                    )
+                except Exception:
+                    continue
+                for m in data.get("markets", []) or []:
+                    ticker = m.get("ticker", "")
+                    actual_series = ticker.split("-")[0]
+                    ya = m.get("yes_ask_dollars")
+                    if ya is None and m.get("yes_ask") is not None:
+                        ya = m["yes_ask"] / 100.0
+                    yb = m.get("yes_bid_dollars")
+                    if yb is None and m.get("yes_bid") is not None:
+                        yb = m["yes_bid"] / 100.0
+                    by_event[m.get("event_ticker", "?")].append({
+                        "ticker": ticker,
+                        "series": actual_series,
+                        "yes_ask": float(ya) if ya is not None else None,
+                        "yes_bid": float(yb) if yb is not None else None,
+                        "close_time": m.get("close_time"),
+                        "fee_type": m.get("fee_type"),
+                        "status": m.get("status"),
+                    })
+            return dict(by_event)
+        finally:
+            await client.aclose()
+
+    try:
+        events = asyncio.run(_probe())
+    except Exception as exc:
+        print(f"[error] probe failed: {type(exc).__name__}: {exc}")
+        return 1
+
+    if not events:
+        print("No open events found in the allowed series prefixes.")
+        print("Strategy is currently capital-starved by universe.")
+        print()
+        print("Recent allowlist (verify these still exist on Kalshi):")
+        for p in ALLOWED_EVENT_SERIES_PREFIXES[:6]:
+            print(f"  - {p}")
+        print(f"  ... ({len(ALLOWED_EVENT_SERIES_PREFIXES)} total)")
+        return 0
+
+    # Per-event analysis
+    now = datetime.now(timezone.utc)
+    rows = []
+    n_ready = 0
+    for evt, legs in events.items():
+        n = len(legs)
+        if n < MIN_EVENT_LEGS:
+            continue
+        prices = [l["yes_ask"] for l in legs if l["yes_ask"] is not None]
+        if len(prices) < MIN_EVENT_LEGS:
+            continue
+        full_sum = sum(prices)
+        underprice = 1.0 - full_sum
+        # TTR (use latest close_time)
+        ttr_h = None
+        for l in legs:
+            ct = l.get("close_time")
+            if not ct:
+                continue
+            try:
+                t = datetime.fromisoformat(str(ct).replace("Z", "+00:00"))
+                h = (t - now).total_seconds() / 3600.0
+                if ttr_h is None or h > ttr_h:
+                    ttr_h = h
+            except Exception:
+                pass
+        # Pick basket per strategy logic
+        in_band = sorted(
+            [l for l in legs
+             if l["yes_ask"] is not None
+             and float(MIN_LEG_PRICE) <= l["yes_ask"] <= float(MAX_LEG_PRICE)],
+            key=lambda l: l["yes_ask"],
+        )[:MAX_BASKET_LEGS]
+        basket_sum = sum(l["yes_ask"] for l in in_band) if in_band else 0.0
+        mass_frac = (basket_sum / full_sum) if full_sum > 0 else 0.0
+        # Fee-aware floor (use any leg's fee_type — should be consistent)
+        ft = (legs[0].get("fee_type") if legs else None) or "quadratic"
+        floor = float(underprice_threshold_for(ft))
+        # Gates
+        gates = {}
+        gates["ttr"] = (
+            ttr_h is not None
+            and ttr_h >= TRIANGULAR_MIN_TTR_HOURS
+            and ttr_h <= TRIANGULAR_MAX_TTR_DAYS * 24
+        )
+        gates["full_sum"] = full_sum >= float(MIN_FULL_EVENT_SUM_DOLLARS)
+        gates["underprice"] = underprice >= floor
+        gates["basket_legs"] = len(in_band) >= 1
+        gates["mass_frac"] = mass_frac >= MIN_BASKET_MASS_FRACTION
+        # Annualized-return gate (audit-28). EV per dollar deployed
+        # = underprice / full_sum (NOT / basket_sum — see strategy
+        # docstring for derivation).
+        if ttr_h and ttr_h > 0 and full_sum > 0:
+            ev_per_dollar = underprice / full_sum
+            ann_ret_pct = ev_per_dollar * (365.0 * 24.0 / ttr_h) * 100.0
+        else:
+            ann_ret_pct = 0.0
+        gates["ann_return"] = ann_ret_pct >= TRIANGULAR_MIN_ANN_RETURN_PCT
+        all_pass = all(gates.values())
+        if all_pass:
+            n_ready += 1
+        rows.append({
+            "evt": evt,
+            "series": legs[0]["series"],
+            "n_legs": n,
+            "full_sum": full_sum,
+            "underprice": underprice,
+            "ttr_h": ttr_h,
+            "n_basket": len(in_band),
+            "basket_sum": basket_sum,
+            "mass_frac": mass_frac,
+            "ann_ret_pct": ann_ret_pct,
+            "fee_type": ft,
+            "floor": floor,
+            "all_pass": all_pass,
+            "gates": gates,
+        })
+    rows.sort(key=lambda r: (not r["all_pass"], -r["underprice"]))
+
+    print(f"Open events in allowed series: {len(rows)} "
+          f"(ready-to-fire: {n_ready})")
+    print()
+    print(f"{'event':30} {'series':16} {'n':>3} {'Σ':>6} "
+          f"{'-1':>6} {'ttr_d':>5} {'mass':>5} {'ann':>6} {'fire'}")
+    for r in rows[:40]:
+        ttr_str = f"{r['ttr_h']/24:.0f}" if r["ttr_h"] is not None else "—"
+        fire = "YES" if r["all_pass"] else ",".join(
+            k for k, v in r["gates"].items() if not v
+        )[:32]
+        print(f"{r['evt'][:30]:30} {r['series'][:16]:16} {r['n_legs']:>3} "
+              f"{r['full_sum']:>6.3f} {r['underprice']:>+6.3f} "
+              f"{ttr_str:>5} {r['mass_frac']:>5.2f} {r['ann_ret_pct']:>+6.1f} "
+              f"{fire}")
+    if len(rows) > 40:
+        print(f"... and {len(rows) - 40} more")
+    print()
+
+    # Recent signals from db
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+    print(f"=== Recent triangular_arb signals (last 7d) ===")
+    with db.cursor() as c:
+        c.execute(
+            "SELECT ts, market_ticker, side, fair_value, urgency, rationale "
+            " FROM signals WHERE module_id='triangular_arb' AND ts>? "
+            " ORDER BY ts DESC LIMIT 20",
+            (cutoff,),
+        )
+        sig_rows = c.fetchall()
+    if not sig_rows:
+        print("  (no signals in last 7d)")
+    else:
+        for r in sig_rows:
+            print(f"  {r['ts']} {r['market_ticker'][:30]:30} "
+                  f"{r['side']} fv={r['fair_value']} "
+                  f"{r['rationale'][:80] if r['rationale'] else ''}")
+
+    # Recent fills
+    print()
+    print(f"=== Recent triangular_arb fills (last 30d) ===")
+    cutoff30 = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+    with db.cursor() as c:
+        c.execute(
+            "SELECT ts, mode, market_ticker, side, action, qty, fill_price "
+            " FROM fills WHERE module_id='triangular_arb' AND ts>? "
+            " ORDER BY ts DESC LIMIT 20",
+            (cutoff30,),
+        )
+        fill_rows = c.fetchall()
+    if not fill_rows:
+        print("  (no fills in last 30d — strategy is in paper mode and "
+              "awaiting either a qualifying event OR fills in paper)")
+    else:
+        for r in fill_rows:
+            print(f"  {r['ts']} [{r['mode']}] {r['market_ticker'][:30]:30} "
+                  f"{r['side']} {r['action']} qty={r['qty']} "
+                  f"px={r['fill_price']}")
+    print()
+    print("Next steps:")
+    print("  - paper validation: 30 fills with positive CLV → "
+          "`pmq clear-module-mode triangular_arb` to promote to live")
+    print("  - dashboard: /strategies, /analyze (per-module breakdowns)")
+    print("  - trace a ticker: `pmq trace <TICKER>`")
     return 0
 
 
@@ -1202,6 +1464,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_prune_logs)
 
     sub.add_parser("universe", help="latest universe selector snapshot").set_defaults(func=cmd_universe)
+
+    sub.add_parser(
+        "triarb",
+        help="triangular_arb diagnostic: live multi-outcome events, "
+             "Σ yes_ask per event, fire-readiness, recent signals (audit-28)",
+    ).set_defaults(func=cmd_triarb)
 
     sub.add_parser("alert-test", help="fire a smoke alert").set_defaults(func=cmd_alert_test)
 

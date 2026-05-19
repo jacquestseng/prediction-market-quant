@@ -1356,13 +1356,17 @@ class Runner:
         # awards rebate proportional to target_size × time_at_top_of_book.
         # target_size on a binary contract scales with `mid × (1−mid)`,
         # which peaks at $0.50 and decays to ~0 at the extremes.
-        # A market with mid=$0.05 has 1/100th the rebate per fill of a
-        # mid=$0.50 market. So we prefer LIP markets with mid in
-        # [0.10, 0.90] — those carry ≥36% of the maximum rebate.
-        # Markets at the extremes get filtered out so the LIP MM
-        # universe is dollar-rebate-dense, not pure quantity.
-        LIP_MIN_MID = Decimal("0.10")
-        LIP_MAX_MID = Decimal("0.90")
+        # Audit-28: pull from canonical config (lip_mm_config) so the
+        # universe selector and strategy stay in lock-step. Pre-fix
+        # the runner used a stale [0.10, 0.90] band while the strategy
+        # enforced [0.25, 0.75] — letting through markets the strategy
+        # would reject, wasting probe budget.
+        from src.strategies.lip_mm_config import (
+            LIP_MIN_MID as _LIP_MIN_MID_CFG,
+            LIP_MAX_MID as _LIP_MAX_MID_CFG,
+        )
+        LIP_MIN_MID = _LIP_MIN_MID_CFG
+        LIP_MAX_MID = _LIP_MAX_MID_CFG
 
         def _mid_dollars(m: Market) -> Optional[Decimal]:
             """yes_mid = (yes_bid + yes_ask) / 2 with derived ask."""
@@ -1649,14 +1653,72 @@ class Runner:
                     extra={"ticker": t, "error": f"{type(exc).__name__}: {exc}"},
                 )
 
-        # Final subscribe set = watchlist + position-held tickers.
+        # Audit-28: triangular_arb universe probe. The strategy needs
+        # ALL sibling legs of multi-outcome events visible to compute
+        # Σ yes_ask. The LIP probe alone only catches the subset that
+        # is LIP-eligible AND highest-period-reward; we need a
+        # dedicated per-series probe so allowlisted political /
+        # award / sports-management events (typically non-LIP) are
+        # always subscribed. Adds ~30 REST calls per 5min refresh
+        # (well within Basic tier 100/s budget) and at most a few
+        # hundred extra tickers.
+        triarb_tickers: set[str] = set()
+        try:
+            from src.strategies.triangular_arb_config import (
+                ALLOWED_EVENT_SERIES_PREFIXES,
+                MIN_EVENT_LEGS,
+            )
+            from collections import defaultdict as _dd
+            by_event_probe: dict[str, list[Market]] = _dd(list)
+            for series_prefix in ALLOWED_EVENT_SERIES_PREFIXES:
+                try:
+                    legs, _ = await self.client.get_markets(
+                        status="open",
+                        limit=200,
+                        series_ticker=series_prefix,
+                    )
+                except Exception:
+                    continue
+                for m_obj in (legs or []):
+                    if not m_obj or not m_obj.ticker or not m_obj.event_ticker:
+                        continue
+                    by_event_probe[m_obj.event_ticker].append(m_obj)
+            # Only keep events with the minimum sibling count
+            for evt, legs in by_event_probe.items():
+                if len(legs) < MIN_EVENT_LEGS:
+                    continue
+                for m_obj in legs:
+                    # Cache + flag for subscribe
+                    self._markets[m_obj.ticker] = m_obj
+                    triarb_tickers.add(m_obj.ticker)
+            if triarb_tickers:
+                logger.info(
+                    "triarb_universe_probed",
+                    extra={
+                        "n_events": sum(
+                            1 for legs in by_event_probe.values()
+                            if len(legs) >= MIN_EVENT_LEGS
+                        ),
+                        "n_tickers": len(triarb_tickers),
+                    },
+                )
+        except Exception as exc:
+            logger.warning(
+                "triarb_universe_probe_failed",
+                extra={"error": f"{type(exc).__name__}: {exc}"},
+            )
+
+        # Final subscribe set = watchlist + position-held tickers
+        # + triangular_arb event-sibling sets.
         # Audit-22 C1: also DROP stale tickers — anything currently
         # subscribed that's neither in the new watchlist nor backing an
         # open position. Pre-fix add_tickers was append-only so the
         # subscription set grew unboundedly across refresh cycles
         # (settled markets stayed subscribed, generating noise and
         # rate-limit pressure for hours after they closed).
-        all_tickers = sorted(watch_tickers | position_tickers)
+        all_tickers = sorted(
+            watch_tickers | position_tickers | triarb_tickers
+        )
         keep = set(all_tickers)
         prior = list(self.ws.tickers)
         stale = [t for t in prior if t not in keep]

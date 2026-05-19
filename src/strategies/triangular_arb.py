@@ -52,14 +52,18 @@ from src.strategies.flb_config import lifecycle_multiplier
 from src.strategies.triangular_arb_config import (
     MAX_BASKET_LEGS,
     MAX_LEG_PRICE,
+    MIN_BASKET_MASS_FRACTION,
     MIN_BASKET_UNDERPRICE_DOLLARS,
     MIN_EVENT_LEGS,
+    MIN_FULL_EVENT_SUM_DOLLARS,
     MIN_LEG_PRICE,
     TRIANGULAR_MAX_TTR_DAYS,
+    TRIANGULAR_MIN_ANN_RETURN_PCT,
     TRIANGULAR_MIN_TTR_HOURS,
     TRIANGULAR_PER_LEG_EDGE_FLOOR_DOLLARS,
     TRIANGULAR_REEVAL_SECONDS,
     is_allowed_event_series,
+    underprice_threshold_for,
 )
 
 
@@ -260,9 +264,57 @@ class TriangularArbStrategy(Strategy):
         if not basket:
             return ()
 
-        # Underprice threshold
-        if underprice < MIN_BASKET_UNDERPRICE_DOLLARS:
+        # Settlement-asymmetry guard (audit-28): require the full
+        # event's Σ yes_ask be ≥ MIN_FULL_EVENT_SUM_DOLLARS. Events
+        # like KXNEWPOPE where 7 enumerated candidates total $0.30
+        # leave 70% of probability mass on the un-listed "field" —
+        # buying the listed legs is a directional bet with ~70%
+        # total-loss risk. Reject these.
+        if full_sum < MIN_FULL_EVENT_SUM_DOLLARS:
             return ()
+
+        # Fee-type-aware underprice threshold (audit-28). Quadratic
+        # series charge ZERO maker fee → 4¢ baseline. quadratic_with_
+        # maker_fees series charge ~1¢ on a 4-leg basket → 5¢ needed.
+        underprice_floor = underprice_threshold_for(
+            getattr(market, "fee_type", None)
+        )
+        if underprice < underprice_floor:
+            return ()
+
+        # Basket-mass-fraction guard (audit-28): the basket must
+        # cover a meaningful fraction of the enumerated mass. If
+        # we'd buy 4 cheap legs totaling $0.20 of an event whose
+        # enumerated Σ is $0.95, the un-bought favorite ($0.75)
+        # is 79% of true_p — the basket is a directional bet
+        # against the favorite with expected loss > expected
+        # win in most calibrator realisations.
+        basket_sum = sum((m.yes_ask for m in basket), Decimal("0"))
+        basket_mass_fraction = 0.0
+        if full_sum > 0:
+            basket_mass_fraction = float(basket_sum / full_sum)
+            if basket_mass_fraction < MIN_BASKET_MASS_FRACTION:
+                return ()
+
+        # Annualized-return gate (audit-28). Long-TTR events (now up
+        # to 180d) need a proportionally bigger underprice to clear
+        # the cost of capital. Derivation:
+        #   E[basket payoff] = P(any leg wins) × $1
+        #                    ≈ Σ_basket_true_p × $1
+        #                    = Σ_basket_yes_ask × (1 / Σ_all_yes_ask)
+        #                       [calibrator correction across the simplex]
+        # EV per basket = E[payoff] − cost
+        #              = Σ_basket × (1/full_sum) − Σ_basket
+        #              = Σ_basket × underprice / full_sum
+        # EV per dollar deployed = EV / Σ_basket = underprice / full_sum
+        # Annualize by 365/ttr_days; reject if below the floor.
+        if ttr_days and full_sum > 0:
+            ev_per_dollar = float(underprice / full_sum)
+            ann_return_pct = ev_per_dollar * (365.0 / max(ttr_days, 0.5)) * 100.0
+            if ann_return_pct < TRIANGULAR_MIN_ANN_RETURN_PCT:
+                return ()
+        else:
+            ann_return_pct = 0.0
 
         # Per-event dedup. Skip if same basket emitted recently.
         # Basket key encodes (ticker, yes_ask) for each leg — so a
@@ -329,9 +381,13 @@ class TriangularArbStrategy(Strategy):
                 rationale=(
                     f"tri-arb basket leg ({len(basket)}/{len(siblings)}): "
                     f"event={event_ticker} sum_yes_ask={float(full_sum):.4f} "
+                    f"basket_sum={float(basket_sum):.4f} "
+                    f"mass_frac={basket_mass_fraction:.2f} "
                     f"underprice=${float(underprice):.4f} "
                     f"per_leg_edge=${float(per_leg_edge):.4f} "
-                    f"ttr={ttr_d:.2f}d kelly_mult={kelly_mult:.2f}"
+                    f"ttr={ttr_d:.2f}d ann_ret={ann_return_pct:.1f}% "
+                    f"kelly_mult={kelly_mult:.2f} "
+                    f"fee_type={getattr(market, 'fee_type', None) or '?'}"
                 ),
                 source_paper=(
                     "research/papers/burgi_deng_whelan_2025_makers_takers_kalshi.pdf"

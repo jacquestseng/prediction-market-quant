@@ -1,41 +1,18 @@
-"""Tuned FLB parameters from grid search.
+"""Tuned FLB parameters.
 
-Selected by max-Sharpe under the constraints:
-- max DD < 15% of bankroll
-- n_trades > 200 over backtest window
+The original grid-search config (audit-9, kelly=0.125, max_ttr=180d,
+favorite ∈ [0.78, 0.99]) has been progressively tightened since the
+strategy went live; the constants below are authoritative. See the
+TUNED_* values for the current settings and the per-block comments
+for the audit that set each one. Recent audits:
+  - audit-23.x: favorite cap 0.99 → 0.97, kelly 0.125 → 0.25,
+    max_ttr 180d → 30d, edge floor + annualized-EV gate, TTR
+    minimum 60min.
+  - audit-26: favorite floor 0.78 → 0.75 (volume compounding),
+    longshot ceiling 0.22 → 0.25 (symmetric), tier-differentiated
+    spread cap 2¢/3¢/4¢.
 
-Source: see `logs/flb_param_search_20260506T202930Z.json` (grid of 50
-configs over Becker trades >= 2024-06-01, max_total_trades=200,000).
-
-Config:
-    favorite_min_price = 0.78
-    favorite_max_price = 0.99
-    longshot_max_price = 0.18
-    max_ttr_days       = 180
-    kelly_fraction     = 0.125
-    nominal_quote_size = 30 contracts
-
-Backtest result (per-market Sharpe; see AUDIT_REPORT.md A2 for the
-inflation caveat — true time-weighted Sharpe is lower):
-    n_trades        = 10,339
-    hit_rate        = 98.45%
-    total_pnl       = $1,379.42  (over a $1,000 nominal bankroll, the
-                       backtest period covers ~700 days so this is
-                       roughly 50% annualized — too good to be true,
-                       inflated by the queue-priority approximation
-                       and per-market Sharpe convention.)
-    market_sharpe   = 13.10
-    max_drawdown    = $32.68
-
-DESIGN CHOICE (not from research): the grid had duplicate qualifying
-configurations (longshot price didn't matter when favorite-only signals
-dominated). The selected config is the smaller-window
-(max_ttr_days=180) variant since CLAUDE.md F4 requires hard constraints
-and a tighter horizon reduces tail risk.
-
-Override at runtime by passing params explicitly to FLBResidualStrategy
-or by tuning these constants. All values are intended to be reviewed
-once the bot has 30+ days of paper-mode resolved trades.
+Override at runtime by passing params explicitly to FLBResidualStrategy.
 """
 from __future__ import annotations
 
@@ -170,37 +147,63 @@ TUNED_MIN_ANNUALIZED_EV_PCT = 0.05
 #     combined effect is: short-TTR trades stay rare (high bar
 #     to enter) AND small when they do; long-TTR trades become
 #     more accessible AND full-sized.
-EDGE_FLOOR_SWEET_SPOT_DOLLARS = Decimal("0.0015")  # half base
-EDGE_FLOOR_RELAX_START_DAYS = 1.0   # below 1d ⇒ full floor
-EDGE_FLOOR_RELAX_FULL_DAYS = 5.0    # at/above 5d ⇒ relaxed floor
+# Audit-28b: redesigned curve. Three regions:
+#   1. ≤6h ("intraday near-final"): high bar $0.006. Demands the
+#      calibrator's edge_lo be 2× the base — only enter when FLB
+#      has genuinely accumulated edge at this short horizon,
+#      not when the calibrator is just emitting its prior.
+#      SVI/KXTRUEV would both have been BLOCKED under this floor.
+#   2. 6h-5d ("ramp"): linear interpolation from $0.006 down to
+#      the audit-25 sweet-spot floor of $0.0015. The bar relaxes
+#      gradually as TTR grows and the calibrator's conservative
+#      bias (audit-25) compensates.
+#   3. ≥5d ("Della Vedova sweet spot"): floor at $0.0015. Audit-25
+#      empirical data: 1-7d bucket realised +15.72% ROI at this
+#      relaxed floor.
+EDGE_FLOOR_SHORT_TTR_DOLLARS = Decimal("0.006")     # ≤6h floor (2× base)
+EDGE_FLOOR_SWEET_SPOT_DOLLARS = Decimal("0.0015")   # ≥5d floor (half base)
+EDGE_FLOOR_SHORT_TTR_DAYS = 0.25                    # 6h — intraday cutoff
+EDGE_FLOOR_RELAX_FULL_DAYS = 5.0                    # ≥5d → relaxed floor
 
 
 def edge_floor_for(ttr_days):
     """Return the per-TTR edge floor as a Decimal.
 
-    < EDGE_FLOOR_RELAX_START_DAYS  → TUNED_EDGE_FLOOR_DOLLARS (full)
-    ≥ EDGE_FLOOR_RELAX_FULL_DAYS   → EDGE_FLOOR_SWEET_SPOT_DOLLARS (50%)
-    between                        → linear interpolation
+    Audit-28b curve (replaces the audit-25 design):
 
-    Bad input (None / negative / NaN) → full floor (fail-CLOSED on
-    edge floor; the lifecycle_multiplier already fails-OPEN on size
-    so the two policies are intentionally asymmetric — be tight on
-    entry, lenient on size).
+      ≤ EDGE_FLOOR_SHORT_TTR_DAYS   (≤ 6h)    → $0.006  (intraday quality bar)
+      ≥ EDGE_FLOOR_RELAX_FULL_DAYS  (≥ 5d)    → $0.0015 (long-TTR relaxed)
+      between (6h to 5d)                       → linear interpolation
+
+    Why intraday gets the highest bar:
+      The calibrator's edge_lo at short TTR is close to truth
+      (Della Vedova: edge collapses near resolution, so the
+      observed residual ≈ what remains). The bot should only
+      enter intraday when the OBSERVED residual is large — that
+      means the FLB has genuinely accumulated at the current price.
+
+    Why long-TTR gets the lowest bar:
+      Audit-25: calibrator is systematically conservative on
+      long-TTR (Della Vedova lifecycle premium not modeled). A
+      long-TTR favorite with edge_lo=$0.0018 realised +15.72% ROI
+      empirically. The bot can trust the prior more here.
+
+    Bad input (None / negative / NaN) → highest floor (fail-CLOSED).
     """
     if ttr_days is None:
-        return TUNED_EDGE_FLOOR_DOLLARS
+        return EDGE_FLOOR_SHORT_TTR_DOLLARS
     try:
         d = float(ttr_days)
     except (TypeError, ValueError):
-        return TUNED_EDGE_FLOOR_DOLLARS
-    if d != d or d <= EDGE_FLOOR_RELAX_START_DAYS:
-        return TUNED_EDGE_FLOOR_DOLLARS
+        return EDGE_FLOOR_SHORT_TTR_DOLLARS
+    if d != d or d <= EDGE_FLOOR_SHORT_TTR_DAYS:
+        return EDGE_FLOOR_SHORT_TTR_DOLLARS
     if d >= EDGE_FLOOR_RELAX_FULL_DAYS:
         return EDGE_FLOOR_SWEET_SPOT_DOLLARS
-    # Linear interpolation between the two floors
-    span = EDGE_FLOOR_RELAX_FULL_DAYS - EDGE_FLOOR_RELAX_START_DAYS
-    frac = (d - EDGE_FLOOR_RELAX_START_DAYS) / span
-    base = float(TUNED_EDGE_FLOOR_DOLLARS)
+    # Linear interpolation between (6h, $0.006) and (5d, $0.0015)
+    span = EDGE_FLOOR_RELAX_FULL_DAYS - EDGE_FLOOR_SHORT_TTR_DAYS
+    frac = (d - EDGE_FLOOR_SHORT_TTR_DAYS) / span
+    base = float(EDGE_FLOOR_SHORT_TTR_DOLLARS)
     sweet = float(EDGE_FLOOR_SWEET_SPOT_DOLLARS)
     interp = base + (sweet - base) * frac
     return Decimal(str(round(interp, 6)))
@@ -358,13 +361,38 @@ def lifecycle_priority(ttr_days: float) -> float:
 # blocks just the negative-EV <1h bucket where adverse selection
 # from informed traders dominates (Bürgi Phase-3 compression).
 #
-# Audit-24 P10 (2026-05-15) considered + REJECTED a 24h floor. The
-# intraday bucket showed n=59, -$16, BUT the entire loss was 1 trade
-# (KXWTAMATCH-26MAY14SWISVI-SVI -$24.38 single position). Ex that
-# trade: n=58, +$8 realised. Operator directive: "one trade shouldn't
-# completely change anything; intraday still seems profitable." The
-# per-event cap (5%) correctly limited the SVI loss to 5% of equity =
-# normal variance at 91% hit rate. Stay at 60min.
+# Audit-24 P10 (2026-05-15) considered + REJECTED a 24h floor.
+# Audit-28 (2026-05-19) raised 60min → 720min after KXTRUEV.
+# Audit-28b (2026-05-19, same day) REVERTED 720 → 60 per operator
+# directive. The TTR floor is a blunt instrument; the correct
+# discriminator is whether FLB has actually accumulated edge at
+# the current price, not just how much time is left. Intraday
+# entries are GOOD when the residual is real (favorite stuck at
+# $0.85 with edge_lo > $0.006 means retail compression hasn't
+# happened) and BAD when they're noise (favorite at $0.85 with
+# edge_lo at $0.003 floor — calibrator is matching its prior
+# without market confirmation).
+#
+# The post-revert mechanism: TUNED_MIN_TTR_MINUTES stays at 60min
+# (block only the last hour where Bürgi MAE collapses sharply),
+# BUT edge_floor_for() now demands DOUBLE the edge on ≤6h trades
+# (see EDGE_FLOOR_SHORT_TTR_DOLLARS = $0.006). The intraday gate
+# is now quality-based, not time-based.
+#
+# Empirical rationale:
+#   - Audit-23.11: <1h ROI -1.65%, 1-6h +0.89%, 6-24h +12.28%,
+#     1-7d +15.72%. The per-dollar quality jump is at the 6h mark.
+#   - SVI/KXTRUEV both entered at edge_lo ~$0.003 (right at the
+#     old floor). At a $0.006 floor neither would have passed.
+#   - Della Vedova §5.1: edge collapses near resolution. The 60min
+#     floor still blocks the final-hour zone.
+#   - Lifecycle multiplier (0.46× at 1h → 1.0× at 5d) provides
+#     a second SIZE-based shrinker on short-TTR entries.
+#
+# Three layers now compose:
+#   1. MIN_TTR_MINUTES = 60       — hard floor (Della Vedova final-hour)
+#   2. edge_floor_for short-TTR    — 2× quality bar (intraday filter)
+#   3. lifecycle_multiplier        — 0.4× Kelly at 1h (size shrinker)
 TUNED_MIN_TTR_MINUTES = 60
 
 

@@ -875,8 +875,6 @@ async def enforce_caps(client: KalshiClient) -> int:
     per_event_cap = (
         bankroll * Decimal(str(s.per_event_cap_pct))
     ).quantize(Decimal("0.01"))
-    if s.per_event_cap_usd is not None:
-        per_event_cap = min(per_event_cap, Decimal(str(s.per_event_cap_usd)))
 
     # Filled exposure per event (cost-basis collateral)
     filled_by_event: dict[str, Decimal] = {}

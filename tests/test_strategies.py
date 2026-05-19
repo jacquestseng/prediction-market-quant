@@ -170,9 +170,12 @@ async def test_flb_skips_near_expiry_market():
 @pytest.mark.asyncio
 async def test_flb_allows_market_with_sufficient_horizon():
     """Symmetry check: FLB enters when TTR exceeds the minimum threshold.
-    Audit-23.10: MIN_TTR raised 60min -> 6h; fixture bumped to 8h."""
+    Audit-23.10: MIN_TTR raised 60min -> 6h.
+    Audit-28b: MIN_TTR reverted to 60min; quality gate moved to
+    edge_floor_for (≤6h needs $0.006 edge). 8h fixture passes both
+    the 60min TTR floor AND the post-6h edge-floor relaxation."""
     s = FLBResidualStrategy()
-    # 8 hours out — well above the 6h minimum (audit-23.10).
+    # 8 hours out — passes 60min TTR floor + post-6h relaxed edge floor.
     market = _market(category="sports", expires_in_seconds=8 * 3600)
     sigs = list(await s.on_orderbook(_snap(yes_bid="0.05", no_bid="0.93"), market))
     assert len(sigs) >= 1, "should emit at least one signal with sufficient horizon"
