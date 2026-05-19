@@ -55,9 +55,11 @@ def _reset_env(monkeypatch):
 
     Audit-23.13: `.env` may now define KALSHI_CAP_*_PCT and
     KALSHI_DAILY_LOSS_PCT for operator-specific risk-tightening.
-    Tests assert against canonical defaults (5% event, 25% category,
-    20% module, 5% daily-loss) — leaking the operator's overrides
-    would break tests that calibrate to those defaults.
+    Audit-24 P9 / P9.1 + audit-26: canonical defaults are
+    (5% event, 15% category, 25% module, 10% daily-loss). Natural
+    ordering per_event < per_category < per_module so each cap
+    actually binds. Leaking operator overrides would break tests
+    calibrated to those defaults.
     """
     monkeypatch.delenv("PMQ_FORWARD_TEST_GATE_OVERRIDE", raising=False)
     # Audit-24: also strip the bankroll env vars so tests insulated
@@ -70,9 +72,9 @@ def _reset_env(monkeypatch):
     monkeypatch.setenv("KALSHI_MODE", "paper")
     monkeypatch.setenv("POLYMARKET_MODE", "paper")
     monkeypatch.setenv("KALSHI_CAP_EVENT_PCT", "0.05")
-    monkeypatch.setenv("KALSHI_CAP_CATEGORY_PCT", "0.25")
-    monkeypatch.setenv("KALSHI_CAP_MODULE_PCT", "0.20")
-    monkeypatch.setenv("KALSHI_DAILY_LOSS_PCT", "0.05")
+    monkeypatch.setenv("KALSHI_CAP_CATEGORY_PCT", "0.15")
+    monkeypatch.setenv("KALSHI_CAP_MODULE_PCT", "0.25")
+    monkeypatch.setenv("KALSHI_DAILY_LOSS_PCT", "0.10")
     # Audit-23.13: the dashboard's _normalise_mode and _per_venue_modes
     # call load_dotenv(override=True) on every request to pick up
     # operator .env changes mid-session. In TESTS, this overrides

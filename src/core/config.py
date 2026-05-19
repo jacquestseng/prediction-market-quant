@@ -110,10 +110,13 @@ class Settings:
     # Tier (used by the rate limiter; defaults to Basic per Kalshi default)
     rate_limit_tier: str = "basic"
 
-    # Module sizing caps (overridable in .env later)
+    # Module sizing caps (overridable via env: KALSHI_CAP_*_PCT). Per
+    # audit-24 P9.1: natural ordering per_event (1) < per_category (3)
+    # < per_module (5) so each cap actually binds in some scenario.
+    # FLB-only tuning; revisit when adding a 2nd live module.
     per_event_cap_pct: float = 0.05
-    per_category_cap_pct: float = 0.25
-    per_module_cap_pct: float = 0.20
+    per_category_cap_pct: float = 0.15
+    per_module_cap_pct: float = 0.25
 
     # Avellaneda-Stoikov gamma (risk aversion). 0.1 is the starter value
     # specified in CLAUDE.md Section E.
@@ -313,8 +316,8 @@ def load_settings(*, override_mode: Optional[RunMode] = None) -> Settings:
         bankroll_usd_live=bankroll_live,
         rate_limit_tier=os.environ.get("KALSHI_RATE_TIER", "basic"),
         per_event_cap_pct=float(os.environ.get("KALSHI_CAP_EVENT_PCT", "0.05")),
-        per_category_cap_pct=float(os.environ.get("KALSHI_CAP_CATEGORY_PCT", "0.25")),
-        per_module_cap_pct=float(os.environ.get("KALSHI_CAP_MODULE_PCT", "0.20")),
+        per_category_cap_pct=float(os.environ.get("KALSHI_CAP_CATEGORY_PCT", "0.15")),
+        per_module_cap_pct=float(os.environ.get("KALSHI_CAP_MODULE_PCT", "0.25")),
         as_gamma=float(os.environ.get("AS_GAMMA", "0.1")),
         kelly_fraction=float(os.environ.get("KELLY_FRACTION", "0.25")),
         log_level=os.environ.get("LOG_LEVEL", "INFO"),

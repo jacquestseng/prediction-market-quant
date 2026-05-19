@@ -604,21 +604,21 @@ def test_pm_fee_bankers_rounding_boundary():
 
 
 def test_risk_kill_switch_fires_on_buy_no_unrealised_loss():
-    """End-to-end: BUY NO that's 50% underwater MUST trip the kill
-    switch via the unrealised_pnl path. Pre-fix the wrong-axis MTM
-    showed nonsense, masking the real loss."""
+    """End-to-end: BUY NO that's underwater MUST trip the kill switch
+    via the unrealised_pnl path. Pre-fix the wrong-axis MTM showed
+    nonsense, masking the real loss."""
     reset_settings_cache()
     rm = RiskManager()
-    # BUY NO @ 0.40 qty=200 (yes-eq cost 0.60, qty -200)
+    # BUY NO @ 0.40 qty=500 (yes-eq cost 0.60, qty -500)
     # Mark yes-axis mid = 0.85 → NO mid 0.15 → big loss on NO
-    f = _mk_fill(side="no", action="buy", price="0.40", qty=200)
+    f = _mk_fill(side="no", action="buy", price="0.40", qty=500)
     rm.record_fill(fill=f, market=_mk_market(), module_id="m0",
                    mid_at_fill=Decimal("0.85"))
     rm.update_mid(ticker="X-Y-Z", ts=datetime.now(timezone.utc),
                   mid=Decimal("0.85"))
     # Unrealised on BUY NO with mid yes 0.85:
-    #   (0.85 - 0.60) * (-200) = -50.00
-    # Daily-loss cap at 5% of $1000 = $50. Unrealised alone trips.
+    #   (0.85 - 0.60) * (-500) = -125.00
+    # Daily-loss cap at 10% of $1000 = $100 (audit-24 P9). Trips.
     unreal = rm.unrealised_pnl()
     assert unreal <= -rm.daily_loss_cap(), (
         f"expected unrealised <= -cap, unreal={unreal}, cap={rm.daily_loss_cap()}"

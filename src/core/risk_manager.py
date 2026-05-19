@@ -468,7 +468,11 @@ class RiskManager:
     Decimal(0) placeholder in kalshi-flb (notes/kalshi_flb_deep_audit.md
     row 11). Realized P&L accumulates from every record_fill() call;
     the kill switch fires when |daily_loss| exceeds
-    settings.bankroll_usd * MAX_DAILY_LOSS_PCT (default 5%).
+    settings.bankroll_usd * MAX_DAILY_LOSS_PCT (default 10%; per
+    audit-24 P9: 5% tripped on every max-cap loss at FLB's 91% hit
+    rate, ~30%/day prob — kill switch should catch SYSTEMATIC
+    failure not normal variance. 10% trips on 2-loss day (~1x/month)).
+    Override via KALSHI_DAILY_LOSS_PCT.
 
     Persistent-retry suppression (row 20): tracks consecutive zero-fill
     attempts per (module_id, market_ticker). A maker-only module that
@@ -477,7 +481,7 @@ class RiskManager:
     PERSISTENT_RETRY_SUPPRESSION_MINUTES.
     """
 
-    MAX_DAILY_LOSS_PCT = 0.05
+    MAX_DAILY_LOSS_PCT = 0.10
     PERSISTENT_RETRY_THRESHOLD = 3
     PERSISTENT_RETRY_SUPPRESSION_MINUTES = 120
 
@@ -880,12 +884,13 @@ class RiskManager:
         )
 
     def daily_loss_cap(self) -> Decimal:
-        """Per CLAUDE.md Section E: daily loss cap = 5% of bankroll.
-        Audit-10.4: now compounds with realised gains.
-        Audit-23.13: env-overridable via KALSHI_DAILY_LOSS_PCT — at
-        small bankrolls (e.g. $100) 5% = $5 = exactly one max-cap
-        losing event, leaving no headroom for variance. 10% is the
-        recommended override for first-live deploys.
+        """Daily loss cap = 10% of bankroll (audit-24 P9; was 5%).
+        At FLB's 91% hit rate and a 5% per-event cap, the 5% daily
+        cap tripped on every max-cap loss (~30%/day prob) — the
+        kill switch should catch SYSTEMATIC failure not normal
+        variance. 10% trips on 2-loss day (~1x/month).
+        Audit-10.4: compounds with realised gains.
+        Audit-23.13: env-overridable via KALSHI_DAILY_LOSS_PCT.
         Audit-24 P7: still on CASH (dynamic_bankroll), not equity —
         the kill switch should remain reachable on a sudden MTM
         drop; using equity could push the threshold above realisable

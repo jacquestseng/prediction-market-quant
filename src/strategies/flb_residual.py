@@ -188,7 +188,7 @@ class FLBResidualStrategy(Strategy):
         best_sibling_edge_fn: Optional[Callable[[str, str], Optional[float]]] = None,
         bankroll_fn: Optional[Callable[[], Decimal]] = None,
         per_event_cap_pct: float = 0.05,
-        per_module_cap_pct: float = 0.20,
+        per_module_cap_pct: float = 0.25,
     ) -> None:
         super().__init__(module_id=module_id, capital_allocation=capital_allocation)
         self.calibrator = calibrator or get_default_calibrator()
@@ -1023,7 +1023,7 @@ def _make_flb_residual(runner: object) -> "FLBResidualStrategy":
         best_sibling_edge_fn=runner._flb_best_sibling_edge_cached,
         bankroll_fn=runner.risk.dynamic_equity,
         per_event_cap_pct=getattr(s, "per_event_cap_pct", 0.05),
-        per_module_cap_pct=getattr(s, "per_module_cap_pct", 0.20),
+        per_module_cap_pct=getattr(s, "per_module_cap_pct", 0.25),
     )
 
 

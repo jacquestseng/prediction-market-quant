@@ -11271,15 +11271,20 @@ def _page_risk(query: dict | None = None) -> str:
         body += '<div class="text-gray-500 text-sm">no exposure</div>'
     body += '</div>'
 
-    # Daily-loss kill switch — uses settings cap (5% per CLAUDE.md
-    # Section E + risk_manager.daily_loss_cap()) and respects mode.
+    # Daily-loss kill switch — uses RiskManager.MAX_DAILY_LOSS_PCT
+    # (audit-24 P9: 10%) + KALSHI_DAILY_LOSS_PCT env override, the
+    # same source of truth as risk_manager.daily_loss_cap().
+    from src.core.risk_manager import RiskManager as _RM
     today_pnl = realised_today
-    daily_loss_cap = bankroll_static * 0.05  # cap on STATIC bankroll
+    _daily_loss_pct = float(os.environ.get(
+        "KALSHI_DAILY_LOSS_PCT", str(_RM.MAX_DAILY_LOSS_PCT)
+    ))
+    daily_loss_cap = bankroll_static * _daily_loss_pct
     used_pct = (max(0, -today_pnl) / daily_loss_cap * 100) if daily_loss_cap > 0 else 0
     body += '<div class="surface p-4 mb-4">'
     body += (
         '<div class="text-xs uppercase tracking-wider text-gray-500 mb-2">'
-        f'Daily-loss kill switch · 5% of bankroll = ${daily_loss_cap:,.2f}</div>'
+        f'Daily-loss kill switch · {_daily_loss_pct*100:.0f}% of bankroll = ${daily_loss_cap:,.2f}</div>'
     )
     body += (
         f'<div class="flex items-center gap-3">'
