@@ -80,14 +80,22 @@ def _supervisor_health() -> dict:
 
 
 def _open_position_count() -> int:
+    """Count open positions for the active Kalshi mode.
+
+    Audit-29: pre-fix this always counted paper rows (`simulated=1`)
+    even when KALSHI_MODE=live, so the "Open positions" line in
+    STATE.md reported paper positions while the operator was watching
+    live risk. Now switches on KALSHI_MODE.
+    """
+    sim_flag = 0 if (os.environ.get("KALSHI_MODE") or "paper").lower() == "live" else 1
     try:
         with db.cursor() as c:
-            # Heuristic: net non-zero position per market in our fills
             c.execute(
                 "SELECT market_ticker, "
                 "       SUM(CASE WHEN action='buy' THEN qty ELSE -qty END) AS net "
-                "  FROM fills WHERE simulated=1 GROUP BY market_ticker "
-                "  HAVING ABS(net) > 0"
+                "  FROM fills WHERE simulated=? GROUP BY market_ticker "
+                "  HAVING ABS(net) > 0",
+                (sim_flag,),
             )
             return len(c.fetchall())
     except Exception:
@@ -184,14 +192,18 @@ def _kill_criteria_summary() -> list[dict]:
         return []
 
 
+_REPORTED_MODULES = (
+    "lip_mm", "flb_residual", "cme_macro", "informed_flow_fader",
+    "triangular_arb",
+    "cross_venue_lead_lag", "cross_venue_retail_fade",
+    "cross_venue_calibration_residual",
+)
+
+
 def _module_metrics(*, days: int = 30) -> dict[str, dict]:
     out: dict[str, dict] = {}
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
-    for mid in (
-        "lip_mm", "flb_residual", "cme_macro", "informed_flow_fader",
-        "cross_venue_lead_lag", "cross_venue_retail_fade",
-        "cross_venue_calibration_residual",
-    ):
+    for mid in _REPORTED_MODULES:
         try:
             df = fills_dataframe(module_id=mid, since=cutoff)
         except Exception:
@@ -211,13 +223,36 @@ def _module_metrics(*, days: int = 30) -> dict[str, dict]:
     return out
 
 
+def _operator_disabled() -> set[str]:
+    """Load operator-disabled module IDs from logs/disabled_modules.json.
+
+    Used by _module_status so a disabled module with historical fills
+    no longer shows as "active" in STATE.md (audit-29 clarity fix).
+    """
+    try:
+        from src.core.kill_criteria import load_disabled_modules
+        d = load_disabled_modules() or {}
+        return set(d.keys())
+    except Exception:
+        return set()
+
+
 def _module_status(metrics: dict[str, dict], kc: list[dict]) -> dict[str, str]:
-    """Map module_id -> 'active' / 'paused' / 'killed' / 'idle'."""
+    """Map module_id -> 'active' / 'paused' / 'killed' / 'disabled' / 'idle'.
+
+    Audit-29: operator-disabled modules (via `pmq disable-module`)
+    now report "disabled" instead of "active" even when historical
+    fills are present. Pre-fix lip_mm continued to show "active" with
+    192 fills + Sortino 284 for days after being disabled May 14.
+    """
     breached = {c["module_id"] for c in kc if c["breached"]}
+    disabled = _operator_disabled()
     out: dict[str, str] = {}
-    for mid in ("lip_mm", "flb_residual", "cme_macro"):
+    for mid in ("lip_mm", "flb_residual", "cme_macro", "triangular_arb"):
         if mid in breached:
             out[mid] = "killed"
+        elif mid in disabled:
+            out[mid] = "disabled"
         elif metrics.get(mid, {}).get("n_fills", 0) > 0:
             out[mid] = "active"
         else:
@@ -253,12 +288,17 @@ def _diagnose() -> str:
             return (f"⚠ Last heartbeat {_format_age(age)} ago — WS may be down. "
                     f"Check supervisor logs.")
 
-    days = _paper_session_days()
-    if days < 30:
-        return (f"⏳ Paper run {days}/30 days. Keep supervisor running. "
-                f"No action needed.")
-
-    return "✅ All systems normal. Paper-mode 30-day gate complete; live promotion now eligible per P6.c."
+    # Audit-29: paper-runway message is only meaningful pre-live.
+    # When KALSHI_MODE=live the 30-day paper gate has been satisfied
+    # (or bypassed via PMQ_FORWARD_TEST_GATE_OVERRIDE); showing
+    # "Paper run X/30" for days on live mode misled the operator.
+    kalshi_mode = (os.environ.get("KALSHI_MODE") or "paper").lower()
+    if kalshi_mode != "live":
+        days = _paper_session_days()
+        if days < 30:
+            return (f"⏳ Paper run {days}/30 days. Keep supervisor running. "
+                    f"No action needed.")
+    return "✅ All systems normal."
 
 
 def render() -> str:
@@ -349,7 +389,12 @@ def render() -> str:
             pass
         lines.append(f"- **Last reconciliation**: {recon_age} ago, "
                      f"source={recon.get('source')}, drift={recon.get('drift') or '—'}")
-    lines.append(f"- **Paper days**: {days} / 30 needed for P6.c live promotion")
+    # Audit-29: only show paper-runway line when not already live on
+    # Kalshi. In live mode the gate has been passed (or bypassed) and
+    # the bullet is just noise.
+    _kmode = (os.environ.get("KALSHI_MODE") or "paper").lower()
+    if _kmode != "live":
+        lines.append(f"- **Paper days**: {days} / 30 needed for P6.c live promotion")
     # PM market liveness — surfaces the "PM is connected but no
     # liquid markets exist right now" state explicitly. Counts the
     # number of PM tickers in the last pm_watchlist_built log line.
@@ -409,11 +454,7 @@ def render() -> str:
         "cross_venue_lead_lag", "cross_venue_retail_fade",
         "cross_venue_calibration_residual",
     }
-    for mid in (
-        "lip_mm", "flb_residual", "cme_macro", "informed_flow_fader",
-        "cross_venue_lead_lag", "cross_venue_retail_fade",
-        "cross_venue_calibration_residual",
-    ):
+    for mid in _REPORTED_MODULES:
         m = metrics.get(mid, {})
         st = status.get(mid, "—")
         if mid in DISABLED_BY_DESIGN:

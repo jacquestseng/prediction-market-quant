@@ -257,10 +257,17 @@ question the choice.
 
 ## Section J — Future-session protocol (audit-24)
 
-**FLB is the alpha. Do not break FLB.** The session-23.18 / audit-24
-work confirmed FLB's 91% hit rate + +$8.87 realised on 23 settled
-live fills is the only currently-validated execution edge in the
-system. Every future change must preserve FLB's live trading path.
+**FLB is the alpha — preserve the path, watch the numbers.** The
+session-23.18 / audit-24 work showed FLB at 91% hit rate / +$8.87 on
+23 settled live fills, the only currently-validated execution edge.
+Audit-29 (2026-05-19) snapshot: 12 distinct settled trades, 10 wins
+(83% trade hit rate), **net realised −$23.15** — the swing is one
+outlier loss (KXTRUEV-26MAY15-T1266.85: 29 ct × $0.84 → settled 0,
+−$24.50), now structurally excluded at the series level (audit-26
+spot-price ladder exclusion). Per-event cap bounded the loss as
+designed. The execution path is sound; the small-n live distribution
+needs more data before a verdict. Every future change must preserve
+FLB's live trading path.
 
 ### Adding a new strategy (no FLB risk)
 
@@ -531,9 +538,11 @@ to tolerate legacy rows.
   (~$112). Daily-loss kill switch = 5% of bankroll.
 - `lip_mm`: DISABLED (audit-24 reason recorded) + module_modes
   override to `paper` (so a future re-enable goes paper, not live).
-- `flb_residual`: LIVE. 91% hit, +$8.87 realised, the alpha.
-  Forward-test gate uses live evidence (n=52, avg_clv=+$0.089)
-  when present, falling back to paper as legacy validation source.
+- `flb_residual`: LIVE. Audit-29 snapshot: 12 settled trades, 10
+  wins (83% trade hit), realised −$23.15 net — outlier-dominated
+  (KXTRUEV-SVI loss, now structurally excluded). Forward-test gate
+  uses live evidence once n ≥ 30 settled (per audit-24 P11); below
+  that, paper acts as legacy validation source.
 - `cme_macro`: active but FOMC-event-driven (sparse).
 - `informed_flow_fader`: capital=0 (observe-only, thesis inverted
   on Kalshi 2024 corpus per session-12).
@@ -594,6 +603,32 @@ MM earned $0 actual rebate at $100 bankroll" — not a test, but
 load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
+
+- **audit-29 (2026-05-19)** — STATE.md clarity pass + honest FLB
+  snapshot. STATE.md was lying in three places: (a) lip_mm showed
+  status "active" with 192 historical fills despite being disabled
+  since May 14 — `_module_status` only checked `metrics.n_fills > 0`,
+  never `disabled_modules.json`; fixed to load operator-disabled set
+  and override to "disabled". (b) triangular_arb was missing from
+  the module table entirely (added audit-25 but state_writer wasn't
+  updated); now included via a shared `_REPORTED_MODULES` tuple.
+  (c) "Paper run X/30" headline + "Paper days" bullet were shown
+  even in KALSHI_MODE=live, where the gate is moot; now suppressed
+  in live mode. (d) "Open positions" counter was reading paper rows
+  (`simulated=1`) unconditionally — it now switches on KALSHI_MODE
+  so a live-mode operator sees live exposure (36 live vs the
+  previously-displayed 62 paper). 652 tests passing.
+
+  **CLAUDE.md Section J updated**: the "+$8.87 / 91% hit on 23
+  settled live fills" headline from audit-24 was empirically stale.
+  Current settled-live data: 12 distinct trades, 10 wins (83% trade
+  hit rate), net realised −$23.15 — dominated by one outlier
+  (KXTRUEV-26MAY15-T1266.85: 29 ct × $0.84 → settled 0, −$24.50).
+  The KXTRUEV pattern was structurally excluded at the series level
+  in audit-26 (spot-price ladder microstructure), so the specific
+  loss class can't recur. Per-event cap (5%) bounded the loss as
+  designed. n=12 settled is too small to draw a strategy verdict
+  from; need more weeks of post-exclusion data.
 
 - **audit-26 (2026-05-18)** — Post-device-switch hardening + filter
   coherence + remote-stop UX. New device verified (`C:\Users\Owner\`,
