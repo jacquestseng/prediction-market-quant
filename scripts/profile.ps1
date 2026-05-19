@@ -213,11 +213,22 @@ function pmq {
             # Audit-23.13: explicit FOREGROUND supervisor for the first
             # live deploy or any time the operator wants to see startup
             # banners + live logs. Ctrl+C stops cleanly. NOT detached.
+            #
+            # Audit-26: PMQ_SUPERVISOR_FOREGROUND=1 tells the supervisor
+            # to skip its sys.stdout/stderr redirect to logs/
+            # supervisor.out.log — under wscript (pmq start) we always
+            # redirect (because isatty() lies on wscript's invisible
+            # console), so we need an explicit opt-out for foreground.
             Write-Host "Starting supervisor in FOREGROUND. Ctrl+C to stop." -ForegroundColor Cyan
             Write-Host "(Use `pmq start` for background / detached.)" -ForegroundColor DarkGray
             Push-Location $proj
-            & $py -m src.live.supervisor
-            Pop-Location
+            $env:PMQ_SUPERVISOR_FOREGROUND = "1"
+            try {
+                & $py -m src.live.supervisor
+            } finally {
+                Remove-Item Env:PMQ_SUPERVISOR_FOREGROUND -ErrorAction SilentlyContinue
+                Pop-Location
+            }
         }
         "alerts"  { Get-Content "$proj\ALERTS.md" -Tail 30 -Wait }
         "health"  { if (Test-Path "$proj\health.json") { Get-Content "$proj\health.json" } else { Write-Host "No health.json — supervisor not running." -ForegroundColor Yellow } }

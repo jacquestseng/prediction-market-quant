@@ -1082,41 +1082,45 @@ def main() -> int:
     args = ap.parse_args()
 
     # Audit-23.17 / audit-26: when launched via wscript (hidden, no
-    # console), supervisor's stdout/stderr have nowhere to go and the
-    # runner's SystemExit messages are lost. The 2026-05-13 04:15
-    # crash storm was undiagnosable from on-disk artifacts because of
-    # this. When stdout isn't a TTY we tee it to
-    # logs/supervisor.out.log so post-mortem is possible without
-    # `pmq watch`. Foreground modes (pmq watch, direct `python -m
-    # src.live.supervisor`) keep TTY output as before.
+    # visible console), supervisor's stdout/stderr have nowhere
+    # visible to go and the runner's SystemExit messages are lost.
+    # The 2026-05-13 04:15 crash storm was undiagnosable from on-disk
+    # artifacts because of this. We tee to logs/supervisor.out.log so
+    # post-mortem is possible without `pmq watch`.
     #
-    # Audit-26 hardening: pre-fix, the redirect used
-    # `if not sys.stdout.isatty()` and was wrapped in a bare
-    # `except: pass`. Under wscript, two failure modes silently
-    # skipped the redirect entirely:
-    #   1. sys.stdout could be None (Python with no inherited
-    #      console handle) — `sys.stdout.isatty()` raises
-    #      AttributeError, caught, redirect skipped.
-    #   2. The runner subprocess inherits its own stdout from the
-    #      supervisor's `sys.stdout`, but reassigning Python's
-    #      `sys.stdout` doesn't change OS file descriptor 1, so the
-    #      runner's child stdout still goes to the original NUL.
+    # Audit-26 hardening (initial attempt): pre-fix the gate was
+    # `if not sys.stdout.isatty()`. Under wscript on Windows, an
+    # empirical probe (scripts/probe_wscript_stdout.py via wscript)
+    # showed:
+    #   sys.stdout repr: <_io.TextIOWrapper name='<stdout>' ...>
+    #   sys.stdout.isatty(): TRUE       ← lies; no visible console
+    #   sys.stdout.fileno(): 1
+    #   sys.stdout.write(...): succeeds (silently goes to NUL)
+    # Python's isatty() calls Windows GetFileType() which returns
+    # FILE_TYPE_CHAR for wscript's invisible console. The check then
+    # decides "this is a real terminal, no redirect needed" — but
+    # the writes go to a sink no human sees. Net effect: every
+    # `pmq start` since 2026-05-13 wrote nothing to
+    # supervisor.out.log even though heartbeats + health.json
+    # continued landing.
     #
-    # Fix: (a) handle sys.stdout = None explicitly, (b) use os.dup2
-    # to ALSO swap the OS-level fd so child processes inherit the
-    # redirected fd, (c) wrap each step in narrow exception handlers
-    # so a partial setup still gets us SOMETHING in the log.
+    # Audit-26 final fix: drop the isatty() gate entirely. Default
+    # to redirect ON; foreground users (pmq watch) opt out via
+    # PMQ_SUPERVISOR_FOREGROUND=1, which the `pmq watch` profile
+    # command now sets before invoking python.
+    #
+    # Two-level redirect: (1) Python-level (sys.stdout = _f) covers
+    # print() / sys.stdout.write() from this process; (2) os.dup2
+    # swaps OS fd 1+2 so the runner subprocess (spawned via
+    # create_subprocess_exec with stdout=PIPE that we re-read into
+    # the supervisor's redirected stdout) and any C-level writes
+    # also land in the log.
     import io as _io
     try:
-        # Determine if redirect is needed. None / no-attr / OSError
-        # all imply no real TTY — redirect.
-        _needs_redirect = True
-        if sys.stdout is not None:
-            try:
-                _needs_redirect = not sys.stdout.isatty()
-            except (AttributeError, ValueError, OSError):
-                _needs_redirect = True
-        if _needs_redirect:
+        _foreground = os.environ.get(
+            "PMQ_SUPERVISOR_FOREGROUND", "",
+        ).strip().lower() in ("1", "true", "yes", "y")
+        if not _foreground:
             from src.core.config import LOGS_DIR as _LOGS
             _log_path = _LOGS / "supervisor.out.log"
             _log_path.parent.mkdir(parents=True, exist_ok=True)
