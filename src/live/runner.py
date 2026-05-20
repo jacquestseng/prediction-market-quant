@@ -1451,6 +1451,7 @@ class Runner:
                 TUNED_LONGSHOT_MAX_PRICE, TUNED_LONGSHOT_MIN_PRICE,
                 TUNED_MAX_TTR_DAYS,
                 lifecycle_priority,
+                is_excluded_series,
             )
             flb_min_fav = TUNED_FAVORITE_MIN_PRICE
             flb_max_fav = TUNED_FAVORITE_MAX_PRICE
@@ -1478,6 +1479,14 @@ class Runner:
 
             def _is_flb_eligible(m: Market) -> bool:
                 if m.status not in ("active", "open"):
+                    return False
+                # Audit-29 P2: apply EXCLUDED_SERIES_PREFIXES at the
+                # universe stage, not just at signal-emit time. Pre-fix
+                # the watchlist was burning slots on player-prop / weather
+                # / spot-ladder series the strategy would refuse anyway,
+                # leaving the bot signal-starved (e.g. 13 signals/day vs
+                # ~300/day after audit-26 expanded the exclusion list).
+                if is_excluded_series(m.ticker):
                     return False
                 if m.close_time is not None:
                     dt = m.close_time - now
