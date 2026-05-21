@@ -609,6 +609,87 @@ load-bearing for any LIP-related work).
   + structural exclusion (KXTRUMPPHOTO) + FLB TTR fix for early-close
   markets (P12) + 5-agent comprehensive audit wave (P13).
 
+  **P18 news-revaluation filter — CONSIDERED + REJECTED (2026-05-21).**
+  Operator-flagged KXAIREVIEW-26MAY-JUN01: bot bought 16 YES @ $0.75
+  at 06:45 UTC after the market pumped $0.18 → $0.78 in 24h on
+  Trump-AI-EO speculation. The market then crashed back to $0.13
+  within 12h; position sits at −$10/−83% MTM. Three currently-open
+  losing FLB positions (AIREVIEW, TRUTHSOCIAL-T220, HEARINGMENTION-
+  ATC) all showed |yes_mid − previous_yes_bid_dollars| > 20¢; zero
+  winners showed > 20¢. Tempting filter: reject FLB entries when
+  the 24h-prior-mid delta exceeds 20¢ (Bürgi assumes equilibrium,
+  mid-revaluation breaks the precondition).
+
+  Did the rigorous work to decide:
+
+  1. **Paper search.** Read Bürgi/Deng/Whelan, Della Vedova, and
+     Mitts/Ofir in `research/papers/` for any direct support of a
+     price-change filter. Bürgi: 0 mentions of news/volatility/
+     revaluation/spike; the residual ψ is measured across the
+     ENTIRE Polymarket distribution, not conditioned on stability.
+     Della Vedova: 0 spike/jump/revaluation mentions; framing is
+     informed-trading as a continuous edge dimension. Mitts/Ofir:
+     "betting spikes" discussed as a REGULATORY detection signal
+     for insider trading, not a trader-side filter. **No paper
+     directly supports a 24h delta filter.**
+
+  2. **Empirical backtest** (`scripts/backtest_news_revaluation.py`).
+     For each of our 30 settled FLB live fills, reconstructed the
+     24h-ago yes-axis mid from Kalshi's `/series/.../markets/{ticker}/
+     candlesticks` endpoint (hourly bars). Coverage: 24/30
+     positions had data. Bucket analysis:
+
+     | bucket    | n |  W/L/P | sum_pnl | avg_pnl |
+     |-----------|---|--------|--------:|--------:|
+     | <0.05     | 8 | 5/0/3  |  +$6.74 |  +$0.84 |
+     | 0.05-0.10 | 1 | 1/0/0  |  +$1.14 |  +$1.14 |
+     | 0.10-0.15 | 2 | 1/1/0  | −$23.10 | −$11.55 |
+     | 0.15-0.20 | 1 | 1/0/0  |  +$1.01 |  +$1.01 |
+     | 0.20-0.30 | 4 | 1/1/2  | −$22.37 |  −$5.59 |
+     | >0.30     | 8 | 2/1/5  |  +$2.72 |  +$0.34 |
+
+     The proposed >0.20¢ filter would reject 12 positions:
+     **10 small wins (+$5.50)** plus **2 losses (SVI −$24.23, BER
+     −$0.79)**. Net rejected = −$19.65. The filter "improvement"
+     vs no-filter (−$33.61 → −$13.96) is entirely driven by
+     catching SVI. Without SVI (audit-24 P10 already documented
+     as variance, not a strategy failure), the filter NET LOSES
+     ~$5 by rejecting legitimate tennis pre-match favorite
+     emergence — exactly the regime where Bürgi works best.
+
+     KXTRUEV (delta 0.118, −$23.84) wouldn't be caught by the
+     filter anyway — it's already structurally excluded as a
+     spot-ladder per audit-26.
+
+     The highest-delta bucket (>0.30, n=8) has POSITIVE avg P&L.
+     There is no monotone delta→loss relationship in the data.
+
+  3. **Decision: REVERT.** The filter is overfit to n=1
+     (AIREVIEW). The supposed cross-validation (TRUTHSOCIAL,
+     HEARINGMENTION) is open-position MTM, not settlement —
+     verdict pending. Adding a research-unsupported filter that
+     reliably rejects legitimate Bürgi tennis setups in exchange
+     for catching one documented variance event is a structural
+     loss to the strategy.
+
+  4. **Tools kept.** `scripts/backtest_news_revaluation.py` is
+     a reusable analysis tool — for any future "should we filter
+     on X" proposal, run this style of backtest first. The
+     candlesticks-endpoint scaffolding is the right pattern.
+
+  5. **AIREVIEW disposition.** Let it ride to settle. Per-event
+     cap (5%) bounded the cost to $12. Max additional downside
+     ≈ −$2 from current MTM. Realistic recovery probability
+     ≈ 12-15% per the live market consensus.
+
+  **Lesson.** Empirical n=1 + intuitive mechanism + tempting
+  3-of-3 separation on open-position MTM is NOT enough to add
+  a filter. The proper test is settled-fill backtest with a
+  research-supported mechanism. Filters built on small-n bad
+  trades destroy strategy variance budget by rejecting the
+  small wins that compensate for the inevitable Bürgi-22%-class
+  losses.
+
   **P13 5-agent audit + cleanup (2026-05-21).** Dispatched parallel
   audits of Kalshi venue client, risk/caps/mode-gating, reconcile/
   settlement, dashboard/state-writer/supervisor, and FLB/calibrator/
