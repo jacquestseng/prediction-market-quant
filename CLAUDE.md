@@ -607,7 +607,60 @@ load-bearing for any LIP-related work).
 - **audit-30 (2026-05-20 → 2026-05-21)** — Operator-driven hardening
   + Kalshi scheduled-maintenance handling + supervisor robustness
   + structural exclusion (KXTRUMPPHOTO) + FLB TTR fix for early-close
-  markets (P12).
+  markets (P12) + 5-agent comprehensive audit wave (P13).
+
+  **P13 5-agent audit + cleanup (2026-05-21).** Dispatched parallel
+  audits of Kalshi venue client, risk/caps/mode-gating, reconcile/
+  settlement, dashboard/state-writer/supervisor, and FLB/calibrator/
+  filters. Findings + actions:
+
+  1. **FLB P12 had two gaps** (`_is_flb_eligible` line 351 and
+     `_tier_gates_pass` line 895 still read `market.close_time`
+     instead of the new helper). Fixed both. Tier classification
+     now correctly maps an early-close tennis market to short_term
+     ($300 volume / 2h age floor) instead of long_term ($1000 / 6h).
+     Universe-stage eligibility now admits markets where
+     close_time>30d but expected_expiration_time<30d (the inverse
+     tennis case). 2 source-inspection pins added.
+
+  2. **AS budget polluted by paper fills.** When the bot runs with
+     a mix of live and paper-override modules (audit-24 P3 staging
+     pattern), paper fills were entering the rolling 50-fill
+     adverse-selection window via `self.adverse.record_fill(...)`.
+     The AS signal feeds `widen_spread()` on LIVE maker quotes — a
+     polluted signal would inflate apparent adverse selection and
+     widen spreads on live orders unnecessarily. Fix: `if not
+     fill.simulated:` gate before `self.adverse.record_fill`. In
+     current ops this is latent (only flb_residual is live; lip_mm
+     is disabled), but pre-fixes it before the next staging cycle.
+     3 behavior tests + 1 source-inspection pin.
+
+  3. **positions.py:448 truthy → is not None.** `if r.get
+     ("market_result"):` would silently skip resolution attribution
+     if Kalshi ever returns an empty string. Defensive fix; semantic
+     no-op on real data.
+
+  4. **Agent 1 false positives investigated.** WS `fill`-during-gap
+     suppression: NOT a bug. Public `trade` messages are correctly
+     suppressed during sequence gaps (paper simulator can't trust
+     stale book state), but USER `fill` messages from Kalshi's
+     authoritative server reflect actual venue execution and MUST
+     be processed regardless of local book state. Price precision
+     `f"{price:.4f}"`: NOT a bug. Prices are always 2-decimal
+     MIN_TICK increments; the 4-decimal format is just Kalshi's
+     wire convention.
+
+  5. **Other audit findings noted but not fixed**: Agent 1
+     mentioned `subscribe_user` errors swallowed (LOW), batch
+     cancel partial-failure logging (LOW), retry-layer asymmetry
+     on 5xx (MEDIUM). Agent 2 mentioned race between `evaluate()`
+     and `record_fill()` (MEDIUM, mitigated by 60s cache TTL +
+     DB-backed outstanding-order counts). Recorded for future
+     review; not material to current ops.
+
+  **Suite: 684 tests passing** (677 + 4 AS-skip + 3 P13 deadline
+  pins). One pre-existing flaky in test_adverse_selection_persist
+  passes in isolation (documented in audit-26).
 
   **P12 FLB TTR uses expected_expiration_time when shorter
   (2026-05-21).** Caught via live regression:

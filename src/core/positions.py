@@ -441,11 +441,17 @@ def list_positions(
         # Settlement (any row in the group has the same resolution
         # because the join is by market_ticker; pick the first that
         # has a non-null result).
+        # Audit-30 P13: `is not None` instead of truthy. Kalshi never
+        # returns an empty string for market_result on real settlement
+        # (it's "yes"/"no"/"void" or NULL), but a future schema or
+        # upstream regression could produce an empty string that would
+        # silently skip resolution attribution and leave realised_pnl
+        # None forever for the affected position.
         settled_ts = None
         settle_cents = None
         result = None
         for r in fill_rows:
-            if r.get("market_result"):
+            if r.get("market_result") is not None:
                 settled_ts = r["settled_ts"]
                 settle_cents = r["settlement_value_cents"]
                 result = r["market_result"]

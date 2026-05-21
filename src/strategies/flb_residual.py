@@ -348,10 +348,15 @@ class FLBResidualStrategy(Strategy):
             return False
         if m.status not in ("active", "open"):
             return False
-        if m.close_time is not None:
+        # Audit-30 P13: use effective deadline (early-close aware) so a
+        # market with close_time>30d but expected_expiration_time<30d
+        # (the inverse of the tennis case) is correctly admitted.
+        # For the tennis case (close_time<30d already), this is a no-op.
+        deadline = self._effective_deadline(m)
+        if deadline is not None:
             from datetime import datetime, timezone, timedelta
             now = datetime.now(timezone.utc)
-            dt = m.close_time - now
+            dt = deadline - now
             if dt.total_seconds() <= 0:
                 return False
             if dt > timedelta(days=self.MAX_TIME_TO_RESOLUTION_DAYS):
@@ -892,7 +897,11 @@ class FLBResidualStrategy(Strategy):
         # Compute time-to-close in hours. Audit-24 P14: prefer
         # close_time over expiration_time (trading-stop deadline, not
         # outcome-determination deadline). See _time_horizon_acceptable.
-        deadline = market.close_time or market.expiration_time
+        # Audit-30 P13: effective deadline (early-close aware). Pre-fix
+        # a 30-min tennis match got tier=long_term (because close_time
+        # was 14d) and inherited long_term volume/age thresholds; with
+        # effective_deadline it correctly maps to short_term.
+        deadline = self._effective_deadline(market)
         if deadline is not None:
             now = datetime.now(timezone.utc)
             ttc_hours = max(0, (deadline - now).total_seconds() / 3600.0)

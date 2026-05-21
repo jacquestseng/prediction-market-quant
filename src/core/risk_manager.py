@@ -1873,7 +1873,17 @@ class RiskManager:
         # look up mid_5min_later. Backwards-compat: older record_fill
         # path didn't tag, those records are skipped on settle (logged
         # once on construction).
-        self.adverse.record_fill(fill, mid_at_fill)
+        #
+        # Audit-30 P13: skip simulated (paper) fills. The AS budget feeds
+        # widen_spread() which adjusts LIVE maker quotes — a polluted
+        # signal from paper fills (different fill price dynamics vs the
+        # live book) would inflate apparent adverse selection and
+        # widen spreads on live orders unnecessarily. In the current
+        # config this is latent (only flb_residual is live; lip_mm is
+        # disabled), but it would activate the moment a paper-override
+        # module is re-enabled alongside a live module.
+        if not getattr(fill, "simulated", False):
+            self.adverse.record_fill(fill, mid_at_fill)
 
         # MTM position book — keyed by (venue, ticker). Net signed YES
         # qty + average YES-EQUIVALENT cost basis.

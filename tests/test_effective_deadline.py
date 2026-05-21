@@ -136,6 +136,47 @@ def test_ttr_days_uses_effective_deadline():
     assert 0.01 < ttr < 0.05, f"expected ~0.02d (~30min), got {ttr}"
 
 
+def test_is_flb_eligible_uses_effective_deadline():
+    """Audit-30 P13: universe-stage eligibility must use effective
+    deadline. Inverse-tennis case: close_time = 60 days (over the 30d
+    cap), but expected_expiration_time = 20 days (under). Pre-P13 the
+    universe check rejected on close_time>30d. Post-P13 it admits."""
+    now = datetime.now(timezone.utc)
+    close = now + timedelta(days=60)  # over the 30d max
+    eet = (now + timedelta(days=20)).isoformat().replace("+00:00", "Z")
+    m = _mk_market(close_time=close, expected_expiration_time=eet)
+    # Add a yes_ask in the favorite band so eligibility hinges on TTR.
+    s = _strategy()
+    assert s._is_flb_eligible(m) is True
+
+
+def test_tier_gates_pass_uses_effective_deadline():
+    """Audit-30 P13: tier classification must use effective deadline.
+    Direct source-inspection pin so a future regression that reverts
+    to `market.close_time or market.expiration_time` fails this."""
+    import inspect
+    from src.strategies import flb_residual
+    src = inspect.getsource(
+        flb_residual.FLBResidualStrategy._tier_gates_pass
+    )
+    assert "_effective_deadline" in src, (
+        "_tier_gates_pass must use _effective_deadline for tier "
+        "classification — audit-30 P13"
+    )
+
+
+def test_is_flb_eligible_source_uses_effective_deadline():
+    """Same pin for the universe-stage eligibility check."""
+    import inspect
+    from src.strategies import flb_residual
+    src = inspect.getsource(
+        flb_residual.FLBResidualStrategy._is_flb_eligible
+    )
+    assert "_effective_deadline" in src, (
+        "_is_flb_eligible must use _effective_deadline — audit-30 P13"
+    )
+
+
 def test_annualized_ev_uses_effective_deadline():
     """The annualized-EV gate must denominate by the SHORTER horizon
     so imminent markets don't get an artificial 1000x ann-EV boost
