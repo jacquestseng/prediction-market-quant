@@ -292,48 +292,15 @@ class FLBResidualStrategy(Strategy):
         # Skip Le 2026 opposite-bias categories for FLB-flavored signals.
         return not is_le_opposite_direction_bias_category(market.category)
 
-    # ---- Effective deadline (audit-30 P12) ----
-    # Kalshi can-close-early markets (sports matches, scheduled events,
-    # launches) carry TWO horizons: `close_time` = the trading-stop
-    # deadline (often the END of a tournament / monthly window, days
-    # to weeks out), and `expected_expiration_time` (in market.raw) =
-    # when Kalshi expects the underlying event to settle. For an ATP
-    # Challenger quarterfinal `close_time` can be 14d (tournament-final
-    # date) while `expected_expiration_time` is 30 min (match start).
-    #
-    # Pre-fix all FLB TTR math used `close_time`, so a 30-min tennis
-    # match looked like a 14-day market: MIN_TTR (60min) didn't bind,
-    # the lifecycle multiplier gave full Kelly, and the bot entered
-    # at a stale pre-game mid right before live action took over.
-    # KXATPCHALLENGERMATCH-26MAY21MUKGRA-GRA caught this — entered at
-    # $0.81 at 09:04 UTC, match at 09:30 UTC, bot saw 14d horizon and
-    # full-Kelly'd; price collapsed to $0.44 during live play.
-    #
-    # Fix: when raw.expected_expiration_time is set AND earlier than
-    # close_time, use it. Trading stops at close_time (so the market
-    # is still tradeable) but the bot's CAPITAL-AT-RISK window is
-    # bounded by when the outcome materially resolves — that's the
-    # expected expiration. Belt-and-braces: fall back to close_time
-    # if the field is missing or unparseable.
+    # ---- Effective deadline (audit-30 P12; extracted in P14) ----
+    # See src/core/deadlines.py for the shared implementation. Kept as
+    # a method here so existing source-inspection regression pins in
+    # tests/test_effective_deadline.py (which assert "_effective_deadline"
+    # appears in _tier_gates_pass / _is_flb_eligible) still validate the
+    # call-site. Behavior is unchanged.
     def _effective_deadline(self, market: Market) -> Optional[datetime]:
-        """Return the SHORTER of close_time and expected_expiration_time
-        (when present). For most markets these are identical and this
-        returns close_time unchanged."""
-        close = market.close_time or market.expiration_time
-        raw = getattr(market, "raw", None) or {}
-        eet_raw = raw.get("expected_expiration_time")
-        if not eet_raw:
-            return close
-        try:
-            # Kalshi serves ISO-8601 with 'Z' suffix; parse defensively.
-            eet = datetime.fromisoformat(str(eet_raw).replace("Z", "+00:00"))
-            if eet.tzinfo is None:
-                eet = eet.replace(tzinfo=timezone.utc)
-        except (ValueError, TypeError):
-            return close
-        if close is None:
-            return eet
-        return min(close, eet)
+        from src.core.deadlines import effective_deadline
+        return effective_deadline(market)
 
     # ---- Universe contribution (audit-9.6) ----
     # FLB wants markets in [FAVORITE_MIN_PRICE, FAVORITE_MAX_PRICE]

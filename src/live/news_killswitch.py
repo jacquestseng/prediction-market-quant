@@ -352,11 +352,25 @@ class NewsKillswitch:
         # Trim seen-titles to bound memory. Audit P3-9: dict iteration
         # is insertion-ordered, so taking the last 2000 keys preserves
         # the MOST RECENTLY seen titles. Pre-fix `list(set)[-2000:]`
-        # gave arbitrary order, evicting some recent titles and
+        # gave arbitrous order, evicting some recent titles and
         # producing duplicate alerts on the same headline.
         if len(self._seen_titles) > 5000:
             keep = list(self._seen_titles.keys())[-2000:]
             self._seen_titles = {k: None for k in keep}
+        # Audit-30 P14: prune the ticker-keyed cooldown + alert
+        # dictionaries. Pre-fix these grew unbounded across weeks of
+        # operation as markets rotate (each new market that ever fired
+        # the killswitch left a permanent entry). Drop entries whose
+        # cooldown lapsed more than 24h ago (well past any reasonable
+        # re-fire window).
+        now_mono = time.monotonic()
+        stale_cutoff = now_mono - 86400
+        for ticker in list(self._paused_until.keys()):
+            if self._paused_until[ticker] < stale_cutoff:
+                self._paused_until.pop(ticker, None)
+        for ticker in list(self._last_alert_ts.keys()):
+            if self._last_alert_ts[ticker] < stale_cutoff:
+                self._last_alert_ts.pop(ticker, None)
         return n_actions
 
     async def run_loop(self, stop_event: asyncio.Event) -> None:

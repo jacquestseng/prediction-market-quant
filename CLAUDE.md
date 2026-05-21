@@ -662,6 +662,94 @@ load-bearing for any LIP-related work).
   pins). One pre-existing flaky in test_adverse_selection_persist
   passes in isolation (documented in audit-26).
 
+  **P14 second 5-agent audit wave (2026-05-21).** Dispatched the
+  second round of parallel audits covering Polymarket + execution
+  write-paths, CLI + supervisor + startup_repair, DB layer +
+  caches, dormant strategies, news/fees/calibrator/kill_criteria,
+  and async/concurrency patterns. Findings + actions:
+
+  1. **`weekly_report.py:229` NameError on `paper_days`.** The
+     variable was referenced but never assigned. The Sunday 18:00
+     run would have crashed with NameError every week — the
+     `_paper_session_days()` helper exists at line 127 but was
+     never called. Fix: wired the call before the recos block.
+
+  2. **`_on_pm_fill` missed `maker_pairs.handle_fill` notification.**
+     The Kalshi-side `_on_fill` correctly notifies the cross-venue
+     watchdog (line 2663), but the PM-side equivalent didn't. With
+     Polymarket having NO server-side circuit breaker, this client-
+     side watchdog is the only protection for cross-venue maker
+     pairs — pre-fix a PM fill could leave the opposing Kalshi leg
+     resting until the next 5-min reconcile. Currently latent
+     because PM is paper-mode; activates when PMQ_PM_B1_READY=1
+     promotes PM to live. Fix: mirror call added with venue
+     ="polymarket".
+
+  3. **`cli.py prune-logs` could delete the active supervisor log.**
+     `prune-logs` walks `logs/` and deletes any `*.log` older than
+     the retention window — including `logs/supervisor.out.log`,
+     which the live supervisor holds open. On Windows the unlink
+     succeeds but breaks subsequent writes, severing real-time
+     logging until supervisor restart. Fix: explicit
+     `ACTIVE_LOGS = {"supervisor.out.log"}` exclusion (rotated
+     `.log.1`/`.log.2` copies remain eligible).
+
+  4. **`_effective_deadline` ported to lip_market_maker (5 call-
+     sites).** Same close_time vs expected_expiration_time bug as
+     P12 — when LIP MM is re-enabled it would treat tennis matches
+     as 14-day markets. Extracted the helper to
+     `src/core/deadlines.py` as a shared free function; FLB's method
+     now thin-wraps it; LIP imports + uses it at MAX_HORIZON,
+     NEAR_EXPIRY_FLATTEN, _t_remaining_seconds, _t_remaining_days,
+     and _annualized_return_on_locked_capital. Disabled-module
+     hygiene fix.
+
+  5. **Memory-leak prunes.** Runner's
+     `_cap_reject_streak` / `_cap_reject_until` dicts had no prune
+     — (module, ticker) pairs accumulated forever as the watchlist
+     rotated. Added prune in the watchlist-refresh loop: drop
+     entries for tickers no longer in the active set, and expire
+     cooldowns older than 1h. News killswitch's `_paused_until` /
+     `_last_alert_ts` dicts had the same class — added 24h stale
+     cutoff in `_poll_once` after the existing `_seen_titles`
+     trim.
+
+  6. **Table prunes for slow leaks.** Added
+     `prune_old_heartbeats(retention=30d)`,
+     `prune_old_market_mids(retention=7d)`,
+     `prune_old_alerts(retention=90d)`. Wired into the daily
+     housekeeping block in supervisor.py alongside the existing
+     signals/orders/orphan_resolutions prunes. Pre-fix the bot
+     would have eventually hit GB-scale DB growth in market_mids.
+     4 regression tests pin per-table cutoffs.
+
+  **Verified-not-bugs from agent reports:**
+  - `fees.py:151-154` fail-OPEN on unknown fee_type: agent flagged
+    HIGH, but the maker formula (25% of taker) is the CONSERVATIVE
+    direction — it OVER-charges in EV math, blocking marginal
+    trades. The intent matches the docstring's "better safe than
+    free-money".
+  - `module_modes.py` non-atomic write: agent flagged MEDIUM, but
+    `_atomic_write` IS using tempfile.mkstemp + os.replace —
+    false positive on the agent's grep.
+  - WS `fill`-during-gap: covered in P13 — fills are authoritative
+    venue execution; suppression would lose data.
+
+  **Known noted-but-not-fixed:**
+  - `cross_venue.py:200-215` lead_lag Signal doesn't set
+    `outcome_id` — would break the P5 cross-venue lock IF
+    enabled. Currently triple-gated (enabled=False inside class,
+    capital=0, outcome_mappings.yaml empty). Future fix required
+    only when cross_venue is staged for re-enable.
+  - `cli.py morning` swallows DB errors silently. Logs the
+    exception via the outer try, but operator briefing returns
+    fake $0s. Low-impact; operator visibility issue not safety.
+  - LIP MM `preferred_markets_kalshi` reads stale `market.yes_bid`
+    in pool filter. Universe-stage; final quote uses snap. Latent.
+
+  **Suite: 691 tests passing** (684 + 4 prune + 3 fixes already
+  pinned in existing tests). Pre-existing flaky unchanged.
+
   **P12 FLB TTR uses expected_expiration_time when shorter
   (2026-05-21).** Caught via live regression:
   KXATPCHALLENGERMATCH-26MAY21MUKGRA-GRA (Mukund vs Gray

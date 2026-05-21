@@ -462,6 +462,9 @@ async def _run_daily_snapshot_block(loop: asyncio.AbstractEventLoop, today: date
                 prune_old_signals, prune_old_orders,
                 prune_orphan_resolutions,
                 prune_stale_paper_orders,
+                prune_old_heartbeats,
+                prune_old_market_mids,
+                prune_old_alerts,
             )
             n_sig = await asyncio.wait_for(
                 loop.run_in_executor(
@@ -486,12 +489,34 @@ async def _run_daily_snapshot_block(loop: asyncio.AbstractEventLoop, today: date
                 loop.run_in_executor(None, prune_orphan_resolutions),
                 timeout=60.0,
             )
-            if n_sig or n_ord or n_stale or n_orph:
+            # Audit-30 P14: three new prunes for slow leaks. heartbeats
+            # (1440/day), market_mids (~600/min × n_markets), alerts.
+            n_hb = await asyncio.wait_for(
+                loop.run_in_executor(
+                    None, lambda: prune_old_heartbeats(retention_days=30),
+                ),
+                timeout=30.0,
+            )
+            n_mids = await asyncio.wait_for(
+                loop.run_in_executor(
+                    None, lambda: prune_old_market_mids(retention_days=7),
+                ),
+                timeout=60.0,
+            )
+            n_alerts = await asyncio.wait_for(
+                loop.run_in_executor(
+                    None, lambda: prune_old_alerts(retention_days=90),
+                ),
+                timeout=30.0,
+            )
+            if n_sig or n_ord or n_stale or n_orph or n_hb or n_mids or n_alerts:
                 print(
                     f"[supervisor] db prune: signals={n_sig} "
                     f"resolved_orders={n_ord} "
                     f"stale_paper_orders={n_stale} "
-                    f"orphan_resolutions={n_orph}",
+                    f"orphan_resolutions={n_orph} "
+                    f"heartbeats={n_hb} market_mids={n_mids} "
+                    f"alerts={n_alerts}",
                     flush=True,
                 )
         except asyncio.TimeoutError:

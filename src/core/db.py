@@ -757,6 +757,56 @@ def prune_stale_paper_orders(*, retention_minutes: int = 1440) -> int:
         return 0
 
 
+def prune_old_heartbeats(*, retention_days: int = 30) -> int:
+    """Audit-30 P14: heartbeats grow ~1440/day (every 60s). At ~1KB each,
+    30 days = ~43 MB, and queries on this table degrade noticeably past
+    that. Only consumers are the dashboard's recent-heartbeats view and
+    /diagnose's WS-staleness check — both only need the last few minutes
+    to hours. 30-day retention preserves enough for forensics.
+    """
+    from datetime import timedelta as _td
+    cutoff = (datetime.now(timezone.utc) - _td(days=retention_days)).isoformat()
+    try:
+        with cursor() as c:
+            c.execute("DELETE FROM heartbeats WHERE ts < ?", (cutoff,))
+            return c.rowcount or 0
+    except Exception:
+        return 0
+
+
+def prune_old_market_mids(*, retention_days: int = 7) -> int:
+    """Audit-30 P14: market_mids gets a row per market per persist cycle
+    (~5s). With 3000+ markets in watchlist that's ~600 rows/min. After a
+    few days the table is the dominant DB size. Dashboard analytics only
+    look back at most a few days (CLV uses settlement-mids, not
+    market_mids). 7-day retention is generous.
+    """
+    from datetime import timedelta as _td
+    cutoff = (datetime.now(timezone.utc) - _td(days=retention_days)).isoformat()
+    try:
+        with cursor() as c:
+            c.execute("DELETE FROM market_mids WHERE ts < ?", (cutoff,))
+            return c.rowcount or 0
+    except Exception:
+        return 0
+
+
+def prune_old_alerts(*, retention_days: int = 90) -> int:
+    """Audit-30 P14: alerts grow with severity-event volume (news kill,
+    cap-reject streaks, runner crashes). 90-day retention keeps a full
+    weekly-review backlog while preventing the dashboard's recent-alerts
+    view from scanning years of rows.
+    """
+    from datetime import timedelta as _td
+    cutoff = (datetime.now(timezone.utc) - _td(days=retention_days)).isoformat()
+    try:
+        with cursor() as c:
+            c.execute("DELETE FROM alerts WHERE ts < ?", (cutoff,))
+            return c.rowcount or 0
+    except Exception:
+        return 0
+
+
 def prune_orphan_resolutions() -> int:
     """Audit-22b H1: drop market_resolutions rows that have no matching
     fill or order in the DB. The audit-21 P3 lifecycle filter prevents

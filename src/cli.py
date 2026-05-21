@@ -212,11 +212,18 @@ def cmd_prune_logs(args) -> int:
     deleted = 0
     bytes_freed = 0
     # Only delete session_*.jsonl and *.log files; preserve state
-    # files like adverse_selection_window.json + disabled_modules.json
+    # files like adverse_selection_window.json + disabled_modules.json.
+    # Audit-30 P14: NEVER delete the active supervisor.out.log (the
+    # supervisor holds it open; Windows allows the unlink but breaks
+    # subsequent writes, severing real-time logging until restart).
+    # Rotated copies (supervisor.out.log.1, .2, ...) ARE eligible.
+    ACTIVE_LOGS = {"supervisor.out.log"}
     for p in logs_dir.rglob("*"):
         if not p.is_file():
             continue
         if not (p.name.startswith("session_") or p.suffix == ".log"):
+            continue
+        if p.name in ACTIVE_LOGS:
             continue
         try:
             mtime = p.stat().st_mtime

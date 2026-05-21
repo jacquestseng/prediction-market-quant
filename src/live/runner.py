@@ -3665,6 +3665,25 @@ class Runner:
                     )
                 except Exception:
                     pass
+            # Audit-30 P14: notify maker-pair watchdog so the opposing
+            # KALSHI leg gets cancelled when a PM fill happens on a
+            # cross-venue maker pair. Mirrors the Kalshi-side
+            # _on_fill notification (line ~2663). Pre-fix only Kalshi
+            # fills triggered the watchdog; PM fills slipped past it,
+            # so BOTH legs could fill and burn capital on the same
+            # thesis (Polymarket has no server-side circuit breaker —
+            # this client-side watchdog is the only protection).
+            # Currently latent because PM is paper-mode, but the
+            # B1-live gate (PMQ_PM_B1_READY) activates this path.
+            outcome_id_pm = getattr(m, "outcome_id", None) if m is not None else None
+            try:
+                await self._maker_pairs.handle_fill(
+                    venue="polymarket",
+                    order_id=str(order_id) if order_id else "",
+                    outcome_id=outcome_id_pm, module_id=module_id,
+                )
+            except Exception:
+                logger.exception("maker_pair_pm_handle_failed")
             logger.info(
                 "pm_fill_recorded",
                 extra={
@@ -4401,11 +4420,33 @@ class Runner:
                             total_pruned += s.prune_state_for(active_tickers)
                         except Exception:
                             pass
+                # Audit-30 P14: prune the runner-side cap-reject caches
+                # so (module, ticker) keys for markets that have rotated
+                # out of the watchlist (settled, expired) don't accumulate.
+                # Pre-fix these dicts grew unbounded — operator sessions
+                # over weeks would hold thousands of dead entries.
+                cap_pruned = 0
+                cur_keys = list(self._cap_reject_streak.keys())
+                for (mod, tkr) in cur_keys:
+                    if tkr not in active_tickers:
+                        self._cap_reject_streak.pop((mod, tkr), None)
+                        self._cap_reject_until.pop((mod, tkr), None)
+                        cap_pruned += 1
+                # Also expire stale cooldowns even for active tickers —
+                # if the cooldown lapsed long ago, drop it.
+                import time as _t
+                _now_mono = _t.monotonic()
+                for key in list(self._cap_reject_until.keys()):
+                    if self._cap_reject_until[key] < _now_mono - 3600:
+                        self._cap_reject_until.pop(key, None)
+                        self._cap_reject_streak.pop(key, None)
+                        cap_pruned += 1
                 logger.info(
                     "flb_watchlist_refreshed",
                     extra={
                         "watchlist_size": len(self._markets),
                         "pruned_strategy_state": total_pruned,
+                        "pruned_cap_reject_entries": cap_pruned,
                     },
                 )
             except Exception as exc:

@@ -226,6 +226,10 @@ def _format(week_end: date) -> str:
     lines.append("## Recommendations")
     lines.append("")
     recos: list[str] = []
+    # Audit-30 P14: `paper_days` was referenced but never assigned —
+    # the weekly report would raise NameError on every Sunday 18:00
+    # invocation. Wire the helper that's defined above (line ~127).
+    paper_days = _paper_session_days()
     if paper_days < 30:
         recos.append(f"Continue paper-mode runs to accumulate {30 - paper_days} more days before live promotion.")
     for c in run_all_checks():

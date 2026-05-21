@@ -540,9 +540,14 @@ class LIPMarketMaker(Strategy):
         # capital was locked the entire window with rebate income
         # that couldn't offset settlement variance. See
         # lip_mm_config.MAX_HORIZON_DAYS for the threshold math.
-        # Falls back to close_time when expiration_time is missing
-        # (mirrors the near-expiry-flatten gate's data hygiene).
-        _deadline = market.expiration_time or market.close_time
+        # Audit-30 P14: effective deadline (early-close aware) — same
+        # fix applied to FLB in P12. For Kalshi can-close-early markets
+        # (tennis matches, scheduled launches) expected_expiration_time
+        # is the actual capital-at-risk window; close_time is just the
+        # tournament-end fallback. lip_mm is currently disabled, but
+        # porting the fix keeps the disabled module operationally clean.
+        from src.core.deadlines import effective_deadline
+        _deadline = effective_deadline(market)
         if _deadline is not None:
             try:
                 _days_out = (
@@ -630,7 +635,12 @@ class LIPMarketMaker(Strategy):
         # expiration_time is missing so the flatten gate doesn't go
         # silent on data-quality regressions. If BOTH are missing,
         # we can't decide — but we still want to flatten conservatively.
-        deadline = market.expiration_time or market.close_time
+        # Audit-30 P14: use effective_deadline (early-close aware). A
+        # 30-min tennis match should trigger the near-expiry flatten
+        # at ~25 min before resolution, not 30 min before the
+        # tournament-final fallback (which could be days later).
+        from src.core.deadlines import effective_deadline
+        deadline = effective_deadline(market)
         if deadline is not None and self.position_fn is not None:
             ttc_seconds = (
                 deadline - datetime.now(timezone.utc)
@@ -1459,11 +1469,13 @@ class LIPMarketMaker(Strategy):
     def _t_remaining_seconds(self, market: Market) -> float:
         """Legacy helper, kept for any external callers. Prefer
         ``_t_remaining_days`` for the AS formula since Yang 2026 expects
-        a unitless small T."""
-        if market.expiration_time is None:
+        a unitless small T. Audit-30 P14: use effective_deadline."""
+        from src.core.deadlines import effective_deadline
+        deadline = effective_deadline(market)
+        if deadline is None:
             return 24 * 3600.0
         now = datetime.now(timezone.utc)
-        return max(60.0, (market.expiration_time - now).total_seconds())
+        return max(60.0, (deadline - now).total_seconds())
 
     def _annualized_return_on_locked_capital(
         self, *,
@@ -1489,8 +1501,11 @@ class LIPMarketMaker(Strategy):
         Per CLAUDE.md P5 + Section I (capital lockup is the dominant
         cost on prediction markets; FLB's
         `ann_return_on_locked_capital_pct` is the canonical metric).
+        Audit-30 P14: use effective_deadline so early-close markets
+        annualize against the real capital-at-risk window.
         """
-        deadline = market.expiration_time or market.close_time
+        from src.core.deadlines import effective_deadline
+        deadline = effective_deadline(market)
         if deadline is None:
             return None
         now = datetime.now(timezone.utc)
@@ -1520,11 +1535,14 @@ class LIPMarketMaker(Strategy):
         is small. With a 1-day cap (and σ in dollar-level pstdev),
         ``γ=0.1`` × ``σ²≈0.0001`` × ``T=1`` = 0.00001 → MIN_TICK floor.
         For markets <1 day out, the formula scales down toward 0,
-        keeping the maker quoting at the inside as expiry nears."""
-        if market.expiration_time is None:
+        keeping the maker quoting at the inside as expiry nears.
+        Audit-30 P14: use effective_deadline."""
+        from src.core.deadlines import effective_deadline
+        deadline = effective_deadline(market)
+        if deadline is None:
             return 1.0
         now = datetime.now(timezone.utc)
-        days = (market.expiration_time - now).total_seconds() / 86400.0
+        days = (deadline - now).total_seconds() / 86400.0
         return max(0.0, min(1.0, days))
 
     def _score(
