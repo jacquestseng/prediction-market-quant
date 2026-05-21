@@ -169,12 +169,33 @@ def ingest_settlements_once_sync() -> int:
     Spins up its own KalshiClient + asyncio loop. Safe to call from a
     background thread; we do NOT share the runner's client (which lives
     on the runner's event loop).
+
+    Audit-30 P1: pre-fix this called `asyncio.run(_go())` directly. When
+    invoked from the supervisor's `_emit_health` async coroutine (running
+    on the supervisor's main event loop), `asyncio.run` detects the
+    running loop and raises RuntimeError. The outer try/except caught
+    it and returned 0, so the symptom looked like "supervisor wrote one
+    heartbeat then went silent" — the call returned but downstream
+    behavior was wrong. Fix: detect a running loop and isolate via a
+    dedicated thread + its own event loop. Background threads still
+    take the fast `asyncio.run` path.
     """
     async def _go() -> int:
         async with KalshiClient() as c:
             return await ingest_settlements(c)
     try:
-        return asyncio.run(_go())
+        try:
+            asyncio.get_running_loop()
+            running = True
+        except RuntimeError:
+            running = False
+        if not running:
+            return asyncio.run(_go())
+        # Called from inside a running event loop — isolate in a thread.
+        import concurrent.futures
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+            fut = ex.submit(lambda: asyncio.run(_go()))
+            return fut.result(timeout=60)
     except Exception as exc:
         logger.warning("settlements_sync_failed", extra={"error": str(exc)})
         return 0
@@ -435,7 +456,7 @@ def paper_autoclose_expired(*, grace_seconds: int = 3600) -> int:
                 logger.info(
                     "paper_position_autoclosed",
                     extra={"ticker": ticker, "settle_cents": cents,
-                           "from_mid": last_mid,
+                           "from_mid": str(last_mid_dollars) if last_mid_dollars is not None else None,
                            "expired_hours_ago": round(
                                (now - close_dt).total_seconds() / 3600, 1)},
                 )

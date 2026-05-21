@@ -86,14 +86,25 @@ def _open_position_count() -> int:
     even when KALSHI_MODE=live, so the "Open positions" line in
     STATE.md reported paper positions while the operator was watching
     live risk. Now switches on KALSHI_MODE.
+
+    Audit-30 P2: also exclude tickers that have a settlement row in
+    market_resolutions. Pre-fix a settled-but-not-cleaned position
+    (DB has fills net != 0 but the market is resolved) was double-
+    counted — `_open_position_count` reported 36 while Kalshi
+    /portfolio/positions showed 7. The dashboard's `list_positions`
+    already filters out resolved markets via market_result IS NOT NULL,
+    so STATE was the odd one out.
     """
     sim_flag = 0 if (os.environ.get("KALSHI_MODE") or "paper").lower() == "live" else 1
     try:
         with db.cursor() as c:
             c.execute(
-                "SELECT market_ticker, "
-                "       SUM(CASE WHEN action='buy' THEN qty ELSE -qty END) AS net "
-                "  FROM fills WHERE simulated=? GROUP BY market_ticker "
+                "SELECT f.market_ticker, "
+                "       SUM(CASE WHEN f.action='buy' THEN f.qty ELSE -f.qty END) AS net "
+                "  FROM fills f "
+                "  LEFT JOIN market_resolutions r ON r.market_ticker = f.market_ticker "
+                "  WHERE f.simulated=? AND r.market_ticker IS NULL "
+                "  GROUP BY f.market_ticker "
                 "  HAVING ABS(net) > 0",
                 (sim_flag,),
             )
@@ -122,14 +133,23 @@ def _last_heartbeat() -> Optional[dict]:
 
 def _last_pm_watchlist_count() -> Optional[int]:
     """Read the last `pm_watchlist_built` (or `pm_watchlist_refreshed`)
-    event from the latest paper-mode session log. Returns None if
-    no event found (PM disabled or runner just started)."""
+    event from the latest mode-matching session log. Returns None if
+    no event found (PM disabled or runner just started).
+
+    Audit-30 P11: pre-fix only checked LOGS_PAPER_DIR, so STATE.md
+    reported "no pm_watchlist_built event yet" in KALSHI_MODE=live
+    even when the runner had been actively building the PM watchlist
+    for hours (the events landed in LOGS_LIVE_DIR). Now picks the
+    directory matching the current mode.
+    """
     try:
-        from src.core.config import LOGS_PAPER_DIR
-        if not LOGS_PAPER_DIR.exists():
+        from src.core.config import LOGS_PAPER_DIR, LOGS_LIVE_DIR
+        mode = (os.environ.get("KALSHI_MODE") or "paper").lower()
+        log_dir = LOGS_LIVE_DIR if mode == "live" else LOGS_PAPER_DIR
+        if not log_dir.exists():
             return None
         sessions = sorted(
-            LOGS_PAPER_DIR.glob("session_*.jsonl"),
+            log_dir.glob("session_*.jsonl"),
             key=lambda p: p.stat().st_mtime, reverse=True,
         )
         for path in sessions[:3]:
@@ -163,6 +183,28 @@ def _ws_health() -> tuple[bool, Optional[float]]:
         return False, None
     age = (datetime.now(timezone.utc) - ts).total_seconds()
     return bool(hb.get("ws_connected")), age
+
+
+def _kalshi_exchange_status() -> tuple[bool, bool]:
+    """Returns (trading_active, exchange_active) from the latest
+    heartbeat's raw_json. Defaults (True, True) when missing so a
+    new install / first-boot doesn't spuriously claim the venue is
+    paused. Audit-30 P11."""
+    hb = _last_heartbeat()
+    if not hb:
+        return True, True
+    raw = hb.get("raw_json")
+    if not raw:
+        return True, True
+    try:
+        if isinstance(raw, str):
+            raw = json.loads(raw)
+    except Exception:
+        return True, True
+    return (
+        bool(raw.get("kalshi_trading_active", True)),
+        bool(raw.get("kalshi_exchange_active", True)),
+    )
 
 
 def _last_reconciliation() -> Optional[dict]:
@@ -273,6 +315,21 @@ def _diagnose() -> str:
         names = ", ".join(c["module_id"] for c in breached)
         return f"🚨 KILL CRITERION BREACHED on {names} — module(s) auto-disabled at next restart."
 
+    # Audit-30 P11: Kalshi scheduled maintenance / exchange pause.
+    # Surface this BEFORE the WS-staleness check because (a) WS will
+    # legitimately silence during the pause window and (b) operator
+    # needs to know "no fills is expected here, not a bug." Per Kalshi
+    # docs (research/kalshi_docs/getting_started/maintenance_and_pauses.md),
+    # placement is blocked when EITHER trading_active=False (standard
+    # Thursday window) OR exchange_active=False (rare intensive pause
+    # that can appear mid-window without flipping trading_active).
+    _trading, _exchange = _kalshi_exchange_status()
+    if not _trading or not _exchange:
+        scope = "exchange paused" if not _exchange else "trading paused"
+        return (f"🛠  Kalshi {scope} (scheduled maintenance window — "
+                f"Thursdays 3-5 AM ET). New-order placement suspended; "
+                f"resting orders remain on book. Resumes automatically.")
+
     ws_connected, age = _ws_health()
     if age is not None and age > 600:
         # Suppress the false alarm right after a supervisor restart:
@@ -306,6 +363,11 @@ def render() -> str:
     health = _supervisor_health()
     mode = (health.get("mode") or os.environ.get("KALSHI_MODE") or "paper").lower()
     uptime_s = float(health.get("supervisor_uptime_seconds", 0))
+    # Audit-30 P2: supervisor.py now emits both fields. Display runner
+    # uptime separately so an operator can tell "supervisor has been up
+    # 3 days, current runner instance has been up 12 min" — the second
+    # number tells you if the runner crash-looped recently.
+    runner_uptime_s = float(health.get("runner_uptime_seconds", 0) or 0)
     pid = health.get("runner_pid", "?")
     n_restarts = health.get("n_restarts_last_hour", 0)
 
@@ -349,9 +411,20 @@ def render() -> str:
         else "`not-configured` (no POLYMARKET_API_KEY_ID in .env)"
     )
     lines.append(f"- **Kalshi mode**: `{mode}`")
+    # Audit-30 P11: surface Kalshi exchange-status. Only show line when
+    # we're paused — green steady-state is implicit.
+    _k_trading, _k_exchange = _kalshi_exchange_status()
+    if not _k_trading:
+        _pause_label = "exchange paused" if not _k_exchange else "trading paused"
+        lines.append(
+            f"- **Kalshi venue**: 🛠 `{_pause_label}` "
+            f"(scheduled maintenance — Thursdays 3-5 AM ET)"
+        )
     lines.append(f"- **Polymarket.US mode**: {pm_label}")
     lines.append(f"- **Runner PID**: `{pid}`")
     lines.append(f"- **Supervisor uptime**: `{_format_age(uptime_s)}`")
+    if runner_uptime_s > 0:
+        lines.append(f"- **Current runner uptime**: `{_format_age(runner_uptime_s)}`")
     lines.append(f"- **Restarts last hour**: `{n_restarts}` / 10 cap")
     lines.append(f"- **Balance**: {balance_str}")
     lines.append(f"- **Open positions**: {n_open}")

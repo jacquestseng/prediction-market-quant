@@ -52,13 +52,15 @@ def _reset_settings(monkeypatch, *, pm_configured: bool = False):
 
 def test_runner_has_refresh_cadence_constants():
     """Lock in the cadence so a future change can't accidentally
-    revert the audit-9.1 tightening."""
+    revert the audit-9.1 / audit-30 P12 tightening."""
     from src.live.runner import Runner
     assert Runner.LIP_REFRESH_SECONDS <= 5 * 60, (
         "LIP refresh tightened to <=5min in audit-9.1"
     )
-    assert Runner.FLB_REFRESH_SECONDS == 60 * 60, (
-        "FLB refresh hourly per audit-9.1"
+    # Audit-30 P12 (2026-05-20): 60min → 10min. Markets entering the
+    # favorite-band must be subscribed within minutes, not an hour.
+    assert Runner.FLB_REFRESH_SECONDS <= 10 * 60, (
+        "FLB refresh tightened to <=10min in audit-30 P12"
     )
     assert Runner.PM_REFRESH_SECONDS <= 60 * 60, (
         "PM refresh tightened to <=1h in audit-9.1"

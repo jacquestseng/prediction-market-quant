@@ -604,6 +604,94 @@ load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
 
+- **audit-30 (2026-05-20 → 2026-05-21)** — Operator-driven hardening
+  + Kalshi scheduled-maintenance handling + supervisor robustness
+  + a structural exclusion (KXTRUMPPHOTO multi-day conjunction).
+
+  **P11 Kalshi maintenance gate (2026-05-21).** Live Kalshi state
+  during the Thursday 3-5 AM ET window on 2026-05-21 was
+  `exchange_active=False, trading_active=True` — the rarer
+  "intensive" exchange-pause variant documented in
+  `research/kalshi_docs/getting_started/maintenance_and_pauses.md`.
+  Per the official table both pause types block place/amend;
+  exchange-pause ALSO blocks cancel. The first cut of the gate
+  only fired on `trading_active=False`, so during this specific
+  pause variant the bot would try to place orders and get
+  rejected venue-side (creating `rejected_venue_error` log
+  noise + stranded orders).
+
+  Fix: gate fires when EITHER `trading_active=False` OR
+  `exchange_active=False`, in three places:
+    - `_handle_quote_request` (the placement short-circuit)
+    - startup poll of `/exchange/status` (pre-populates flags
+      before first signal)
+    - the 300s runtime poll (state-change log, quiet-mode flag,
+      resume detection)
+
+  Resume detection inverted from "trading flipped to True" to
+  "(trading AND exchange) flipped to True" so the `kalshi_trading_
+  resumed` INFO + `_kalshi_pause_logged` reset only fire when the
+  exchange is FULLY back. Without this the bot could mark the
+  pause as cleared after a partial flip, then re-stall on the
+  next signal.
+
+  `state_writer._diagnose` mirror-fix: STATE.md surfaces "exchange
+  paused" / "trading paused" message when either flag is False.
+  Pre-fix the operator saw "all good" during an exchange-only
+  pause and chased the "no fills" symptom elsewhere.
+
+  Tests: `tests/test_maintenance_window.py` now has 9 cases
+  covering trading-pause, exchange-pause-only, polymarket-unaffected,
+  one-shot WARN guard, STATE.md diagnose for both pause types,
+  and resume. **669 tests passing.**
+
+  **P10 KXTRUMPPHOTO structural exclusion (2026-05-19).** Multi-day
+  conjunction markets violate the binary favorite-longshot assumption
+  Bürgi was validated on. Concretely
+  `KXTRUMPPHOTO-26MAY24` resolves YES iff Getty photographs Trump
+  EVERY day of a 7-day window — as days pass with successful
+  photos, the YES side's conditional probability rises (one less
+  risk-day remaining), so a long-NO position has NEGATIVE theta.
+  Our 2026-05-19 entry (7 NO @ $0.77) drifted ~−$0.88 over 36h
+  as the YES side climbed 0.23 → 0.36 — structural negative-theta
+  playing out. Excluded `KXTRUMPPHOTO` and the sister
+  `KXTRUMPPHOTOB`. Existing position rides to settle; new entries
+  blocked.
+
+  **P1 asyncio.run from-running-loop bug (2026-05-20).** The
+  supervisor's `_emit_health` coroutine called
+  `ingest_settlements_once_sync` and `_paper_settlement_backfill_sync`,
+  both of which used a bare `asyncio.run(...)`. Python 3.12+ raises
+  RuntimeError when `asyncio.run` is called inside a running loop;
+  the outer try/except swallowed it silently. Symptom: supervisor
+  wrote one heartbeat then went quiet on settlement ingestion.
+  Fix: detect a running loop and isolate the inner coroutine in a
+  ThreadPoolExecutor with its own loop; background-thread callers
+  still take the fast `asyncio.run` path.
+
+  **P2 supervisor process-uptime + /lip drilldown.** Pre-fix
+  `supervisor_uptime_seconds` reported runner-lifecycle uptime
+  (resets on every runner relaunch). On a crash loop the field
+  reset to "1m" every minute, masking how long the supervisor
+  itself had been alive. Now captures `_SUPERVISOR_PROCESS_START_TS`
+  at module load. Dashboard `/lip` drilldown previously summed
+  ALL historical lip_mm fills including settled markets, leaking
+  zero-value "inventory" rows; now LEFT-JOINs market_resolutions
+  and excludes resolved tickers.
+
+  **P7 daily housekeeping block.** Snapshot + backup + log prune
+  + DB prune + DB-size monitor + daily_pnl rollup now fire once
+  per day in a background task with per-call timeouts. Pre-fix
+  these ran inline in the heartbeat loop with cumulative timeouts;
+  any one stuck call wedged the next heartbeat cycle.
+
+  **Operator action (this session, 2026-05-21).** KXTRUTHSOCIAL-26MAY23-T220
+  was MANUALLY flattened on the Kalshi UI at 20:10 UTC on
+  2026-05-19 (28 YES bought @ $0.51 closing the prior 28 NO @
+  $0.79 avg, locking in ≈ −$8.40 realised). Bot's local DB
+  reflects net qty = 0 via `module_id='manual_flatten'` fill rows.
+  No code change required; the position book is correct.
+
 - **audit-29 (2026-05-19)** — STATE.md clarity pass + honest FLB
   snapshot. STATE.md was lying in three places: (a) lip_mm showed
   status "active" with 192 historical fills despite being disabled

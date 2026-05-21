@@ -121,6 +121,12 @@ SUPERVISOR_LOCK_PATH = LOGS_DIR / "_supervisor.pid"
 # Audit-22 C6: per-process counters that need to survive the
 # scoping of the inner coroutines inside _runner_lifecycle.
 _SUPERVISOR_RUNTIME_STATE: dict[str, int] = {}
+# Audit-30 P2: capture the supervisor PROCESS start time once at module
+# load. Pre-fix `supervisor_uptime_seconds` reported runner-lifecycle
+# uptime (time.monotonic() - start_ts, where start_ts is reset on every
+# runner relaunch). On any crash-loop the field reset to "1m" every
+# minute, masking how long the supervisor itself had been alive.
+_SUPERVISOR_PROCESS_START_TS: float = time.monotonic()
 # How long to wait for a graceful runner shutdown (SIGTERM → flush DB,
 # close WS, write STATE.md) before escalating to SIGKILL. The runner's
 # `_shutdown()` typically completes in < 3s; 10s leaves headroom for a
@@ -382,6 +388,164 @@ async def _check_no_fills_drought() -> None:
         pass
 
 
+async def _run_daily_snapshot_block(loop: asyncio.AbstractEventLoop, today: date) -> None:
+    """Audit-30 P7: daily housekeeping (snapshot + backup + log prune +
+    DB prune + DB-size monitor + daily_pnl rollup), fired ONCE PER DAY
+    in the background so the supervisor's heartbeat loop never blocks on
+    cumulative timeouts.
+
+    Each sub-call has its own executor wrap + timeout. Failures are
+    logged via [supervisor] prints + alerts but never crash the task.
+    On exit (success OR exception) we clear the
+    `daily_block_task_running` flag so the next day's tick can fire.
+    """
+    try:
+        try:
+            await asyncio.wait_for(
+                loop.run_in_executor(None, lambda: _daily_snapshot(today)),
+                timeout=60.0,
+            )
+        except asyncio.TimeoutError:
+            print(
+                "[supervisor] daily snapshot exceeded 60s; "
+                "retrying tomorrow", flush=True,
+            )
+        except Exception as exc:
+            print(f"[supervisor] daily snapshot failed: {exc}", flush=True)
+
+        try:
+            from backups.backup import run_backup
+            target = await asyncio.wait_for(
+                loop.run_in_executor(None, lambda: run_backup(today=today)),
+                timeout=120.0,
+            )
+            print(f"[supervisor] daily backup: {target}", flush=True)
+        except asyncio.TimeoutError:
+            msg = "daily backup exceeded 120s; skipping today"
+            print(f"[supervisor] {msg}", flush=True)
+            try:
+                from src.live import alerts as _alerts
+                _alerts.warn("daily_backup_timeout", msg)
+            except Exception:
+                pass
+        except Exception as exc:
+            msg = f"daily backup failed: {exc}"
+            print(f"[supervisor] {msg}", flush=True)
+            try:
+                from src.live import alerts as _alerts
+                _alerts.warn("daily_backup_failed", msg)
+            except Exception:
+                pass
+
+        try:
+            from src.core.logging import prune_old_logs
+            n_pruned = await asyncio.wait_for(
+                loop.run_in_executor(
+                    None, lambda: prune_old_logs(retention_days=60),
+                ),
+                timeout=30.0,
+            )
+            if n_pruned > 0:
+                print(
+                    f"[supervisor] log rotation: pruned {n_pruned} session logs",
+                    flush=True,
+                )
+        except asyncio.TimeoutError:
+            print(
+                "[supervisor] log rotation exceeded 30s", flush=True,
+            )
+        except Exception as exc:
+            print(f"[supervisor] log rotation failed: {exc}", flush=True)
+
+        try:
+            from src.core.db import (
+                prune_old_signals, prune_old_orders,
+                prune_orphan_resolutions,
+                prune_stale_paper_orders,
+            )
+            n_sig = await asyncio.wait_for(
+                loop.run_in_executor(
+                    None, lambda: prune_old_signals(retention_days=30),
+                ),
+                timeout=30.0,
+            )
+            n_ord = await asyncio.wait_for(
+                loop.run_in_executor(
+                    None, lambda: prune_old_orders(retention_days=30),
+                ),
+                timeout=30.0,
+            )
+            n_stale = await asyncio.wait_for(
+                loop.run_in_executor(
+                    None, lambda: prune_stale_paper_orders(
+                        retention_minutes=1440),
+                ),
+                timeout=30.0,
+            )
+            n_orph = await asyncio.wait_for(
+                loop.run_in_executor(None, prune_orphan_resolutions),
+                timeout=60.0,
+            )
+            if n_sig or n_ord or n_stale or n_orph:
+                print(
+                    f"[supervisor] db prune: signals={n_sig} "
+                    f"resolved_orders={n_ord} "
+                    f"stale_paper_orders={n_stale} "
+                    f"orphan_resolutions={n_orph}",
+                    flush=True,
+                )
+        except asyncio.TimeoutError:
+            print("[supervisor] db prune exceeded budget", flush=True)
+        except Exception as exc:
+            print(f"[supervisor] db prune failed: {exc}", flush=True)
+
+        try:
+            from src.core.db import DB_PATH as _DB_PATH
+            sz_mb = (
+                _DB_PATH.stat().st_size / (1024 * 1024)
+                if _DB_PATH.exists() else 0.0
+            )
+            print(f"[supervisor] db size: {sz_mb:.1f} MB", flush=True)
+            if sz_mb > 100.0:
+                try:
+                    alerts.warn(
+                        "db_size_growing",
+                        f"pmq.sqlite is {sz_mb:.1f} MB; consider "
+                        f"running prune_old_fills(60) or truncating "
+                        f"resolved_orders manually.",
+                        size_mb=round(sz_mb, 1),
+                    )
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        try:
+            from src.core.db_rollup import materialize
+            rollup = await asyncio.wait_for(
+                loop.run_in_executor(
+                    None, lambda: materialize(since_days=30),
+                ),
+                timeout=60.0,
+            )
+            print(
+                f"[supervisor] daily_pnl rollup: "
+                f"{rollup.get('rows', 0)} rows / "
+                f"{rollup.get('days', 0)} days",
+                flush=True,
+            )
+        except asyncio.TimeoutError:
+            print("[supervisor] daily_pnl rollup exceeded 60s", flush=True)
+        except Exception as exc:
+            print(f"[supervisor] daily_pnl rollup failed: {exc}", flush=True)
+    finally:
+        _SUPERVISOR_RUNTIME_STATE["daily_block_task_running"] = False
+        print(
+            f"[supervisor] daily snapshot block completed for {today.isoformat()}",
+            flush=True,
+        )
+
+
 async def _runner_lifecycle() -> None:
     global _ACTIVE_PROC, _SHUTDOWN_EVENT
     if _SHUTDOWN_EVENT is None:
@@ -474,6 +638,7 @@ async def _runner_lifecycle() -> None:
             sentinel_check_interval = 5.0
             ticks_per_heartbeat = max(1, int(SUPERVISOR_HEARTBEAT_SECONDS / sentinel_check_interval))
             tick = 0
+            heartbeat_tick_n = 0  # audit-30 P3: heartbeat counter for diagnostics
             while proc.returncode is None:
                 await asyncio.sleep(sentinel_check_interval)
                 tick += 1
@@ -482,7 +647,46 @@ async def _runner_lifecycle() -> None:
                 # _SHUTDOWN_EVENT path that SIGINT/SIGTERM use, so the
                 # main task sequence (graceful runner termination,
                 # cancel-all watchdog, db close) runs unchanged.
-                _remote_trip = _remote_stop_tripped()
+                #
+                # Audit-30 P4: pre-fix `_remote_stop_tripped()` was a SYNC
+                # call doing `iterdir()` on a OneDrive-synced folder. On
+                # Windows, OneDrive can stall directory operations
+                # (placeholder file resolution, offline state, sync
+                # mid-flight) — and a sync call from this async coroutine
+                # BLOCKS the entire event loop. Symptom seen 2026-05-20:
+                # _emit_health wrote ONE health.json heartbeat at uptime
+                # 60s, then froze for 60+ minutes while the runner stayed
+                # healthy. Same wedge class as audit-23.9. Fix: run the
+                # check in an executor with a 2s timeout; on timeout we
+                # treat it as "not tripped" and try again next tick.
+                # The local sentinel is a pure local filesystem check,
+                # safe to do inline (fast even on AV-scanned dirs).
+                _loop = asyncio.get_running_loop()
+                try:
+                    _remote_trip = await asyncio.wait_for(
+                        _loop.run_in_executor(None, _remote_stop_tripped),
+                        timeout=2.0,
+                    )
+                except asyncio.TimeoutError:
+                    _remote_trip = False
+                    # Don't log every 5s — once per minute is enough
+                    # to surface a persistently-stuck OneDrive without
+                    # spamming the log.
+                    if tick == 1:
+                        print(
+                            "[supervisor] remote-stop folder check "
+                            "exceeded 2s (OneDrive sync stalled?); "
+                            "skipping for this minute",
+                            flush=True,
+                        )
+                except Exception as exc:
+                    _remote_trip = False
+                    if tick == 1:
+                        print(
+                            f"[supervisor] remote-stop folder check failed: "
+                            f"{type(exc).__name__}: {exc}",
+                            flush=True,
+                        )
                 if SHUTDOWN_SENTINEL_PATH.exists() or _remote_trip:
                     source = "remote (OneDrive folder)" if _remote_trip else "local sentinel"
                     print(
@@ -491,7 +695,13 @@ async def _runner_lifecycle() -> None:
                         flush=True,
                     )
                     if _remote_trip:
-                        _empty_remote_stop_dir()
+                        try:
+                            await asyncio.wait_for(
+                                _loop.run_in_executor(None, _empty_remote_stop_dir),
+                                timeout=5.0,
+                            )
+                        except (asyncio.TimeoutError, Exception):
+                            pass
                     if _SHUTDOWN_EVENT is not None:
                         _SHUTDOWN_EVENT.set()
                     return  # exit _emit_health; outer wait sees shutdown
@@ -499,6 +709,19 @@ async def _runner_lifecycle() -> None:
                     continue
                 tick = 0
                 last_health_emit = time.time()
+                heartbeat_tick_n += 1
+                # Audit-30 P3: diagnostic checkpoint at start of each
+                # heartbeat tick. Pre-fix, _emit_health stopped after
+                # tick 1 with no log evidence of which sub-block had
+                # the silent failure. Emitting a counter lets the
+                # operator see "heartbeat_tick_n=5" in supervisor.out.log
+                # — if it stops climbing, we know exactly which tick died.
+                print(
+                    f"[supervisor] heartbeat tick #{heartbeat_tick_n} "
+                    f"(supervisor_uptime={(time.monotonic() - _SUPERVISOR_PROCESS_START_TS):.0f}s, "
+                    f"runner_uptime={(time.monotonic() - start_ts):.0f}s)",
+                    flush=True,
+                )
                 # Audit-23.9: wrap the health write so a transient
                 # Windows AV / file-lock can't kill _emit_health for
                 # the rest of the supervisor's life. Pre-fix, an
@@ -508,9 +731,17 @@ async def _runner_lifecycle() -> None:
                 # doctor` saw 58 min stale health.json with PID + WS
                 # both alive.
                 try:
+                    _now = time.monotonic()
                     _write_health({
                         "ts": datetime.now(timezone.utc).isoformat(),
-                        "supervisor_uptime_seconds": time.monotonic() - start_ts,
+                        # Audit-30 P2: emit BOTH uptimes. Old consumers
+                        # read `supervisor_uptime_seconds` (kept for
+                        # backwards-compat but now reports true process
+                        # uptime); state_writer also reads
+                        # `runner_uptime_seconds` to label the runner
+                        # PID's uptime separately.
+                        "supervisor_uptime_seconds": _now - _SUPERVISOR_PROCESS_START_TS,
+                        "runner_uptime_seconds": _now - start_ts,
                         "mode": os.environ.get("KALSHI_MODE", "paper"),
                         "runner_pid": proc.pid,
                         "n_restarts_last_hour": len(restart_history),
@@ -530,16 +761,38 @@ async def _runner_lifecycle() -> None:
                         print(f"[supervisor] wal_checkpoint failed: {exc}", flush=True)
                 if time.monotonic() - last_no_fills_check > 30 * 60:
                     try:
-                        await _check_no_fills_drought()
-                        # Audit-23.9: piggy-back the health-freshness
-                        # watchdog on the same 30-min cadence — emits
-                        # CRITICAL if health.json is >10 min stale, so
-                        # a wedged-coroutine bug like the 58-min stale
-                        # one the user hit can't go silent.
-                        await _check_health_freshness()
+                        # Audit-30 P8 diagnostic: wrap drought + freshness
+                        # checks in executor with timeout. Pre-fix these
+                        # were `await`-ed but did sync DB / file I/O
+                        # inside, so a contended SQLite lock could block
+                        # the event loop indefinitely without wait_for
+                        # being able to fire its timeout (timeout callback
+                        # can't run if the loop isn't ticking).
+                        _loop_x = asyncio.get_running_loop()
+                        await asyncio.wait_for(
+                            _loop_x.run_in_executor(
+                                None,
+                                lambda: asyncio.run(_check_no_fills_drought()),
+                            ),
+                            timeout=15.0,
+                        )
+                        await asyncio.wait_for(
+                            _loop_x.run_in_executor(
+                                None,
+                                lambda: asyncio.run(_check_health_freshness()),
+                            ),
+                            timeout=10.0,
+                        )
                         last_no_fills_check = time.monotonic()
+                    except asyncio.TimeoutError:
+                        last_no_fills_check = time.monotonic()
+                        print(
+                            "[supervisor] no-fills/freshness check exceeded "
+                            "budget; will retry in 30 min", flush=True,
+                        )
                     except Exception as exc:
                         print(f"[supervisor] no-fills check failed: {exc}", flush=True)
+                print("[supervisor] heartbeat: post no-fills check", flush=True)
                 today = datetime.now(timezone.utc).date()
                 # Audit-22c I2: HOURLY settlement ingest. The REST
                 # /portfolio/settlements endpoint is the canonical
@@ -559,12 +812,26 @@ async def _runner_lifecycle() -> None:
                 if (time.monotonic() - last_hourly_settlement) > 900:
                     try:
                         from src.core.settlements import ingest_settlements_once_sync
-                        n_h = ingest_settlements_once_sync()
+                        # Audit-30 P1: wrap sync ingest in executor + timeout
+                        # so a slow REST call or DB lock cannot wedge the
+                        # heartbeat loop. The underlying helper is also
+                        # safe-from-running-loop now (audit-30 P1 settlements.py)
+                        # but the timeout adds defense in depth.
+                        _loop = asyncio.get_running_loop()
+                        n_h = await asyncio.wait_for(
+                            _loop.run_in_executor(None, ingest_settlements_once_sync),
+                            timeout=60.0,
+                        )
                         if n_h:
                             print(
                                 f"[supervisor] 15-min settlement ingest: "
                                 f"{n_h} rows changed", flush=True,
                             )
+                    except asyncio.TimeoutError:
+                        print(
+                            "[supervisor] 15-min settlement ingest exceeded "
+                            "60s; will retry next tick", flush=True,
+                        )
                     except Exception as exc:
                         print(
                             f"[supervisor] 15-min settlement ingest failed: {exc}",
@@ -588,13 +855,30 @@ async def _runner_lifecycle() -> None:
                 if (time.monotonic() - last_paper_autoclose) > 300:
                     try:
                         from src.core.settlements import paper_autoclose_expired
-                        n_ac = paper_autoclose_expired(grace_seconds=1800)
+                        # Audit-30 P1: sync DB-heavy call. On a busy DB
+                        # with runner write contention, the per-position
+                        # DB queries can take seconds each — wrap in
+                        # executor + 30s timeout so a slow scan can't
+                        # wedge the heartbeat loop.
+                        _loop = asyncio.get_running_loop()
+                        n_ac = await asyncio.wait_for(
+                            _loop.run_in_executor(
+                                None,
+                                lambda: paper_autoclose_expired(grace_seconds=1800),
+                            ),
+                            timeout=30.0,
+                        )
                         if n_ac:
                             print(
                                 f"[supervisor] paper auto-close: "
                                 f"{n_ac} expired positions resolved",
                                 flush=True,
                             )
+                    except asyncio.TimeoutError:
+                        print(
+                            "[supervisor] paper auto-close exceeded 30s; "
+                            "will retry next tick", flush=True,
+                        )
                     except Exception as exc:
                         print(
                             f"[supervisor] paper auto-close failed: {exc}",
@@ -607,7 +891,14 @@ async def _runner_lifecycle() -> None:
                 if last_settlement_ingest != today:
                     try:
                         from src.core.settlements import ingest_settlements_once_sync
-                        n = ingest_settlements_once_sync()
+                        # Audit-30 P1: wrap in executor + 90s timeout.
+                        # Daily ingest can be slow if many settlements
+                        # backfill at once after a long offline period.
+                        _loop = asyncio.get_running_loop()
+                        n = await asyncio.wait_for(
+                            _loop.run_in_executor(None, ingest_settlements_once_sync),
+                            timeout=90.0,
+                        )
                         last_settlement_ingest = today
                         print(f"[supervisor] settlement ingest: {n} rows changed", flush=True)
                         # Session-19: paper-mode bots never have real
@@ -617,18 +908,31 @@ async def _runner_lifecycle() -> None:
                         # whose markets are already finalized on Kalshi.
                         try:
                             from src.cli import _paper_settlement_backfill_sync
-                            n2 = _paper_settlement_backfill_sync()
+                            n2 = await asyncio.wait_for(
+                                _loop.run_in_executor(None, _paper_settlement_backfill_sync),
+                                timeout=120.0,
+                            )
                             if n2 > 0:
                                 print(
                                     f"[supervisor] paper settlement backfill: "
                                     f"{n2} rows added",
                                     flush=True,
                                 )
+                        except asyncio.TimeoutError:
+                            print(
+                                "[supervisor] paper backfill exceeded 120s; "
+                                "will retry tomorrow", flush=True,
+                            )
                         except Exception as exc:
                             print(
                                 f"[supervisor] paper backfill failed: {exc}",
                                 flush=True,
                             )
+                    except asyncio.TimeoutError:
+                        print(
+                            "[supervisor] settlement ingest exceeded 90s; "
+                            "will retry tomorrow", flush=True,
+                        )
                     except Exception as exc:
                         print(f"[supervisor] settlement ingest failed: {exc}", flush=True)
                 # Audit-23.13: any sync DB-heavy call below is a
@@ -640,203 +944,35 @@ async def _runner_lifecycle() -> None:
                 # executor with explicit timeouts so the heartbeat loop
                 # ticks every 60s no matter what.
                 loop = asyncio.get_running_loop()
-                if last_daily_snapshot != today:
-                    try:
-                        await asyncio.wait_for(
-                            loop.run_in_executor(
-                                None, lambda: _daily_snapshot(today),
-                            ),
-                            timeout=60.0,
-                        )
-                        last_daily_snapshot = today
-                    except asyncio.TimeoutError:
-                        print(
-                            "[supervisor] daily snapshot exceeded 60s; "
-                            "retrying tomorrow", flush=True,
-                        )
-                    except Exception as exc:
-                        print(f"[supervisor] daily snapshot failed: {exc}", flush=True)
-                    # Audit P0-19: automated daily backup. Wrapped in
-                    # executor + 120s timeout — DB copies of 120MB+
-                    # plus filesystem latency on Windows AV can push
-                    # past 60s on a busy box. If exceeded the next
-                    # daily snapshot retries.
-                    try:
-                        from backups.backup import run_backup
-                        target = await asyncio.wait_for(
-                            loop.run_in_executor(
-                                None, lambda: run_backup(today=today),
-                            ),
-                            timeout=120.0,
-                        )
-                        print(
-                            f"[supervisor] daily backup: {target}",
-                            flush=True,
-                        )
-                    except asyncio.TimeoutError:
-                        # Audit-23.13: persistent backup failure used
-                        # to be a stdout-only print. AV-locked SQLite
-                        # could go a week without backup before anyone
-                        # noticed. Now fires WARN so it lands in
-                        # ALERTS.md + the dashboard.
-                        msg = (
-                            "daily backup exceeded 120s; skipping "
-                            "today (will retry tomorrow)"
-                        )
-                        print(f"[supervisor] {msg}", flush=True)
-                        try:
-                            from src.live import alerts as _alerts
-                            _alerts.warn("daily_backup_timeout", msg)
-                        except Exception:
-                            pass
-                    except Exception as exc:
-                        msg = f"daily backup failed: {exc}"
-                        print(f"[supervisor] {msg}", flush=True)
-                        try:
-                            from src.live import alerts as _alerts
-                            _alerts.warn("daily_backup_failed", msg)
-                        except Exception:
-                            pass
-                    # Audit P0-31: prune session logs older than the
-                    # 60-day retention window. The 30-day P6.c paper-
-                    # log gate uses content/mtime within a 30-day
-                    # window; 60 days gives a margin without filling
-                    # disk on long running bots.
-                    try:
-                        from src.core.logging import prune_old_logs
-                        n_pruned = prune_old_logs(retention_days=60)
-                        if n_pruned > 0:
-                            print(
-                                f"[supervisor] log rotation: pruned "
-                                f"{n_pruned} session logs older than 60d",
-                                flush=True,
-                            )
-                    except Exception as exc:
-                        print(
-                            f"[supervisor] log rotation failed: {exc}",
-                            flush=True,
-                        )
-                    # Audit-21 P3 / perf P0-4: signals + resolved orders
-                    # accumulate ~100k+200k rows/day. 30-day retention
-                    # keeps the dashboard's recent-window queries fast.
-                    # Audit-22 C3: wrap in asyncio.wait_for so a slow
-                    # prune (3M+ row table after a long uptime) cannot
-                    # block the heartbeat loop. 30s budget per prune;
-                    # if exceeded the next daily snapshot retries.
-                    # Audit-22b H1: also prune orphan resolutions —
-                    # the lifecycle filter keeps NEW orphans out, but
-                    # legacy ones still bloat the DB.
-                    try:
-                        from src.core.db import (
-                            prune_old_signals, prune_old_orders,
-                            prune_orphan_resolutions,
-                            prune_stale_paper_orders,
-                        )
-                        loop = asyncio.get_running_loop()
-                        n_sig = await asyncio.wait_for(
-                            loop.run_in_executor(
-                                None, lambda: prune_old_signals(retention_days=30),
-                            ),
-                            timeout=30.0,
-                        )
-                        n_ord = await asyncio.wait_for(
-                            loop.run_in_executor(
-                                None, lambda: prune_old_orders(retention_days=30),
-                            ),
-                            timeout=30.0,
-                        )
-                        # Audit-22c I5: paper-mode stale-submitted prune.
-                        # Catches the rotting-orders bloat that
-                        # prune_old_orders misses (200k 'submitted' rows
-                        # on a 3-day paper run, observed pre-fix).
-                        n_stale = await asyncio.wait_for(
-                            loop.run_in_executor(
-                                None, lambda: prune_stale_paper_orders(
-                                    retention_minutes=1440),
-                            ),
-                            timeout=30.0,
-                        )
-                        n_orph = await asyncio.wait_for(
-                            loop.run_in_executor(
-                                None, prune_orphan_resolutions,
-                            ),
-                            timeout=60.0,  # cross-table EXISTS check is slower
-                        )
-                        if n_sig or n_ord or n_stale or n_orph:
-                            print(
-                                f"[supervisor] db prune: signals={n_sig} "
-                                f"resolved_orders={n_ord} "
-                                f"stale_paper_orders={n_stale} "
-                                f"orphan_resolutions={n_orph}",
-                                flush=True,
-                            )
-                    except asyncio.TimeoutError:
-                        print(
-                            "[supervisor] db prune exceeded 30s budget; "
-                            "retrying tomorrow",
-                            flush=True,
-                        )
-                    except Exception as exc:
-                        print(
-                            f"[supervisor] db prune failed: {exc}",
-                            flush=True,
-                        )
-                    # Audit-22 F3: DB-size monitor. Emit current size
-                    # to logs daily; WARN above 100 MB so the operator
-                    # knows when prune isn't keeping up. SQLite handles
-                    # multi-GB DBs fine but query latency degrades and
-                    # backups slow down at scale.
-                    try:
-                        from src.core.db import DB_PATH as _DB_PATH
-                        sz_mb = (
-                            _DB_PATH.stat().st_size / (1024 * 1024)
-                            if _DB_PATH.exists() else 0.0
-                        )
-                        print(
-                            f"[supervisor] db size: {sz_mb:.1f} MB",
-                            flush=True,
-                        )
-                        if sz_mb > 100.0:
-                            alerts.warn(
-                                "db_size_growing",
-                                f"pmq.sqlite is {sz_mb:.1f} MB; consider "
-                                f"running prune_old_fills(60) or truncating "
-                                f"resolved_orders manually.",
-                                size_mb=round(sz_mb, 1),
-                            )
-                    except Exception:
-                        pass
-                    # Materialize daily_pnl rollup so the dashboard's
-                    # equity curve reads from the rollup table instead
-                    # of reconstructing per-fill on every request
-                    # (audit M6: the table existed but was never
-                    # written). Idempotent — re-running the rollup on
-                    # the same day overwrites prior rows.
-                    # Audit-23.13: db_rollup.materialize is sync DB-heavy
-                    # — wrap with executor + 60s timeout so it can't
-                    # stall the heartbeat loop.
-                    try:
-                        from src.core.db_rollup import materialize
-                        rollup = await asyncio.wait_for(
-                            loop.run_in_executor(
-                                None, lambda: materialize(since_days=30),
-                            ),
-                            timeout=60.0,
-                        )
-                        print(
-                            f"[supervisor] daily_pnl rollup: "
-                            f"{rollup.get('rows', 0)} rows / "
-                            f"{rollup.get('days', 0)} days",
-                            flush=True,
-                        )
-                    except asyncio.TimeoutError:
-                        print(
-                            "[supervisor] daily_pnl rollup exceeded 60s; "
-                            "skipping (next tick will retry)",
-                            flush=True,
-                        )
-                    except Exception as exc:
-                        print(f"[supervisor] daily_pnl rollup failed: {exc}", flush=True)
+                # Audit-30 P7: the daily-snapshot block (lines ~770-990)
+                # used to run INLINE inside the heartbeat tick, awaiting
+                # ~10 sequential `run_in_executor + wait_for` calls with
+                # cumulative worst-case timeouts ~12 minutes. Pre-fix
+                # symptom: supervisor wrote heartbeat tick #1 at uptime
+                # 60s then NEVER fired tick #2 for 9+ minutes — even
+                # though every sub-call had a timeout. Empirically the
+                # event loop was getting starved (Windows ThreadPool
+                # quirks, SQLite contention with the runner's writes,
+                # ntfy.sh sync HTTP posts in `alerts.warn` from inside
+                # the heartbeat). FIX: fire the daily block as a
+                # background task. The heartbeat loop continues every
+                # 60s regardless of how slow the daily housekeeping
+                # is. last_daily_snapshot is set IMMEDIATELY so the
+                # task can't double-fire if it takes >60s to complete.
+                _daily_running = bool(
+                    _SUPERVISOR_RUNTIME_STATE.get("daily_block_task_running")
+                )
+                if last_daily_snapshot != today and not _daily_running:
+                    last_daily_snapshot = today  # claim today's slot
+                    _SUPERVISOR_RUNTIME_STATE["daily_block_task_running"] = True
+                    print(
+                        f"[supervisor] daily snapshot block fired in background "
+                        f"for {today.isoformat()}",
+                        flush=True,
+                    )
+                    asyncio.create_task(
+                        _run_daily_snapshot_block(loop, today)
+                    )
                 # STATE.md refresh — at most every STATE_REFRESH_SECONDS.
                 # Audit-22 C6: silent failures here used to leave the
                 # operator's dashboard frozen with stale data. WARN
@@ -907,9 +1043,72 @@ async def _runner_lifecycle() -> None:
                         except Exception:
                             pass
 
+        # Audit-30 P9: a SECOND, minimal heartbeat coroutine that runs
+        # in parallel with _emit_health and refreshes ONLY health.json +
+        # STATE.md every 60s. Pre-fix the operator-facing artifacts were
+        # coupled to _emit_health's complex body — settlement ingest,
+        # paper autoclose, daily snapshot, db prune, daily_pnl rollup
+        # — and ANY hang there stalled health.json + STATE.md for many
+        # minutes (12+ min observed). This loop does ONLY two file
+        # writes, each wrapped in an executor + tight timeout, so the
+        # operator's "is the bot alive?" probe is decoupled from the
+        # periodic-task complexity. Even if _emit_health wedges
+        # entirely, this loop keeps producing fresh artifacts.
+        async def _operator_artifact_loop() -> None:
+            from src.live.state_writer import write_state
+            interval = 60.0
+            while proc.returncode is None:
+                try:
+                    await asyncio.sleep(interval)
+                except asyncio.CancelledError:
+                    return
+                _now_mono = time.monotonic()
+                try:
+                    _write_health({
+                        "ts": datetime.now(timezone.utc).isoformat(),
+                        "supervisor_uptime_seconds": _now_mono - _SUPERVISOR_PROCESS_START_TS,
+                        "runner_uptime_seconds": _now_mono - start_ts,
+                        "mode": os.environ.get("KALSHI_MODE", "paper"),
+                        "runner_pid": proc.pid,
+                        "n_restarts_last_hour": len(restart_history),
+                        "via": "operator_artifact_loop",
+                    })
+                except Exception as exc:
+                    print(f"[supervisor] artifact-loop health write failed: {exc}", flush=True)
+                # STATE.md write at most every STATE_REFRESH_SECONDS.
+                # Tracked locally so we don't fight the legacy
+                # last_state_refresh tracking in _emit_health.
+                try:
+                    _last = float(_SUPERVISOR_RUNTIME_STATE.get(
+                        "artifact_loop_last_state", 0.0,
+                    ))
+                except (TypeError, ValueError):
+                    _last = 0.0
+                if _now_mono - _last > STATE_REFRESH_SECONDS:
+                    try:
+                        _alp_loop = asyncio.get_running_loop()
+                        await asyncio.wait_for(
+                            _alp_loop.run_in_executor(None, write_state),
+                            timeout=15.0,
+                        )
+                        _SUPERVISOR_RUNTIME_STATE["artifact_loop_last_state"] = _now_mono
+                    except asyncio.TimeoutError:
+                        _SUPERVISOR_RUNTIME_STATE["artifact_loop_last_state"] = _now_mono
+                        print(
+                            "[supervisor] artifact-loop STATE.md exceeded 15s",
+                            flush=True,
+                        )
+                    except Exception as exc:
+                        _SUPERVISOR_RUNTIME_STATE["artifact_loop_last_state"] = _now_mono
+                        print(
+                            f"[supervisor] artifact-loop STATE.md failed: {exc}",
+                            flush=True,
+                        )
+
         await asyncio.gather(
             _read_output(),
             _emit_health(),
+            _operator_artifact_loop(),
             proc.wait(),
             return_exceptions=True,
         )

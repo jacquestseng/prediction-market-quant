@@ -695,17 +695,32 @@ class Runner:
     # Bürgi θ=0.60 expected fills scale roughly linearly with N
     # active markets at our scale (well below saturation).
     DEFAULT_WATCHLIST_SIZE = 50           # LIP-MM near-term (was 30)
-    DEFAULT_FLB_WATCHLIST_SIZE = 35       # FLB long-tail extreme (was 20)
+    # Audit-30 P12 (2026-05-20): bumped 35 → 60. CLAUDE.md notes
+    # Bürgi θ=0.60 expected fills scale roughly linearly with N active
+    # markets at our scale (well below saturation), so more markets =
+    # more fills per hour. Cost: WS bandwidth + ~60 × 1/5s = 12 DB
+    # mid-writes per second (was 7); well within SQLite WAL headroom.
+    # The round-robin diversifier still spreads across distinct
+    # event_tickers, so this widens reach into more events first, then
+    # multi-strike within events second.
+    DEFAULT_FLB_WATCHLIST_SIZE = 60       # FLB long-tail extreme (was 35, was 20)
     # Audit-9.1: tightened LIP refresh cadence from 5min → 2min so the
     # watchlist adapts to LIP eligibility changes faster. Adds ~3
     # extra REST calls/hour, well within the rate-limit budget.
     LIP_REFRESH_SECONDS = 2 * 60
-    # Audit-9.1: FLB watchlist was previously built ONLY at runner
-    # startup, so settling-soon markets that closed mid-session left
-    # stale subscriptions until the next runner restart. Hourly
-    # rescan keeps the universe current without spamming the REST
-    # API (1 paginated call/hour).
-    FLB_REFRESH_SECONDS = 60 * 60
+    # Audit-30 P12 (2026-05-20): FLB refresh tightened from 1hr → 10min.
+    # Pre-tightening, a market entering the favorite-band [0.75, 0.97]
+    # at minute 1 sat unsubscribed for ~59min before the next watchlist
+    # rebuild. For 60-min TTR markets (the lower edge of FLB's window),
+    # that's essentially the entire trade horizon spent watching from
+    # the sidelines. New 10-min cadence: worst-case discovery latency
+    # is ~10min, the bot subscribes + the calibrator runs on the next
+    # book update. Cost: ~2,400 read tokens × 6/hr = 14,400 tokens/hr
+    # vs Basic-tier 200/s × 3600s = 720,000/hr budget (~2% utilization).
+    # Refresh wall-clock ~15-25s due to serialized LIP probes;
+    # interleaves with WS message processing (different async task)
+    # so trading is uninterrupted.
+    FLB_REFRESH_SECONDS = 10 * 60
     # Audit-9.1: PM watchlist refresh. Polymarket.US has dramatically
     # fewer markets than Kalshi (~200 today, mostly long-dated NBA
     # MVP futures). The system that liquid markets become available
@@ -786,6 +801,21 @@ class Runner:
         # rejections in 1h prevented 5 fresh tickers from being quoted.
         self._cap_reject_streak: dict[tuple[str, str], int] = {}
         self._cap_reject_until: dict[tuple[str, str], float] = {}
+
+        # Audit-30 P11 (Kalshi scheduled maintenance gate):
+        # /exchange/status reports trading_active=False every Thursday
+        # 3-5 AM ET (scheduled trading pause; rare exchange pauses are
+        # also covered). Heartbeat loop polls every 5 min and flips
+        # `_kalshi_trading_active`; `_handle_quote_request` reads it
+        # to skip Kalshi order placement during the window. Defaults
+        # True so the bot trades normally until the first poll
+        # disproves it. `_kalshi_pause_logged` is the one-shot guard
+        # so we WARN once at the start of a pause window, not every
+        # signal.
+        # Source: research/kalshi_docs/getting_started/maintenance_and_pauses.md
+        self._kalshi_trading_active: bool = True
+        self._kalshi_exchange_active: bool = True
+        self._kalshi_pause_logged: bool = False
 
         # Audit P0-4: kill-criteria evaluator now persists disabled
         # modules at logs/disabled_modules.json. Read it at cold-start
@@ -914,6 +944,37 @@ class Runner:
             raise
         except Exception as exc:
             logger.warning("clock_drift_check_failed", extra={"error": str(exc)})
+
+        # Audit-30 P11: startup-time poll of /exchange/status so the
+        # order-placement gate (`_kalshi_trading_active`) is correct
+        # before the first signal fires. Pre-fix the heartbeat loop's
+        # first poll happened 60s after startup, leaving a 60-second
+        # window where a runner booted during the Thursday 3-5 AM ET
+        # maintenance pause would fire rejected orders. Failure is
+        # non-fatal — defaults to True (trade normally) and the next
+        # heartbeat poll corrects it within 5 min.
+        try:
+            _status = await self.client.get_exchange_status()
+            self._kalshi_trading_active = bool(_status.get("trading_active", True))
+            self._kalshi_exchange_active = bool(_status.get("exchange_active", True))
+            if not (self._kalshi_trading_active and self._kalshi_exchange_active):
+                logger.warning(
+                    "kalshi_paused_at_startup",
+                    extra={
+                        "trading_active": self._kalshi_trading_active,
+                        "exchange_active": self._kalshi_exchange_active,
+                        "estimated_resume": _status.get(
+                            "exchange_estimated_resume_time"
+                        ),
+                    },
+                )
+                self._kalshi_pause_logged = True  # already warned
+                try:
+                    self.ws.set_quiet_mode(True)
+                except Exception:
+                    pass
+        except Exception:
+            logger.debug("kalshi_exchange_status_startup_poll_failed")
 
         # Per CLAUDE.md P6.c — per-venue gating. Each venue's promotion
         # gate is enforced independently. Audit C1: previously only
@@ -1248,11 +1309,15 @@ class Runner:
             return (-period_reward, ticker)
         chosen: list[Market] = []
         sample = sorted(self._lip_tickers, key=_lip_sort_key)
-        # Probe ceiling tuned in session 7 to 200 from 60 — catches the
-        # active settling-soon markets at the cost of ~140 extra
-        # GET /markets calls per 5-min refresh (0.5 transactions each
-        # on Basic tier; well within budget).
-        probe_n = min(200, len(sample))
+        # Probe ceiling tuned in session 7 to 200 from 60. Audit-30 P12
+        # bumped 200 → 300 — period-reward-sorted, so the extra 100
+        # probes are the next-highest-EV LIP markets. Cost: +1,000 read
+        # tokens per refresh = +6,000/hr at the 10-min FLB_REFRESH
+        # cadence, ~0.8% of Basic-tier read budget. Coverage of the
+        # ~4,600 LIP-eligible universe rises from 4.3% → 6.5%; the
+        # markets gained are below the top-rebate cluster but still
+        # the upper third of the period_reward distribution.
+        probe_n = min(300, len(sample))
         for t in sample[:probe_n]:
             try:
                 m = await self.client.get_market(t)
@@ -1423,10 +1488,19 @@ class Runner:
             flb_candidates: list[Market] = []
             cursor = None
             page = 0
-            # Pull up to 2000 open markets (mve_filter excludes sports
-            # compounds — FLB doesn't trade those). 2000 caps the API
-            # cost; in practice the price-extreme set is small enough.
-            while page < 10:
+            # Audit-30 P12 (2026-05-20): bumped 10 → 20 pages (2000 →
+            # 4000 candidate markets). Pre-bump the bot saw at most the
+            # first 2000 of Kalshi's open-market set sorted by API
+            # default (volume/recency). Bürgi 2026 Table 6 finds the
+            # lowest-volume quintile has the HIGHEST residual mispricing
+            # ψ — i.e. FLB edge per trade is materially larger on the
+            # long-tail markets we were truncating. Cost: +10 paginated
+            # `get_markets` calls = +100 tokens per refresh, negligible.
+            # The `if not cursor: break` early-exit means we don't burn
+            # API budget when Kalshi has fewer than 4000 open markets.
+            # `mve_filter='exclude'` keeps sports-compound markets out
+            # at the API level (FLB doesn't trade those anyway).
+            while page < 20:
                 try:
                     batch, cursor = await self.client.get_markets(
                         status="open", limit=200, cursor=cursor,
@@ -1473,9 +1547,25 @@ class Runner:
             FLB_MAX_SPREAD_CENTS = 5  # 5¢ — looser than LIP's 3¢ since
             # FLB intentionally trades extreme prices where the spread
             # is wider by nature.
-            FLB_MIN_VOL_24H_DOLLARS = 50  # lower than LIP's 300 since
-            # FLB long-tail markets often have low recent activity but
-            # high OI (settling-soon politics).
+            # Audit-30 P5: lowered $50 → $20. Research backing (Bürgi
+            # 2026 Table 6): lowest-volume quintile has HIGHEST residual
+            # mispricing ψ — FLB edge per trade is actually GREATER on
+            # low-volume markets. The $50 default was inherited from
+            # kalshi-flb's LIP-style MM scanner; FLB's directional
+            # one-shot use case doesn't need the same liquidity floor.
+            # Adverse-selection defense lives in the spread cap (5¢)
+            # and excluded-series list (114 prefixes). A truly toxic
+            # market — informed seller, news pending — usually shows
+            # either a wide spread (cap kicks in) or sits in an
+            # excluded microstructure series. $20 keeps SOME volume
+            # signal to filter completely-dead markets while admitting
+            # the long-tail politics / sports markets where Bürgi's
+            # residual is strongest. n=28 settled live FLB fills run
+            # 93% hit rate post audit-26 exclusions; admitting marginal
+            # markets in that regime is +EV unless adverse-selection
+            # cost on the new entries exceeds ~$0.03/contract — which
+            # the spread cap already prevents.
+            FLB_MIN_VOL_24H_DOLLARS = 20
 
             def _is_flb_eligible(m: Market) -> bool:
                 if m.status not in ("active", "open"):
@@ -2591,6 +2681,42 @@ class Runner:
         market = self._markets.get(qr.market_ticker)
         if market is None:
             return
+        # Audit-30 P11: Kalshi scheduled maintenance gate. Every
+        # Thursday 3-5 AM ET (and during rare exchange pauses)
+        # /exchange/status reports trading_active=False (trading pause)
+        # OR exchange_active=False (the rarer "intensive" exchange pause
+        # that intermittently appears mid-window). EITHER False means
+        # place/amend orders is REJECTED venue-side per Kalshi docs
+        # (research/kalshi_docs/getting_started/maintenance_and_pauses.md
+        # table: "Place / amend orders: No" for both pause types).
+        # Skip placement so the bot doesn't burn API budget + log noise
+        # + stranded 'rejected_venue_error' rows during the 2hr window.
+        # Resumes automatically when the next 5-min poll sees BOTH flip
+        # back to True. PM orders use a separate venue path and are not
+        # affected by Kalshi status.
+        order_venue_preview = getattr(market, "venue", "kalshi") or "kalshi"
+        _ka_trading = getattr(self, "_kalshi_trading_active", True)
+        _ka_exchange = getattr(self, "_kalshi_exchange_active", True)
+        if (
+            order_venue_preview == "kalshi"
+            and (not _ka_trading or not _ka_exchange)
+        ):
+            if not getattr(self, "_kalshi_pause_logged", False):
+                logger.warning(
+                    "kalshi_trading_paused_skip_orders",
+                    extra={
+                        "ticker": qr.market_ticker,
+                        "trading_active": _ka_trading,
+                        "exchange_active": _ka_exchange,
+                        "note": (
+                            "Trading paused (scheduled maintenance or "
+                            "exchange outage). New-order placement "
+                            "suspended; resting orders remain on book."
+                        ),
+                    },
+                )
+                self._kalshi_pause_logged = True
+            return
         # In v1 we translate a QuoteRequest into a single buy/sell order
         # per side at the requested price. The aggregator's fair_value
         # is treated as the limit; if urgency is 'maker_only' we set
@@ -3623,9 +3749,14 @@ class Runner:
                     new_trading = bool(status.get("trading_active", True))
                     new_exchange = bool(status.get("exchange_active", True))
                     prev_trading = getattr(self, "_kalshi_trading_active", True)
+                    prev_exchange = getattr(self, "_kalshi_exchange_active", True)
                     self._kalshi_trading_active = new_trading
                     self._kalshi_exchange_active = new_exchange
-                    if prev_trading != new_trading:
+                    # State change = either flag flipped. Resume = both
+                    # are True now AND at least one was False before.
+                    prev_paused = not (prev_trading and prev_exchange)
+                    now_paused = not (new_trading and new_exchange)
+                    if prev_paused != now_paused:
                         logger.info(
                             "kalshi_trading_status_changed",
                             extra={
@@ -3636,10 +3767,23 @@ class Runner:
                                 ),
                             },
                         )
+                        # Audit-30 P11: reset one-shot warning flag so the
+                        # next pause window starts cleanly. We log a single
+                        # WARN at pause start and a single INFO at resume.
+                        if not now_paused:
+                            self._kalshi_pause_logged = False
+                            logger.warning(
+                                "kalshi_trading_resumed",
+                                extra={
+                                    "trading_active": new_trading,
+                                    "exchange_active": new_exchange,
+                                },
+                            )
                     # Audit-22b H6: feed status into WS so reconnect
-                    # noise is suppressed during maintenance.
+                    # noise is suppressed during maintenance. Quiet mode
+                    # fires for either kind of pause.
                     try:
-                        self.ws.set_quiet_mode(not new_trading)
+                        self.ws.set_quiet_mode(now_paused)
                     except Exception:
                         pass
                 except Exception:
@@ -3870,6 +4014,17 @@ class Runner:
                         "kalshi_ws_alive": kalshi_ws_alive,
                         "pm_ws_alive": pm_ws_alive,
                         "pm_enabled": self._pm_enabled,
+                        # Audit-30 P11: surface exchange-status so
+                        # STATE.md / dashboard can show "Kalshi paused
+                        # for scheduled maintenance" instead of looking
+                        # silently dead during the Thursday 3-5 AM ET
+                        # window.
+                        "kalshi_trading_active": bool(
+                            getattr(self, "_kalshi_trading_active", True)
+                        ),
+                        "kalshi_exchange_active": bool(
+                            getattr(self, "_kalshi_exchange_active", True)
+                        ),
                     },
                 )
             except Exception:

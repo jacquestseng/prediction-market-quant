@@ -859,6 +859,23 @@ EXCLUDED_SERIES_PREFIXES = (
     "KXHIGH",          # city daily high temperature (weather; Le 2026 P3)
     "KXLOW",           # city daily low temperature
     "KXRAIN",          # city daily rain markets
+    # Audit-30 P10 (2026-05-20): multi-day conjunction markets violate
+    # the binary favorite-longshot assumption Bürgi was empirically
+    # validated on. KXTRUMPPHOTO-26MAY24 ("Will Trump be photographed
+    # every day this week (5/18-5/24)?") resolves YES iff a Getty
+    # editorial photo exists for ALL 7 days. As days pass with
+    # successful photos, the conditional probability of YES winning
+    # RISES (one less risk-day remaining) — our long-NO position has
+    # NEGATIVE theta. Pre-fix the bot saw "favorite at $0.77, sell
+    # longshot at $0.23" and triggered without modeling the time-
+    # varying conjunction probability. The 2026-05-19 entry on
+    # KXTRUMPPHOTO-26MAY24 (-7 contracts) is sitting at -$0.88 MTM as
+    # YES drifted $0.23 → $0.36 over 36h — the structural negative-
+    # theta playing out in real time. Excluded to prevent future
+    # entries; the existing position rides to settle. KXTRUMPPHOTOB is
+    # the variant for the next week's market.
+    "KXTRUMPPHOTO",    # Trump photographed EVERY day in N-day window
+    "KXTRUMPPHOTOB",   # sister variant (next week)
 )
 
 

@@ -633,8 +633,15 @@ def cmd_ingest_settlements(args) -> int:
 
 def _paper_settlement_backfill_sync() -> int:
     """Read /v2/markets.result for open paper positions on finalized
-    markets; insert synthetic resolution rows."""
+    markets; insert synthetic resolution rows.
+
+    Audit-30 P1: safe to call from a running event loop. Pre-fix used
+    bare `asyncio.run(_backfill())` which raised RuntimeError when
+    invoked from supervisor `_emit_health`; the wrapping try/except
+    swallowed it and the supervisor silently never backfilled.
+    """
     import asyncio
+    import concurrent.futures
     from datetime import datetime, timezone
     from src.core import db
     from src.core.positions import list_positions
@@ -674,7 +681,16 @@ def _paper_settlement_backfill_sync() -> int:
         await cli.aclose()
         return n
 
-    return asyncio.run(_backfill())
+    try:
+        asyncio.get_running_loop()
+        running = True
+    except RuntimeError:
+        running = False
+    if not running:
+        return asyncio.run(_backfill())
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+        fut = ex.submit(lambda: asyncio.run(_backfill()))
+        return fut.result(timeout=120)
 
 
 def cmd_doctor(args) -> int:

@@ -5732,18 +5732,25 @@ def _lip_drilldown_html() -> str:
     inventory_rows: list[list[str]] = []
     try:
         with db.cursor() as c:
+            # Audit-30 P2: exclude settled markets (LEFT JOIN
+            # market_resolutions IS NULL) so the "inventory" panel
+            # shows only currently-open lip_mm exposure, matching the
+            # state_writer fix.
             c.execute(
-                "SELECT market_ticker,"
+                "SELECT f.market_ticker,"
                 "  SUM(CASE"
-                "    WHEN action='buy'  AND side='yes' THEN  qty"
-                "    WHEN action='buy'  AND side='no'  THEN -qty"
-                "    WHEN action='sell' AND side='yes' THEN -qty"
-                "    WHEN action='sell' AND side='no'  THEN  qty"
+                "    WHEN f.action='buy'  AND f.side='yes' THEN  f.qty"
+                "    WHEN f.action='buy'  AND f.side='no'  THEN -f.qty"
+                "    WHEN f.action='sell' AND f.side='yes' THEN -f.qty"
+                "    WHEN f.action='sell' AND f.side='no'  THEN  f.qty"
                 "    ELSE 0 END) AS net_yes,"
                 "  COUNT(*) AS n"
-                " FROM fills"
-                " WHERE module_id='lip_mm'"
-                " GROUP BY market_ticker"
+                " FROM fills f"
+                " LEFT JOIN market_resolutions r"
+                "   ON r.market_ticker = f.market_ticker"
+                " WHERE f.module_id='lip_mm'"
+                "   AND r.market_ticker IS NULL"
+                " GROUP BY f.market_ticker"
                 " HAVING net_yes != 0"
                 " ORDER BY ABS(net_yes) DESC"
                 " LIMIT 10"
