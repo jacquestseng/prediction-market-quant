@@ -853,6 +853,54 @@ load-bearing for any LIP-related work).
   tests passing** (696 + 4 Mentions). Pre-existing flaky
   unchanged.
 
+  **P17 timing-semantics clarification + deployment verification
+  (2026-05-21).** Operator asked: "for sports and other events,
+  is it min ttr or time before match — make sure it's optimized."
+  Verified empirically by probing live Kalshi /get_market on a
+  representative market per category and inspecting the
+  `expected_expiration_time` field:
+
+  | Market type | eet | Effective deadline | Floor meaning |
+  |---|---|---|---|
+  | Tennis (KXATPMATCH, KXITFMATCH) | MATCH START | match start | "≥6h before match begins" |
+  | Multi-day series (KXNBASERIES) | SERIES END | series end | "≥6h before series ends" (always true) |
+  | Hearing mention (KXHEARINGMENTION) | HEARING START | hearing start | "≥4h before hearing convenes" |
+  | Politics deadline (KXAIREVIEW) | latest sibling | close_time (earlier) | "≥1h before deadline" |
+  | Companies (KXSPACEXCOUNT) | month-end | month-end | "≥1h before month-end" |
+
+  Conclusion: `MIN_TTR_MINUTES` is semantically "time until the
+  binding deadline" via `min(close_time, eet)` (see
+  src/core/deadlines.py). For scheduled-event sports the binding
+  deadline IS match start, so the 6h Sports floor functionally
+  means "must be ≥6h BEFORE the match begins." For multi-day
+  series the floor doesn't bind. For deadline-style markets it
+  means "must be ≥60min before the announcement."
+
+  Also discovered (Kalshi-quirk): close_time is pulled in
+  dynamically as events approach. KXITFMATCH-MUESUL had
+  close_time = 2026-06-04 at market-open, narrowed to
+  2026-05-21T10:19 (~event-end) by the time the bot checked
+  again. The `min(close, eet)` design handles this — binding
+  deadline always tracks the EARLIER of the two, so as Kalshi
+  tightens close_time the effective deadline tightens with it
+  and the gate self-tightens.
+
+  No code changes from P17 beyond a clarifying docstring block
+  in flb_config.py CATEGORY_MIN_TTR_MINUTES section. Operator
+  now has an unambiguous mental model.
+
+  **Bot deployment confirmation**: supervisor PID 34240,
+  started 2026-05-21T10:36:18Z, AFTER all P12-P16 commits
+  landed (latest P16 at 10:33:16Z, 3 minutes earlier). All
+  on-disk module mtimes precede process start, so Python's
+  module loader picked up the latest bytecode. First
+  post-restart heartbeat at 10:36:20 with TA/EA fields
+  populated and full 14-field schema confirms audit-30 P11
+  and later changes are active. **All P12-P17 fixes are
+  live in the running bot.**
+
+  **Suite: 700 tests passing.**
+
   **P12 FLB TTR uses expected_expiration_time when shorter
   (2026-05-21).** Caught via live regression:
   KXATPCHALLENGERMATCH-26MAY21MUKGRA-GRA (Mukund vs Gray

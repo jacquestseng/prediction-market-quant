@@ -396,7 +396,43 @@ def lifecycle_priority(ttr_days: float) -> float:
 TUNED_MIN_TTR_MINUTES = 60
 
 
-# ---- CATEGORY-AWARE TTR FLOOR (audit-30 P15) -----------------------------
+# ---- CATEGORY-AWARE TTR FLOOR (audit-30 P15 / P16) -----------------------
+#
+# SEMANTICS OF "TTR" IN THIS BOT (audit-30 P17 clarification):
+# ----------------------------------------------------------------
+# TTR = "time until the binding deadline", computed by
+# `_time_horizon_acceptable` as:
+#   minutes = (effective_deadline - now) / 60
+# where `effective_deadline` = min(close_time, expected_expiration_time)
+# (see src/core/deadlines.py).
+#
+# What "binding deadline" means PER MARKET TYPE:
+#   - Tennis single-match (Sports, can_close_early=True):
+#       eet = MATCH START time; close_time = tournament-end fallback.
+#       effective_deadline = match start. TTR = "minutes until match
+#       starts." MIN_TTR=360 ⇒ "must be ≥6h BEFORE the match begins."
+#       Verified empirically on KXATPMATCH-26MAY21BUSHUM-HUM:
+#       eet=2026-05-21T13:00Z = match start.
+#   - NBA series-score / IPL playoff / championship (Sports, multi-day):
+#       eet = SERIES END date; close_time same. effective_deadline =
+#       series end. TTR = "minutes until series completes." MIN_TTR=360
+#       always satisfied (these are days out).
+#   - Hearing-tied mention (Mentions, can_close_early=True):
+#       eet = HEARING START time. effective_deadline = hearing start.
+#       MIN_TTR=240 ⇒ "must be ≥4h before the hearing convenes."
+#   - Politics deadline (e.g., "Will Trump sign EO by Jun 1?"):
+#       close_time = the strike-specific deadline (Jun 1 03:59Z).
+#       eet = LATEST expiration across all event siblings (Jan 1, 2027).
+#       effective_deadline = close_time (the earlier of the two).
+#       TTR = "minutes until the deadline."
+#   - Companies (e.g., KXSPACEXCOUNT month-end count):
+#       close_time = month-end; eet = same. TTR = "minutes until
+#       month-end." Static announcement regime, 60-min floor sufficient.
+#
+# A maker quote at TTR=400min on a tennis market means "the match starts
+# in 6h 40m". This is OUTSIDE the toxic 0-3h pre-match warmup window
+# where lineup announcements, scratches, and sharp warmup-observation
+# arrive faster than Kalshi prices update.
 #
 # The 60-min global floor is correct for politics deadlines, scheduled
 # launches (SpaceX), and any market whose resolution is a static announce
