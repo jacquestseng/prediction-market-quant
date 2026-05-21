@@ -292,6 +292,49 @@ class FLBResidualStrategy(Strategy):
         # Skip Le 2026 opposite-bias categories for FLB-flavored signals.
         return not is_le_opposite_direction_bias_category(market.category)
 
+    # ---- Effective deadline (audit-30 P12) ----
+    # Kalshi can-close-early markets (sports matches, scheduled events,
+    # launches) carry TWO horizons: `close_time` = the trading-stop
+    # deadline (often the END of a tournament / monthly window, days
+    # to weeks out), and `expected_expiration_time` (in market.raw) =
+    # when Kalshi expects the underlying event to settle. For an ATP
+    # Challenger quarterfinal `close_time` can be 14d (tournament-final
+    # date) while `expected_expiration_time` is 30 min (match start).
+    #
+    # Pre-fix all FLB TTR math used `close_time`, so a 30-min tennis
+    # match looked like a 14-day market: MIN_TTR (60min) didn't bind,
+    # the lifecycle multiplier gave full Kelly, and the bot entered
+    # at a stale pre-game mid right before live action took over.
+    # KXATPCHALLENGERMATCH-26MAY21MUKGRA-GRA caught this — entered at
+    # $0.81 at 09:04 UTC, match at 09:30 UTC, bot saw 14d horizon and
+    # full-Kelly'd; price collapsed to $0.44 during live play.
+    #
+    # Fix: when raw.expected_expiration_time is set AND earlier than
+    # close_time, use it. Trading stops at close_time (so the market
+    # is still tradeable) but the bot's CAPITAL-AT-RISK window is
+    # bounded by when the outcome materially resolves — that's the
+    # expected expiration. Belt-and-braces: fall back to close_time
+    # if the field is missing or unparseable.
+    def _effective_deadline(self, market: Market) -> Optional[datetime]:
+        """Return the SHORTER of close_time and expected_expiration_time
+        (when present). For most markets these are identical and this
+        returns close_time unchanged."""
+        close = market.close_time or market.expiration_time
+        raw = getattr(market, "raw", None) or {}
+        eet_raw = raw.get("expected_expiration_time")
+        if not eet_raw:
+            return close
+        try:
+            # Kalshi serves ISO-8601 with 'Z' suffix; parse defensively.
+            eet = datetime.fromisoformat(str(eet_raw).replace("Z", "+00:00"))
+            if eet.tzinfo is None:
+                eet = eet.replace(tzinfo=timezone.utc)
+        except (ValueError, TypeError):
+            return close
+        if close is None:
+            return eet
+        return min(close, eet)
+
     # ---- Universe contribution (audit-9.6) ----
     # FLB wants markets in [FAVORITE_MIN_PRICE, FAVORITE_MAX_PRICE]
     # OR the symmetric mirror [LONGSHOT_MIN_PRICE, LONGSHOT_MAX_PRICE]
@@ -443,7 +486,8 @@ class FLBResidualStrategy(Strategy):
         # the quote is computed. Tier ceiling is TIER_MAX_SPREAD_CENTS
         # (uniform 3¢) per BDW p.27 maker-return math.
         from src.strategies.flb_config import TIER_MAX_SPREAD_CENTS
-        deadline = market.close_time or market.expiration_time
+        # Audit-30 P12: use effective deadline (early-close aware).
+        deadline = self._effective_deadline(market)
         if deadline is not None:
             now = datetime.now(timezone.utc)
             ttc_hours = max(0, (deadline - now).total_seconds() / 3600.0)
@@ -813,9 +857,9 @@ class FLBResidualStrategy(Strategy):
         # Audit-24 P14: status gate. If trading has stopped, no entry.
         if market.status not in ("active", "open"):
             return False
-        # Prefer close_time (trading stops) over expiration_time
-        # (Kalshi's outcome-determination deadline, often days later).
-        deadline = market.close_time or market.expiration_time
+        # Audit-30 P12: prefer expected_expiration_time when shorter
+        # (early-close markets like tennis). See _effective_deadline.
+        deadline = self._effective_deadline(market)
         if deadline is None:
             # Fail-CLOSED: refuse to trade markets with no deadline data.
             return False
@@ -918,8 +962,10 @@ class FLBResidualStrategy(Strategy):
         multiplier. Returns None if no deadline can be resolved
         (matches the fail-CLOSED posture of the annualized-EV gate).
         Uses close_time first (capital lockup deadline per audit-24 P14)
-        and falls back to expiration_time."""
-        deadline = market.close_time or market.expiration_time
+        and falls back to expiration_time. Audit-30 P12: prefer
+        expected_expiration_time when shorter (tennis / scheduled events).
+        """
+        deadline = self._effective_deadline(market)
         if deadline is None:
             return None
         now = datetime.now(timezone.utc)
@@ -944,8 +990,11 @@ class FLBResidualStrategy(Strategy):
         understated the annualized EV by a 6x factor for KXVOTEHUB-
         TRUMPUPDOWN-class markets, letting marginal trades through
         the 5% gate when their true lockup was actually 1 day.
+        Audit-30 P12: use _effective_deadline so early-close markets
+        (tennis, scheduled events) get the SHORTER horizon, which is
+        the right denominator for annualization.
         """
-        deadline = market.close_time or market.expiration_time
+        deadline = self._effective_deadline(market)
         if deadline is None:
             return False
         now = datetime.now(timezone.utc)
@@ -964,8 +1013,8 @@ class FLBResidualStrategy(Strategy):
         # Tight SE => high base confidence; SE 0.005 -> 0.95, SE 0.05 -> 0.5
         se = cal.win_rate_se
         base = max(0.4, min(0.95, 1.0 - 5.0 * se))
-        # Audit-24 P14: prefer close_time over expiration_time.
-        deadline = market.close_time or market.expiration_time
+        # Audit-24 P14 + audit-30 P12: effective deadline (early-close aware).
+        deadline = self._effective_deadline(market)
         if deadline is None:
             return base
         now = datetime.now(timezone.utc)
@@ -981,8 +1030,8 @@ class FLBResidualStrategy(Strategy):
         return base
 
     def _horizon(self, market: Market) -> int:
-        # Audit-24 P14: prefer close_time over expiration_time.
-        deadline = market.close_time or market.expiration_time
+        # Audit-24 P14 + audit-30 P12: effective deadline (early-close aware).
+        deadline = self._effective_deadline(market)
         if deadline is None:
             return 7 * 86400
         now = datetime.now(timezone.utc)
