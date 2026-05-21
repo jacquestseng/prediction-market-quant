@@ -142,3 +142,42 @@ def test_companies_category_unaffected():
                    expected_in_hours=2.0)
     s = _strategy()
     assert s._time_horizon_acceptable(m) is True
+
+
+# ---- Audit-30 P16: Mentions category (4h floor) -----------------------
+
+
+def test_mentions_3h_out_blocked():
+    """KXHEARINGMENTION class: hearing in 3h. Pre-event info-arrival
+    window (transcription services, live listeners). Blocked by 4h
+    Mentions floor."""
+    m = _mk_market(close_in_hours=24, category="Mentions",
+                   expected_in_hours=3.0)
+    s = _strategy()
+    assert s._time_horizon_acceptable(m) is False
+
+
+def test_mentions_5h_out_admitted():
+    """5h before scheduled hearing: clears the 4h Mentions floor.
+    Day-before overnight entries (12-24h) also admitted."""
+    m = _mk_market(close_in_hours=24, category="Mentions",
+                   expected_in_hours=5.0)
+    s = _strategy()
+    assert s._time_horizon_acceptable(m) is True
+
+
+def test_mentions_window_market_admitted():
+    """KXTRUMPMENTION-style window mentions (24h cumulative window,
+    no specific scheduled event): typically have TTC = 6-12h to
+    end-of-day midnight. 8h TTC clears the 4h floor."""
+    m = _mk_market(close_in_hours=8.0, category="Mentions",
+                   expected_in_hours=8.0)
+    s = _strategy()
+    assert s._time_horizon_acceptable(m) is True
+
+
+def test_mentions_floor_lower_than_sports():
+    """Sports = 6h, Mentions = 4h. Sanity that they're distinct."""
+    from src.strategies.flb_config import CATEGORY_MIN_TTR_MINUTES
+    assert CATEGORY_MIN_TTR_MINUTES.get("Sports") == 6 * 60
+    assert CATEGORY_MIN_TTR_MINUTES.get("Mentions") == 4 * 60

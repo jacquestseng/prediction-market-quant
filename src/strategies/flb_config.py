@@ -437,6 +437,25 @@ TUNED_MIN_TTR_MINUTES = 60
 # negative cumulative edge in future audits.
 CATEGORY_MIN_TTR_MINUTES = {
     "Sports": 6 * 60,
+    # P16 add: scheduled-event mention markets (hearings, debates, SOTU,
+    # press conferences) have the same toxic 0-3h pre-event regime as
+    # Sports. KXHEARINGMENTION-26MAY21-ATC is a live example: hearing
+    # tomorrow at 14:00 UTC; final 1-3h before the hearing starts is
+    # when real-time transcription services and live listeners know
+    # outcomes as they happen, while our maker quote sits stationary.
+    #
+    # WINDOW mentions (KXTRUMPMENTION — "will Trump mention X today
+    # over a 24h window") are NOT scheduled-event-tied and the
+    # last-N-hour info regime doesn't apply — news arrival is the
+    # relevant signal, which is already gated by news_killswitch
+    # (audit-26 MIN_KEYWORD_MATCHES=3 + 300s cooldown).
+    #
+    # 4h chosen as a moderate floor: blocks the worst pre-hearing
+    # window without losing the all-day TRUMPMENTION trading window
+    # (which has been empirically profitable per audit-26 — 11 fills,
+    # 100% hit, +$6.56 net). Conservative; tighten if hearing-style
+    # mention trades show negative cumulative edge in future audits.
+    "Mentions": 4 * 60,
 }
 
 
@@ -927,10 +946,6 @@ def is_excluded_series(market_ticker: str) -> bool:
     """True if the market's series is in the excluded set. Uses
     longest-prefix-match semantics (kalshi-flb's `is_excluded`)."""
     return any(market_ticker.startswith(p) for p in EXCLUDED_SERIES_PREFIXES)
-
-# Source pointer
-PARAM_SEARCH_FILE = "logs/flb_param_search_20260506T202930Z.json"
-
 
 # ---- Per-band Bürgi targets (kill criterion thresholds) ----
 # Used by src/core/kill_criteria.check_flb_residual to decide whether the

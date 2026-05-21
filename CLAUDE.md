@@ -799,6 +799,60 @@ load-bearing for any LIP-related work).
   **Suite: 696 tests passing** (691 + 8 sports - 3 reused
   pins). Pre-existing flaky unchanged.
 
+  **P16 timing-edge extension + cleanup (2026-05-21).**
+
+  *Mentions category gating.* Deep-dive identified a class
+  of "scheduled-event mention" markets (KXHEARINGMENTION,
+  KXSOTUMENTION, KXDEBATEMENTION) with the same toxic
+  0-3h pre-event regime as Sports — real-time transcription
+  services and live listeners know outcomes as words are
+  spoken, while our maker quote sits stationary.
+  KXHEARINGMENTION-26MAY21-ATC (filled at 28h TTE, hearing
+  next day) wouldn't have been blocked — but a hypothetical
+  same-day 2h-pre-hearing entry would. Added Mentions: 4h
+  to CATEGORY_MIN_TTR_MINUTES. Chose 4h (not 6h like Sports)
+  because window-mention markets (KXTRUMPMENTION cumulative
+  24h "will Trump mention X today") need to allow entries
+  within the trading window — those are NOT scheduled-event-
+  tied and their info regime is already handled by
+  news_killswitch. The 4h floor catches the hearing-imminent
+  toxic window without killing window-mention alpha.
+
+  *Other categories analyzed*: Politics-general (deadlines,
+  certifications), Macro (CPI/FOMC at fixed times),
+  Companies (M&A days-long pre-event window), Tech and
+  Worldview (gradual continuous info flow) — all keep the
+  60-min global floor. Reason: no asymmetric pre-event
+  info-arrival window where sharps know more than the price
+  in the final hours. Climate/Weather/Entertainment/Crypto
+  already excluded entirely via Le 2026 + EXCLUDED_SERIES_
+  PREFIXES.
+
+  *Dead code removed*: `PARAM_SEARCH_FILE` constant in
+  flb_config.py (pointed at a 2026-05-06 backtest log,
+  zero callers). Audit confirmed no other dead code in
+  src/ — `politics_compression_window` and `clv_vs_
+  closing_line_summary` alias are intentionally retained
+  per CLAUDE.md documentation breadcrumbs.
+
+  *Maker-order sizing observation*: operator noted resting
+  orders look smaller than usual. Investigation showed
+  this is correct cap-binding behavior, not a bug.
+  Bankroll ~$330; per-event cap (5%) = $16.50 → max ~17-22
+  contracts per market depending on price. After per-event
+  cap is hit, refresh attempts return `rejected_cap`
+  (audit-23.9 streak suppression activates after a few
+  rejections). Lifecycle multiplier (audit-25) further
+  shrinks Kelly to 0.4× for sub-hour TTR markets. Net:
+  fill sizes 1-16 contracts per shot, consistent with
+  cap math. The 28 `rejected_cap` rows seen in the
+  last 24h are evidence the cap is doing its job.
+
+  4 new tests in tests/test_sports_min_ttc.py for the
+  Mentions floor + floor-ordering sanity. **Suite: 700
+  tests passing** (696 + 4 Mentions). Pre-existing flaky
+  unchanged.
+
   **P12 FLB TTR uses expected_expiration_time when shorter
   (2026-05-21).** Caught via live regression:
   KXATPCHALLENGERMATCH-26MAY21MUKGRA-GRA (Mukund vs Gray
