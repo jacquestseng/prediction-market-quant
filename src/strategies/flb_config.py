@@ -396,6 +396,50 @@ def lifecycle_priority(ttr_days: float) -> float:
 TUNED_MIN_TTR_MINUTES = 60
 
 
+# ---- CATEGORY-AWARE TTR FLOOR (audit-30 P15) -----------------------------
+#
+# The 60-min global floor is correct for politics deadlines, scheduled
+# launches (SpaceX), and any market whose resolution is a static announce
+# (CPI release at 8:30 ET, Trump signing/not by Jun 1, etc.). For these the
+# closer to deadline we get, the LESS uncertainty remains — exactly the
+# regime where Bürgi's residual edge realises cleanly.
+#
+# It's WRONG for Sports — specifically scheduled-event markets where
+# resolution requires an actual game/match to PLAY. The 0-3h pre-event
+# window is when:
+#   (a) Lineup announcements, scratches, withdrawals arrive (Kalshi
+#       isn't a real-time newswire — sharps know first).
+#   (b) Sharp money positions on warmup observation (e.g. obvious knee
+#       injury during pre-match hit).
+#   (c) The bot's MAKER quote sits stationary while informed flow
+#       crosses it from the wrong side — textbook adverse selection.
+# A 60-min floor still admits our quote into this zone. Lifting it to
+# ~4-6h matches "skip the pre-event info-arrival window."
+#
+# Sports markets that span MULTI-DAY (NBA series-score, IPL playoff
+# qualification, championship outcome) are NOT subject to the same
+# info-flow regime — they resolve over days, not minutes. The TTC of
+# those markets is naturally large (>24h) so the floor doesn't bind.
+#
+# Live regression that motivated this floor:
+#   KXATPCHALLENGERMATCH-26MAY21MUKGRA-GRA (Gray vs Mukund): bot
+#     bought YES at $0.81 with 26min TTE — quoted into the warm-up
+#     info zone, price collapsed to $0.44 during live play before
+#     recovering to settle YES. Won by luck, not by edge.
+#   KXITFMATCH-26MAY21MUESUL-MUE (Mueller vs Sultanov): bot bought
+#     NO (favorite) at $0.90 with 4h09m TTE — would have been
+#     blocked by a 6h Sports floor. Pre-fix passed the 60-min gate.
+#
+# Default: 6 hours. Sized to (a) firmly clear the typical 1-3h
+# warm-up info zone, (b) admit "tomorrow's match" entries seen
+# overnight (TTC = 12-24h), (c) admit multi-day sports markets
+# unchanged. Operator can tighten this if Sports trades show
+# negative cumulative edge in future audits.
+CATEGORY_MIN_TTR_MINUTES = {
+    "Sports": 6 * 60,
+}
+
+
 # ---- TIER-AWARE FILTER CHAIN (session-19 port from kalshi-flb) ----
 #
 # Ported from kalshi-flb/config/strategy.yaml after a deep audit of

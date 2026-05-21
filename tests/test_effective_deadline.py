@@ -112,12 +112,14 @@ def test_time_horizon_gate_blocks_imminent_tennis():
 
 
 def test_time_horizon_gate_admits_distant_tennis():
-    """Match scheduled hours out (e.g., booked for tomorrow's session):
-    horizon is acceptable. Boundary: 90 min in the future, well above
-    MIN_TIME_TO_RESOLUTION_MINUTES (60)."""
+    """Match scheduled hours out: horizon is acceptable. Boundary set
+    to 7h — clears both the 60-min global floor AND the 6-hour Sports
+    floor introduced in audit-30 P15 (Sports category has a stricter
+    cutoff because pre-event info-arrival makes maker quotes toxic in
+    the 0-3h window before a sports event)."""
     now = datetime.now(timezone.utc)
     close = now + timedelta(days=14)
-    eet = (now + timedelta(minutes=90)).isoformat().replace("+00:00", "Z")
+    eet = (now + timedelta(hours=7)).isoformat().replace("+00:00", "Z")
     m = _mk_market(close_time=close, expected_expiration_time=eet)
     s = _strategy()
     assert s._time_horizon_acceptable(m) is True

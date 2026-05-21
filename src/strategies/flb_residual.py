@@ -55,6 +55,7 @@ from src.strategies.flb_config import (
     TUNED_MAX_TTR_DAYS,
     TUNED_MIN_ANNUALIZED_EV_PCT,
     TUNED_MIN_TTR_MINUTES,
+    CATEGORY_MIN_TTR_MINUTES,
     edge_floor_for,
     is_excluded_series,
     lifecycle_multiplier,
@@ -840,7 +841,19 @@ class FLBResidualStrategy(Strategy):
         if seconds < 0:
             return False
         minutes = seconds / 60.0
-        if minutes < self.MIN_TIME_TO_RESOLUTION_MINUTES:
+        # Audit-30 P15: category-aware MIN_TTR. Sports markets need a
+        # higher floor (6h default) to skip the pre-event info-arrival
+        # window where lineup announcements, scratches, and sharp
+        # warmup-observation flow cross our maker quotes adversely.
+        # Politics deadlines, launches, and macro releases are NOT
+        # subject to the same regime — they resolve via static
+        # announcement, not gameplay — so they retain the 60-min floor.
+        # See flb_config.CATEGORY_MIN_TTR_MINUTES for the rationale.
+        cat_floor = CATEGORY_MIN_TTR_MINUTES.get(
+            market.category or "", self.MIN_TIME_TO_RESOLUTION_MINUTES,
+        )
+        effective_floor = max(self.MIN_TIME_TO_RESOLUTION_MINUTES, cat_floor)
+        if minutes < effective_floor:
             return False
         days = seconds / 86400.0
         return days <= self.MAX_TIME_TO_RESOLUTION_DAYS

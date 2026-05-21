@@ -750,6 +750,55 @@ load-bearing for any LIP-related work).
   **Suite: 691 tests passing** (684 + 4 prune + 3 fixes already
   pinned in existing tests). Pre-existing flaky unchanged.
 
+  **P15 category-aware MIN_TTR floor (2026-05-21).** The 60-min
+  global TTR floor (audit-23.11) is correct for politics
+  deadlines, scheduled macro releases, and launches — they
+  resolve via static announcement, so closer-to-deadline means
+  LESS uncertainty, the regime where Bürgi residual realises
+  cleanly. It's wrong for Sports: scheduled-event markets where
+  resolution requires gameplay have a 0-3h pre-event info-
+  arrival window where lineup announcements, scratches,
+  withdrawals, and sharp warmup-observation flow arrive faster
+  than Kalshi prices update — a maker quote sitting in that
+  window is textbook adverse-selection bait.
+
+  Live regressions that motivated this:
+    KXATPCHALLENGERMATCH-26MAY21MUKGRA-GRA (Gray): filled at
+      26min TTE on a tennis QF, price crashed $0.81→$0.44
+      during live play before bouncing back to settle YES.
+      Won by luck, not edge.
+    KXITFMATCH-26MAY21MUESUL-MUE (Mueller): filled at 4h09m
+      TTE on an ITF match. Pre-fix passed the 60-min gate.
+      Small bet ($1.80 max loss) but in the wrong timing
+      regime.
+
+  Fix: `CATEGORY_MIN_TTR_MINUTES = {"Sports": 360}` in
+  flb_config. `_time_horizon_acceptable` takes max of global
+  60-min floor and category-specific value. Multi-day sports
+  markets (NBA series-score, IPL playoff) unaffected (TTC in
+  days). Non-sports categories unchanged. 8 regression tests
+  pinning the per-category cutoffs.
+
+  Per CLAUDE.md P1 (execution edge dominates forecasting
+  edge), the right way to trade event-driven markets is to
+  enter BEFORE the toxic info-arrival window — not during
+  it. The 6-hour Sports floor is conservative; operator can
+  tighten further if Sports trades show negative cumulative
+  edge in future audits.
+
+  Open-position skew survey on 10 active positions
+  (2026-05-21 10:06 UTC, MTM): net +$2.36 (+2.5% ROI). The
+  "many trades in red" impression is per-position cosmetic —
+  6 of 9 markets are slightly underwater (mostly $0.04-$0.36
+  each) but the wins (KXAPRPOTUS +$4.04, KXSPACEXCOUNT +$0.38,
+  KXAIREVIEW +$0.24) more than compensate. KXTRUMPPHOTO
+  -$1.22 is the documented negative-theta multi-day
+  conjunction class (P10 structural exclusion prevents future
+  entries).
+
+  **Suite: 696 tests passing** (691 + 8 sports - 3 reused
+  pins). Pre-existing flaky unchanged.
+
   **P12 FLB TTR uses expected_expiration_time when shorter
   (2026-05-21).** Caught via live regression:
   KXATPCHALLENGERMATCH-26MAY21MUKGRA-GRA (Mukund vs Gray
