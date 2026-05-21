@@ -606,7 +606,64 @@ load-bearing for any LIP-related work).
 
 - **audit-30 (2026-05-20 → 2026-05-21)** — Operator-driven hardening
   + Kalshi scheduled-maintenance handling + supervisor robustness
-  + a structural exclusion (KXTRUMPPHOTO multi-day conjunction).
+  + structural exclusion (KXTRUMPPHOTO) + FLB TTR fix for early-close
+  markets (P12).
+
+  **P12 FLB TTR uses expected_expiration_time when shorter
+  (2026-05-21).** Caught via live regression:
+  KXATPCHALLENGERMATCH-26MAY21MUKGRA-GRA (Mukund vs Gray
+  quarterfinal) entered at $0.81 at 09:04 UTC, match expected at
+  09:30 UTC — 26 min from fill to match start. FLB read
+  `close_time = 2026-06-04` (14 days, tournament-finals fallback)
+  and saw a long-TTR market: MIN_TTR (60min) didn't bind,
+  lifecycle multiplier gave full Kelly, edge_lo math used a 14-day
+  horizon. Match started, live action took over, Gray's price
+  collapsed $0.81 → $0.44. (It then settled back to $1.00 — won
+  +$1.14 realised — but that's variance, not vindication of the
+  filter.)
+
+  Fix: new `_effective_deadline(market)` helper in flb_residual.py
+  picks `min(close_time, raw['expected_expiration_time'])` when both
+  are present. Applied to 5 call-sites:
+  `_time_horizon_acceptable`, `_ttr_days`,
+  `_annualized_ev_acceptable`, the on_orderbook spread-tier
+  classification, and the `_confidence` / `_horizon` helpers. The
+  universe-level eligibility check (`_is_flb_eligible`) keeps
+  reading `close_time` (looser admission); strict gating happens
+  at quote-emit time. Defensive: malformed eet → fall back to
+  close_time, never raise. 8 new tests in
+  `tests/test_effective_deadline.py`. **677 tests passing**
+  (669 + 8).
+
+  **Deep-dive audit of the same bug class in other modules
+  (2026-05-21).** Same `close_time vs expected_expiration_time`
+  skew exists in:
+    - `lip_market_maker.py` (5 call-sites) — NEAR_EXPIRY_FLATTEN,
+      MAX_HORIZON, AS formula t_remaining, ann return, lifecycle
+      multiplier. **lip_mm is disabled AND paper-mode override:
+      no live-money exposure.**
+    - `triangular_arb.py` (1 call-site, `_event_ttr_days`).
+      **paper-mode override + series allowlist excludes
+      early-close markets (tennis/sports).** No live exposure.
+    - `cme_macro.py`: uses `expiration_time` for FOMC scheduling
+      — FOMC's expiration_time IS the announcement time, so
+      semantics are correct as-is. No bug.
+
+  Open-position skew survey on the 8 current FLB positions:
+    KXNBASERIESSCORE NYK40/NYK42: close=26.6d, eet=13.6d
+      (13-day skew — series will end at 4-7 games). Positions
+      already entered with the old TTR; future entries fixed.
+    KXAIREVIEW-26MAY-JUN01: eet=225d (cross-strike maximum),
+      close=10.77d. `min()` correctly picks close. No effect.
+    All other positions: skew ≤ 1 day. No material effect.
+
+  Conclusion: live-money path is clean post-P12. The disabled
+  modules (lip_mm, triangular_arb) carry the same bug for now
+  but are gated by the disabled / paper / allowlist combination.
+  Re-enable would require porting `_effective_deadline` to a
+  shared helper first — recorded as a follow-up.
+
+
 
   **P11 Kalshi maintenance gate (2026-05-21).** Live Kalshi state
   during the Thursday 3-5 AM ET window on 2026-05-21 was
