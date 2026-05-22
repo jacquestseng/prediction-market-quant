@@ -682,6 +682,72 @@ load-bearing for any LIP-related work).
   Two pre-existing flakes (`test_average_realised_filters_by_venue`,
   `test_sharpe_sortino_gated_at_low_daily_obs`) unchanged.
 
+  **P2 (2026-05-22, operator-triggered restart, root cause CAUGHT).**
+  Operator restarted via `pmq restart`. On the very first heartbeat
+  cycle of the new supervisor the audit-31 P1 diagnostic shim fired
+  a CRITICAL alert in `logs/supervisor.out.log`:
+
+  ```
+  [supervisor] CRITICAL: _emit_health coroutine died:
+  UnboundLocalError: cannot access local variable
+  'last_hourly_settlement' where it is not associated with a value.
+  ```
+
+  Root cause: `_emit_health`'s `nonlocal` declaration listed
+  `last_health_emit, last_daily_snapshot, last_state_refresh,
+  last_settlement_ingest, last_no_fills_check, last_wal_checkpoint`
+  but was MISSING `last_hourly_settlement` and `last_paper_autoclose`.
+  Python therefore treated those two names as local-to-`_emit_health`
+  (because the function also assigns to them later), and the read
+  at `if (time.monotonic() - last_hourly_settlement) > 900` —
+  which fires on the very first tick where the periodic block
+  enters this branch — raised `UnboundLocalError`. The exception
+  was swallowed by `gather(return_exceptions=True)` so `_emit_health`
+  died silently after one tick and stayed dead for the rest of the
+  supervisor's lifetime. This explains:
+
+  - `[supervisor] heartbeat tick #1` printed exactly once per
+    supervisor instance, then nothing.
+  - No `runner_crash` alerts for the 5+ runner restarts on
+    2026-05-21 (the supervisor's main-loop alert path was inside
+    the same gather; gather was still waiting on `proc.wait()`
+    so the alert never fired).
+  - Periodic ingest (15-min settlement, 5-min paper-autoclose,
+    hourly settlement) silently stopped. The dashboard didn't
+    notice because the audit-30 P9 `_operator_artifact_loop`
+    kept refreshing health.json + STATE.md from a separate path.
+
+  Fix: added both names to the `nonlocal` declaration. One-line
+  edit. The audit-31 P1 diagnostic shim caught it on the first
+  restart, exactly as designed.
+
+  Regression test: `tests/test_supervisor_nonlocal_completeness.py`
+  walks the AST of every nested coroutine in `_runner_lifecycle`
+  and asserts that any outer-scope name they assign to is
+  declared `nonlocal`. Two tests: one general (catches any
+  future `last_*` tracker added without nonlocal) and one
+  specific (pins `last_hourly_settlement` + `last_paper_autoclose`
+  explicitly). Both verified to fail on pre-fix code.
+
+  How long had this been broken? Hard to say — pre-fix there
+  was NO observability. The `last_hourly_settlement` name was
+  introduced in audit-22c (the "I2: hourly settlement ingest"
+  comment is on the variable's init). audit-30 P9 added the
+  `_operator_artifact_loop` fallback that masked the symptom
+  by keeping health.json fresh from a separate coroutine. So
+  `_emit_health` has likely been dying after tick #1 on every
+  supervisor restart since at least audit-22c (which would
+  also explain why "runner_crash" alerts have been sporadic).
+
+  **710 tests pass** (708 prior + 2 new nonlocal-completeness
+  tests). Same 2 pre-existing flakes.
+
+  **Deploy note**: the supervisor needs one more restart to
+  load the fix (the still-running supervisor PID 28188 has the
+  bug). After the next `pmq restart` we should see
+  `[supervisor] heartbeat tick #2`, `#3`, … climbing in
+  supervisor.out.log — confirmed-fix signal.
+
 - **audit-30 (2026-05-20 → 2026-05-21)** — Operator-driven hardening
   + Kalshi scheduled-maintenance handling + supervisor robustness
   + structural exclusion (KXTRUMPPHOTO) + FLB TTR fix for early-close

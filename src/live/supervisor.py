@@ -654,7 +654,20 @@ async def _runner_lifecycle() -> None:
                     pass
 
         async def _emit_health() -> None:
-            nonlocal last_health_emit, last_daily_snapshot, last_state_refresh, last_settlement_ingest, last_no_fills_check, last_wal_checkpoint
+            # Audit-31: `last_hourly_settlement` and `last_paper_autoclose`
+            # were missing from this nonlocal declaration. Python treats
+            # any assignment to a name inside a nested function as a NEW
+            # LOCAL unless explicitly declared nonlocal, so the reads at
+            # `if (time.monotonic() - last_hourly_settlement) > 900` (the
+            # FIRST tick where the periodic block enters this branch)
+            # raised UnboundLocalError because the local hadn't been
+            # initialised yet. The exception was swallowed by
+            # `gather(return_exceptions=True)` — `_emit_health` died
+            # silently after one tick and stayed dead for the entire
+            # supervisor lifetime. The audit-31 diagnostic shim caught
+            # it on the first restart after deployment, surfacing the
+            # exact missing-nonlocal name.
+            nonlocal last_health_emit, last_daily_snapshot, last_state_refresh, last_settlement_ingest, last_no_fills_check, last_wal_checkpoint, last_hourly_settlement, last_paper_autoclose
             global _SHUTDOWN_EVENT
             # Sentinel-file polling cadence — shorter than the main
             # heartbeat so `pmq stop` feels responsive (5s wait instead
