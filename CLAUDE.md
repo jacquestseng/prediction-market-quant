@@ -604,6 +604,84 @@ load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
 
+- **audit-31 (2026-05-22)** — Dashboard staleness UX + supervisor
+  observability hardening. Operator complaint: "dashboard data is
+  always stale." Root cause: the dashboard's single 180s
+  "supervisor down" threshold (audit-25 follow-up) triggered every
+  time the runner restarted (a clean restart takes 3-4 min of
+  universe hydration before the next heartbeat fires) — so every
+  few hours the dashboard flapped to RED, zeroed all WS/fill
+  counters, and felt completely broken even though the bot was
+  alive and trading.
+
+  **Two-tier heartbeat-staleness model** (`src/live/project_dashboard.py`):
+  - **<180s** fresh — green "healthy" beacon, real counters.
+  - **180-600s** stale — yellow "refreshing · last heartbeat Xs
+    ago" beacon, **last-known counters preserved**. Runner is
+    most likely mid-restart re-hydrating the watchlist; MTM /
+    positions / fills stay rendered so the page remains useful.
+  - **>600s** dead — red "supervisor down" beacon, counters
+    zeroed. At 10 missed cycles we genuinely believe the runner
+    is gone.
+
+  8 new regression tests in `tests/test_dashboard_staleness_tiers.py`
+  pin all three tiers + pin the thresholds so a future tightening
+  trips a test rather than silently re-creating the flapping.
+
+  **Investigation of underlying restart cadence** (no fix shipped,
+  diagnostic improvements only):
+  - 7 heartbeat gaps in the prior 24h, each 164-812s, all
+    correspond to runner restarts (verified via per-session
+    JSONL log birth times).
+  - Runner is dying SILENTLY mid-execution — no traceback in
+    `logs/live/session_*.jsonl`, no `runner_unhandled_exception`,
+    no `runner_max_seconds_reached`. Death point varies
+    (lip_refresh, ws_market_lifecycle handling, pm_watchlist_
+    refresh) — common signature is a normal log line followed by
+    an immediate file-truncation. Most likely OS-level process
+    kill (Windows Defender sweep, memory pressure, OOM,
+    external watchdog) or a native-code crash in a C extension
+    (httpx, websockets, sqlite3) bypassing Python's exception
+    machinery.
+  - Last 23h before today's 10:10 UTC restart was uniformly
+    stable, so the cadence is intermittent rather than constant.
+  - The audit-29 / audit-30 work fixed many subordinate issues
+    but didn't catch the root cause. Without a traceback the
+    only path forward is to instrument BEFORE the next death.
+
+  **Supervisor observability fix** (`src/live/supervisor.py`):
+  `_emit_health` was discovered to have died after `heartbeat
+  tick #1` and never recovered — silently swallowed by
+  `gather(return_exceptions=True)`. Symptom: only ONE supervisor-
+  prefixed line appeared in `supervisor.out.log` after startup,
+  no `runner_crash` alerts fired on subsequent runner deaths, and
+  the operator had no visibility into WHY observability went
+  dark. The audit-30 P9 `_operator_artifact_loop` kept
+  `health.json` + STATE.md current so the dashboard didn't
+  notice, but periodic ingest (settlement, daily snapshot, db
+  prune) silently stopped. Fix: wrap `_emit_health` and
+  `_operator_artifact_loop` in diagnostic shims that catch any
+  exception, print to supervisor.out, and fire a CRITICAL alert
+  (`supervisor_emit_health_died` /
+  `supervisor_artifact_loop_died`). Next time either dies we
+  get the exception type + message in the alerts table.
+
+  **Rotation-naming bug** (`src/live/supervisor.py:1406`).
+  `_log_path.with_suffix(".out.log.1")` was producing
+  `supervisor.out.out.log.1` (double `.out`) because
+  `Path.with_suffix` replaces only the FINAL suffix, not the
+  full filename. Fix: `_log_path.with_name("supervisor.out.log.1")`.
+  Renamed the existing misnamed file in-place.
+
+  **Cleanup**: removed 3 stale `logs/_pdf_*.txt` research scratch
+  files (704KB total, unreferenced from src/). The dashboard
+  process was also restarted to load the new staleness tier
+  code.
+
+  **714 tests pass** (706 prior + 8 new staleness-tier tests).
+  Two pre-existing flakes (`test_average_realised_filters_by_venue`,
+  `test_sharpe_sortino_gated_at_low_daily_obs`) unchanged.
+
 - **audit-30 (2026-05-20 → 2026-05-21)** — Operator-driven hardening
   + Kalshi scheduled-maintenance handling + supervisor robustness
   + structural exclusion (KXTRUMPPHOTO) + FLB TTR fix for early-close

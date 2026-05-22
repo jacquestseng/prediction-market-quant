@@ -1130,10 +1130,59 @@ async def _runner_lifecycle() -> None:
                             flush=True,
                         )
 
+        # Audit-31: wrap _emit_health + _operator_artifact_loop in
+        # diagnostic shims that surface an uncaught exception via a
+        # CRITICAL alert instead of silently disappearing into
+        # gather's return_exceptions buffer. Pre-fix symptom: the
+        # `heartbeat tick #1` print appeared ONCE in supervisor.out.log
+        # then nothing — _emit_health had died mid-iteration on an
+        # unwrapped exception and the operator had no way to know.
+        # Subsequent runner crashes still produced no `runner_crash`
+        # alert because the supervisor's main loop was waiting on
+        # proc.wait() inside the same gather. The wrap below makes
+        # those silent failures audible (critical alert + supervisor.out
+        # message) without changing correct-path behavior.
+        async def _emit_health_with_alert() -> None:
+            try:
+                await _emit_health()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                msg = (
+                    f"_emit_health coroutine died: "
+                    f"{type(exc).__name__}: {exc}. Observability of "
+                    f"periodic ingest + crash alerts is degraded; the "
+                    f"operator artifact loop continues to refresh "
+                    f"health.json + STATE.md. Restart supervisor to "
+                    f"recover."
+                )
+                print(f"[supervisor] CRITICAL: {msg}", flush=True)
+                try:
+                    alerts.critical("supervisor_emit_health_died", msg)
+                except Exception:
+                    pass
+
+        async def _operator_artifact_loop_with_alert() -> None:
+            try:
+                await _operator_artifact_loop()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                msg = (
+                    f"_operator_artifact_loop died: "
+                    f"{type(exc).__name__}: {exc}. health.json + "
+                    f"STATE.md will go stale until supervisor restart."
+                )
+                print(f"[supervisor] CRITICAL: {msg}", flush=True)
+                try:
+                    alerts.critical("supervisor_artifact_loop_died", msg)
+                except Exception:
+                    pass
+
         await asyncio.gather(
             _read_output(),
-            _emit_health(),
-            _operator_artifact_loop(),
+            _emit_health_with_alert(),
+            _operator_artifact_loop_with_alert(),
             proc.wait(),
             return_exceptions=True,
         )
@@ -1354,7 +1403,12 @@ def main() -> int:
             # jsonl logs anyway.
             try:
                 if _log_path.exists() and _log_path.stat().st_size > 10 * 1024 * 1024:
-                    rotated = _log_path.with_suffix(".out.log.1")
+                    # Audit-31: `_log_path.with_suffix(".out.log.1")`
+                    # replaced the FINAL suffix (`.log`) only, producing
+                    # `supervisor.out.out.log.1` instead of the intended
+                    # `supervisor.out.log.1`. Use `with_name` to set the
+                    # full filename and avoid the multi-suffix trap.
+                    rotated = _log_path.with_name("supervisor.out.log.1")
                     if rotated.exists():
                         rotated.unlink()
                     _log_path.rename(rotated)

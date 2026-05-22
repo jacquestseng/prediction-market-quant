@@ -1039,6 +1039,22 @@ def _health_beacon() -> str:
                 f'Run pmq start.">'
                 '<span class="pulse"></span>'
                 f'supervisor down · {sub}</span>')
+    if counters.get("supervisor_stale"):
+        # Heartbeat is older than ~one cycle but not yet "dead". The
+        # runner is most likely mid-restart and re-hydrating the
+        # universe (~3-4 min). Keep showing the last-known counters
+        # so the rest of the page stays useful; flag yellow so the
+        # operator knows the headline values aren't real-time.
+        age_s = counters.get("heartbeat_age_s")
+        sub = f"last heartbeat {int(age_s)}s ago" if age_s is not None else "stale heartbeat"
+        return ('<span class="health-beacon warn" '
+                f'title="heartbeat is {sub} — runner is likely '
+                f'mid-restart and re-hydrating the watchlist. '
+                f'Counters shown are last-known values from before '
+                f'the restart. No action needed unless this persists '
+                f'past 10 minutes.">'
+                '<span class="pulse"></span>'
+                f'refreshing · {sub}</span>')
     if not ws_ok:
         return ('<span class="health-beacon bad" title="websocket disconnected">'
                 '<span class="pulse"></span>WS down</span>')
@@ -2414,7 +2430,19 @@ def _paper_clock_days(venue: str) -> int:
     return len(days)
 
 
+# Two-tier staleness model. The runner periodically restarts (settled
+# orders, configuration reloads, transient crashes). A restart takes
+# ~3-4 min of universe hydration (~828 markets, several hundred REST
+# fetches) before the first new heartbeat fires. During that window the
+# runner is alive and the bot is still trading via WS — the dashboard
+# should NOT scream "supervisor down" and zero out every counter just
+# because one cycle is in flight. Two thresholds:
+#   STALE (180s): one missed cycle. Keep showing last-known counters
+#                 with a yellow "stale · refreshing" badge.
+#   DEAD  (600s): ten missed cycles. Now we believe the runner is
+#                 actually gone. Zero counters, red beacon, "down".
 _HEARTBEAT_STALE_AFTER_SECONDS = 180
+_HEARTBEAT_DEAD_AFTER_SECONDS = 600
 
 
 def _pipeline_counters() -> dict[str, Any]:
@@ -2422,13 +2450,16 @@ def _pipeline_counters() -> dict[str, Any]:
     heartbeat's raw_json. Distinguishes 'quiet market' from 'broken
     pipeline'.
 
-    Audit-25 follow-up: if the latest heartbeat is older than
-    ``_HEARTBEAT_STALE_AFTER_SECONDS``, the runner is not actually
-    alive — return a counters dict with ws_connected=False and
-    ``supervisor_down=True`` so the health beacon shows RED
-    'supervisor down' instead of a green 'healthy' beacon driven by
-    multi-day-old data. The runner emits a heartbeat every ~60s, so a
-    180s window catches one missed cycle without flapping.
+    Staleness handling:
+      - Fresh (<180s): return real counter values from heartbeat.
+      - Stale (180s-600s): return last-known counters with
+        ``supervisor_stale=True`` so the beacon shows yellow
+        "refreshing" instead of red "down". The runner is most likely
+        mid-restart (~4 min hydration window after a crash); zeroing
+        the counters and going red made the dashboard feel broken
+        every few hours when it wasn't.
+      - Dead (>600s): zero counters + ``supervisor_down=True``. At ten
+        missed cycles we genuinely believe the runner is gone.
     """
     hb = _last_heartbeat()
     if hb is None:
@@ -2441,17 +2472,25 @@ def _pipeline_counters() -> dict[str, Any]:
             hb_age_s = (datetime.now(timezone.utc) - hb_dt).total_seconds()
         except (TypeError, ValueError):
             hb_age_s = None
-    supervisor_down = bool(
-        hb_age_s is not None and hb_age_s > _HEARTBEAT_STALE_AFTER_SECONDS
+    supervisor_dead = bool(
+        hb_age_s is not None and hb_age_s > _HEARTBEAT_DEAD_AFTER_SECONDS
+    )
+    supervisor_stale = bool(
+        hb_age_s is not None
+        and not supervisor_dead
+        and hb_age_s > _HEARTBEAT_STALE_AFTER_SECONDS
     )
     try:
         raw = json.loads(hb.get("raw_json") or "{}")
     except Exception:
-        return {"supervisor_down": supervisor_down, "heartbeat_age_s": hb_age_s}
-    if supervisor_down:
-        # Stale heartbeat — explicitly null out the alive flags so the
-        # rest of the dashboard reads "down" rather than reusing the
-        # last-known-good values from days ago.
+        return {
+            "supervisor_down": supervisor_dead,
+            "supervisor_stale": supervisor_stale,
+            "heartbeat_age_s": hb_age_s,
+        }
+    if supervisor_dead:
+        # Genuinely dead — null out the alive flags so the rest of the
+        # dashboard reads "down" rather than reusing days-old values.
         return {
             "book_updates_60s": 0,
             "public_trades_60s": 0,
@@ -2462,9 +2501,13 @@ def _pipeline_counters() -> dict[str, Any]:
             "pm_ws_alive": False,
             "pm_enabled": bool(raw.get("pm_enabled")),
             "supervisor_down": True,
+            "supervisor_stale": False,
             "heartbeat_age_s": hb_age_s,
             "raw": raw,
         }
+    # Fresh OR stale: return the actual counters. Stale gets the
+    # yellow beacon via supervisor_stale=True but otherwise behaves
+    # as a normal page so MTM, positions, fills, etc. don't blank out.
     return {
         "book_updates_60s": raw.get("n_book_updates_last_60s", 0) or 0,
         "public_trades_60s": raw.get("n_public_trades_last_60s", 0) or 0,
@@ -2478,6 +2521,7 @@ def _pipeline_counters() -> dict[str, Any]:
         "pm_ws_alive": bool(raw.get("pm_ws_alive")),
         "pm_enabled": bool(raw.get("pm_enabled")),
         "supervisor_down": False,
+        "supervisor_stale": supervisor_stale,
         "heartbeat_age_s": hb_age_s,
         "raw": raw,
     }
