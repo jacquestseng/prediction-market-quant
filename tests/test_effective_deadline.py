@@ -180,6 +180,53 @@ def test_is_flb_eligible_source_uses_effective_deadline():
     )
 
 
+def test_is_flb_eligible_enforces_sports_min_ttr_at_universe_stage():
+    """Audit-34 follow-up (2026-05-23): universe-stage filter must
+    enforce category-aware MIN_TTR too, not just per-quote. Pre-fix
+    the watchlist kept tennis markets all the way down to TTR=1-2h
+    even though _time_horizon_acceptable would reject them on the
+    next quote — WS bandwidth + calibrator compute wasted.
+
+    Tennis at TTR=5h: per-quote check blocks (12h Sports floor),
+    so universe should drop too. Tennis at TTR=15h: both admit.
+    """
+    now = datetime.now(timezone.utc)
+    close = now + timedelta(days=14)  # tournament fallback (loose)
+    # TTR = 5h via eet (match start in 5h) → must be rejected
+    eet_5h = (now + timedelta(hours=5)).isoformat().replace("+00:00", "Z")
+    m_imminent = _mk_market(close_time=close, expected_expiration_time=eet_5h)
+    s = _strategy()
+    assert s._is_flb_eligible(m_imminent) is False, (
+        "Sports market at TTR=5h must be REJECTED by universe-stage "
+        "MIN_TTR (12h floor per audit-34)"
+    )
+    # TTR = 15h via eet → must be admitted (clears 12h Sports floor)
+    eet_15h = (now + timedelta(hours=15)).isoformat().replace("+00:00", "Z")
+    m_distant = _mk_market(close_time=close, expected_expiration_time=eet_15h)
+    assert s._is_flb_eligible(m_distant) is True, (
+        "Sports market at TTR=15h must be ADMITTED by universe-stage "
+        "(clears 12h Sports floor)"
+    )
+
+
+def test_is_flb_eligible_admits_non_sports_at_2h():
+    """Politics / Companies markets keep the 60-min global floor,
+    NOT the 12h Sports floor. A 2h politics deadline market must
+    still be admitted at the universe stage."""
+    import dataclasses
+    now = datetime.now(timezone.utc)
+    close = now + timedelta(hours=2)  # 2h until politics deadline
+    eet = close.isoformat().replace("+00:00", "Z")
+    m = _mk_market(close_time=close, expected_expiration_time=eet)
+    # Override category to Politics for this test
+    m = dataclasses.replace(m, category="Politics")
+    s = _strategy()
+    assert s._is_flb_eligible(m) is True, (
+        "Politics market at TTR=2h must be admitted (60-min global "
+        "floor, no 12h sports gate)"
+    )
+
+
 def test_annualized_ev_uses_effective_deadline():
     """The annualized-EV gate must denominate by the SHORTER horizon
     so imminent markets don't get an artificial 1000x ann-EV boost

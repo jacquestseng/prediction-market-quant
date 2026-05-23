@@ -329,6 +329,25 @@ class FLBResidualStrategy(Strategy):
                 return False
             if dt > timedelta(days=self.MAX_TIME_TO_RESOLUTION_DAYS):
                 return False
+            # Audit-34 follow-up (2026-05-23): enforce category-aware
+            # MIN_TTR at universe-stage too, not just per-quote. Pre-
+            # audit-34 the per-quote check (_time_horizon_acceptable
+            # at L852) was the only enforcement, so the watchlist kept
+            # tennis markets all the way down to TTR=1-2h — bot was
+            # subscribed via WS, processed every book update through
+            # the calibrator, only to reject at quote time. Wasted
+            # WS bandwidth + compute + DB activity on dead-zone
+            # markets. Now universe-stage drops them, freeing the
+            # watchlist slot for an admissible market.
+            mins = dt.total_seconds() / 60.0
+            cat_floor = CATEGORY_MIN_TTR_MINUTES.get(
+                m.category or "", self.MIN_TIME_TO_RESOLUTION_MINUTES,
+            )
+            effective_floor = max(
+                self.MIN_TIME_TO_RESOLUTION_MINUTES, cat_floor,
+            )
+            if mins < effective_floor:
+                return False
         # Favorite band
         if m.yes_ask is not None and (
             self.FAVORITE_MIN_PRICE <= m.yes_ask <= self.FAVORITE_MAX_PRICE

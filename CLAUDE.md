@@ -659,6 +659,69 @@ load-bearing for any LIP-related work).
 
   Activates after `pmq restart` like all audit-33 fixes.
 
+  **Audit-34 P2 follow-up (same day): universe-stage MIN_TTR
+  enforcement + semantic re-verification.** Operator pushed back:
+  "double check if min ttr floor change was necessary for sports.
+  shouldnt the bot just not trade a certain time BEFORE sports
+  events and not trade when sports events end in a certain amount
+  of time?"
+
+  *Semantic verification (empirical, against live Kalshi data):*
+  the MIN_TTR check denominates by `effective_deadline = min(
+  close_time, expected_expiration_time)`. For single-match sports
+  (ITF/ATP/WTA tennis, KX*MATCH), Kalshi's `expected_expiration_
+  time` IS the MATCH START time (verified live on 4 tickers
+  2026-05-23: GRAWER-WER → 18:00 UTC match start, COBPEL → 12:00
+  UTC tomorrow match start, NEDJOR-JOR challenger → 14:00 UTC,
+  etc.). For multi-day series (NBA series-score), eet = SERIES
+  END (NYK40 → 2026-06-04 series conclusion).
+
+  Therefore the 12h MIN_TTR floor literally means:
+   * Tennis: "block when MATCH STARTS in <12h" — exactly the
+     operator's "buffer BEFORE event start" intent. Verified:
+     GRAWER-WER (TTR=5.4h) BLOCKED, COBPEL (TTR=23h)
+     ADMITTED. ✓
+   * Multi-day series: "block when SERIES ENDS in <12h" — TTR is
+     days for ongoing series so floor doesn't bind. In-play sub-
+     markets (KXNBA1H*, KXNBASPREAD, etc.) already excluded at
+     SERIES PREFIX level per audit-26. NYK40-class series-outcome
+     markets trade through the series window as intended.
+   * Mentions (hearings/debates): "block when hearing starts in
+     <4h." Window-mention markets (KXTRUMPMENTION) need all-day
+     admittance — different regime (news_killswitch gates info
+     arrival).
+
+  Conclusion: the 12h raise is necessary AND correctly semantically
+  aligned with the operator's intent for single-match sports
+  (the case that triggered the audit). For multi-day series the
+  series-end TTR doesn't capture "Game N happening right now"
+  but that's a separate concern outside the operator-flagged scope.
+
+  *Optimization shipped*: `flb_residual._is_flb_eligible` (universe-
+  stage filter, runs on every watchlist refresh) was checking only
+  the MAX_TTR upper bound — not the MIN_TTR lower bound. So the
+  watchlist kept tennis markets at TTR=1-2h (e.g., NEDJOR-JOR
+  challenger market currently at TTR=1.44h was in the live
+  watchlist). Bot subscribed via WS, processed every book update
+  through the calibrator, rejected at quote time. Wasted WS
+  bandwidth + compute + DB activity on dead-zone markets.
+
+  Fix at `flb_residual.py:333` — added the same category-aware
+  MIN_TTR check (`max(global_floor, category_floor)`) to
+  `_is_flb_eligible`. Now the watchlist drops imminent matches at
+  the next refresh; the slot frees up for an admissible market.
+  Per-quote check at `_time_horizon_acceptable` remains as
+  defense-in-depth.
+
+  Two new tests in `test_effective_deadline.py`:
+   * `test_is_flb_eligible_enforces_sports_min_ttr_at_universe_stage`
+     pins the new gate (5h → blocked, 15h → admitted).
+   * `test_is_flb_eligible_admits_non_sports_at_2h` verifies
+     Politics at TTR=2h is STILL admitted (60-min global floor
+     applies, no 12h Sports gate).
+
+  720 + 2 new = 722 tests passing.
+
 - **audit-33 (2026-05-23)** — Full-system audit + DB-bloat fix.
 
   Operator-prompted comprehensive audit ("make sure bot is working
