@@ -736,6 +736,68 @@ class FLBResidualStrategy(Strategy):
             lifecycle_multiplier(ttr_days) if ttr_days is not None else 1.0
         )
 
+        # Audit-33 (2026-05-23): compute desired_size from edge_lo
+        # (the conservative edge that ACTUALLY passed the gate) instead
+        # of letting the runner Kelly-size off signal_edge ≈ half-spread.
+        # Mirrors LIP MM F13 pattern (lip_market_maker.py:1138).
+        #
+        # Pre-fix, for a typical FLB maker quote at bid+1¢:
+        #   runner.signal_edge = abs(quote_price - live_mid) ≈ $0.005
+        #   runner.kelly_edge  = max($0.005, signal_edge) = $0.005 (floor)
+        #   contracts = ~1-2 (lifecycle-shrunk to 1 on short-TTR sports)
+        # vs the correct edge_lo-based sizing on the same market (e.g.
+        # KXITFWMATCH-GRAWER-WER 2026-05-23, edge_lo=$0.0164, ttr=0.29d,
+        # kelly_mult=0.43, bankroll=$441):
+        #   contracts = max(1, $441 × (0.0164/0.21) × 0.25 × 0.43 / $0.79)
+        #             = max(1, 4.69) → 5
+        # The 3-5x under-sizing was leaving capital deployed at <20% of
+        # the per-event-cap budget the audit-32 cap raise was meant to
+        # enable. The runner's macro caps (per-event 5%, per-category 20%,
+        # per-module 35%, collateral-aware shorts) still bind on top via
+        # the runner's max_n_by_cap min — this change only fixes the Kelly
+        # INPUT edge, not the cap envelope, and per-ticker headroom
+        # (filled + outstanding) is also enforced here as defense in
+        # depth. Bankroll-less tests (bankroll_fn=None) fall through to
+        # the legacy runner-Kelly path via desired_size=None.
+        desired_size: int | None = None
+        if self.bankroll_fn is not None:
+            try:
+                bankroll = float(self.bankroll_fn() or 0)
+            except Exception:
+                bankroll = 0.0
+            price_f = float(quote_price)
+            edge_f = max(0.0, float(fav_edge_lo_after_fee))
+            if bankroll > 0 and 0 < price_f < 1.0 and edge_f > 0:
+                f_star = edge_f / (1.0 - price_f)
+                sized_fraction = (
+                    f_star * float(self.kelly_fraction) * float(kelly_mult)
+                )
+                n = max(1, int(bankroll * sized_fraction / price_f))
+                # Per-ticker headroom: subtract already-filled +
+                # outstanding so we never desire past the ticker cap.
+                ticker_cap = self._per_ticker_cap_contracts()
+                already = 0
+                if self.position_fn is not None:
+                    try:
+                        already = abs(int(self.position_fn(market.ticker)))
+                    except Exception:
+                        already = 0
+                if self.outstanding_qty_fn is not None:
+                    try:
+                        already += abs(int(
+                            self.outstanding_qty_fn(market.ticker)
+                        ))
+                    except Exception:
+                        pass
+                headroom = max(0, ticker_cap - already)
+                if headroom > 0:
+                    desired_size = min(n, headroom)
+                # If headroom == 0 we let the runner's path still see
+                # the (None) desired_size and reject via max_n_by_cap;
+                # the per-ticker cap was already enforced earlier in
+                # _maybe_emit_favorite, so we shouldn't reach here in
+                # that case, but defensive.
+
         return [
             Signal(
                 module_id=self.module_id,
@@ -750,15 +812,18 @@ class FLBResidualStrategy(Strategy):
                     f"FLB favorite-buy {fav_side.upper()} @ {quote_price} "
                     f"(bid+1¢) fav_ask={fav_ask} fav_true_wr={fav_true_wr:.4f} "
                     f"edge_lo={fav_edge_lo:.4f} dom={cal.domain} "
-                    f"ttr={ttr_days:.2f}d kelly_mult={kelly_mult:.2f}"
+                    f"ttr={ttr_days:.2f}d kelly_mult={kelly_mult:.2f} "
+                    f"desired_size={desired_size}"
                     if ttr_days is not None else
                     f"FLB favorite-buy {fav_side.upper()} @ {quote_price} "
                     f"(bid+1¢) fav_ask={fav_ask} fav_true_wr={fav_true_wr:.4f} "
                     f"edge_lo={fav_edge_lo:.4f} dom={cal.domain} "
-                    f"ttr=? kelly_mult={kelly_mult:.2f}"
+                    f"ttr=? kelly_mult={kelly_mult:.2f} "
+                    f"desired_size={desired_size}"
                 ),
                 source_paper="research/papers/burgi_deng_whelan_2025_makers_takers_kalshi.pdf",
                 kelly_multiplier=kelly_mult,
+                desired_size=desired_size,
             )
         ]
 
@@ -1060,8 +1125,14 @@ def _make_flb_residual(runner: object) -> "FLBResidualStrategy":
         # _flb_best_sibling_edge_cached.
         best_sibling_edge_fn=runner._flb_best_sibling_edge_cached,
         bankroll_fn=runner.risk.dynamic_equity,
-        per_event_cap_pct=getattr(s, "per_event_cap_pct", 0.05),
-        per_module_cap_pct=getattr(s, "per_module_cap_pct", 0.25),
+        # Audit-33: drop the stale-fallback defaults — read the dataclass
+        # field directly so any future cap raise propagates without a
+        # parallel update here. Pre-fix the fallbacks were 0.05/0.25
+        # (audit-24 P9.1) while the dataclass defaults were 0.05/0.35
+        # (audit-32); a missing field would have silently downgraded
+        # caps. Settings is a @dataclass — the field always exists.
+        per_event_cap_pct=s.per_event_cap_pct,
+        per_module_cap_pct=s.per_module_cap_pct,
     )
 
 

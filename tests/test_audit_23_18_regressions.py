@@ -1236,3 +1236,49 @@ def test_startup_repair_zero_drift_after_ingest():
     assert summary["ingested_fills"] == 1
     assert summary["position_drift_rows"] == 0
     assert summary["ok"] is True
+
+
+def test_ws_user_fill_no_side_uses_side_axis_price():
+    """Audit-33 (2026-05-23): WS user_fill on a NO-side fill must store
+    fill_price = no_price (= 1 - yes_price_dollars), NOT the raw
+    yes_price_dollars.
+
+    The rest of the codebase (positions._yes_eq_price at positions.py
+    :300-302) converts via:
+       yes_eq_price = fill_price if side=='yes' else (1 - fill_price)
+    REST backfill (reconcile.py:100-103) already stores side-axis
+    prices by branching on side. Pre-audit-33 the WS path stored
+    yes_price_dollars unconditionally, so for any side='no' fill
+    positions.py would compute yes_eq_price = 1 - yes_price = no_price
+    — which is the OPPOSITE of what we want (a BUY NO @ $0.85 = SHORT
+    YES @ $0.15 means yes_eq_price should be 0.15, not 0.85).
+
+    Empirical 2026-05-23: zero real NO-side rows in `fills` because
+    REST backfill won the race for every one of the 202 live fills.
+    But the moment WS arrived first on a NO fill, the trade_id dedupe
+    at reconcile.py:67-73 would prevent REST from ever overwriting it,
+    silently corrupting positions/MTM/CLV/kill-switch state.
+
+    This is a source-inspection guard: pin the conversion logic so
+    a future refactor that drops the branch trips here.
+    """
+    import re
+    from pathlib import Path
+    src = (
+        Path(__file__).resolve().parents[1]
+        / "src" / "live" / "runner.py"
+    ).read_text(encoding="utf-8")
+    assert 'yes_price_dollars' in src
+    # The conversion block must:
+    #   1. Read yes_price_dollars
+    #   2. Convert to (1 - yes_px) when side == "no"
+    pat = re.compile(
+        r'if\s+side\s*==\s*"no":\s*\n\s*(?:#[^\n]*\n\s*)*'
+        r'fill_price\s*=\s*Decimal\(\s*"1"\s*\)\s*-\s*yes_px'
+    )
+    assert pat.search(src), (
+        "WS user_fill axis conversion missing: expected "
+        "'if side == \"no\": fill_price = Decimal(\"1\") - yes_px' "
+        "in src/live/runner.py per audit-33 fix. If you renamed the "
+        "variable update this test too."
+    )

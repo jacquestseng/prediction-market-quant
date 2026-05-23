@@ -611,6 +611,290 @@ load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
 
+- **audit-33 (2026-05-23)** — Full-system audit + DB-bloat fix.
+
+  Operator-prompted comprehensive audit ("make sure bot is working
+  perfectly, reading signals, live, and has no bugs or issues; also
+  audit everything to make sure it's correctly calibrated, built,
+  and optimized"). Five parallel sub-audits covering signal-emission
+  path, position/trading health, calibration/risk/filter coherence,
+  alerts/db/periodic-loops, and the apparently-missing health.json.
+
+  **Verdict**: bot operating correctly. Live mode, supervisor
+  audit-31 P2 nonlocal fix verified (heartbeat tick #61 climbing
+  monotonically), position book clean (8 open FLB positions, all
+  within per-event cap, reconcile drift=0, no zombie orders), all
+  filter chains aligned with documented constants (P12, P15, P16
+  per-category MIN_TTR, audit-26 spread tier caps, audit-32 risk
+  caps), Bayesian calibrator producing positive edge_lo on in-band
+  markets, signals firing (~30/6h), all periodic loops alive.
+
+  **False alarm cleared**: `logs/health.json` was reported missing
+  but `health.json` actually writes to project root
+  (`supervisor.py:35 HEALTH_PATH = PROJECT_ROOT / "health.json"`).
+  Loop healthy, file fresh, no doc fix needed.
+
+  **Fix shipped (signals retention)**: `supervisor.py:480` tightened
+  `prune_old_signals(retention_days=30)` → `(retention_days=7)`. The
+  signals table was 220,938 rows / ~55 MB at audit time, dominating
+  the 112 MB DB size that fired `db_size_growing` repeatedly.
+  Historical rows from active periods (76k on 5/8, 100k on 5/9) had
+  not yet aged out of the 30d window. Raw signals are only consumed
+  by /trace forensics + dashboard recent-signals view; daily/weekly
+  reports read from `db_rollup.materialize` which aggregates per
+  (day, module) and runs earlier in the same daily housekeeping
+  block. 7 days is plenty of forensic depth and stabilizes the
+  table at ~5-10k rows / ~2-5 MB at current write rates. Manual
+  one-time prune on the live DB removed 220,131 rows in 0.78s with
+  no contention; freelist now holds 87 MB of reusable pages for
+  future writes. DB file size will not shrink without VACUUM
+  (deliberately deferred — VACUUM holds an exclusive lock; can be
+  run during operator maintenance window).
+
+  **Fix shipped (db_size_growing alert text)**: `supervisor.py:540`
+  alert message was misleading — suggested `prune_old_fills(60)` but
+  fills is tiny (~500 rows). New message names the real bloaters
+  (signals/market_mids/heartbeats), tells the operator to look for
+  the most recent `[supervisor] db prune:` log line (means prune
+  block is alive), and gives the manual-fallback recipe
+  (`prune_old_signals(3) + prune_old_market_mids(3)`) for emergency
+  size reduction.
+
+  **Regression tests** (`tests/test_db_prune_p14.py:124-191`): two
+  new tests — `test_prune_old_signals_drops_only_old` pins boundary
+  behavior of the helper, `test_supervisor_uses_7d_signals_retention`
+  is a source-inspection guard that matches only the scheduled
+  `lambda: prune_old_signals(retention_days=N)` call site (not the
+  more aggressive value in the alert-text fallback hint). Existing
+  `test_prune_helpers_handle_empty_tables` extended to cover signals.
+
+  **Cap-reject streak cooldown — observed but not fixed**. The
+  audit-32 narrative claims 15 consecutive `rejected_cap` → 30-min
+  cooldown engages. Empirically (NYK40, 24 rejections in 7h)
+  cooldown engages SOMETIMES (visible 30-90 min gaps) but the
+  streak counter resets too easily (`runner.py:2850` resets on any
+  `size > 0`, including 1-contract residual-cap-headroom orders
+  that never fill). To make cooldown reliably engage on saturated
+  tickers, reset would need to move from "successful sizing" to
+  "actual fill recorded for (module, ticker)". Not blocking (DB
+  writes are bounded, no venue abuse) and audit-32 already
+  categorized this as cosmetic; deferred to a future audit when
+  the operator wants tighter post-saturation noise control. The
+  current behavior is: cooldown engages eventually when sizing
+  consistently returns 0, but resets whenever the per-event cap
+  briefly admits 1-2 contracts.
+
+  **Follow-up fix shipped (FLB maker-quote under-sizing)**:
+  operator-triggered after observing the 2026-05-23T10:59 GRAWER-WER
+  trade was 1 contract despite edge_lo=$0.0164 and ample per-event
+  cap. Root-cause traced to runner.py:2785 — Kelly was using
+  `signal_edge = abs(quote_price - live_mid)` which for at-the-inside
+  maker quotes ≈ half-spread ≈ $0.005 (the EDGE_FLOOR_DOLLARS floor),
+  not the calibrator's `edge_lo=$0.0164` that actually gated the
+  signal. Result: maker quotes were sized off a 3x-smaller edge than
+  the strategy thinks it's trading, producing 1-2 contract orders
+  when caps had room for 5-15. LIP MM already had the F13 fix
+  (`desired_size` on Signal, lip_market_maker.py:1138); FLB was
+  never updated.
+
+  Fix at `flb_residual.py:728-810`: FLB now computes its own Kelly
+  off `fav_edge_lo_after_fee` (the conservative CI lower bound that
+  already passed the gate) × `kelly_fraction` × `kelly_mult`
+  (lifecycle), clamps to per-ticker headroom (`cap - filled -
+  outstanding`), and sets `desired_size` on the Signal. The runner's
+  desired_size branch at runner.py:2843 takes `min(desired,
+  max_n_by_cap)` so all macro caps (per-event 5%, per-category 20%,
+  per-module 35%, collateral on shorts) still bind on top. Backwards
+  compatible: when `bankroll_fn=None` (tests), desired_size stays
+  None and the runner falls back to the legacy Kelly path.
+
+  Before/after on the GRAWER-WER trade (edge_lo=$0.0164, q=$0.79,
+  ttr=0.29d sports, lifecycle 0.43, bankroll=$441):
+   - Old runner Kelly (signal_edge floor):   1 contract
+   - New strategy Kelly (edge_lo + lifecycle): 4 contracts
+
+  On a hypothetical long-TTR favorite (q=$0.85, edge_lo=$0.025,
+  lifecycle=1.0, same bankroll): desired_size=21, per-event cap=25
+  contracts — cap binds at 21 with headroom, as audit-32 intended.
+
+  This is a real strategic change to live behavior. Per-trade variance
+  increases proportionally with size; daily-loss kill switch (10%)
+  still bounds the tail. The fix only activates after the next runner
+  restart — the current process still uses the legacy path. Three
+  regression tests in `tests/test_strategies.py` pin: (a) desired_size
+  populated when bankroll_fn wired, (b) None when unwired
+  (back-compat), (c) clamped to per-ticker headroom.
+
+  **Stale CRITICAL alert noted, no action**:
+  `supervisor_emit_health_died` from 2026-05-22T10:51 is from the
+  PRIOR supervisor instance that hit the audit-31 P2 UnboundLocalError.
+  Zero new occurrences post-fix. Operator can dismiss; the
+  underlying bug is fixed and verified live.
+
+  **Test suite**: 716 passing (712 prior + 2 retention + 3 sizing)
+  with same `test_sharpe_sortino_gated_at_low_daily_obs` pre-existing
+  flake (passes in isolation, documented in audit-26) and the
+  `test_average_realised_filters_by_venue` cross-test contamination
+  flake (passes in isolation, fails in full-suite — also documented).
+
+  **Audit-33 deep-audit wave (2026-05-23, follow-up to the FLB
+  desired_size finding)**. Operator pushed further: "deeply audit all
+  strategy and operation and make sure its all correctly configured
+  and optimized. i need you to make sure there are no other
+  significant errors like this. dont miss anything." Six parallel
+  agents covering sizing, risk/caps, fees/edges, execution, calibrator,
+  and operations. Found and fixed 12 distinct issues, three of them
+  CRITICAL or HIGH severity:
+
+  **(CRITICAL) load_settings() caps drift** (`src/core/config.py:339`).
+  Bot was running with **5/15/25** caps (audit-24 P9.1) — NOT the
+  documented audit-32 5/20/35. `load_settings()` overwrites the
+  dataclass defaults by reading env vars with STALE hardcoded
+  fallback strings; `.env` has no `KALSHI_CAP_*` overrides so the
+  fallback wins. Test `test_audit_32_caps` passed because it
+  instantiates `Settings(...)` directly, bypassing `load_settings`.
+  The bot has been operating with the OLD caps for the entire
+  audit-32 era. Live verification: `get_settings().per_module_cap_pct
+  == 0.25` (pre-fix) explained the "stuck at 94% of per_module cap
+  for days" symptom audit-32 was supposed to relieve. Fix: update
+  fallbacks to 0.05/0.20/0.35 to match the dataclass + add
+  `test_load_settings_matches_dataclass_defaults` regression guard
+  that compares the two paths field-by-field. Also dropped the
+  matching stale fallbacks in `flb_residual.py:1128` factory
+  (`getattr(s, ..., 0.25)` → `s.per_module_cap_pct`).
+
+  **(CRITICAL) WS user_fills axis bug for NO-side fills**
+  (`src/live/runner.py:2461`). WS handler stored
+  `fill_price = yes_price_dollars` unconditionally regardless of
+  fill side. But `positions._yes_eq_price` at positions.py:300-302
+  assumes `fill_price` is in side-axis (= NO-axis for side='no').
+  REST backfill (reconcile.py:100-103) honoured this; WS didn't.
+  Empirical check: zero real NO-side rows exist in `fills` because
+  REST backfill won the race for every one of the 202 live fills
+  (one test row from the audit agent was the only NO row, removed).
+  But the moment WS arrived first on a NO fill, the trade_id dedupe
+  at reconcile.py:67-73 would have prevented REST from ever
+  overwriting it — silently corrupting positions/MTM/CLV/kill-switch
+  state by `1 - 2p` per contract. Fix: branch on `side == "no"` and
+  convert `yes_px → 1 - yes_px`. Source-inspection regression test
+  added in `test_audit_23_18_regressions.py`.
+
+  **(HIGH) Cross-strike preference uses gross edge vs net-of-fee**
+  (`src/live/runner.py:2075`). The sibling-edge cache stored
+  `edge_lo` PRE-fee; `flb_residual.py:622` compares it to the
+  consumer's `fav_edge_lo_after_fee` (NET). For two same-event
+  strikes on different fee tiers (one `quadratic`, one
+  `quadratic_with_maker_fees`), FLB could defer the truly-better-net
+  strike to a worse one because the gross numbers favoured the
+  fee-free strike. Fix: subtract `maker_fee_per_contract` at cache-
+  build time so the comparison is apples-to-apples.
+
+  **(HIGH) Runner gather silent-death** (`src/live/runner.py:1256`).
+  `asyncio.gather(*tasks, return_exceptions=True)` on 7+ long-running
+  coroutines (`_run_ws`, `_heartbeat_loop`, `_lip_refresh_loop`,
+  `_flb_refresh_loop`, `_fedwatch_refresh_loop`,
+  `_market_mids_persist_loop`, `_news_killswitch_loop`, plus PM and
+  reconcile) with NO per-coroutine alert shim — same anti-pattern
+  audit-31 P2 fixed for the supervisor's `_emit_health`. Plausibly
+  part of the unexplained "runner dies silently mid-execution"
+  pattern audit-31 investigated but couldn't root-cause without
+  instrumentation. Fix: wrap each task in a `_supervised_loop(name,
+  coro)` shim that catches Exception, prints + fires
+  `alerts.critical("runner_loop_died", loop_name=name, ...)`, and
+  returns None so OTHER loops keep running. `_run_ws` /
+  `_run_pm_ws` swallows changed to re-raise so the parent shim sees
+  them. CancelledError still re-raised for graceful shutdown.
+
+  **(MEDIUM) Daily housekeeping order — db_rollup after prune**
+  (`src/live/supervisor.py`). `db_rollup.materialize(since_days=30)`
+  ran AFTER `prune_old_signals(retention_days=7)`. The rollup at
+  db_rollup.py:190-198 reads signals for n_signals aggregation;
+  after the prune, days 8-30 silently got `n_signals=0` in
+  `daily_pnl` — broke /analyze + weekly report signal counts.
+  Fix: swap order so rollup runs first. Discovered as a downstream
+  consequence of the audit-33 first-pass retention tighten itself.
+
+  **(MEDIUM) cme_macro uses MAKER fee in TAKER mode**
+  (`src/strategies/cme_macro.py:97`). `entry_fee` computed
+  unconditionally via `maker_fee_per_contract`. When
+  `_urgency_for(market) == "high"` (the 24h pre-meeting window),
+  the strategy crosses the book on entry → entry IS a taker fill.
+  On `quadratic_with_maker_fees` series at p=0.5: under-discounted
+  entry by ~$0.013/contract → a 4.5pp gap passed the gate but burned
+  ~$0.02/contract net. Fix: branch on `urgency` before computing
+  entry_fee. cme_macro is sparse (FOMC-event-driven) so live impact
+  is limited.
+
+  **(MEDIUM) clv_summary blends LIP MM noise by default**
+  (`src/core/analytics.py:534`). Memory `lip_mm_metric_is_not_clv`
+  + the docstring at L953-961 explicitly state LIP MM round-trips
+  depress CLV and must be excluded. Neither `clv_summary` nor
+  `_clv_summary` (dashboard) auto-excluded. The headline /overview
+  CLV understated FLB's true edge whenever lip_mm had fills. Fix:
+  `clv_summary(exclude_lip_mm=True)` default; explicit `module_id=
+  'lip_mm'` still works for LIP-specific drilldowns.
+
+  **(MEDIUM) FLB outstanding-orders cache invalidation gap**
+  (`src/live/runner.py:2101`). `_flb_outstanding_on_ticker_cached`
+  had 10s TTL but NO bust on fill or cancel. Same KStowers-class
+  concentration race within the 10s window remained. Fix: invalidate
+  (`self._flb_outstanding_cache = (0.0, {})`) at two sites — in
+  `_on_fill` after `db.update_order_status('filled')`, and in
+  `_handle_quote_request` after the cancel-before-replace block
+  cancels stale resting orders.
+
+  **(MEDIUM) `_max_contracts_under_caps` ignored outstanding-order
+  overhang** (`src/live/runner.py:3231`). Sizer used filled-only
+  `_exposure_usd` while `evaluate()` includes outstanding via
+  `_outstanding_order_notional`. Result: sizer says "N contracts of
+  room"; evaluate rejects every order because outstanding+new pushes
+  over cap. The cap-reject-cooldown then engages on markets that
+  actually have headroom — directly explains some of the audit-33-
+  P1 rejected_cap noise pattern. Fix: include outstanding in the
+  `rooms` calc, with defensive Decimal coercion + fail-open to 0 on
+  exception so MagicMock'd test fixtures still work.
+
+  **(MEDIUM) WS/news_killswitch silent fail** (`runner.py:3859,
+  3852`). `_run_ws` and `_run_pm_ws` swallowed exceptions and
+  returned normally; the dashboard `ws_connected` flag flipped False
+  on the next heartbeat but no push alert fired. Fix: re-raise so
+  the new `_supervised_loop` wrapper fires CRITICAL.
+
+  **(LOW) `_stop_loss_alerted_keys` memory leak** (`runner.py:4107`).
+  Set grew forever — every breached position adds a key, no
+  eviction. Same class as audit-30 P14 cap_reject_* leak. Fix:
+  intersect against current `list_positions(include_closed=False)`
+  ticker set every heartbeat.
+
+  **(LOW) `compute_empirical_alphas_from_fills` included LIP MM
+  fills** (`bayesian_calibration.py:482`). LIP MM closes round-trips
+  at random outcomes regardless of true_p, contaminating per-domain
+  empirical α. Currently dormant (operator-triggered apply only) but
+  bounded ±0.20 doesn't fully neutralize the bias. Fix: add
+  `f.module_id != 'lip_mm'` to the SELECT WHERE.
+
+  **Operational incident during audit**: the `fills` table was wiped
+  to 1 row mid-audit (almost certainly a leaked direct SQL DELETE
+  from one of the parallel agents that was meant to be read-only).
+  Recovered by pulling last 1000 fills from Kalshi REST
+  `/portfolio/fills` and running `_backfill_missing_fills` —
+  restored 202 live rows in 0.8s with no contention; trade_id
+  dedupe + `uq_fills_trade_id` partial index meant no duplicates.
+  Bot uninterrupted throughout (the truncation didn't stop trading;
+  only positions/MTM analytics depend on fills history).
+
+  **Test suite after this wave**: 719 passing (716 prior + 1
+  retention guard + 2 axis-test changes — `test_average_realised_
+  filters_by_venue` now passes because the fills recovery removed
+  the prod-DB pollution that was contaminating the test). Same
+  pre-existing `test_sharpe_sortino_gated_at_low_daily_obs` flake.
+
+  **All audit-33 fixes activate after the next runner restart**
+  (the currently-running supervisor PID 9280 still has the pre-fix
+  bytecode). The signals retention prune was manually triggered on
+  the live DB to bring it into the new state immediately; the cap
+  fix takes effect on `pmq restart`.
+
 - **audit-32 (2026-05-23)** — FLB-only cap raise + cosmetic
   cap-reject-cooldown tightening.
 

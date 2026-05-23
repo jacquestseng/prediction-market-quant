@@ -355,6 +355,24 @@ class TriangularArbStrategy(Strategy):
         signals: list[Signal] = []
         # Approximate horizon: TTR in seconds, capped at 30d
         horizon_s = max(60, int(min(ttr_d, 30.0) * 86400))
+        # Audit-33 (2026-05-23): pre-compute the maker-quote desired_size
+        # off per_leg_edge (the conservative edge that already passed
+        # the gate) × 1/4 Kelly × lifecycle_mult. Mirrors the FLB audit-
+        # 33 fix at flb_residual.py:739 and LIP MM F13. Without this,
+        # the runner would Kelly-size off signal_edge ≈ half-spread ≈
+        # $0.005 (floor), producing 1-2 contract orders even when caps
+        # had room for 10-20. Currently dormant (triangular_arb is in
+        # paper-mode); fix lands so the next `pmq clear-module-mode
+        # triangular_arb` promotion doesn't immediately hit the bug.
+        # Runner's macro caps still bind via max_n_by_cap.
+        bankroll_f = 0.0
+        if self.bankroll_fn is not None:
+            try:
+                bankroll_f = float(self.bankroll_fn() or 0)
+            except Exception:
+                bankroll_f = 0.0
+        KELLY_FRACTION = 0.25  # 1/4 Kelly (matches FLB default)
+        edge_f = max(0.0, float(per_leg_edge))
         for m in basket:
             # Quote at leg's yes_bid + 1 tick (maker, joins/improves bid)
             yes_bid = m.yes_bid if m.yes_bid is not None else (
@@ -369,6 +387,21 @@ class TriangularArbStrategy(Strategy):
             # (3¢ underprice → conf 0.5; 10¢ → conf 0.95). Clip [0.3, 0.95].
             conf_raw = float(underprice) / 0.06  # 0.06 = 6¢ saturation
             conf = max(0.30, min(0.95, conf_raw))
+            # Per-leg desired_size (Kelly off per_leg_edge × lifecycle).
+            desired_size: int | None = None
+            price_f = float(quote_price)
+            if (
+                bankroll_f > 0
+                and edge_f > 0
+                and 0 < price_f < 1.0
+            ):
+                f_star = edge_f / (1.0 - price_f)
+                sized_fraction = (
+                    f_star * KELLY_FRACTION * float(kelly_mult)
+                )
+                desired_size = max(1, int(
+                    bankroll_f * sized_fraction / price_f
+                ))
             signals.append(Signal(
                 module_id=self.module_id,
                 market_ticker=m.ticker,
@@ -387,12 +420,14 @@ class TriangularArbStrategy(Strategy):
                     f"per_leg_edge=${float(per_leg_edge):.4f} "
                     f"ttr={ttr_d:.2f}d ann_ret={ann_return_pct:.1f}% "
                     f"kelly_mult={kelly_mult:.2f} "
+                    f"desired_size={desired_size} "
                     f"fee_type={getattr(market, 'fee_type', None) or '?'}"
                 ),
                 source_paper=(
                     "research/papers/burgi_deng_whelan_2025_makers_takers_kalshi.pdf"
                 ),
                 kelly_multiplier=kelly_mult,
+                desired_size=desired_size,
             ))
         return signals
 

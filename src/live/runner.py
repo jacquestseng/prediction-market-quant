@@ -1209,17 +1209,63 @@ class Runner:
 
             await self._build_watchlist()
             await self._connect_ws()
-            # Polymarket.US: build a small watchlist and connect WS in
-            # parallel with Kalshi. Only fires when self._pm_enabled
-            # (POLYMARKET_API_KEY_ID set in .env).
+
+            # Audit-33 (2026-05-23): wrap every long-running coroutine
+            # in a shim that fires a CRITICAL alert if the loop dies
+            # unexpectedly. Same anti-pattern audit-31 P2 fixed for the
+            # supervisor's _emit_health + _operator_artifact_loop: a
+            # bare asyncio.gather(*, return_exceptions=True) accumulates
+            # the exception in the return list and the dead loop never
+            # restarts — operator has no visibility unless they scan
+            # the JSONL session log. Plausibly part of the unexplained
+            # "runner dies silently mid-execution" pattern audit-31
+            # investigated but couldn't root-cause without
+            # instrumentation. CancelledError is re-raised so graceful
+            # shutdown still propagates correctly.
+            async def _supervised_loop(name: str, coro):
+                try:
+                    return await coro
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    import traceback as _tb
+                    msg = (
+                        f"runner loop '{name}' died: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+                    print(
+                        f"[runner] CRITICAL: {msg}\n{_tb.format_exc()}",
+                        flush=True,
+                    )
+                    try:
+                        from src.live import alerts as _al
+                        _al.critical(
+                            "runner_loop_died",
+                            msg,
+                            loop_name=name,
+                            exc_type=type(exc).__name__,
+                            exc_msg=str(exc),
+                        )
+                    except Exception:
+                        pass
+                    # Don't re-raise — let other loops keep running.
+                    return None
+
             tasks: list[Any] = [
-                self._run_ws(),
-                self._heartbeat_loop(),
-                self._lip_refresh_loop(),
-                self._flb_refresh_loop(),
-                self._fedwatch_refresh_loop(),
-                self._market_mids_persist_loop(),
-                self._news_killswitch_loop(),
+                _supervised_loop("kalshi_ws", self._run_ws()),
+                _supervised_loop("heartbeat", self._heartbeat_loop()),
+                _supervised_loop("lip_refresh", self._lip_refresh_loop()),
+                _supervised_loop("flb_refresh", self._flb_refresh_loop()),
+                _supervised_loop(
+                    "fedwatch_refresh", self._fedwatch_refresh_loop(),
+                ),
+                _supervised_loop(
+                    "market_mids_persist",
+                    self._market_mids_persist_loop(),
+                ),
+                _supervised_loop(
+                    "news_killswitch", self._news_killswitch_loop(),
+                ),
             ]
             # Reconciliation: only meaningful when we have real fills on
             # the venue. Paper/backtest have no Kalshi-side state to
@@ -1228,7 +1274,9 @@ class Runner:
             # reconcile_balance() never fires after the first cold-start
             # baseline, so silent attribution drift goes undetected.
             if self.settings.mode in ("demo", "live"):
-                tasks.append(self._reconcile_loop_task())
+                tasks.append(_supervised_loop(
+                    "reconcile", self._reconcile_loop_task(),
+                ))
             # PM reconciliation runs independently — POLYMARKET_MODE is
             # gated separately because PM has no demo (P5+P6 revised).
             # Only fires when the operator has minted PM keys AND set
@@ -1238,15 +1286,21 @@ class Runner:
                 and self.pm_client is not None
                 and self.settings.polymarket_mode == "live"
             ):
-                tasks.append(self._pm_reconcile_loop_task())
+                tasks.append(_supervised_loop(
+                    "pm_reconcile", self._pm_reconcile_loop_task(),
+                ))
             if self._pm_enabled and self.pm_ws is not None:
                 try:
                     await self.pm_client.aopen()  # type: ignore[union-attr]
                     await self._build_pm_watchlist()
                     self._wire_pm_callbacks()
-                    tasks.append(self._run_pm_ws())
+                    tasks.append(_supervised_loop(
+                        "pm_ws", self._run_pm_ws(),
+                    ))
                     # Periodic PM rescan — see _pm_refresh_loop docs.
-                    tasks.append(self._pm_refresh_loop())
+                    tasks.append(_supervised_loop(
+                        "pm_refresh", self._pm_refresh_loop(),
+                    ))
                 except Exception as exc:
                     logger.warning(
                         "polymarket_us_startup_failed",
@@ -2080,9 +2134,35 @@ class Runner:
                              - Decimal(str(result.win_rate_ci_upper_95)))
                             - fav_ask
                         )
-                    if edge_lo <= 0:
+                    # Audit-33 (2026-05-23): subtract maker fee so the
+                    # cross-strike comparison is apples-to-apples with
+                    # flb_residual's `fav_edge_lo_after_fee` (it gates
+                    # on the fee-adjusted edge at flb_residual.py:567).
+                    # Pre-fix: cache stored GROSS edge while the
+                    # consumer compared to NET edge → strikes on
+                    # `quadratic` (zero maker fee) would always look
+                    # better than equivalent strikes on
+                    # `quadratic_with_maker_fees` even when the net
+                    # edge was identical, causing FLB to defer the
+                    # truly-better strike to a worse one. Quadratic
+                    # series unaffected (fee == 0). Fail-open on
+                    # unknown fee_type (fees.py over-charges
+                    # conservatively).
+                    try:
+                        from src.core.fees import maker_fee_per_contract
+                        fee_pc = float(maker_fee_per_contract(
+                            fav_ask,
+                            fee_type=(
+                                getattr(m, "fee_type", None) or "quadratic"
+                            ),
+                            fee_multiplier=getattr(m, "fee_multiplier", 1.0),
+                        ))
+                    except Exception:
+                        fee_pc = 0.0
+                    edge_lo_after_fee = edge_lo - fee_pc
+                    if edge_lo_after_fee <= 0:
                         continue
-                    new_map.setdefault(ev, {})[tk] = edge_lo
+                    new_map.setdefault(ev, {})[tk] = edge_lo_after_fee
                 except Exception:
                     continue
             self._flb_event_edge_cache = (now, new_map)
@@ -2458,11 +2538,37 @@ class Runner:
             side = str(msg.get("side") or "yes")
             action = str(msg.get("action") or "buy")
             # Prices and counts are fixed-point strings per Kalshi v2.
-            price_str = str(msg.get("yes_price_dollars") or "0")
+            # WS user_fills always reports yes_price_dollars (YES-axis)
+            # regardless of which side the fill was on. The rest of the
+            # codebase (positions._yes_eq_price at positions.py:300-302)
+            # assumes fills.fill_price is in the SIDE-AXIS — i.e. NO-axis
+            # for a side='no' fill, YES-axis for side='yes'. So a NO-side
+            # WS fill needs the yes_price converted to no_price=(1-yes_px)
+            # before storing, otherwise positions / MTM / CLV are off by
+            # `1 - 2p` for every NO-side fill.
+            #
+            # Audit-33 (2026-05-23): this was a long-latent bug because
+            # nearly all live fills arrive via REST backfill
+            # (`reconcile._backfill_missing_fills` at line 35) which
+            # already handles the side-axis conversion. WS user_fills was
+            # rarely the primary delivery path (WS gap → REST safety net
+            # backfills before any consumer reads the row), but the moment
+            # WS arrived first on a NO-side fill, the row was stored
+            # YES-axis and the trade_id dedupe at reconcile.py:67-73
+            # prevented REST from ever overwriting it. Empirical check
+            # 2026-05-23: zero real NO-side rows exist in `fills`
+            # (all 202 live fills are stored via REST translation as
+            # side='yes'), so no current data is corrupted — but the
+            # latent bug needed fixing before the first WS-fast NO fill.
             count_str = str(msg.get("count_fp") or "0")
             fee_str = str(msg.get("fee_cost") or "0")
             try:
-                fill_price = Decimal(price_str)
+                yes_px = Decimal(str(msg.get("yes_price_dollars") or "0"))
+                if side == "no":
+                    # Mirror reconcile.py:100-103 convention.
+                    fill_price = Decimal("1") - yes_px
+                else:
+                    fill_price = yes_px
                 # Audit-23.13 CRITICAL: Kalshi V2 sends count_fp as
                 # fixed-point with fractional contracts (e.g.
                 # count_fp="18.75" = 18.75 contracts). The bot's qty
@@ -2646,6 +2752,16 @@ class Runner:
                     )
                 except Exception:
                     pass
+            # Audit-33 (2026-05-23): bust the FLB outstanding-qty cache
+            # so the next per-ticker cap check sees the just-filled order
+            # no longer counted as "in-flight." Pre-fix the cache had
+            # 10s TTL with no invalidation, leaving a window where a
+            # filled order still inflated outstanding_qty (potentially
+            # double-blocking a subsequent emit) OR a freshly-cancelled
+            # order's qty stayed counted (over-blocking). The cap check
+            # uses (filled + outstanding) so any staleness can cause
+            # KStowers-class concentration races within the TTL.
+            self._flb_outstanding_cache = (0.0, {})
             logger.info(
                 "user_fill_recorded",
                 extra={
@@ -2992,6 +3108,12 @@ class Runner:
                             "error": f"{type(_exc).__name__}: {_exc}",
                         },
                     )
+            # Audit-33 (2026-05-23): bust the FLB outstanding-qty cache
+            # after a cancel-before-replace so the next per-ticker cap
+            # check doesn't still see the cancelled order counted as
+            # in-flight. Same rationale as the _on_fill invalidation.
+            if stale_ids:
+                self._flb_outstanding_cache = (0.0, {})
         # Audit-24 P8: pre-flight "post-only cross" check. Kalshi
         # rejects maker orders that would cross the book ('post only
         # cross' 400) because a post-only order isn't allowed to
@@ -3114,9 +3236,43 @@ class Runner:
         used_category = self.risk._category_exposure_usd[
             market.category or "uncategorized"
         ]
+        # Audit-33 (2026-05-23): include outstanding-order overhang in
+        # the headroom calculation. Pre-fix the sizer used filled-only
+        # exposure (`_exposure_usd`) while evaluate() at
+        # risk_manager.py:1578 includes outstanding via
+        # `_outstanding_order_notional`. Result: sizer says "N
+        # contracts of room"; evaluate then rejects every order because
+        # outstanding + new pushes over cap → rejected_cap noise +
+        # cap-reject-cooldown engaging on markets that actually have
+        # headroom. SAFETY_FACTOR=0.8 partially absorbs this but not
+        # under fill bursts. Now both sides agree on the same notion
+        # of "used capital."
+        #
+        # Defensive Decimal coercion: tests that pass a MagicMock'd
+        # risk return MagicMock-typed values that don't compare in
+        # min(); fail-open to 0 keeps tests + degraded code paths
+        # working (the worst case is back to pre-fix behaviour).
+        try:
+            _oe = self.risk._outstanding_order_notional(
+                event_ticker=market.event_ticker,
+                venue=getattr(market, "venue", "kalshi") or "kalshi",
+            )
+            _om = self.risk._outstanding_order_notional(
+                module_id=module_id,
+                venue=getattr(market, "venue", "kalshi") or "kalshi",
+            )
+            outstanding_event = (
+                _oe if isinstance(_oe, Decimal) else Decimal(str(_oe))
+            )
+            outstanding_module = (
+                _om if isinstance(_om, Decimal) else Decimal(str(_om))
+            )
+        except Exception:
+            outstanding_event = Decimal("0")
+            outstanding_module = Decimal("0")
         rooms = [
-            per_event - used_event,
-            per_module - used_module,
+            per_event - used_event - outstanding_event,
+            per_module - used_module - outstanding_module,
             per_category - used_category,
         ]
         room = min(rooms)
@@ -3657,11 +3813,24 @@ class Runner:
             self.risk.record_fill(
                 fill=f, market=m, module_id=module_id, mid_at_fill=mid_for_as,
             )
+            # Audit-33 (2026-05-23): include trade_id on PM fill insert
+            # so the uq_fills_trade_id partial unique index dedupes PM
+            # WS retransmissions. Pre-fix PM had no per-execution dedupe
+            # — a single WS retransmission would double-count qty + cash.
+            # Same class as the Kalshi audit-23.18 fix; latent because
+            # PM is paper-mode but activates the moment
+            # PMQ_PM_B1_READY=1 promotes PM to live.
+            pm_trade_id = (
+                msg.get("trade_id")
+                or msg.get("id")
+                or msg.get("fill_id")
+            )
             try:
                 db.insert_fill(
                     fill=f, mode=self.settings.mode, module_id=module_id,
                     fee_type="pmus",
                     event_ticker=getattr(m, "event_ticker", None) if m is not None else None,
+                    trade_id=str(pm_trade_id) if pm_trade_id else None,
                 )
             except Exception:
                 logger.warning(
@@ -3727,19 +3896,29 @@ class Runner:
         coros = [self.pm_ws.run()]
         if self.settings.polymarket_mode == "live":
             coros.append(self.pm_ws.run_private())
+        # Audit-33: re-raise so the _supervised_loop wrapper fires a
+        # CRITICAL alert. Pre-fix the swallow left the operator blind
+        # to WS death — dashboard's ws_connected flag goes False on
+        # next heartbeat but no push alert fires.
         try:
             await asyncio.gather(*coros, return_exceptions=True)
         except Exception:
             logger.exception("pm_ws_run_crashed")
+            raise
 
     # ---- loops ---------------------------------------------------------
 
     async def _run_ws(self) -> None:
-        # The WS run() consumes messages until close
+        # The WS run() consumes messages until close.
+        # Audit-33: re-raise so the _supervised_loop wrapper fires a
+        # CRITICAL alert. Pre-fix the swallow returned normally,
+        # leaving operator blind to WS death except via the dashboard
+        # ws_connected flag flipping False on next heartbeat.
         try:
             await self.ws.run()
         except Exception:
             logger.exception("ws_run_crashed")
+            raise
 
     async def _heartbeat_loop(self) -> None:
         last = time.monotonic()
@@ -3969,6 +4148,27 @@ class Runner:
                         )
                     except Exception:
                         pass
+                # Audit-33 (2026-05-23): prune _stop_loss_alerted_keys
+                # for tickers no longer in open positions (resolved or
+                # closed). Same class as the audit-30 P14 cap_reject_*
+                # leak — without this prune the set grows forever and
+                # holds thousands of dead entries after a few weeks of
+                # high ticker churn. Bounded by the open-position
+                # universe which is always ≤ ~50.
+                try:
+                    from src.core.positions import list_positions as _lp
+                    open_keys = {
+                        (p.venue, p.ticker)
+                        for p in _lp(
+                            include_closed=False,
+                            mode_filter=str(self.settings.mode),
+                        )
+                    }
+                    self._stop_loss_alerted_keys = (
+                        self._stop_loss_alerted_keys & open_keys
+                    )
+                except Exception:
+                    pass
             except Exception as exc:
                 logger.warning("risk_health_failed", extra={"error": str(exc)})
             # Per-venue balances. CLAUDE.md P5+P6 (revised): venues are

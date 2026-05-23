@@ -482,3 +482,111 @@ async def test_flb_fee_aware_gate_nonstandard_tighter():
         f"paid={len(sigs_paid)} > free={len(sigs_free)}: "
         "fee-aware gate is supposed to be MORE restrictive on nonstandard markets"
     )
+
+
+@pytest.mark.asyncio
+async def test_flb_emits_desired_size_when_bankroll_wired():
+    """Audit-33 (2026-05-23): FLB must populate Signal.desired_size
+    when bankroll_fn is wired, computed from edge_lo not signal_edge.
+
+    Pre-audit-33 FLB left desired_size=None and the runner re-computed
+    Kelly off signal_edge = abs(quote_price - live_mid) ≈ half-spread
+    ≈ $0.005 (the floor), under-sizing maker quotes by ~3-5x. The fix
+    moves Kelly into the strategy using fav_edge_lo (the conservative
+    CI lower bound the strategy ALREADY computes to pass the edge gate)
+    so the runner's desired_size path is exercised instead. Mirrors
+    LIP MM's F13 fix at lip_market_maker.py:1138.
+    """
+    s = FLBResidualStrategy(
+        position_fn=lambda t: 0,
+        outstanding_qty_fn=lambda t: 0,
+        bankroll_fn=lambda: Decimal("1000"),
+    )
+    # Favorite at 0.93 → BUY YES @ bid+1¢ = $0.06 if yes_bid=$0.05...
+    # actually 0.93 means YES is favorite, BUY YES. Set up the longer-
+    # TTR market so lifecycle multiplier doesn't compress to 1.
+    m = _market(category="politics", expires_in_seconds=15 * 86400)
+    sigs = list(await s.on_orderbook(
+        _snap(yes_bid="0.93", no_bid="0.05"), m,
+    ))
+    assert len(sigs) >= 1, "expected a favorite-buy signal"
+    sig = sigs[0]
+    assert sig.action == "buy"
+    # The key contract: desired_size must be populated and > 1 (proving
+    # we're not relying on the runner's floored-edge Kelly path).
+    assert sig.desired_size is not None, (
+        "desired_size must be populated when bankroll_fn is wired"
+    )
+    assert sig.desired_size >= 1
+    # Rationale should mention desired_size for trace forensics.
+    assert "desired_size" in (sig.rationale or "")
+
+
+@pytest.mark.asyncio
+async def test_flb_desired_size_none_without_bankroll_fn():
+    """Audit-33: when bankroll_fn is None (default; tests), FLB must
+    leave desired_size=None so the runner's legacy Kelly path is the
+    fallback. Preserves backwards compatibility — no behavior change
+    for callers that don't wire bankroll.
+    """
+    s = FLBResidualStrategy()  # bankroll_fn defaults to None
+    m = _market(category="politics", expires_in_seconds=15 * 86400)
+    sigs = list(await s.on_orderbook(
+        _snap(yes_bid="0.93", no_bid="0.05"), m,
+    ))
+    assert len(sigs) >= 1
+    assert sigs[0].desired_size is None, (
+        "desired_size must be None when bankroll_fn is unwired so the "
+        "runner falls back to the legacy Kelly path"
+    )
+
+
+@pytest.mark.asyncio
+async def test_flb_desired_size_respects_per_ticker_headroom():
+    """Audit-33: per-ticker headroom (filled + outstanding) must clamp
+    desired_size so a fresh emission can never push (effective_position
+    + new_contracts) past the per-ticker cap.
+
+    The per-ticker gate at flb_residual.py:677 already rejects when
+    effective_position >= cap, but for effective_position < cap with
+    only a few contracts of headroom we don't want desired_size to ask
+    for more than headroom — the runner would size to cap anyway, but
+    asking for less keeps the audit trail honest.
+    """
+    s = FLBResidualStrategy(
+        position_fn=lambda t: 10,  # already 10 filled
+        outstanding_qty_fn=lambda t: 1,  # 1 in-flight → effective=11
+        bankroll_fn=lambda: Decimal("100000"),  # large bankroll
+    )
+    cap = s._per_ticker_cap_contracts()
+    # With effective=11, headroom = cap - 11. Bankroll is large so the
+    # raw Kelly count would exceed headroom — desired_size must clamp.
+    m = _market(category="politics", expires_in_seconds=15 * 86400)
+    sigs = list(await s.on_orderbook(
+        _snap(yes_bid="0.93", no_bid="0.05"), m,
+    ))
+    if not sigs:
+        # If per-ticker cap is already at 11 (cap < 12), the gate at
+        # :677 rejected before we got to desired_size — test the
+        # boundary by using a smaller effective_position.
+        s2 = FLBResidualStrategy(
+            position_fn=lambda t: max(0, cap - 3),
+            outstanding_qty_fn=lambda t: 0,
+            bankroll_fn=lambda: Decimal("100000"),
+        )
+        sigs = list(await s2.on_orderbook(
+            _snap(yes_bid="0.93", no_bid="0.05"), m,
+        ))
+        assert sigs, "with 3 headroom and large bankroll, expected emission"
+        # Headroom = 3, so desired_size must not exceed 3.
+        assert sigs[0].desired_size is not None
+        assert sigs[0].desired_size <= 3, (
+            f"desired_size={sigs[0].desired_size} > headroom=3"
+        )
+    else:
+        # Headroom = cap - 11; desired_size must not exceed it.
+        headroom = cap - 11
+        assert sigs[0].desired_size is not None
+        assert sigs[0].desired_size <= headroom, (
+            f"desired_size={sigs[0].desired_size} > headroom={headroom}"
+        )

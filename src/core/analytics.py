@@ -536,6 +536,7 @@ def clv_summary(
     mode: Optional[str] = None,
     module_id: Optional[str] = None,
     days: int = 30,
+    exclude_lip_mm: bool = True,
 ) -> Optional[dict]:
     """Settlement-based CLV (closing-line value). Per Bürgi/Deng/Whelan
     2026 §4 the canonical edge measure on binary contracts is
@@ -561,6 +562,15 @@ def clv_summary(
     canonical CLV. Until then, settlement-based is the right metric
     to surface.
 
+    Audit-33 (2026-05-23): `exclude_lip_mm=True` by default. LIP MM
+    is a maker-volume strategy that closes round-trips at random
+    outcomes regardless of true_p, so its settled fills depress the
+    aggregate CLV (memory `lip_mm_metric_is_not_clv`). Callers that
+    need lip_mm CLV explicitly should pass `module_id='lip_mm'` —
+    that path takes precedence over the default exclusion. Pre-fix
+    the headline /overview CLV blended LIP MM noise into FLB's true
+    edge whenever lip_mm had fills, understating the alpha module.
+
     Returns dict with keys:
         n_fills, total_qty, avg_clv_per_contract, total_clv_dollars,
         win_rate.
@@ -578,6 +588,10 @@ def clv_summary(
     if module_id:
         where_parts.append("f.module_id = ?")
         params.append(module_id)
+    elif exclude_lip_mm:
+        # Default-exclude lip_mm unless explicitly requested via
+        # module_id. See docstring + memory `lip_mm_metric_is_not_clv`.
+        where_parts.append("f.module_id != 'lip_mm'")
     where_sql = " AND ".join(where_parts)
     rows: list[dict] = []
     try:

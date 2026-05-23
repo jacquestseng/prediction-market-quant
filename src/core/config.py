@@ -336,9 +336,20 @@ def load_settings(*, override_mode: Optional[RunMode] = None) -> Settings:
         bankroll_usd_paper=bankroll_paper,
         bankroll_usd_live=bankroll_live,
         rate_limit_tier=os.environ.get("KALSHI_RATE_TIER", "basic"),
+        # Audit-33 (2026-05-23): the env-var fallbacks here MUST mirror
+        # the Settings dataclass defaults, otherwise load_settings()
+        # silently downgrades the production caps. Pre-audit-33 the
+        # fallbacks were stale at audit-24 P9.1 values (0.15 / 0.25)
+        # while the dataclass defaults were already audit-32 (0.20 /
+        # 0.35), so the running bot at audit-32 time was actually at
+        # 5/15/25, not the documented 5/20/35. test_audit_32_caps
+        # passed because it instantiated Settings(...) directly,
+        # bypassing load_settings. The deeper-audit shipped a guard
+        # test (test_load_settings_matches_dataclass_defaults) that
+        # catches future drift.
         per_event_cap_pct=float(os.environ.get("KALSHI_CAP_EVENT_PCT", "0.05")),
-        per_category_cap_pct=float(os.environ.get("KALSHI_CAP_CATEGORY_PCT", "0.15")),
-        per_module_cap_pct=float(os.environ.get("KALSHI_CAP_MODULE_PCT", "0.25")),
+        per_category_cap_pct=float(os.environ.get("KALSHI_CAP_CATEGORY_PCT", "0.20")),
+        per_module_cap_pct=float(os.environ.get("KALSHI_CAP_MODULE_PCT", "0.35")),
         as_gamma=float(os.environ.get("AS_GAMMA", "0.1")),
         kelly_fraction=float(os.environ.get("KELLY_FRACTION", "0.25")),
         log_level=os.environ.get("LOG_LEVEL", "INFO"),

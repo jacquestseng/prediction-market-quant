@@ -457,6 +457,34 @@ async def _run_daily_snapshot_block(loop: asyncio.AbstractEventLoop, today: date
         except Exception as exc:
             print(f"[supervisor] log rotation failed: {exc}", flush=True)
 
+        # Audit-33 (2026-05-23): db_rollup.materialize MUST run BEFORE
+        # the signals prune. The rollup at db_rollup.py:190-198 aggregates
+        # `signals` for the last 30 days into `daily_pnl.n_signals`. With
+        # the audit-33 retention tightening (signals → 7d), running rollup
+        # AFTER the prune leaves days 8-30 with n_signals=0 — silently
+        # zeroes the /analyze + weekly report signal counts. Order:
+        # rollup → prune (rollup reads, then prune deletes what rollup
+        # already captured). Pre-fix order was prune → rollup, masked
+        # for ~7 days while signals still existed past the cutoff.
+        try:
+            from src.core.db_rollup import materialize
+            rollup = await asyncio.wait_for(
+                loop.run_in_executor(
+                    None, lambda: materialize(since_days=30),
+                ),
+                timeout=60.0,
+            )
+            print(
+                f"[supervisor] daily_pnl rollup: "
+                f"{rollup.get('rows', 0)} rows / "
+                f"{rollup.get('days', 0)} days",
+                flush=True,
+            )
+        except asyncio.TimeoutError:
+            print("[supervisor] daily_pnl rollup exceeded 60s", flush=True)
+        except Exception as exc:
+            print(f"[supervisor] daily_pnl rollup failed: {exc}", flush=True)
+
         try:
             from src.core.db import (
                 prune_old_signals, prune_old_orders,
@@ -466,9 +494,18 @@ async def _run_daily_snapshot_block(loop: asyncio.AbstractEventLoop, today: date
                 prune_old_market_mids,
                 prune_old_alerts,
             )
+            # Audit-33 (2026-05-23): tightened from 30d → 7d. Signals
+            # accumulate ~30-100k rows/day in active periods (lip_mm
+            # historical, FLB pre-cap). Raw signal rows are only consumed
+            # by /trace forensics — daily/weekly reports read from
+            # db_rollup.materialize (run earlier in this same daily
+            # housekeeping block) which aggregates per (day, module).
+            # 7 days is plenty of forensic depth and stabilizes the
+            # signals table at ~100k rows / ~25 MB instead of ballooning
+            # to ~500 MB on a heavy week.
             n_sig = await asyncio.wait_for(
                 loop.run_in_executor(
-                    None, lambda: prune_old_signals(retention_days=30),
+                    None, lambda: prune_old_signals(retention_days=7),
                 ),
                 timeout=30.0,
             )
@@ -533,36 +570,30 @@ async def _run_daily_snapshot_block(loop: asyncio.AbstractEventLoop, today: date
             print(f"[supervisor] db size: {sz_mb:.1f} MB", flush=True)
             if sz_mb > 100.0:
                 try:
+                    # Audit-33 (2026-05-23): real bloaters are signals
+                    # (~30-100k rows/day), market_mids (~600 rows/min ×
+                    # n_markets), and heartbeats (1440/day). fills + orders
+                    # are tiny by comparison. Daily housekeeping prunes
+                    # signals(7d), market_mids(7d), heartbeats(30d),
+                    # alerts(90d) automatically. If size keeps growing
+                    # past this threshold, the prune block is either
+                    # stalling or retention is too generous for the
+                    # current write rate.
                     alerts.warn(
                         "db_size_growing",
-                        f"pmq.sqlite is {sz_mb:.1f} MB; consider "
-                        f"running prune_old_fills(60) or truncating "
-                        f"resolved_orders manually.",
+                        f"pmq.sqlite is {sz_mb:.1f} MB; the daily prune "
+                        f"block should be holding signals/market_mids/"
+                        f"heartbeats. Check supervisor.out.log for a "
+                        f"recent '[supervisor] db prune:' line — if "
+                        f"absent for >24h, prune may be stalling. "
+                        f"Manual fallback: prune_old_signals(retention_days=3) "
+                        f"+ prune_old_market_mids(retention_days=3).",
                         size_mb=round(sz_mb, 1),
                     )
                 except Exception:
                     pass
         except Exception:
             pass
-
-        try:
-            from src.core.db_rollup import materialize
-            rollup = await asyncio.wait_for(
-                loop.run_in_executor(
-                    None, lambda: materialize(since_days=30),
-                ),
-                timeout=60.0,
-            )
-            print(
-                f"[supervisor] daily_pnl rollup: "
-                f"{rollup.get('rows', 0)} rows / "
-                f"{rollup.get('days', 0)} days",
-                flush=True,
-            )
-        except asyncio.TimeoutError:
-            print("[supervisor] daily_pnl rollup exceeded 60s", flush=True)
-        except Exception as exc:
-            print(f"[supervisor] daily_pnl rollup failed: {exc}", flush=True)
     finally:
         _SUPERVISOR_RUNTIME_STATE["daily_block_task_running"] = False
         print(

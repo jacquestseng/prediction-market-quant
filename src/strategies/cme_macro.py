@@ -91,12 +91,28 @@ class CMEMacroStrategy(Strategy):
         # close near settlement). Pre-fix the gate assumed 2× taker
         # which over-charged the quadratic case and under-charged the
         # quadratic_with_maker_fees case (entry maker fee not added).
+        #
+        # Audit-33 (2026-05-23): entry fee must branch on urgency.
+        # When urgency='high' (the 24h pre-meeting window), this
+        # strategy crosses the book on entry — entry_fee = taker_fee.
+        # Pre-audit-33 the code unconditionally charged maker_fee even
+        # in taker mode, so on KXFED (quadratic_with_maker_fees) at
+        # p=0.5 the gate under-discounted entry by ~$0.013/contract.
+        # A 4.5pp gap passed the gate but burned ~$0.02/contract net.
+        # Quadratic series unaffected (both maker and taker have the
+        # same formula floor; only nonstandard tiers diverge).
         from src.core.fees import taker_fee_per_contract, maker_fee_per_contract
         fee_type = getattr(market, "fee_type", "quadratic")
         fee_mult = float(getattr(market, "fee_multiplier", 1.0) or 1.0)
-        entry_fee = float(maker_fee_per_contract(
-            kalshi, fee_type=fee_type, fee_multiplier=fee_mult,
-        ))
+        urgency = self._urgency_for(market)
+        if urgency == "high":
+            entry_fee = float(taker_fee_per_contract(
+                kalshi, fee_type=fee_type, fee_multiplier=fee_mult,
+            ))
+        else:
+            entry_fee = float(maker_fee_per_contract(
+                kalshi, fee_type=fee_type, fee_multiplier=fee_mult,
+            ))
         exit_fee = float(taker_fee_per_contract(
             kalshi, fee_type=fee_type, fee_multiplier=fee_mult,
         ))
@@ -105,7 +121,6 @@ class CMEMacroStrategy(Strategy):
         min_edge_after_fee = (entry_fee + exit_fee) * 1.5
         if abs(float(gap)) < min_edge_after_fee:
             return ()
-        urgency = self._urgency_for(market)
         # Direction (CLAUDE.md P1 + signal_action_gotcha memory): action
         # MUST be set explicitly. gap > 0 means CME-implied probability
         # is HIGHER than Kalshi's price → Kalshi is underpricing YES →

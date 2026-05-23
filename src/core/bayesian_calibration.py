@@ -479,7 +479,15 @@ def compute_empirical_alphas_from_fills(
     from src.core import db
     from collections import defaultdict
 
-    where_parts = ["r.settlement_value_cents IS NOT NULL"]
+    # Audit-33 (2026-05-23): always exclude lip_mm fills. LIP MM is a
+    # maker-volume strategy that closes round-trips at random outcomes
+    # regardless of true_p — its settled fills contaminate the empirical
+    # α per Le domain (memory `lip_mm_metric_is_not_clv`). Bounded
+    # ±0.20 cap mitigates blow-up but the direction was still biased.
+    where_parts = [
+        "r.settlement_value_cents IS NOT NULL",
+        "f.module_id != 'lip_mm'",
+    ]
     params: list = []
     if mode:
         where_parts.append("f.mode = ?")

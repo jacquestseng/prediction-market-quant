@@ -283,9 +283,16 @@ def _capital_at_risk_from_position(p) -> Decimal:
         return Decimal("0")
     avg = getattr(p, "avg_fill_price", None)
     if avg is None or avg <= 0 or avg >= Decimal("1"):
-        # Fallback to abs(notional_usd) for safety; this is the legacy
-        # behavior, only triggered when avg_fill_price is unavailable.
-        return abs(p.notional_usd or Decimal("0"))
+        # Audit-33 (2026-05-23): when avg_fill_price is degenerate
+        # (None / ≤0 / ≥1), fall back to the SAFE-CONSERVATIVE upper
+        # bound `|qty|` (max $1 loss per contract on a binary). Pre-
+        # audit-33 fell back to `|notional_usd|` which is the YES-
+        # equivalent number — under-counts NO-favorite shorts by up to
+        # 6× (the MIAKSTOWERS28 pattern the audit-22b P0 fix targeted).
+        # Low real-world probability (FLB never trades at p≥0.97 and
+        # data is well-formed), but the fail-open path existed and
+        # silently downgraded caps on NO shorts.
+        return Decimal(abs(int(p.net_yes)))
     if p.net_yes > 0:
         # Long YES: cash spent = qty × yes_eq_price
         return (Decimal(p.net_yes) * avg).quantize(Decimal("0.01"))
