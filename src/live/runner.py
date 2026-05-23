@@ -2674,7 +2674,19 @@ class Runner:
     # 'rejected_cap' rows on (module, ticker) we silently skip until the
     # cooldown expires. Streak resets when caps free up (a successful
     # quote) or after the cooldown.
-    CAP_REJECT_STREAK_LIMIT = 30
+    #
+    # Audit-32 (2026-05-23): lowered 30 → 15. Empirical observation:
+    # a single market (e.g. NYK40 on 2026-05-22) was firing 27
+    # rejected_cap rows in 24h, just under the 30-streak threshold,
+    # so the cooldown never engaged and the orders table accumulated
+    # noise. 15 streak still allows ~15 minutes of attempts on a
+    # market whose price keeps moving in-band (the bot retries on
+    # each new orderbook snap) before suppressing. The 30-min
+    # cooldown then gives capital a chance to free up (positions
+    # settle, other modules clear). Reset on any non-cap-rejected
+    # outcome so a legitimate fill or cancellation restarts the
+    # streak counter.
+    CAP_REJECT_STREAK_LIMIT = 15
     CAP_REJECT_COOLDOWN_SECONDS = 30 * 60
 
     async def _handle_quote_request(self, qr) -> None:

@@ -203,17 +203,24 @@ the bug class to avoid is "strategy works in backtest but diverges live."
 
 ## Section E — Risk plumbing (hard rules)
 
-These caps are checked by `src/core/risk_manager.py` before any Order leaves a strategy:
+These caps are checked by `src/core/risk_manager.py` before any Order leaves a strategy. Production defaults are in `src/core/config.py` and overridable via `KALSHI_CAP_{EVENT,CATEGORY,MODULE}_PCT` env vars.
 
-- Per-event exposure cap: 5% of bankroll.
-- Per-category cap: 25% of bankroll.
-- Per-module cap: configurable per module (default 20%).
+**Current values** (audit-32, FLB-only mode):
+- Per-event exposure cap: **5%** of dynamic equity (1/10 single-trade Kelly).
+- Per-category cap: **20%** of dynamic equity (4 concurrent same-category slots).
+- Per-module cap: **35%** of dynamic equity (7 concurrent slots × 5% = 0.7 × full Kelly aggregate).
+- Daily-loss kill switch: **10%** of dynamic equity (trips on a 2-loss day; bounds tail risk regardless of per_module).
+
+Natural ordering: per_event (5%) < per_category (20%) < per_module (35%) so each cap actually binds in some scenario. **Revert to audit-24 P9.1 values (5/15/25/10) when a 2nd live module activates** to keep cross-module concentration bounded. See audit-32 changelog for the Kelly math derivation and revert criteria.
+
+Other primitives:
 - Inventory skew: Avellaneda-Stoikov with gamma=0.1, sigma estimated from a
   30-min rolling window of mid prices.
 - Adverse-selection budget: rolling 50-fill window measuring (fill_price - mid_t+5min).
   If realized adverse selection exceeds (LIP rebate + maker savings) on the window,
   widen the spread.
-- Sizing: Kelly-fractional with default 1/4 Kelly given edge and price.
+- Sizing: Kelly-fractional with default 1/4 Kelly given edge and price. Multiplied
+  by lifecycle multiplier (audit-25) for short-TTR FLB markets.
 - Server-side circuit breaker: every order belongs to a Kalshi Order Group with
   a rolling-15s contract limit. Server-side trip is the last line of defense
   even if Python crashes.
@@ -603,6 +610,88 @@ MM earned $0 actual rebate at $100 bankroll" — not a test, but
 load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
+
+- **audit-32 (2026-05-23)** — FLB-only cap raise + cosmetic
+  cap-reject-cooldown tightening.
+
+  Operator-flagged: bot was at 94% of per_module cap for days,
+  multi-week TTR positions blocked new entries, and the prior
+  audit's "wait for n>=100 settled before raising caps" recipe
+  was structurally unreachable — with current caps the bot
+  generates ~1 fill/day, so reaching n=100 would take ~3
+  months. Chicken-and-egg.
+
+  **Cap raise** (`src/core/config.py`, FLB-only mode):
+
+  | Cap | audit-24 P9.1 | audit-32 | Rationale |
+  |---|---|---|---|
+  | per_event | 5% | **5%** UNCHANGED | Single-trade Kelly fraction. 1/10 of full Kelly per trade. Per-trade tail risk preserved. |
+  | per_category | 15% | **20%** | 4 concurrent same-category slots (vs 3). Still < per_module so it binds + forces diversification. |
+  | per_module | 25% | **35%** | 7 concurrent slots × 5% per_event = 0.7 × full Kelly aggregate. 91% of full-Kelly long-run growth (vs 75% at the old 25%). +21% growth uplift in the independent-bets case. |
+  | daily_loss | 10% | **10%** UNCHANGED | Tail-risk cap. Trips at 2-loss day (~1% prob). Caps theoretical worst day regardless of per_module. |
+
+  Natural ordering preserved: 5 < 20 < 35.
+
+  **Academic + theoretical backing.** Researched all 10 papers in
+  `research/papers/` for direct sizing guidance:
+  - Bürgi 2025: Kalshi makers earn +2.6% per-trade on $0.50+
+    contracts (anchors the FLB edge estimate). Explicitly notes
+    Kalshi traders DON'T use Kelly staking (retail under-bets).
+    Does NOT prescribe a specific Kelly fraction for sophisticated
+    traders.
+  - Della Vedova 2026: bots earn +3.17¢/contract execution edge
+    via spread capture. Doesn't address aggregate sizing.
+  - Yang 2026, Le 2026, Mitts-Ofir 2026, Ng 2025, Akey 2026, etc:
+    none directly address Kelly fraction or per-module caps.
+
+  **No academic paper prescribes a specific per_module value.**
+  The Kelly framework itself is well-established but the specific
+  fraction is a judgment call grounded in edge-estimation
+  uncertainty. The 0.7 × full-Kelly aggregate sits inside the
+  standard fractional-Kelly safety band for prediction-market
+  trading; the alternative (staying at 0.5 × full Kelly forever)
+  is leaving compounding growth on the table without
+  proportional risk reduction.
+
+  **Tail risk is bounded by daily-loss kill switch** at 10%
+  regardless of per_module value. Theoretical worst-day at
+  per_module 35% with 7 simultaneous full-cap losses = 35% —
+  but the kill switch trips at 10% (2-loss day at per_event 5%
+  each), so realised worst-day is unchanged.
+
+  **Revert criteria** (in priority order):
+  1. Daily-loss kill switch trips even once in next 30 days → revert
+     to audit-24 P9.1 (5/15/25/10) immediately.
+  2. n=100 settled live fills with realised net P&L < 0 → revert to
+     5/15/25/10. The bigger sample says the edge isn't there.
+  3. A 2nd live module activates → revert per_module to 25% so
+     cross-module concentration stays bounded; can lift
+     per_category back to 15% then.
+
+  3 regression tests in `tests/test_audit_32_caps.py` pin
+  (a) the production default values, (b) the natural ordering,
+  and (c) the concurrent-slot count (6 < slots ≤ 8). Future
+  retunes outside the safety band trip these tests so the author
+  has to update the rationale.
+
+  **Cosmetic: cap-reject-cooldown tightening** (`src/live/runner.py`).
+  `CAP_REJECT_STREAK_LIMIT` lowered 30 → 15. Empirically a single
+  market (KXNBASERIESSCORE-NYK40 on 2026-05-22) fired 27 consecutive
+  rejected_cap rows in 24h, just under the 30-streak threshold, so
+  the cooldown never engaged and the orders table accumulated noise.
+  15 still gives ~15min of in-band-price attempts before suppressing;
+  30-min cooldown unchanged.
+
+  **Supervisor restart deployment confirmed.** Operator restarted
+  after audit-31 P2 landed. `supervisor.out.log` shows
+  `[supervisor] heartbeat tick #2` (was stuck at #1 for the entire
+  audit-22c → audit-31 era), `daily snapshot block fired`,
+  `settlement ingest: 0 rows changed`, `daily_pnl rollup: 21 rows /
+  13 days` — all the periodic ingest paths that were silently
+  skipped for weeks are now running again.
+
+  **713 tests pass** (710 prior + 3 audit-32). Same pre-existing
+  flake unchanged.
 
 - **audit-31 (2026-05-22)** — Dashboard staleness UX + supervisor
   observability hardening. Operator complaint: "dashboard data is

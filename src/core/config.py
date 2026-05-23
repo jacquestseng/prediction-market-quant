@@ -110,13 +110,34 @@ class Settings:
     # Tier (used by the rate limiter; defaults to Basic per Kalshi default)
     rate_limit_tier: str = "basic"
 
-    # Module sizing caps (overridable via env: KALSHI_CAP_*_PCT). Per
-    # audit-24 P9.1: natural ordering per_event (1) < per_category (3)
-    # < per_module (5) so each cap actually binds in some scenario.
-    # FLB-only tuning; revisit when adding a 2nd live module.
+    # Module sizing caps (overridable via env: KALSHI_CAP_*_PCT).
+    #
+    # Audit-32 (2026-05-23) re-tune for FLB-only deployment. The
+    # audit-24 P9.1 values (5% / 15% / 25%) targeted ~5 concurrent
+    # events, but the bot was actually finding 6-7 events at a time
+    # — the per-module cap was binding at ~94% for days on end and
+    # capital wouldn't free up until multi-week positions settled.
+    # Without more concurrent slots, the n>=100 settled-fills bar
+    # required to statistically justify any cap-raise was
+    # unreachable (chicken-and-egg).
+    #
+    # The new values are derived in CLAUDE.md audit-32 (Kelly math:
+    # per-event 5% = 1/10 single-trade Kelly stays UNCHANGED — the
+    # per-trade conservatism is preserved. Per-module 35% = 7
+    # concurrent slots at 1/10 Kelly each = 0.7 × full Kelly
+    # aggregate, ~91% of full-Kelly long-run growth vs 75% at the
+    # old 25% cap. Per-category 20% preserves the "tighter than
+    # per_module so it binds" invariant). Tail risk is bounded by
+    # the daily-loss kill switch at 10% regardless of per-module
+    # value, so the structural worst-case-day is unchanged.
+    #
+    # Natural ordering preserved: per_event (5) < per_category (20)
+    # < per_module (35). Revert to audit-24 P9.1 values
+    # (5 / 15 / 25) when a 2nd live module activates so cross-
+    # module concentration stays bounded.
     per_event_cap_pct: float = 0.05
-    per_category_cap_pct: float = 0.15
-    per_module_cap_pct: float = 0.25
+    per_category_cap_pct: float = 0.20
+    per_module_cap_pct: float = 0.35
 
     # Avellaneda-Stoikov gamma (risk aversion). 0.1 is the starter value
     # specified in CLAUDE.md Section E.

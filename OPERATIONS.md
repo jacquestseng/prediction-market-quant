@@ -418,13 +418,18 @@ denominator scales with actual capital. Recommended after:
 The dashboard shows `UNCAPPED (full venue cash)` in the bankroll
 card's sub-line when in this mode.
 
-### What auto-scales in uncapped mode
-- Per-event $ cap = 5% × venue_cash
-- Per-module $ cap = 20% × venue_cash
-- Per-category $ cap = 25% × venue_cash
-- Daily-loss kill switch = 5% × venue_cash
+### What auto-scales in uncapped mode (audit-32 values, FLB-only)
+- Per-event $ cap = **5%** × venue_cash (1/10 single-trade Kelly)
+- Per-category $ cap = **20%** × venue_cash (4 concurrent same-category slots)
+- Per-module $ cap = **35%** × venue_cash (7 concurrent slots; 0.7 × full Kelly aggregate)
+- Daily-loss kill switch = **10%** × venue_cash (bounds tail risk)
 - FLB per-ticker cap (contracts) = (5% × bankroll) / $0.85 ≈ 30 at $500
-- FLB aggregate cap (contracts) = (20% × bankroll × 1.2) / $0.85
+- FLB aggregate cap (contracts) = (35% × bankroll × 1.2) / $0.85
+
+Natural ordering: per_event < per_category < per_module so each cap
+binds in some scenario. **Revert to (5/15/25/10) when a 2nd live
+module activates** — see audit-32 changelog for math + revert
+criteria.
 
 Re-set the cap if a regression event makes the venue cash unstable
 and you want a known floor.
