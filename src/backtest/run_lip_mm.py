@@ -270,10 +270,20 @@ async def run_backtest(
     total_adverse = Decimal("0")
     pnl_per_fill: list[float] = []
     for f in all_fills:
-        # Maker savings (vs hypothetical taker)
+        # Maker savings (vs hypothetical taker).
+        # Audit-35: explicit fee_type — when unspecified, both helpers
+        # default to "quadratic" which has zero maker fee, making
+        # `taker - maker = taker` (overstates savings by the maker fee
+        # portion). Use the charged variant so savings = taker - 0.25×
+        # taker = 0.75×taker — the real "what we saved by being a
+        # maker on fee-tier markets" metric.
         savings = (
-            taker_fee_per_contract(f.fill_price)
-            - maker_fee_per_contract(f.fill_price)
+            taker_fee_per_contract(
+                f.fill_price, fee_type="quadratic_with_maker_fees",
+            )
+            - maker_fee_per_contract(
+                f.fill_price, fee_type="quadratic_with_maker_fees",
+            )
         ) * Decimal(f.quantity)
         total_maker_savings += savings
         # Adverse selection

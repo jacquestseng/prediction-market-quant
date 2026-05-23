@@ -11,6 +11,7 @@ import os
 import sys
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from typing import Optional
 
 import pytest
 
@@ -238,8 +239,21 @@ def test_settle_realised_quantizes_to_4dp(tmp_path):
 # ---- Session 14 T2: venue-aware tracker -----------------------------------
 
 
-def _mk_fill_venue(venue: str = "kalshi", price: str = "0.55") -> Fill:
-    """Helper to build a Fill with explicit venue tag."""
+def _mk_fill_venue(
+    venue: str = "kalshi",
+    price: str = "0.55",
+    *,
+    fill_time: Optional[datetime] = None,
+) -> Fill:
+    """Helper to build a Fill with explicit venue tag.
+
+    Audit-35: `fill_time` kwarg added. Pre-fix the helper hard-coded
+    `datetime.now()` for every call — two back-to-back calls in the
+    same microsecond landed at the same `ts`, and downstream tests
+    that key dicts by ts (e.g. settle_realised) collapsed two records
+    into one. Pass distinct fill_times when testing multi-record
+    behavior.
+    """
     return Fill(
         market_ticker="T-X-Y",
         side="yes",
@@ -247,7 +261,7 @@ def _mk_fill_venue(venue: str = "kalshi", price: str = "0.55") -> Fill:
         quantity=10,
         fill_price=Decimal(price),
         fee=Decimal("0"),
-        fill_time=datetime.now(timezone.utc),
+        fill_time=fill_time or datetime.now(timezone.utc),
         simulated=True,
         client_order_id=f"pmq-test-{venue}-{datetime.now(timezone.utc).timestamp()}",
         rationale="venue test",
@@ -268,14 +282,26 @@ def test_record_fill_captures_venue(tmp_path):
 def test_average_realised_filters_by_venue(tmp_path):
     """When multiple venues feed records, average_realised(venue=)
     isolates each side. Critical: the Kalshi LIP MM must NOT widen
-    based on PM fills."""
+    based on PM fills.
+
+    Audit-35 (2026-05-23): explicit distinct fill_times required.
+    Pre-fix the helper used `datetime.now()` for both fills, which
+    landed in the same microsecond on modern hardware. `settle_realised`
+    keys the backfill dict by ts, so collision → only one record
+    updated → test fails with `-0.0500 != 0.0250`. Now each fixture
+    fill carries a hand-set, distinct ts.
+    """
+    from datetime import timedelta as _td
     path = tmp_path / "filter.json"
     a = AdverseSelectionTracker(persist_path=path, expected_mode="paper")
+    t0 = datetime.now(timezone.utc)
     # Kalshi side: adverse selection of 0.10 (paid more than fair)
-    fk = _mk_fill_venue("kalshi", "0.55")
+    fk = _mk_fill_venue("kalshi", "0.55", fill_time=t0)
     a.record_fill(fk, Decimal("0.50"))  # mid_at_fill
     # Polymarket side: adverse selection of -0.05 (favorable fill)
-    fp = _mk_fill_venue("polymarket", "0.55")
+    fp = _mk_fill_venue(
+        "polymarket", "0.55", fill_time=t0 + _td(seconds=1),
+    )
     a.record_fill(fp, Decimal("0.55"))
     # Backfill realised values
     a.settle_realised({

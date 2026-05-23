@@ -3472,100 +3472,18 @@ def _module_pnl_series(
 
 # ---- Page builders -------------------------------------------------------
 
-
-def _page_overview(_query: dict | None = None) -> str:
-    state_path = PROJECT_ROOT / "STATE.md"
-    state_text = state_path.read_text(encoding="utf-8") if state_path.exists() else ""
-    hb = _last_heartbeat()
-    now = datetime.now(timezone.utc)
-
-    # KPI cards
-    if hb is not None:
-        try:
-            hb_ts = datetime.fromisoformat(hb["ts"].replace("Z", "+00:00"))
-            seconds_old = (now - hb_ts).total_seconds()
-        except Exception:
-            seconds_old = None
-        balance = (hb.get("balance_cents") or 0) / 100.0
-        n_open = hb.get("n_open_orders") or 0
-        fills_60s = hb.get("fills_last_60s") or 0
-        ws = "live" if hb.get("ws_connected") else "down"
-        balance_card = _kpi_card("Balance", f"${balance:,.2f}", sub=f"{n_open} open orders")
-        fills_card = _kpi_card(
-            "Fills / 60s", str(fills_60s),
-            tone="good" if fills_60s > 0 else "warn",
-            sub="from last heartbeat",
-        )
-        ws_card = _kpi_card(
-            "WebSocket", ws,
-            tone="good" if ws == "live" else "bad",
-            sub=f"hb age: { _fmt_age(seconds_old) }",
-        )
-    else:
-        balance_card = _kpi_card("Balance", "—", sub="no heartbeat yet")
-        fills_card = _kpi_card("Fills / 60s", "—", sub="no heartbeat yet")
-        ws_card = _kpi_card("WebSocket", "?", tone="warn", sub="no heartbeat yet")
-        seconds_old = None
-
-    # Paper-day count
-    paper_dir = LOGS_DIR / "paper"
-    paper_days = 0
-    if paper_dir.exists():
-        days = set()
-        for p in paper_dir.iterdir():
-            try:
-                days.add(datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y%m%d"))
-            except OSError:
-                continue
-        paper_days = len(days)
-    paper_card = _kpi_card(
-        "Paper days", f"{paper_days} / 30",
-        tone="good" if paper_days >= 30 else "warn",
-        sub="P6.c live-promotion gate",
-    )
-
-    # Kill-criteria card
-    try:
-        checks = run_all_checks()
-        breached = [c for c in checks if c.breached]
-        kc_value = "all OK" if not breached else f"{len(breached)} BREACHED"
-        kc_tone = "good" if not breached else "bad"
-    except Exception:
-        kc_value = "?"
-        kc_tone = "warn"
-    kc_card = _kpi_card("Kill criteria", kc_value, tone=kc_tone, sub="updated on each rebuild")
-
-    kpi_grid = (
-        '<div class="grid grid-cols-2 md:grid-cols-5 gap-3 mb-5">'
-        + balance_card + fills_card + ws_card + paper_card + kc_card
-        + "</div>"
-    )
-
-    # Equity curve
-    labels, total_series, per_module = _equity_curve_data(days=14)
-    chart_html = _equity_curve_chart(labels, total_series, per_module)
-
-    body = (
-        kpi_grid
-        + chart_html
-        + '<div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mt-5">'
-        + '<div class="surface p-4">'
-        + '<div class="text-xs uppercase tracking-wider text-gray-500 mb-2">STATE.md</div>'
-        + (_md_to_html(state_text) if state_text else
-           '<div class="text-gray-400">no STATE.md yet — run <code>python -m src.live.state_writer</code></div>')
-        + "</div>"
-        + '<div class="surface p-4">'
-        + '<div class="text-xs uppercase tracking-wider text-gray-500 mb-2">Quick links</div>'
-        + '<ul class="space-y-2 text-sm">'
-        + '<li>📊 <a href="/strategies">Strategies</a> — per-module Sortino, hit rate, recent fills</li>'
-        + '<li>🎯 <a href="/killcriteria">Kill criteria</a> — distance to suspension</li>'
-        + '<li>🔬 <a href="/backtests">Backtests</a> — historical replay results</li>'
-        + '<li>🔍 <a href="/trace">Trace</a> — per-ticker timeline</li>'
-        + '<li>📚 <a href="/research">Research</a> — paper-to-module map</li>'
-        + '</ul></div>'
-        + "</div>"
-    )
-    return _layout("Overview", body, active_path="/")
+# Audit-35 (2026-05-23): `_page_overview` was the legacy overview
+# handler from session-19's first dashboard pass. The canonical
+# /overview handler is now `_page_now` (see audit-23.18 F17 and the
+# routing table at the bottom of this file: /, /overview, and /now
+# all map to `_page_now`). `_page_overview` was never referenced from
+# `_ROUTES` after the consolidation but stayed around as dead code —
+# operator-confusion risk if anyone re-wired /overview to it (the
+# stale handler counts paper_dir.iterdir() over ALL files instead of
+# `session_*.jsonl` only, has no supervisor-down beacon, renders a
+# different layout than the operator now expects). Removed entirely.
+# Bookmark links and any code referencing /overview routes through
+# _page_now via _ROUTES — no consumer change.
 
 
 def _fmt_age(seconds: Optional[float]) -> str:

@@ -339,14 +339,32 @@ class NewsKillswitch:
                     # killswitch still cancels orders and extends the
                     # pause on every match (defensive); we just stop
                     # re-alerting the operator.
+                    #
+                    # Audit-35 (2026-05-23): severity raised WARN →
+                    # CRITICAL on ACTUAL CANCEL events (n_cancel > 0).
+                    # alerts.warn throttles push to 1 per 5min via
+                    # alerts.py — a Mitts-Ofir burst (regulator news
+                    # hitting 6 tickers in 30s) lands ONE ntfy push,
+                    # the rest silently throttle. Operator sees one
+                    # warning with no idea 5 other markets just got
+                    # cancelled mid-thesis. CRITICAL bypasses the
+                    # throttle so every real-cancel event reaches the
+                    # operator. Zero-cancel matches (defensive pause
+                    # without active exposure) stay WARN to avoid
+                    # noise during the news-aggregator background.
                     last_alert = self._last_alert_ts.get(ticker, 0.0)
                     if now_mono - last_alert >= PER_MARKET_ALERT_COOLDOWN_SECONDS:
                         self._last_alert_ts[ticker] = now_mono
-                        alerts.warn(
+                        _emit = (
+                            alerts.critical if n_cancel > 0
+                            else alerts.warn
+                        )
+                        _emit(
                             "news_killswitch_fired",
                             f"News '{h.title[:80]}' matched market {ticker}; "
                             f"cancelled {n_cancel} orders, paused {RE_QUOTE_PAUSE_SECONDS}s",
                             ticker=ticker, headline=h.title, link=h.link,
+                            n_cancel=n_cancel,
                         )
                     n_actions += 1
         # Trim seen-titles to bound memory. Audit P3-9: dict iteration

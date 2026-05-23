@@ -273,8 +273,20 @@ def run_backtest(
                 action=action, side=side, fill_price=fill_price,
                 count=effective_count, result=result,
             )
-            # Approximate fee: we'd be the maker on every FLB fill.
-            fee = maker_fee_per_contract(fill_price) * Decimal(effective_count)
+            # Audit-35 (2026-05-23): pass fee_type explicitly. Pre-fix
+            # `maker_fee_per_contract(price)` defaulted to fee_type=
+            # "quadratic" (zero maker fee), under-charging backtests on
+            # the subset of series that actually charge maker fees
+            # (quadratic_with_maker_fees: ATP/WTA main tour, FED, CPI,
+            # JOBS, KXNBASPREAD, KXLLM*). Defaulting to the CHARGED
+            # variant over-charges quadratic series by the same amount
+            # but never under-charges — backtest P&L will be slightly
+            # PESSIMISTIC for most series, which is the safer
+            # direction. For ticker-specific accuracy, the operator can
+            # extend this to a per-series fee_type lookup.
+            fee = maker_fee_per_contract(
+                fill_price, fee_type="quadratic_with_maker_fees",
+            ) * Decimal(effective_count)
             net = pnl - fee
             pnl_per_trade.append(float(net))
             pnl_per_market[ticker] += float(net)
@@ -387,7 +399,10 @@ def run_backtest(
         float(maker_fee_per_contract(Decimal(p)) ) for p in []  # noqa: F841
     )
     # The clean CLV form: avg per-trade P&L before fees * n_trades.
-    clv_total = total_pnl + n_trades * float(maker_fee_per_contract(Decimal("0.5")))
+    # Audit-35: same fee_type override as above for consistency.
+    clv_total = total_pnl + n_trades * float(maker_fee_per_contract(
+        Decimal("0.5"), fee_type="quadratic_with_maker_fees",
+    ))
 
     # Locked-capital metric (audit H6: live-aligned).
     # Live formula in src/core/metrics.py:

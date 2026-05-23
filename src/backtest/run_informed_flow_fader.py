@@ -290,7 +290,10 @@ async def _replay_one_chunk(
                         action=q.action, fill_price=fill_price,
                         qty=fill_qty, result=result,
                     )
-                    fee = maker_fee_per_contract(fill_price) * Decimal(fill_qty)
+                    # Audit-35: explicit fee_type — see run_flb.py rationale.
+                    fee = maker_fee_per_contract(
+                        fill_price, fee_type="quadratic_with_maker_fees",
+                    ) * Decimal(fill_qty)
                     net = float(pnl - fee)
                     accumulators["pnl_per_fill"].append(net)
                     accumulators["pnl_per_market"][ticker] += net

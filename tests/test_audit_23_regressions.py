@@ -421,7 +421,13 @@ def test_sharpe_sortino_gated_at_low_daily_obs():
     # Insert a few fills + resolutions on different days to build
     # a small daily P&L series with varied per-day P&L (so std > 0
     # and Sharpe is mathematically non-None).
-    base_ts = datetime(2026, 5, 7, 12, tzinfo=timezone.utc)
+    # Audit-35 (2026-05-23): use a base_ts relative to NOW so the
+    # 4-day spread always fits inside the days=14 query window. The
+    # prior hardcoded `datetime(2026, 5, 7, ...)` made the test
+    # time-dependent — it passed when "now" was within 14 days of
+    # May 7, started failing the moment today drifted past May 21.
+    # 10 days back gives 6 days of cushion against the 14-day filter.
+    base_ts = datetime.now(timezone.utc) - timedelta(days=10)
     prices = ["0.50", "0.40", "0.60", "0.45"]
     for i in range(4):
         ts = (base_ts + timedelta(days=i)).isoformat()

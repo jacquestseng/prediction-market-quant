@@ -371,8 +371,27 @@ async def run_readiness_checks(*, target_mode: str = "live") -> list[CheckResult
     # capital_allocation=0.15 but the Yahoo FedWatch path produces
     # FOMC-event-dependent signals; it is gated by the standalone
     # 5-FOMC-miss criterion in CLAUDE.md §I, not the forward-test gate.
-    active_modules = ["lip_mm", "flb_residual"]
-    # Filter Kalshi-only / PM-only as needed
+    # Audit-35 (2026-05-23): load active modules from the manifest
+    # registry instead of the hardcoded list. Pre-fix the static
+    # `["lip_mm", "flb_residual"]` (a) hard-included `lip_mm` even
+    # though audit-24 disabled it, (b) hard-excluded `triangular_arb`
+    # added in audit-25, and (c) silently un-gated any new strategy
+    # added via the audit-24 P3 manifest workflow. Now: pull from
+    # `ALL_MANIFESTS`, filter out operator-disabled modules (read
+    # from `logs/disabled_modules.json` via kill_criteria), filter
+    # out cross_venue scaffolds (`enabled=False` in class), and only
+    # gate modules that can actually trade live on each venue.
+    from src.strategies.registry import ALL_MANIFESTS
+    from src.core.kill_criteria import load_disabled_modules
+    _disabled = set((load_disabled_modules() or {}).keys())
+    active_modules = [
+        m.module_id for m in ALL_MANIFESTS
+        if m.module_id not in _disabled
+    ]
+    # Filter Kalshi-only / PM-only as needed. Cross-venue scaffolds
+    # need outcome_mappings.yaml + capital>0 to actually trade; they
+    # show as enabled in the registry but never produce signals
+    # until staged.
     kalshi_modules = [m for m in active_modules if not m.startswith("cross_venue_")]
     pm_modules = [
         m for m in active_modules

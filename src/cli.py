@@ -1812,7 +1812,23 @@ def cmd_violations(args) -> int:
     # If the operator is running KALSHI_MODE=live they want to see
     # *live* breaches, not paper notional.
     mode_used = s.mode  # 'paper' | 'live' | 'demo'
-    bankroll = float(s.bankroll_for(mode_used))
+    # Audit-35 (2026-05-23): use dynamic_equity, not static bankroll.
+    # The runner's RiskManager enforces caps against
+    # `dynamic_equity = cash + positions_MTM` per audit-24 P7 — the
+    # CLI was reading the static `bankroll_for(mode)` config value,
+    # so operator-displayed "per_event_cap" diverged from what the
+    # runner actually allows. Fall back to static bankroll if the
+    # dynamic-equity path fails (cold DB, no positions).
+    try:
+        from src.core.positions import list_positions as _lp
+        from decimal import Decimal as _Dec
+        cash = float(s.bankroll_for(mode_used))
+        mtm = 0.0
+        for p in _lp(include_closed=False, mode_filter=mode_used):
+            mtm += float(p.mtm_usd or _Dec("0"))
+        bankroll = cash + mtm
+    except Exception:
+        bankroll = float(s.bankroll_for(mode_used))
     per_event_cap = bankroll * float(s.per_event_cap_pct)
     per_module_cap = bankroll * float(s.per_module_cap_pct)
     per_category_cap = bankroll * float(s.per_category_cap_pct)

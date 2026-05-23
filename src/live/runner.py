@@ -2862,6 +2862,28 @@ class Runner:
         import time as _time
         if cooldown_until and _time.monotonic() < cooldown_until:
             return
+        # Audit-35 (2026-05-23): news killswitch new-order block. The
+        # NewsKillswitch had `is_paused(ticker)` for the documented
+        # Mitts-Ofir defense ("$143M of insider profit"
+        # research/papers/mitts_ofir_2026_insider_trading.pdf) but the
+        # runner never consulted it. Pre-fix: news triggers cancel of
+        # resting orders → FLB / LIP MM on the next on_orderbook
+        # immediately repost at the same price. Bot has ZERO defensive
+        # window post-news. Now: pause window blocks new placement for
+        # the RE_QUOTE_PAUSE_SECONDS (60s default) the killswitch
+        # configures. Fail-OPEN if the killswitch isn't wired (tests,
+        # paper/backtest mode) so non-live paths are unaffected.
+        _news_ks = getattr(self, "_news_killswitch", None)
+        if _news_ks is not None:
+            try:
+                if _news_ks.is_paused(qr.market_ticker):
+                    return
+            except Exception:
+                # Fail-OPEN: a killswitch query exception MUST NOT block
+                # all trading. Better to take a small adverse-selection
+                # hit than freeze the runner on a bug in the defensive
+                # path.
+                pass
         # Audit P1.1: read action+side EARLY so cap sizing knows whether
         # to use cash (BUY) or collateral (SELL) per-contract.
         qr_side = getattr(qr, "side", "yes")

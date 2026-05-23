@@ -212,6 +212,10 @@ class CrossVenueLeadLagStrategy(Strategy):
             ),
             source_paper="research/papers/ng_peng_tao_zhou_2025_price_discovery.pdf",
             venue="kalshi",
+            # Note (audit-35): Signal doesn't carry outcome_id; the
+            # P5 cross-venue lock reads outcome_id from the Market via
+            # the runner's `_handle_quote_request` and propagates it
+            # onto the Order. No Signal-side change required.
         )]
 
     async def on_trade(self, msg: dict, market: Market) -> Iterable[Signal]:

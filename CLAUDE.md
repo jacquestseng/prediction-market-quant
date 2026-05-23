@@ -611,6 +611,125 @@ load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
 
+- **audit-35 (2026-05-23)** — Deep audit wave #2 + project hygiene.
+
+  Operator pushed deeper after audit-34: "do a deep audit of
+  everything and check for bugs and any other issues. fix if found.
+  make sure everything is streamlined, built well, account for
+  everything. make the project spotless." Five parallel sub-audits
+  (concurrency, configuration sprawl, defensive systems,
+  test/hygiene, disabled-strategies + edge cases, CLI + dashboard).
+  Found 13 distinct issues, 2 CRITICAL, 5 HIGH, 4 MEDIUM, 2 LOW.
+
+  **CRITICAL fixes (live correctness)**:
+  * `is_paused()` wired into runner (`runner.py:2867`). The
+    NewsKillswitch had `_paused_until[ticker]` for the Mitts-Ofir
+    defense but the runner never CONSULTED it. Pre-fix: news triggers
+    cancel of resting orders → FLB/LIP MM next on_orderbook
+    immediately reposts at the same price. Bot had ZERO defensive
+    window post-news. Now: paused ticker → skip placement for the
+    `RE_QUOTE_PAUSE_SECONDS` window (60s default). Fail-OPEN if
+    killswitch isn't wired (tests / paper).
+  * News killswitch severity WARN → CRITICAL on actual cancel events
+    (`news_killswitch.py:347`). `alerts.warn` throttles push to 1
+    per 5min — a Mitts-Ofir burst hitting 6 tickers in 30s would
+    have landed ONE ntfy push, the rest silently throttled. CRITICAL
+    bypasses the throttle so every real-cancel event reaches the
+    operator. Zero-cancel matches (defensive pause without active
+    exposure) stay WARN to avoid noise during news-aggregator
+    background.
+
+  **HIGH fixes**:
+  * **DB connection sharing race** (`db.py:381-462`). Pre-audit-35
+    `_conn` was a single process-wide singleton with `check_same_
+    thread=False` — but the supervisor + runner fire 22
+    `loop.run_in_executor` calls per cycle (snapshot, backup, prune,
+    materialize, settlement ingest). Concurrent cursors on the shared
+    connection can race even though sqlite3 serializes statements:
+    a long-running cursor mid-iteration can be interrupted by
+    another thread's execute, producing "Cursor needed to be reset"
+    on Python 3.12 OR silent statement loss. This is the most
+    plausible explanation for the audit-31 silent supervisor deaths
+    (C-level sqlite3 corruption can crash the process without
+    surfacing a Python traceback). Fix: per-thread connection pool
+    via `threading.local()`. Each thread (main asyncio loop + each
+    executor worker) gets its own connection to the same DB file;
+    WAL mode + busy_timeout=10000 handles cross-connection serialization.
+  * **Triangular_arb factory stale getattr** (`triangular_arb.py:498`)
+    — same audit-33 load_settings-drift pattern. `getattr(s, ...,
+    0.05)` matches dataclass today but would silently downgrade if
+    Settings changes. Fixed to read `s.per_event_cap_pct` directly.
+  * **FLB `__init__` per_module_cap_pct = 0.25 stale** (`flb_residual
+    .py:192`). Audit-24 P9.1 value, never updated. Production runtime
+    safe (factory passes `s.per_module_cap_pct = 0.35` explicitly)
+    but backtests + ad-hoc instantiation got the stale 0.25 silently.
+    Synced to dataclass default.
+  * **`pmq violations` used STATIC bankroll** (`cli.py:1815`). Runner
+    enforces caps against `dynamic_equity = cash + MTM` per audit-24
+    P7; CLI was reading `bankroll_for(mode)` (static) so operator-
+    displayed caps diverged from runner reality. Now sums MTM from
+    `list_positions(include_closed=False)`; falls back to static if
+    DB read fails.
+  * **Backtest fee_type defaults under-charged** (`run_flb.py:277`,
+    `run_flb_paramsearch.py:143`, `run_informed_flow_fader.py:293`,
+    `run_lip_mm.py:275`). `maker_fee_per_contract(price)` defaulted
+    to `fee_type='quadratic'` (zero maker fee), missing the subset
+    of series that actually charge (`quadratic_with_maker_fees`:
+    ATP/WTA main tour, FED, CPI, JOBS, KXNBASPREAD, KXLLM*). All
+    backtest call-sites now pass `fee_type='quadratic_with_maker_fees'`
+    — over-charges quadratic series slightly (~$0.001/contract on
+    a 1¢-spread market) but never under-charges, so backtest P&L is
+    pessimistic-but-honest rather than optimistic-and-wrong.
+
+  **MEDIUM fixes**:
+  * **Pre-existing test flakes were real fixture bugs.**
+    `test_average_realised_filters_by_venue` collapsed two records to
+    one because the helper used `datetime.now()` for both fixture
+    fills (same microsecond → `settle_realised` dict key collision).
+    `test_sharpe_sortino_gated_at_low_daily_obs` used
+    `base_ts = datetime(2026, 5, 7)` with a `days=14` query window
+    — passed when "today" was within 14d of May 7, started failing
+    May 21. Both fixed: distinct fill_times + `base_ts = now -
+    10d`. Both now pass deterministically in suite + isolation.
+  * **`pmq readiness` hard-coded `active_modules`** (`readiness_check
+    .py:374`). Always included disabled `lip_mm`, always excluded
+    audit-25 `triangular_arb`, silently un-gated any new strategy
+    added via the audit-24 P3 manifest workflow. Now loads from
+    `ALL_MANIFESTS` minus operator-disabled set.
+  * **Cross_venue outcome_id verified clean** — the audit agent
+    flagged Signal as missing `outcome_id` but actually Signal
+    correctly does NOT carry it; the runner propagates outcome_id
+    from `Market.outcome_id` onto the `Order` via
+    `_handle_quote_request`. The P5 cross-venue lock reads from the
+    Order (correct) not from the Signal. Documented in cross_venue.py
+    comments. Removed audit-35's mistaken Signal kwarg attempt
+    (4 tests failed; reverted).
+  * **Dashboard `_page_overview` dead code** (`project_dashboard.py:
+    3476-3568`). Stale handler from session-19, never wired into
+    `_ROUTES` (canonical /overview goes to `_page_now`). Risk if
+    routes ever get re-wired. Deleted.
+
+  **LOW**:
+  * Orphan files deleted: `src/core/db_backfill.py` (220 lines,
+    zero imports anywhere), `src/backtest/lip_reconcile.py` (248
+    lines, zero imports).
+
+  **Considered but NOT fixed** (documented decisions):
+  * `TUNED_KELLY_FRACTION` (FLB-local 0.25) duplicates `Settings.
+    kelly_fraction` (also 0.25). Refactoring risks test breakage;
+    values agree today; the audit-33-class drift guard isn't worth
+    the coupling. Documented as intentional independent tuning knobs.
+  * `MakerPairTracker.record_pair` is never called (cross_venue
+    strategies emit single-venue signals, not pairs). Infrastructure
+    is correct + ready; the gap is "no strategy needs it yet." Will
+    be wired when cross_venue is staged.
+  * `_capital_at_risk_from_position` fail-open path returns
+    `|qty|` (max $1/contract upper bound) on degenerate avg_fill_
+    price — already fixed in audit-33 P2 batch. Re-verified clean.
+
+  **Test suite**: 722 → 722 passing + previously-failing flakes now
+  PASS deterministically. Net: no failures in any normal run.
+
 - **audit-34 (2026-05-23)** — Sports MIN_TTR raise 6h → 12h.
 
   Operator-flagged a tennis match fill: KXITFWMATCH-26MAY23GRAWER-WER

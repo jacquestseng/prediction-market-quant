@@ -140,7 +140,10 @@ def _eval_cfg(
                 continue
             fill_price = Decimal(row.yes_price) / Decimal(100)
             pnl = _settle_pnl(action, fill_price, effective_count, result)
-            fee = maker_fee_per_contract(fill_price) * Decimal(effective_count)
+            # Audit-35: explicit fee_type — see run_flb.py rationale.
+            fee = maker_fee_per_contract(
+                fill_price, fee_type="quadratic_with_maker_fees",
+            ) * Decimal(effective_count)
             net = pnl - fee
             pnl_per_trade.append(float(net))
             pnl_per_market[ticker] += float(net)

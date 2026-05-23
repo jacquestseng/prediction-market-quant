@@ -495,7 +495,12 @@ def _make_triangular_arb(runner: object) -> "TriangularArbStrategy":
         bankroll_fn=getattr(
             runner.risk, "dynamic_equity", None,
         ) if hasattr(runner, "risk") else None,
-        per_event_cap_pct=getattr(s, "per_event_cap_pct", 0.05),
+        # Audit-35: read Settings field directly. Pre-fix `getattr(s,
+        # ..., 0.05)` matched the dataclass default TODAY but is
+        # exactly the audit-33 load_settings-drift pattern (factory
+        # specifies a literal that could go stale on the next cap
+        # retune). Settings is a dataclass — the field always exists.
+        per_event_cap_pct=s.per_event_cap_pct,
     )
 
 

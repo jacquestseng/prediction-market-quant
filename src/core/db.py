@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from threading import Lock
+from threading import Lock, local as _threading_local
 from typing import Any, Iterator, Optional
 
 from src.core.config import PROJECT_ROOT
@@ -379,48 +379,105 @@ RESOLUTION_SOURCE_PRECEDENCE = {
 
 
 _lock = Lock()
+# Audit-35 (2026-05-23): per-thread connection pool. Previously `_conn`
+# was a single process-wide singleton with `check_same_thread=False`.
+# That worked when only the main asyncio event loop touched the DB,
+# but the supervisor + runner together fire 22 `loop.run_in_executor`
+# calls per cycle (snapshot, backup, prune, materialize, settlement
+# ingest, etc.) — every one of those runs on a ThreadPoolExecutor
+# worker. Concurrent .cursor() / .execute() on the shared connection
+# can race even though sqlite3 serializes statements: a long-running
+# cursor whose result set is mid-iteration can be interrupted by
+# another thread's execute, producing "Cursor needed to be reset"
+# errors on Python 3.12 or silent statement loss. This is the most
+# plausible explanation for the audit-31 silent supervisor deaths
+# that had no Python traceback (a C-level sqlite3 corruption can
+# crash the process without surfacing via Python's exception path).
+#
+# Fix: thread-local connections. `get_conn()` returns the connection
+# bound to the current thread; new threads get a fresh connection to
+# the same DB file. WAL mode (set on every connection) lets multiple
+# connections read concurrently and serializes writes via SQLite's
+# own busy_timeout. `_conn` global is kept for `close_conn()`
+# backwards compat and for tests that monkey-patch it.
 _conn: Optional[sqlite3.Connection] = None
+_tls = _threading_local()
 
 
 def _ensure_db_dir() -> None:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 
-def get_conn() -> sqlite3.Connection:
-    """Process-wide singleton connection.
+def _new_connection() -> sqlite3.Connection:
+    """Open a fresh sqlite3 connection with the standard pragmas.
+    Used by both the legacy shared-singleton path and the per-thread
+    pool. Idempotent — calling on an already-initialized DB file just
+    re-opens it without re-running the schema (CREATE TABLE IF NOT
+    EXISTS is a no-op when the table exists)."""
+    _ensure_db_dir()
+    conn = sqlite3.connect(
+        str(DB_PATH),
+        isolation_level=None,  # autocommit
+        check_same_thread=False,
+    )
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    # Audit-21 P4 / Audit-22: under contention (dashboard read while
+    # runner writes; supervisor settlement ingest; PM reconcile loop),
+    # SQLite returns SQLITE_BUSY immediately without busy_timeout.
+    # 10s leaves room for any reasonable contended write to clear;
+    # a true deadlock still surfaces.
+    conn.execute("PRAGMA busy_timeout=10000;")
+    # Audit C4: SQLite defaults FK enforcement OFF. Without this
+    # pragma, ON DELETE / ON UPDATE clauses are inert.
+    conn.execute("PRAGMA foreign_keys=ON;")
+    conn.executescript(SCHEMA_SQL)
+    _ensure_schema_columns(conn)
+    return conn
 
-    sqlite3 connections are not thread-safe by default but support
-    serialized access across threads; this DAO is invoked from the
-    asyncio event loop primarily, with periodic batch jobs."""
+
+def get_conn() -> sqlite3.Connection:
+    """Per-thread connection (audit-35). Each thread gets its own
+    sqlite3.Connection bound to the same DB file. WAL mode allows
+    concurrent reads + serialized writes between threads/connections.
+
+    Backwards-compat: the legacy `_conn` global is set to the main-
+    thread connection so existing tests that monkey-patch
+    `db._conn = None` (the conftest `_isolate_db` fixture, the
+    `close_conn` helper, etc.) still work — those paths reset both
+    `_conn` AND the thread-local for safe cleanup.
+    """
     global _conn
-    with _lock:
+    # Per-thread cached connection
+    existing = getattr(_tls, "conn", None)
+    if existing is not None:
+        # Tests / explicit close paths may swap out `_conn` and expect
+        # all subsequent get_conn() calls to use the new DB_PATH. We
+        # detect this by checking if `_conn` was reset to None.
         if _conn is None:
-            _ensure_db_dir()
-            _conn = sqlite3.connect(
-                str(DB_PATH),
-                isolation_level=None,  # autocommit
-                check_same_thread=False,
-            )
-            _conn.row_factory = sqlite3.Row
-            _conn.execute("PRAGMA journal_mode=WAL;")
-            _conn.execute("PRAGMA synchronous=NORMAL;")
-            # Audit-21 P4 / Audit-22: under contention (dashboard
-            # read while runner writes; supervisor settlement ingest;
-            # PM reconcile loop), SQLite returns SQLITE_BUSY
-            # immediately without busy_timeout. Bumped from 5s →
-            # 10s in Audit-22 because dashboard load tests showed
-            # 5s could drop a query during a multi-table heartbeat
-            # write. 10s leaves room for any reasonable contended
-            # write to clear; a true deadlock still surfaces.
-            _conn.execute("PRAGMA busy_timeout=10000;")
-            # Audit C4: SQLite defaults FK enforcement OFF. Without
-            # this pragma, ON DELETE / ON UPDATE clauses are inert and
-            # orphaned rows can accumulate (e.g., a fill row pointing
-            # at a deleted market_resolution).
-            _conn.execute("PRAGMA foreign_keys=ON;")
-            _conn.executescript(SCHEMA_SQL)
-            _ensure_schema_columns(_conn)
-        return _conn
+            # Cleanup the stale thread-local + fall through to reopen.
+            try:
+                existing.close()
+            except Exception:
+                pass
+            _tls.conn = None
+            existing = None
+        else:
+            return existing
+    with _lock:
+        # Re-check after acquiring lock to avoid double-init.
+        existing = getattr(_tls, "conn", None)
+        if existing is not None and _conn is not None:
+            return existing
+        conn = _new_connection()
+        _tls.conn = conn
+        # Maintain `_conn` global as the FIRST-created connection (the
+        # main thread's). Tests + close_conn use this as the singleton
+        # reset signal.
+        if _conn is None:
+            _conn = conn
+        return conn
 
 
 def wal_checkpoint(*, mode: str = "TRUNCATE") -> None:
@@ -575,6 +632,12 @@ def _ensure_schema_columns(conn: sqlite3.Connection) -> None:
 
 
 def close_conn() -> None:
+    """Audit-35: closes the legacy `_conn` singleton AND clears the
+    current thread's local connection. Other threads' connections are
+    NOT closed — they'll be torn down when their thread exits or on
+    process shutdown. This is intentional: the only caller that
+    matters is the test conftest's `_isolate_db` fixture, which runs
+    on the main thread before any executor work has fired."""
     global _conn
     with _lock:
         if _conn is not None:
@@ -583,6 +646,16 @@ def close_conn() -> None:
             except Exception:
                 pass
             _conn = None
+        # Also drop the thread-local for the calling thread so the
+        # next get_conn() reopens against the (possibly redirected)
+        # DB_PATH.
+        current = getattr(_tls, "conn", None)
+        if current is not None:
+            try:
+                current.close()
+            except Exception:
+                pass
+            _tls.conn = None
 
 
 @contextmanager
