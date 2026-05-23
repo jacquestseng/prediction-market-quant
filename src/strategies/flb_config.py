@@ -466,13 +466,29 @@ TUNED_MIN_TTR_MINUTES = 60
 #     NO (favorite) at $0.90 with 4h09m TTE — would have been
 #     blocked by a 6h Sports floor. Pre-fix passed the 60-min gate.
 #
-# Default: 6 hours. Sized to (a) firmly clear the typical 1-3h
-# warm-up info zone, (b) admit "tomorrow's match" entries seen
-# overnight (TTC = 12-24h), (c) admit multi-day sports markets
-# unchanged. Operator can tighten this if Sports trades show
-# negative cumulative edge in future audits.
+# Audit-34 (2026-05-23) — operator tightened Sports from 6h to 12h
+# after KXITFWMATCH-26MAY23GRAWER-WER. The bot signal-flooded the
+# 7.7h → 6.0h band for 90+ minutes and filled 5 NO @ $0.79 RIGHT
+# AT the 6h boundary (`360 < 360` is False, so the check passed).
+# Operator's intent was for the bot NOT to trade in the "about to
+# close" window. 6h is technically outside the 0-3h toxic zone but
+# operator-uncomfortable: WT/ATP ITF matches typically post lineups
+# / warmup info 4-8h pre-event, well inside the 6h cushion.
+#
+# 12h gives 9h above the toxic zone:
+#   - Still admits "tomorrow's match" entries seen overnight (24h TTR).
+#   - Still admits multi-day sports markets (days out, doesn't bind).
+#   - Blocks the GRAWER-WER class of "fills RIGHT at the wire"
+#     where the bot quotes for hours hoping to be hit, getting
+#     filled at the worst moment.
+#
+# Default before this raise: 6 hours. Sized to (a) firmly clear the
+# typical 1-3h warm-up info zone, (b) admit "tomorrow's match"
+# entries seen overnight (TTC = 12-24h), (c) admit multi-day sports
+# markets unchanged. Operator can tighten this further if Sports
+# trades still show negative cumulative edge in future audits.
 CATEGORY_MIN_TTR_MINUTES = {
-    "Sports": 6 * 60,
+    "Sports": 12 * 60,
     # P16 add: scheduled-event mention markets (hearings, debates, SOTU,
     # press conferences) have the same toxic 0-3h pre-event regime as
     # Sports. KXHEARINGMENTION-26MAY21-ATC is a live example: hearing

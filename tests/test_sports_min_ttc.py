@@ -63,27 +63,47 @@ def _strategy():
 
 def test_sports_match_4h_out_blocked():
     """The MUESUL regression: tennis match at 4h09m TTE was admitted by
-    the 60-min global floor pre-P15. Post-P15 the 6h Sports floor
-    blocks it."""
+    the 60-min global floor pre-P15. Post-P15 the (audit-34 = 12h)
+    Sports floor blocks it."""
     m = _mk_market(close_in_hours=14*24, category="Sports",
                    expected_in_hours=4.15)
     s = _strategy()
     assert s._time_horizon_acceptable(m) is False
 
 
-def test_sports_match_7h_out_admitted():
-    """A sports market with 7h TTE clears the 6h floor — useful for
-    early-AM scans that catch tomorrow's match. The downstream filter
-    chain (band, edge, spread, lifecycle) decides whether to enter."""
+def test_sports_match_7h_out_blocked():
+    """Audit-34 (2026-05-23): 7h TTE used to clear the 6h Sports floor
+    but is now blocked by the 12h floor. Motivation: KXITFWMATCH-
+    26MAY23GRAWER-WER filled 5 NO @ $0.79 at exactly the 6h boundary
+    on 2026-05-23 — operator-flagged as too close to match start."""
     m = _mk_market(close_in_hours=14*24, category="Sports",
                    expected_in_hours=7.0)
+    s = _strategy()
+    assert s._time_horizon_acceptable(m) is False
+
+
+def test_sports_match_6h_boundary_blocked():
+    """Audit-34: the exact-6h fill that triggered the audit. Pre-fix
+    `360 < 360` was False so the check passed; the bot filled. With
+    12h floor, `360 < 720` is True → blocked."""
+    m = _mk_market(close_in_hours=14*24, category="Sports",
+                   expected_in_hours=6.0)
+    s = _strategy()
+    assert s._time_horizon_acceptable(m) is False
+
+
+def test_sports_match_13h_out_admitted():
+    """Audit-34: 13h TTE clears the new 12h floor. Late-evening US
+    scan that catches tomorrow-morning EU/Asia matches."""
+    m = _mk_market(close_in_hours=14*24, category="Sports",
+                   expected_in_hours=13.0)
     s = _strategy()
     assert s._time_horizon_acceptable(m) is True
 
 
 def test_multi_day_sports_unchanged():
     """NBA series-score, IPL playoff, championship outcome — all
-    span days, naturally clear the 6h floor."""
+    span days, naturally clear the 12h floor."""
     m = _mk_market(close_in_hours=30*24, category="Sports",
                    expected_in_hours=13.6*24)
     s = _strategy()
@@ -177,7 +197,14 @@ def test_mentions_window_market_admitted():
 
 
 def test_mentions_floor_lower_than_sports():
-    """Sports = 6h, Mentions = 4h. Sanity that they're distinct."""
+    """Audit-34: Sports raised 6h→12h after the GRAWER-WER incident;
+    Mentions stays at 4h (window-mention markets need all-day
+    trading admittance per audit-30 P16). Sanity that they're
+    distinct and Sports is the more conservative."""
     from src.strategies.flb_config import CATEGORY_MIN_TTR_MINUTES
-    assert CATEGORY_MIN_TTR_MINUTES.get("Sports") == 6 * 60
+    assert CATEGORY_MIN_TTR_MINUTES.get("Sports") == 12 * 60
     assert CATEGORY_MIN_TTR_MINUTES.get("Mentions") == 4 * 60
+    assert (
+        CATEGORY_MIN_TTR_MINUTES["Sports"]
+        > CATEGORY_MIN_TTR_MINUTES["Mentions"]
+    )

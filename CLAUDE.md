@@ -611,6 +611,54 @@ load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
 
+- **audit-34 (2026-05-23)** — Sports MIN_TTR raise 6h → 12h.
+
+  Operator-flagged a tennis match fill: KXITFWMATCH-26MAY23GRAWER-WER
+  bot bought 5 NO @ $0.79 in two fills (10:59 UTC TTR=6.96h, 11:58
+  UTC TTR=6.00h). The bot signal-flooded the 7.7h → 6.0h window for
+  90+ minutes (14 signals across 34 minutes), filling RIGHT at the
+  6h boundary — the audit-30 P15 floor passed because `360 < 360`
+  is False. Filter was firing as designed; design was too tight.
+
+  Operator's intent (re-stated): bot must NOT trade tennis "when
+  they are occurring or about to close." The audit-30 P15 narrative
+  framed 6h as conservative ("operator can tighten further if Sports
+  trades show negative cumulative edge in future audits") but
+  empirically the bot uses the floor as a "trade aggressively right
+  at this hour" trigger — quoting every 30s for 6h hoping to be hit,
+  getting filled at the worst moment.
+
+  Fix at `src/strategies/flb_config.py:474` —
+  `CATEGORY_MIN_TTR_MINUTES["Sports"]` raised from `6 * 60` to
+  `12 * 60` (720 min). Rationale:
+
+  - 9h cushion above the 0-3h toxic info-arrival zone (lineup
+    announcements, scratches, warmup observation by sharps).
+  - Still admits "tomorrow's match" entries seen overnight (TTR =
+    13-24h band).
+  - Still admits multi-day sports markets (NBA series-score, IPL
+    playoff — TTR in days).
+  - WT/ATP ITF matches typically post lineups + warmup info 4-8h
+    pre-event, well inside the 6h cushion — operator's intuition
+    was right that 6h is too tight.
+
+  Mentions floor stays at 4h (audit-30 P16): window-mention markets
+  like KXTRUMPMENTION need all-day trading admittance and the
+  news_killswitch handles the info-arrival regime there.
+
+  Open position on GRAWER-WER (5 NO @ $0.79) rides to settle (match
+  starts 18:00 UTC, ~5.75h after the second fill). Per-event cap is
+  saturated so no new entries possible regardless. Per-event cap
+  bounded total exposure to $20 max loss.
+
+  Tests in `tests/test_sports_min_ttc.py`: 7h-out now BLOCKED
+  (was admitted pre-fix), 13h-out admitted, exact-6h-boundary
+  blocked (the GRAWER-WER fill scenario). Pin updated to
+  `CATEGORY_MIN_TTR_MINUTES["Sports"] == 12 * 60`. 14/14 sports
+  tests passing.
+
+  Activates after `pmq restart` like all audit-33 fixes.
+
 - **audit-33 (2026-05-23)** — Full-system audit + DB-bloat fix.
 
   Operator-prompted comprehensive audit ("make sure bot is working
