@@ -2103,17 +2103,40 @@ class Runner:
                     ev = getattr(m, "event_ticker", None)
                     if not ev:
                         continue
-                    if m.yes_bid is None or m.no_bid is None:
-                        continue
-                    yes_ask = Decimal("1") - m.no_bid
-                    no_ask = Decimal("1") - m.yes_bid
+                    # Audit-37: prefer live WS snap over REST-cached
+                    # Market.{yes,no}_bid. Pre-fix the sibling-edge map
+                    # was driven by REST snapshot prices that could be
+                    # minutes stale; on a fast-moving NBA/IPL strike
+                    # the cached edge_lo lied and FLB deferred to a
+                    # supposedly-better sibling whose real book had
+                    # since widened past band. Same fix class as
+                    # audit-26's stale-spread filter fix on
+                    # _tier_gates_pass. Fail-through to REST if no
+                    # snap available (e.g. just-subscribed market with
+                    # no book updates yet).
+                    snap = self.execution.latest_snap(tk)
+                    if (snap is not None
+                            and snap.best_yes_bid is not None
+                            and snap.best_no_bid is not None):
+                        yes_bid_src = snap.best_yes_bid
+                        no_bid_src = snap.best_no_bid
+                    else:
+                        if m.yes_bid is None or m.no_bid is None:
+                            continue
+                        yes_bid_src = m.yes_bid
+                        no_bid_src = m.no_bid
+                    yes_ask = Decimal("1") - no_bid_src
+                    no_ask = Decimal("1") - yes_bid_src
                     if yes_ask >= no_ask:
                         fav_ask = yes_ask
                         cal_price = yes_ask
                         fav_is_yes = True
                     else:
                         fav_ask = no_ask
-                        cal_price = m.yes_bid
+                        # Audit-37: cal_price uses snap-sourced bid
+                        # so the calibrator on the NO-side mirror path
+                        # also reads from live data.
+                        cal_price = yes_bid_src
                         fav_is_yes = False
                     if not (TUNED_FAVORITE_MIN_PRICE <= fav_ask
                             <= TUNED_FAVORITE_MAX_PRICE):

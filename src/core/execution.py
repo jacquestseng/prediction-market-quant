@@ -135,6 +135,20 @@ class PaperSimulator:
     def update_book(self, snap: OrderBookSnapshot) -> None:
         self._books[snap.ticker] = snap
 
+    def latest_snap(self, ticker: str) -> Optional[OrderBookSnapshot]:
+        """Return the most recent OrderBookSnapshot for ``ticker`` if
+        the execution layer has seen one, else None.
+
+        Audit-37: public getter so the runner's cross-strike sibling-
+        edge rebuild can read SNAP-based bids/asks (live WS state)
+        instead of REST-cached Market.yes_bid/no_bid (potentially
+        minutes stale). Pre-fix the sibling-edge map computed deferral
+        decisions off stale prices on the supposedly-best strike,
+        leaving the alternative strike to defer indefinitely. Same bug
+        class as audit-26's stale-spread filter fix on _tier_gates_pass.
+        """
+        return self._books.get(ticker)
+
     def _log_fill(self, fill: Fill) -> None:
         rec = {
             "ts": fill.fill_time.isoformat(),
@@ -874,6 +888,11 @@ class ExecutionLayer:
 
     def update_book(self, snap: OrderBookSnapshot) -> None:
         self.simulator.update_book(snap)
+
+    def latest_snap(self, ticker: str) -> Optional[OrderBookSnapshot]:
+        # Audit-37: delegate to the simulator's book cache for the
+        # cross-strike sibling-edge rebuild.
+        return self.simulator.latest_snap(ticker)
 
     def close(self) -> None:
         self.simulator.close()

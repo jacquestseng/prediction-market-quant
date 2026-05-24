@@ -1543,6 +1543,70 @@ class RiskManager:
                 continue
         return total.quantize(Decimal("0.01"))
 
+    def _outstanding_category_notional(
+        self,
+        *,
+        category: str,
+        venue: Optional[str] = None,
+    ) -> Decimal:
+        """Sum capital-at-risk over RECENT submitted orders whose
+        market_ticker maps to ``category`` via the in-memory
+        ``_market_categories`` cache (populated by
+        ``register_market_metadata``).
+
+        Audit-37: pre-fix the per-category cap check in evaluate()
+        accidentally reused `outstanding_event` (event-scoped sum) for
+        the category-level outstanding term — under-counting category
+        overhang when multiple events in the same category had in-flight
+        orders. Latent in FLB-only mode because per_module binds first
+        (35% < 4×20%), but materializes when a second live module
+        activates. This helper closes the gap.
+
+        Note: orders table doesn't carry category, so this requires a
+        full submitted-orders scan + ticker→category lookup. Caching
+        opportunity if cap-binding becomes hot; for now the scan is
+        O(open orders) which is bounded by the per_module cap.
+        """
+        if not category:
+            return Decimal("0")
+        from src.core import db
+        try:
+            with db.cursor() as c:
+                base_sql = (
+                    "SELECT market_ticker, side, action, limit_price, "
+                    "       qty, venue "
+                    "  FROM orders "
+                    " WHERE status = 'submitted' "
+                    "   AND kalshi_order_id IS NOT NULL "
+                )
+                params: list = []
+                if venue is not None:
+                    base_sql += "   AND (venue = ? OR venue IS NULL) "
+                    params.append(venue)
+                c.execute(base_sql, params)
+                rows = c.fetchall()
+        except Exception:
+            return Decimal("0")
+        total = Decimal("0")
+        for row in rows:
+            try:
+                tkr = row["market_ticker"]
+                ord_venue = row["venue"] or venue or "kalshi"
+                cat = self._market_categories.get((ord_venue, tkr))
+                if cat != category:
+                    continue
+                action = row["action"]
+                lp = Decimal(str(row["limit_price"]))
+                qty = int(row["qty"])
+                if action == "sell":
+                    cap_at_risk = (Decimal("1") - lp) * Decimal(qty)
+                else:
+                    cap_at_risk = lp * Decimal(qty)
+                total += cap_at_risk
+            except (TypeError, ArithmeticError, KeyError, ValueError):
+                continue
+        return total.quantize(Decimal("0.01"))
+
     def evaluate(
         self, *, order: Order, market: Market, module_id: str
     ) -> tuple[bool, tuple[str, ...]]:
@@ -1616,13 +1680,27 @@ class RiskManager:
             )
 
         category_key = market.category or "uncategorized"
+        # Audit-37: outstanding overhang for the category check now uses
+        # the category-scoped sum (was: event-scoped sum). Pre-fix the
+        # category cap under-counted overhang when multiple events in
+        # the same category had in-flight orders. Latent in FLB-only
+        # mode (per_module 35% binds first vs per_category 20% × N
+        # categories) but materializes when a 2nd live module shares
+        # the category budget.
+        outstanding_category = self._outstanding_category_notional(
+            category=category_key, venue=order_venue,
+        )
         effective_category = (
-            self._category_exposure_usd[category_key] + outstanding_event + notional
+            self._category_exposure_usd[category_key]
+            + outstanding_category + notional
         )
         if effective_category > self.per_category_cap():
             reasons.append(
                 f"per_category_cap_exceeded: category={category_key} "
-                f"effective ${effective_category:.2f} > cap ${self.per_category_cap():.2f}"
+                f"effective ${effective_category:.2f} "
+                f"(filled ${self._category_exposure_usd[category_key]:.2f} + "
+                f"open ${outstanding_category:.2f} + new ${notional:.2f}) "
+                f"would exceed cap ${self.per_category_cap():.2f}"
             )
 
         effective_module = (

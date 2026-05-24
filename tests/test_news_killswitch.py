@@ -178,11 +178,14 @@ def test_killswitch_pause_state_lifecycle():
         watches_provider=lambda: [],
     )
     assert not ks.is_paused("X")
-    # Manually set a pause as if the poll had matched.
-    ks._paused_until["X"] = time.monotonic() + RE_QUOTE_PAUSE_SECONDS
+    # Manually set a pause as if the poll had matched. Audit-37
+    # switched the storage convention from time.monotonic() to
+    # time.time() (unix wall-clock) so pause-state persists across
+    # runner restart — update the test fixture accordingly.
+    ks._paused_until["X"] = time.time() + RE_QUOTE_PAUSE_SECONDS
     assert ks.is_paused("X")
     # Simulate elapsed window
-    ks._paused_until["X"] = time.monotonic() - 1
+    ks._paused_until["X"] = time.time() - 1
     assert not ks.is_paused("X")
 
 

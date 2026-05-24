@@ -121,6 +121,7 @@ class VenueClient(ABC):
         but defense-in-depth means this base check should also reject
         the impossible combination explicitly.
         """
+        import os
         from src.core.config import ModeViolation
         if venue == "polymarket":
             if mode != "live":
@@ -128,6 +129,20 @@ class VenueClient(ABC):
                     f"venue='polymarket': write call attempted in mode={mode!r} "
                     f"(only 'live' is valid for Polymarket.US — there is no "
                     f"demo environment)"
+                )
+            # Audit-37: PMQ_PM_B1_READY ack enforced HERE so any process
+            # instantiating PolymarketClient (CLI panic-stop, flatten,
+            # cancel-orders, etc.) is gated — not just the runner's
+            # startup check. Pre-fix the runner enforced this at boot
+            # but `pmq flatten` (separate process) could bypass it
+            # because _assert_writable only checked mode==live.
+            if os.environ.get("PMQ_PM_B1_READY") != "1":
+                raise ModeViolation(
+                    "venue='polymarket': write blocked because "
+                    "PMQ_PM_B1_READY=1 is not set. PM live trading "
+                    "requires the operator-ack flag (see OPERATIONS.md / "
+                    "audit-22 B1). Set the env var only after verifying "
+                    "the private-WS user-fill ingest is healthy."
                 )
         else:  # kalshi (and any future demo-bearing venues)
             if mode not in ("live", "demo"):

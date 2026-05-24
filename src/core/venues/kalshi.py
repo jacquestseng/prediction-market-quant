@@ -436,8 +436,13 @@ class KalshiClient:
     async def post(self, path: str, *, json_body: Optional[dict] = None) -> Any:
         return await self._request("POST", path, json_body=json_body)
 
-    async def delete(self, path: str) -> Any:
-        return await self._request("DELETE", path)
+    async def delete(
+        self, path: str, *, json_body: Optional[dict] = None,
+    ) -> Any:
+        # Audit-37: support DELETE-with-body for V2 batch-cancel
+        # (`DELETE /portfolio/events/orders/batched` ships order_ids
+        # in the request body per the V2 OpenAPI spec).
+        return await self._request("DELETE", path, json_body=json_body)
 
     # ---- write gate -----------------------------------------------------
 
@@ -692,8 +697,18 @@ class KalshiClient:
         return data["order_id"]
 
     async def cancel_order(self, order_id: str) -> None:
+        # Audit-37: V2 path is `/portfolio/events/orders/{order_id}` per
+        # research/kalshi_docs/api_reference/cancel_order_v2.md. The
+        # legacy V1 path `/portfolio/orders/{order_id}` still works on
+        # Kalshi's API as of 2026-05-24 (deprecation note said "no
+        # earlier than 2026-05-06" — they extended silently) so this is
+        # a forward-compatibility migration, not an active break. Single
+        # cancels were confirmed working on legacy in live logs through
+        # 2026-05-23.
         async def _go() -> Any:
-            return await self.delete(f"/portfolio/orders/{order_id}")
+            return await self.delete(
+                f"/portfolio/events/orders/{order_id}"
+            )
 
         await self._write(_go, op="cancel_order")
 
@@ -711,8 +726,15 @@ class KalshiClient:
                 )
         body = {"orders": [self._order_to_v2_body(o) for o in orders]}
 
+        # Audit-37: V2 path is `/portfolio/events/orders/batched`
+        # (NOT `/batch`) per research/kalshi_docs/api_reference/
+        # batch_create_orders_v2.md. Pre-fix `/batch` → 404. This is
+        # currently unused in live (no callers in src/) so latent, but
+        # broken-as-shipped.
         async def _go() -> Any:
-            return await self.post("/portfolio/events/orders/batch", json_body=body)
+            return await self.post(
+                "/portfolio/events/orders/batched", json_body=body,
+            )
 
         data = await self._write(_go, op="batch_create_orders")
         return [o["order_id"] for o in data.get("orders", [])]
@@ -726,11 +748,27 @@ class KalshiClient:
         success/fail) looked identical to a full cancel — kill switch
         and shutdown both believed they were done while resting orders
         persisted. Caller must inspect the response.
+
+        Audit-37 CRITICAL fix: pre-fix POSTed `{"order_ids": [...]}` to
+        `/portfolio/orders/batch_cancel` — wrong method, wrong path,
+        wrong body shape vs the V2 spec
+        (research/kalshi_docs/api_reference/batch_cancel_orders_v2.md):
+        DELETE `/portfolio/events/orders/batched` with
+        `{"orders": [{"order_id": "..."}]}`. The legacy path returned
+        404 — verified live in 2026-05-12 logs where the news_killswitch
+        attempted a batch_cancel and got `404 page not found`, leaving
+        resting orders on the book during a news event (the Mitts-Ofir
+        defense was silently disarmed for batch path; the per-order
+        fallback that fires on this exception worked correctly per
+        news_killswitch.py:301).
         """
-        body = {"order_ids": order_ids}
+        # V2 body shape: {"orders": [{"order_id": "..."}, ...]}.
+        body = {"orders": [{"order_id": oid} for oid in order_ids]}
 
         async def _go() -> Any:
-            return await self.post("/portfolio/orders/batch_cancel", json_body=body)
+            return await self.delete(
+                "/portfolio/events/orders/batched", json_body=body,
+            )
 
         result = await self._write(_go, op="batch_cancel_orders")
         # Defensive: log if Kalshi returns fewer cancellations than

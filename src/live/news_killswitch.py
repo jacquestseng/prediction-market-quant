@@ -263,16 +263,87 @@ class NewsKillswitch:
         # to a dict (insertion-ordered in Py3.7+) so the most-recently-
         # seen titles are preserved when we trim.
         self._seen_titles: dict[str, None] = {}
-        self._paused_until: dict[str, float] = {}  # ticker -> unpause_at_monotonic
-        # Audit-23.16: ticker -> last alert emit ts (monotonic). Used
-        # to suppress repeated alerts when a viral headline trends
-        # across feeds — the underlying ticker pause is already active
-        # so re-alerting just inflates the alerts table.
+        # Audit-37: switched from time.monotonic() to time.time() (unix
+        # wall-clock seconds) so pause-until is portable across runner
+        # restarts. Persisted to `logs/news_paused.json` on every state
+        # change; reloaded in __init__. Pre-fix a runner restart inside
+        # the 60s RE_QUOTE_PAUSE_SECONDS window cleared the pause and
+        # FLB/LIP MM re-quoted into a still-toxic post-news regime —
+        # silently disarming the Mitts-Ofir defense exactly when it
+        # matters most (news event triggers crash + restart cascade).
+        self._paused_until: dict[str, float] = {}  # ticker -> unpause_at_unix
+        # Audit-23.16: ticker -> last alert emit ts (unix). Same
+        # restart-portability fix.
         self._last_alert_ts: dict[str, float] = {}
+        self._load_pause_state()
+
+    # ---- pause-state persistence (audit-37) ----
+
+    def _state_path(self):
+        from pathlib import Path
+        PROJECT_ROOT = Path(__file__).resolve().parents[2]
+        p = PROJECT_ROOT / "logs" / "news_paused.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        return p
+
+    def _load_pause_state(self) -> None:
+        """Restore pause + last-alert timestamps from disk on init.
+
+        Drops entries whose `unpause_at_unix` is already past. Fails
+        silently (defensive) — if the file is missing or corrupt, the
+        killswitch starts with empty state which is the same behavior
+        as pre-audit-37."""
+        import json
+        try:
+            p = self._state_path()
+            if not p.exists():
+                return
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            now = time.time()
+            for ticker, unpause in (raw.get("paused_until") or {}).items():
+                try:
+                    if float(unpause) > now:
+                        self._paused_until[ticker] = float(unpause)
+                except (TypeError, ValueError):
+                    continue
+            for ticker, last in (raw.get("last_alert_ts") or {}).items():
+                try:
+                    # Drop very old alert entries — 24h cap mirrors
+                    # the in-memory stale-cutoff.
+                    if float(last) > now - 86400:
+                        self._last_alert_ts[ticker] = float(last)
+                except (TypeError, ValueError):
+                    continue
+        except Exception as exc:
+            logger.warning(
+                "killswitch_pause_state_load_failed",
+                extra={"error": f"{type(exc).__name__}: {exc}"},
+            )
+
+    def _save_pause_state(self) -> None:
+        """Atomic-write the pause + alert dicts to disk."""
+        import json, os
+        try:
+            payload = {
+                "paused_until": dict(self._paused_until),
+                "last_alert_ts": dict(self._last_alert_ts),
+            }
+            p = self._state_path()
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps(payload, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            os.replace(tmp, p)
+        except Exception as exc:
+            logger.warning(
+                "killswitch_pause_state_save_failed",
+                extra={"error": f"{type(exc).__name__}: {exc}"},
+            )
 
     def is_paused(self, ticker: str) -> bool:
         until = self._paused_until.get(ticker)
-        return until is not None and time.monotonic() < until
+        return until is not None and time.time() < until
 
     async def cancel_orders_for_market(self, ticker: str) -> int:
         """Best-effort cancel of all our orders on this market.
@@ -328,12 +399,16 @@ class NewsKillswitch:
                     continue
                 self._seen_titles[key] = None
                 hits = _matches(h.title, watches)
-                now_mono = time.monotonic()
+                # Audit-37: wall-clock unix time so pause state persists
+                # across runner restarts via _save_pause_state().
+                now_mono = time.time()
+                state_dirty = False
                 for ticker in hits:
                     n_cancel = await self.cancel_orders_for_market(ticker)
                     self._paused_until[ticker] = (
                         now_mono + RE_QUOTE_PAUSE_SECONDS
                     )
+                    state_dirty = True
                     # Audit-23.16: only emit one alert per ticker per
                     # PER_MARKET_ALERT_COOLDOWN_SECONDS window. The
                     # killswitch still cancels orders and extends the
@@ -355,6 +430,7 @@ class NewsKillswitch:
                     last_alert = self._last_alert_ts.get(ticker, 0.0)
                     if now_mono - last_alert >= PER_MARKET_ALERT_COOLDOWN_SECONDS:
                         self._last_alert_ts[ticker] = now_mono
+                        state_dirty = True
                         _emit = (
                             alerts.critical if n_cancel > 0
                             else alerts.warn
@@ -367,6 +443,10 @@ class NewsKillswitch:
                             n_cancel=n_cancel,
                         )
                     n_actions += 1
+                # Audit-37: persist pause state to disk so a runner
+                # restart inside the 60s window doesn't clear it.
+                if state_dirty:
+                    self._save_pause_state()
         # Trim seen-titles to bound memory. Audit P3-9: dict iteration
         # is insertion-ordered, so taking the last 2000 keys preserves
         # the MOST RECENTLY seen titles. Pre-fix `list(set)[-2000:]`
@@ -381,14 +461,22 @@ class NewsKillswitch:
         # the killswitch left a permanent entry). Drop entries whose
         # cooldown lapsed more than 24h ago (well past any reasonable
         # re-fire window).
-        now_mono = time.monotonic()
+        #
+        # Audit-37: same time.time() conversion as the pause/alert
+        # state for restart portability.
+        now_mono = time.time()
         stale_cutoff = now_mono - 86400
+        pruned = False
         for ticker in list(self._paused_until.keys()):
             if self._paused_until[ticker] < stale_cutoff:
                 self._paused_until.pop(ticker, None)
+                pruned = True
         for ticker in list(self._last_alert_ts.keys()):
             if self._last_alert_ts[ticker] < stale_cutoff:
                 self._last_alert_ts.pop(ticker, None)
+                pruned = True
+        if pruned:
+            self._save_pause_state()
         return n_actions
 
     async def run_loop(self, stop_event: asyncio.Event) -> None:

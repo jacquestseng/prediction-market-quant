@@ -76,26 +76,57 @@ class _Result:
     max_drawdown: float
 
 
-def _settle_pnl(action: str, fill_price: Decimal, count: int, result: str) -> Decimal:
+def _settle_pnl(
+    action: str, side: str, fill_price: Decimal, count: int, result: str,
+) -> Decimal:
+    """Settled P&L per contract = (1 - fill_price) on a win, -fill_price
+    on a loss. Win iff `result` matches the trading-side.
+
+    Audit-37: takes ``side`` explicitly. Pre-fix the function assumed
+    YES-side buy semantics; the audit-37 paramsearch alignment with
+    FLB's canonical form (always BUY favorite — favorite can be YES
+    OR NO) requires honoring side. SELL paths are not used by
+    paramsearch post-audit-37 (FLB has no live SELL paths) but kept
+    intact for clarity.
+    """
+    side = (side or "yes").lower()
     if action == "buy":
-        unit = (Decimal("1") - fill_price) if result == "yes" else -fill_price
+        # Win iff result == side we bought
+        win = result == side
+        unit = (Decimal("1") - fill_price) if win else -fill_price
     else:
-        unit = fill_price if result == "no" else -(Decimal("1") - fill_price)
+        # Sell side: win iff result is the OPPOSITE of side we sold
+        # (we collected fill_price up front; settle other-side = keep it,
+        # settle own-side = pay 1)
+        win = result != side
+        unit = fill_price if win else -(Decimal("1") - fill_price)
     return unit * Decimal(count)
 
 
 def _decide_action(
     yes_price_cents: int, *, fav_min: float, fav_max: float, lng_max: float
-) -> Optional[tuple[str, float]]:
+) -> Optional[tuple[str, str, float]]:
+    """Audit-37: align with session-19 FLB canonical form — ALWAYS BUY
+    the favorite side, never SELL. The longshot path (yes price low)
+    becomes BUY NO @ (1 - yes_price), not SELL YES @ yes_price.
+
+    Pre-fix paramsearch results were structurally non-comparable to
+    live behavior — the SELL YES path the search optimized doesn't
+    exist in flb_residual.py. Hits the `flb_canonical_form` memory.
+    Returned tuple is `(action, side, fill_price_on_trading_side)`;
+    fill_price is the cash cost per contract on `side`.
+    """
     p = yes_price_cents / 100.0
     if fav_min <= p <= fav_max:
-        # Favorite buy
-        return ("buy", p)
+        # Favorite is YES side — buy YES at p.
+        return ("buy", "yes", p)
     if p <= lng_max:
-        # Longshot sell-YES — verify the implied favorite price is >= 0.50
-        if (1 - p) < 0.50:
+        # Favorite is NO side — buy NO at (1 - p). Verify the implied
+        # favorite price is >= 0.50 (degenerate cross-mid markets skip).
+        no_price = 1.0 - p
+        if no_price < 0.50:
             return None
-        return ("sell", p)
+        return ("buy", "no", no_price)
     return None
 
 
@@ -132,14 +163,21 @@ def _eval_cfg(
             )
             if decision is None:
                 continue
-            action, _ = decision
+            action, side, fill_price_float = decision
             count = max(1, int(row.count))
             fill_prob = THETA / (1 + count)
             effective_count = int(round(cfg.nominal_quote_size * fill_prob))
             if effective_count <= 0:
                 continue
-            fill_price = Decimal(row.yes_price) / Decimal(100)
-            pnl = _settle_pnl(action, fill_price, effective_count, result)
+            # Audit-37: fill_price is the trading-side cash cost (YES
+            # for favorite-YES side, NO for favorite-NO side), not the
+            # raw yes_price column. _settle_pnl handles axis correctly.
+            fill_price = Decimal(str(fill_price_float)).quantize(
+                Decimal("0.0001")
+            )
+            pnl = _settle_pnl(
+                action, side, fill_price, effective_count, result,
+            )
             # Audit-35: explicit fee_type — see run_flb.py rationale.
             fee = maker_fee_per_contract(
                 fill_price, fee_type="quadratic_with_maker_fees",
