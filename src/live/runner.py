@@ -3242,9 +3242,30 @@ class Runner:
         # A SELL YES at price P crosses if P <= yes_bid.
         # (For NO-side orders Kalshi normalises to YES-axis internally,
         # so the same logic applies after side-conversion.)
-        if is_maker and market.yes_bid is not None and market.no_bid is not None:
+        #
+        # Audit-38: prefer SNAP-based bids (live WS) over REST-cached
+        # Market.{yes,no}_bid. Pre-fix the pre-flight could let a
+        # crossing order through when REST was minutes stale (the
+        # KXVOTEHUBTRUMPUPDOWN 2026-05-24T15:11:48 case: REST said
+        # bid=0.74 ask=0.76, bot tried buy @ 0.75 → pre-flight passed
+        # → Kalshi returned 400 because LIVE bid had moved to 0.75
+        # making 0.75 the ask). Symmetric staleness fix to audit-26
+        # spread filter + audit-37 sibling-edge. Fall back to REST
+        # only when no snap available.
+        _yb = None
+        _nb = None
+        _snap = self.execution.latest_snap(qr.market_ticker)
+        if (_snap is not None
+                and _snap.best_yes_bid is not None
+                and _snap.best_no_bid is not None):
+            _yb = _snap.best_yes_bid
+            _nb = _snap.best_no_bid
+        elif market.yes_bid is not None and market.no_bid is not None:
+            _yb = market.yes_bid
+            _nb = market.no_bid
+        if is_maker and _yb is not None and _nb is not None:
             from src.core.domain import derive_yes_ask
-            derived_yes_ask = derive_yes_ask(market.no_bid)
+            derived_yes_ask = derive_yes_ask(_nb)
             limit = qr.fair_value
             # Normalize to YES-axis for the cross check
             yes_axis_action = qr_action
@@ -3259,7 +3280,7 @@ class Runner:
                 if yes_axis_limit >= derived_yes_ask:
                     would_cross = True
             elif yes_axis_action == "sell":
-                if yes_axis_limit <= market.yes_bid:
+                if yes_axis_limit <= _yb:
                     would_cross = True
             if would_cross:
                 logger.debug(
@@ -3270,8 +3291,9 @@ class Runner:
                         "qr_side": qr_side,
                         "qr_action": qr_action,
                         "limit": str(limit),
-                        "yes_bid": str(market.yes_bid),
+                        "yes_bid": str(_yb),
                         "yes_ask": str(derived_yes_ask),
+                        "src": "snap" if _snap is not None else "rest",
                     },
                 )
                 return
