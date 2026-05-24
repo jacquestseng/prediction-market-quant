@@ -56,6 +56,17 @@ ALL_MANIFESTS: tuple[StrategyManifest, ...] = (
     MANIFEST_CALIBRATION_RESIDUAL,
 )
 
+# Audit-36: assert module_id uniqueness at import time. A copy-paste
+# typo in a manifest would otherwise silently shadow whichever strategy
+# get_manifest() finds first, dropping the other strategy from the
+# runner without any error.
+_module_ids = [m.module_id for m in ALL_MANIFESTS]
+assert len(set(_module_ids)) == len(_module_ids), (
+    f"ALL_MANIFESTS contains duplicate module_ids: "
+    f"{[mid for mid in _module_ids if _module_ids.count(mid) > 1]}"
+)
+del _module_ids
+
 
 def get_manifest(module_id: str) -> Optional[StrategyManifest]:
     """Lookup by module_id. Returns None if unknown — caller decides

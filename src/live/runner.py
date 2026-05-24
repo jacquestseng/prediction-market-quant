@@ -2980,11 +2980,21 @@ class Runner:
         # rebate volume on the table.
         desired = getattr(qr, "desired_size", None)
         if desired is not None and desired > 0:
-            size = min(int(desired), max_n_by_cap) if max_n_by_cap > 0 else 0
+            intent_n = int(desired)
+            size = min(intent_n, max_n_by_cap) if max_n_by_cap > 0 else 0
         else:
-            size = max(1, min(kelly_n or 1, max_n_by_cap)) if max_n_by_cap > 0 else 0
-        if size > 0:
-            # Streak resets on any successful sizing — caps freed up.
+            intent_n = max(1, kelly_n or 1)
+            size = min(intent_n, max_n_by_cap) if max_n_by_cap > 0 else 0
+        # Audit-36: only reset the cap-reject streak when the cap WASN'T
+        # the binding constraint (size met the strategy's full intent).
+        # Pre-fix the streak reset on any size>0; on a saturated ticker
+        # (NYK40/NYK42 in the audit-36 drought) max_n_by_cap could
+        # briefly admit 1-3 contracts (cap-headroom flicker from
+        # lifecycle multiplier shrinking Kelly or another position
+        # closing) → streak cleared → cooldown never engaged →
+        # rejected_cap noise pattern. The audit-33 narrative explicitly
+        # flagged this as deferred; audit-36 fixes it.
+        if size > 0 and size >= intent_n:
             self._cap_reject_streak.pop(cap_key, None)
             self._cap_reject_until.pop(cap_key, None)
         if size <= 0:

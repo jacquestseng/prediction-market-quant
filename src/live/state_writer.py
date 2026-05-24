@@ -240,6 +240,13 @@ _REPORTED_MODULES = (
     "cross_venue_lead_lag", "cross_venue_retail_fade",
     "cross_venue_calibration_residual",
 )
+# Cross-venue modules are disabled by design until outcome_mappings.yaml
+# is populated (Stage 2 deferred per DESIGN_DECISIONS.md D7-5). Module-
+# level constant (audit-36) so it's reachable from _module_status too.
+DISABLED_BY_DESIGN = frozenset({
+    "cross_venue_lead_lag", "cross_venue_retail_fade",
+    "cross_venue_calibration_residual",
+})
 
 
 def _module_metrics(*, days: int = 30) -> dict[str, dict]:
@@ -286,11 +293,25 @@ def _module_status(metrics: dict[str, dict], kc: list[dict]) -> dict[str, str]:
     now report "disabled" instead of "active" even when historical
     fills are present. Pre-fix lip_mm continued to show "active" with
     192 fills + Sortino 284 for days after being disabled May 14.
+
+    Audit-36: source the module list from ALL_MANIFESTS (filtering out
+    DISABLED_BY_DESIGN cross-venue modules) so any new strategy added
+    via the audit-24 P3 manifest workflow auto-appears in STATE.md.
+    Pre-fix the literal tuple required a code edit on every add.
     """
     breached = {c["module_id"] for c in kc if c["breached"]}
     disabled = _operator_disabled()
+    try:
+        from src.strategies.registry import ALL_MANIFESTS
+        # DISABLED_BY_DESIGN (cross_venue_*) handled separately below.
+        module_ids = [m.module_id for m in ALL_MANIFESTS
+                      if m.module_id not in DISABLED_BY_DESIGN]
+    except Exception:
+        # Fallback to literal if registry import fails (defensive — keeps
+        # STATE.md rendering even with a manifest typo).
+        module_ids = ["lip_mm", "flb_residual", "cme_macro", "triangular_arb"]
     out: dict[str, str] = {}
-    for mid in ("lip_mm", "flb_residual", "cme_macro", "triangular_arb"):
+    for mid in module_ids:
         if mid in breached:
             out[mid] = "killed"
         elif mid in disabled:
@@ -519,14 +540,7 @@ def render() -> str:
     # the operator's headline. Until we have ≥10 fills, the column
     # reads "—" and the operator sees only the raw fill count.
     MIN_FILLS_FOR_STATS = 10
-    # Cross-venue modules are disabled by design until outcome_mappings.yaml
-    # is populated (Stage 2 deferred per DESIGN_DECISIONS.md D7-5). Tag
-    # them in the status column so an operator never confuses inert
-    # with broken (audit M9).
-    DISABLED_BY_DESIGN = {
-        "cross_venue_lead_lag", "cross_venue_retail_fade",
-        "cross_venue_calibration_residual",
-    }
+    # DISABLED_BY_DESIGN hoisted to module level in audit-36.
     for mid in _REPORTED_MODULES:
         m = metrics.get(mid, {})
         st = status.get(mid, "—")

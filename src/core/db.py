@@ -1412,22 +1412,32 @@ def insert_backtest_fill(
 
 def upsert_daily_pnl(
     *, day: str, module_id: str, realized_pnl: float, n_fills: int,
-    n_signals: int, hit_rate: Optional[float] = None,
+    n_signals: Optional[int], hit_rate: Optional[float] = None,
     realized_sharpe_30d: Optional[float] = None,
 ) -> None:
+    # Audit-36: n_signals is Optional. Pass None when the caller has no
+    # signal data for this (day, module) — e.g. db_rollup running with
+    # since_days=30 while signals are 7-day-retained per audit-33; days
+    # 8-30 have no signal data and pre-fix were silently overwritten
+    # with 0 on every materialize pass, breaking /analyze + weekly-report
+    # historical signal counts. Now: COALESCE preserves the existing
+    # value when None is passed.
     with cursor() as c:
         c.execute(
             """INSERT INTO daily_pnl
             (date, module_id, realized_pnl_dollars, n_fills, n_signals, hit_rate, realized_sharpe_30d)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, COALESCE(?, 0), ?, ?)
             ON CONFLICT(date, module_id) DO UPDATE SET
                 realized_pnl_dollars = excluded.realized_pnl_dollars,
                 n_fills = excluded.n_fills,
-                n_signals = excluded.n_signals,
+                n_signals = COALESCE(?, n_signals),
                 hit_rate = excluded.hit_rate,
                 realized_sharpe_30d = excluded.realized_sharpe_30d
             """,
-            (day, module_id, realized_pnl, n_fills, n_signals, hit_rate, realized_sharpe_30d),
+            (
+                day, module_id, realized_pnl, n_fills, n_signals,
+                hit_rate, realized_sharpe_30d, n_signals,
+            ),
         )
 
 

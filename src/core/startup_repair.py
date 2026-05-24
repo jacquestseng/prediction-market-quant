@@ -170,7 +170,17 @@ async def run_startup_repair(
         extra={"resting": len(resting), "fills_48h": len(fills)},
     )
 
-    # B. Cancel every resting order. The previous session's quotes are
+    # B. Backfill missing fills FIRST (was step C pre-audit-36). If a
+    # resting order filled between the resting-snapshot and the cancel
+    # call below, we need the local fill row to exist BEFORE step C
+    # decides whether to mark the local order 'cancelled' or 'filled'.
+    # Pre-fix order: cancel → backfill → local order silently marked
+    # 'cancelled' even though the fill arrived. Reconcile would
+    # eventually flip it but only on its next pass; in the window
+    # between, position views diverged from reality.
+    summary["ingested_fills"] = _backfill_missing_fills(fills)
+
+    # C. Cancel every resting order. The previous session's quotes are
     # at stale prices; the new runner will place fresh maker pairs as
     # part of its first quote-refresh cycle.
     if cancel_resting:
@@ -181,17 +191,30 @@ async def run_startup_repair(
             try:
                 await client.cancel_order(oid)
                 summary["cancelled"] += 1
-                # Mark the corresponding local order row cancelled too.
+                # Audit-36: check local fills for this client_order_id
+                # BEFORE marking the local row cancelled. If a fill
+                # arrived between the resting snapshot and the cancel
+                # call (race window), preserve the 'submitted' state so
+                # reconcile_orders below promotes it to 'filled', not
+                # 'cancelled'. Pre-fix unconditionally overwrote to
+                # 'cancelled' losing fill attribution.
                 cid = o.get("client_order_id")
                 if cid:
                     try:
                         with db.cursor() as c:
                             c.execute(
-                                "UPDATE orders SET status='cancelled' "
-                                "WHERE client_order_id = ? "
-                                "  AND status='submitted'",
+                                "SELECT COUNT(*) FROM fills "
+                                "WHERE client_order_id = ?",
                                 (cid,),
                             )
+                            n_fills_local = int(c.fetchone()[0] or 0)
+                            if n_fills_local == 0:
+                                c.execute(
+                                    "UPDATE orders SET status='cancelled' "
+                                    "WHERE client_order_id = ? "
+                                    "  AND status='submitted'",
+                                    (cid,),
+                                )
                     except Exception:
                         pass
             except Exception as exc:
@@ -204,11 +227,6 @@ async def run_startup_repair(
                         "error": f"{type(exc).__name__}: {exc}",
                     },
                 )
-
-    # C. Backfill missing fills. Reuses the audit-23.18 helper so the
-    # same translation rule (REST `sell no` → user-intent SELL YES)
-    # and trade_id-based dedupe apply.
-    summary["ingested_fills"] = _backfill_missing_fills(fills)
 
     # D. Reconcile order statuses. The cancel pass above moved local
     # rows to 'cancelled'; any older still-submitted rows that aren't

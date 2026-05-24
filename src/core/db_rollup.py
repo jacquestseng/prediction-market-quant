@@ -212,11 +212,19 @@ def materialize(*, since_days: int = 30) -> dict[str, int]:
 
     counts = {"days": 0, "rows": 0}
     for (day, mid), summary in daily_summary.items():
+        # Audit-36: pass None for n_signals when sig_counts has no entry
+        # for this (day, mid). Pre-fix `int(sig_counts.get(...,0))`
+        # silently overwrote historical n_signals with 0 for days older
+        # than the audit-33 signals 7-day retention window. Reader paths
+        # (/analyze, weekly report) saw n_signals=0 on real fill days.
+        # COALESCE in upsert_daily_pnl preserves the existing value when
+        # None is passed.
+        n_sig = sig_counts.get((day, mid))
         upsert_daily_pnl(
             day=day, module_id=mid,
             realized_pnl=summary["pnl"],
             n_fills=summary["n_fills"],
-            n_signals=int(sig_counts.get((day, mid), 0)),
+            n_signals=int(n_sig) if n_sig is not None else None,
             hit_rate=summary["hit_rate"],
             realized_sharpe_30d=rolling_sharpe.get(mid),
         )

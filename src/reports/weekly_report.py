@@ -125,10 +125,14 @@ def _drift_check_summary() -> str:
 
 
 def _paper_session_days() -> int:
+    # Audit-36: glob `session_*.jsonl` only. Pre-fix iterated ALL files
+    # in LOGS_PAPER_DIR (including `fills_YYYYMMDD.jsonl` rotated files
+    # and any other artefacts), over-counting paper days. Same bug class
+    # state_writer.py:52-70 already documents fixing for STATE.md.
     if not LOGS_PAPER_DIR.exists():
         return 0
     days = set()
-    for p in LOGS_PAPER_DIR.iterdir():
+    for p in LOGS_PAPER_DIR.glob("session_*.jsonl"):
         try:
             ts = p.stat().st_mtime
             days.add(datetime.fromtimestamp(ts, tz=timezone.utc).date())
