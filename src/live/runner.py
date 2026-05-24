@@ -3120,7 +3120,7 @@ class Runner:
             try:
                 with db.cursor() as _c:
                     _c.execute(
-                        "SELECT kalshi_order_id FROM orders "
+                        "SELECT kalshi_order_id, limit_price, qty FROM orders "
                         " WHERE mode = ? AND module_id = ? "
                         "   AND market_ticker = ? AND action = ? AND side = ? "
                         "   AND status = 'submitted' "
@@ -3131,9 +3131,72 @@ class Runner:
                             qr.market_ticker, qr_action, qr_side,
                         ),
                     )
-                    stale_ids = [r["kalshi_order_id"] for r in _c.fetchall()]
+                    _resting_rows = [
+                        (r["kalshi_order_id"], r["limit_price"], r["qty"])
+                        for r in _c.fetchall()
+                    ]
             except Exception:
-                stale_ids = []
+                _resting_rows = []
+            # Audit-38: SMART cancel-replace. The audit-23.18 F22 fix
+            # cancelled EVERY resting maker order before placing a new
+            # one — correct for big price moves (the KXKLAR crash from
+            # $0.18→$0.01) but wrong for 1¢ bid wobble. Empirically
+            # KXVOTEHUBTRUMPUPDOWN (2026-05-24): bot placed 2 orders
+            # at $0.74, cancel-replaced each within 90s as the bid
+            # ticked 1¢, and the orders never sat long enough to be
+            # hit. Net: ZERO fills on a market the bot signaled 8x.
+            #
+            # New policy: KEEP an existing resting order when BOTH:
+            #   (a) its limit_price is within SMART_CANCEL_TOLERANCE
+            #       of the new quote price (default 1¢ + epsilon), AND
+            #   (b) its qty >= the new desired qty (no upsize needed).
+            # Either condition unmet → cancel-replace as before. This
+            # preserves the F22 stale-defense (≥2¢ moves still cancel)
+            # while eliminating 1¢ wobble churn that prevented orders
+            # from sitting long enough to be filled.
+            from decimal import Decimal as _Dec
+            SMART_CANCEL_TOLERANCE = _Dec("0.0101")  # 1¢ + epsilon
+            new_qp = _Dec(str(qr.fair_value))
+            # Compute the "desired" qty intent from the QR (strategy's
+            # desired_size if set; else 1 contract upper bound — the
+            # actual size computation happens below, but for the
+            # close-price comparison we need the strategy intent).
+            _desired_q = getattr(qr, "desired_size", None)
+            try:
+                _new_q = int(_desired_q) if _desired_q is not None else 1
+            except (TypeError, ValueError):
+                _new_q = 1
+            kept_at_close_price = False
+            stale_ids: list[str] = []
+            for _oid, _olp, _oqty in _resting_rows:
+                try:
+                    _old_qp = _Dec(str(_olp))
+                    _old_q = int(_oqty or 0)
+                except Exception:
+                    stale_ids.append(_oid)
+                    continue
+                close_price = abs(new_qp - _old_qp) <= SMART_CANCEL_TOLERANCE
+                qty_sufficient = _old_q >= _new_q
+                if close_price and qty_sufficient:
+                    # Close-enough AND big-enough resting order. Keep it.
+                    kept_at_close_price = True
+                    logger.info(
+                        "cancel_replace_suppressed_close_price",
+                        extra={
+                            "ticker": qr.market_ticker,
+                            "module_id": primary_module,
+                            "resting_price": str(_old_qp),
+                            "new_price": str(new_qp),
+                            "resting_qty": _old_q,
+                            "new_qty": _new_q,
+                            "resting_order_id": _oid,
+                        },
+                    )
+                else:
+                    stale_ids.append(_oid)
+            if kept_at_close_price:
+                # Don't place a new order — the existing one is fine.
+                return
             for _stale in stale_ids:
                 try:
                     await self.client.cancel_order(_stale)
