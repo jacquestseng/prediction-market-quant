@@ -985,11 +985,31 @@ class FLBResidualStrategy(Strategy):
         tier = tier_from_ttc_hours(ttc_hours)
 
         # Lifetime volume gate. market.volume is contracts; multiply by
-        # last_price (or yes_bid as conservative fallback) to get $-volume.
-        # On Kalshi these volume figures are lifetime, not 24h.
-        px_for_vol = market.last_price or market.yes_bid or Decimal("0.50")
+        # a representative trade price to get $-volume. On Kalshi these
+        # volume figures are lifetime, not 24h.
+        #
+        # Audit-41 (2026-05-24): use the FAVORITE-side approximation
+        # `max(last_price, 1 - last_price)` instead of raw last_price.
+        # Pre-fix, NO-favorite markets where YES-axis last_price drops
+        # well below 0.5 (e.g., NYK42 at yes=$0.06 after the favorite
+        # crystallised) had their volume_dollars under-counted by ~15x
+        # because `14016 contracts × $0.06 = $840` was compared against
+        # the $1000 long_term floor — silently blocking ALL signals
+        # on the market despite real $13k+ of NO-side liquidity. This
+        # was the root cause of the 6-hour drought on 2026-05-24
+        # afternoon: NYK42's YES price dropped intraday, pushing
+        # vol_dollars below floor while the bot's existing position
+        # had room for more entries.
+        #
+        # `max(lp, 1-lp)` approximates the FAVORITE side's price,
+        # where the majority of trades actually clear on a binary
+        # contract that has crystallised a favorite. Tier ceilings
+        # stay unchanged.
+        lp_raw = market.last_price or market.yes_bid or Decimal("0.50")
         try:
-            volume_dollars = float(market.volume) * float(px_for_vol)
+            lp_f = float(lp_raw)
+            px_for_vol = max(lp_f, 1.0 - lp_f)
+            volume_dollars = float(market.volume) * px_for_vol
         except (TypeError, ValueError):
             volume_dollars = 0.0
         if volume_dollars < TIER_MIN_LIFETIME_VOLUME_DOLLARS[tier]:
