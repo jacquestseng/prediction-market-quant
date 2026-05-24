@@ -1446,13 +1446,33 @@ class Runner:
 
         def _vol_24h_dollars(m: Market) -> float:
             """24h dollar-volume estimate. Kalshi's volume_24h is
-            contract count; multiply by last_price to get notional."""
+            contract count; multiply by a favorite-side price proxy
+            to get notional.
+
+            Audit-41 follow-up (2026-05-24): use `max(lp, 1 - lp)`
+            instead of raw `last_price`. Pre-fix this universe-stage
+            filter had the IDENTICAL bug as `_tier_gates_pass`
+            (audit-41) — used YES-axis `last_price` for NO-favorite
+            markets, under-counting $-volume by 15-50× and silently
+            ejecting markets from the LIP/FLB watchlists.
+
+            Universe-stage is structurally HIGHER impact than
+            per-quote: a rejected market is unsubscribed from WS
+            and gets no book updates AT ALL until the next
+            ~10-min refresh — vs the per-quote filter that
+            re-evaluates on every book update. NYK42 at yes=$0.06:
+            pre-fix vol_dollars ≈ $841, post-fix ≈ $13,175; the
+            LIP $300 floor became a silent boundary at intraday
+            yes prices < ~$0.02 on otherwise-liquid markets.
+            """
             n_contracts = _vol_24h(m)
             if n_contracts == 0:
                 return 0.0
-            px = m.last_price or m.yes_bid or Decimal("0.50")
+            px_raw = m.last_price or m.yes_bid or Decimal("0.50")
             try:
-                return float(n_contracts) * float(px)
+                px_f = float(px_raw)
+                px_fav = max(px_f, 1.0 - px_f)
+                return float(n_contracts) * px_fav
             except (TypeError, ValueError):
                 return float(n_contracts) * 0.50  # conservative fallback
 
