@@ -47,6 +47,10 @@ from src.backtest.becker_loader import iter_trades, load_markets
 from src.core import db
 from src.core.config import LOGS_DIR
 from src.core.fees import maker_fee_per_contract
+from src.strategies.flb_config import (
+    TUNED_FAVORITE_MIN_PRICE,
+    TUNED_LONGSHOT_MAX_PRICE,
+)
 from src.strategies.flb_residual import (
     FLBResidualStrategy,
     _favorite_band_for,
@@ -95,19 +99,29 @@ def _decide_flb_action(yes_price_cents: int) -> Optional[tuple[str, str, Decimal
     # the live strategy never emits. P6.c gate validates a backtest
     # of FICTIONAL code if this diverges from
     # src/strategies/flb_residual.py.
+    #
+    # Audit-40 (2026-05-24): use the TUNED constants from flb_config,
+    # not hardcoded 0.85/0.15. Audit-26 widened bands from [0.78, 0.97]
+    # to [0.75, 0.97] (and longshot 0.22→0.25); this backtest was
+    # still using PRE-audit-26 bands and validated a NARROWER strategy
+    # than the live one — the P6.c kill-criterion gate ran on fictional
+    # code paths.
+    from src.strategies.flb_config import (
+        TUNED_FAVORITE_MIN_PRICE, TUNED_LONGSHOT_MAX_PRICE,
+    )
     p = Decimal(yes_price_cents) / Decimal(100)
-    # Favorite-buy YES branch: YES >= 0.85
-    if p >= Decimal("0.85"):
+    fav_min = Decimal(str(TUNED_FAVORITE_MIN_PRICE))
+    long_max = Decimal(str(TUNED_LONGSHOT_MAX_PRICE))
+    # Favorite-buy YES branch: YES >= TUNED_FAVORITE_MIN_PRICE
+    if p >= fav_min:
         band = _favorite_band_for(p)
         wr = band.paper_win_rate if band else mz_implied_win_rate(p)
         if wr <= p + Decimal("0.005"):
             return None
         return ("yes", "buy", wr)
-    # Favorite-buy NO branch: YES <= 0.15 means NO is the favorite.
-    # Live FLB BUYS NO here (the favorite side). Pre-fix this returned
-    # SELL YES — equivalent in expected payout but the live strategy
-    # has no SELL path. We now emit BUY NO to match.
-    if p <= Decimal("0.15"):
+    # Favorite-buy NO branch: YES <= TUNED_LONGSHOT_MAX_PRICE means NO
+    # is the favorite. Live FLB BUYS NO here (the favorite side).
+    if p <= long_max:
         no_p = Decimal("1") - p
         band = _favorite_band_for(no_p)
         wr_no = band.paper_win_rate if band else mz_implied_win_rate(no_p)
@@ -465,8 +479,10 @@ def run_backtest(
         },
         config={
             "max_trades_per_market": max_trades_per_market,
-            "longshot_max_price": "0.15",
-            "favorite_min_price": "0.85",
+            # Audit-40: report ACTUAL bands used (sourced from
+            # flb_config.TUNED_*), not stale hardcoded 0.85/0.15.
+            "longshot_max_price": str(TUNED_LONGSHOT_MAX_PRICE),
+            "favorite_min_price": str(TUNED_FAVORITE_MIN_PRICE),
             "queue_priority": queue_priority,
         },
         ann_return_on_locked_capital_pct=round(ann_return_on_locked, 4),

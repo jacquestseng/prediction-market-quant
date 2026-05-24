@@ -4073,11 +4073,30 @@ class Runner:
         # CRITICAL alert. Pre-fix the swallow left the operator blind
         # to WS death — dashboard's ws_connected flag goes False on
         # next heartbeat but no push alert fires.
+        #
+        # Audit-40 (2026-05-24): pre-fix `return_exceptions=True` made
+        # the outer try/except a no-op — asyncio.gather with that flag
+        # CAPTURES inner exceptions into the result list rather than
+        # raising. The CRITICAL alert never fired on PM WS death.
+        # Now: collect results then re-raise the first exception so the
+        # _supervised_loop wrapper sees it. Latent because PM is
+        # paper-mode (no private WS subscription), but activates on
+        # PMQ_PM_B1_READY=1 → if private WS dies silently the operator
+        # loses fill ingest with no alert.
         try:
-            await asyncio.gather(*coros, return_exceptions=True)
+            results = await asyncio.gather(*coros, return_exceptions=True)
         except Exception:
             logger.exception("pm_ws_run_crashed")
             raise
+        # Surface any captured exception so _supervised_loop fires
+        # the CRITICAL alert per audit-33 P10 design.
+        for r in results:
+            if isinstance(r, BaseException):
+                logger.exception(
+                    "pm_ws_run_coro_died",
+                    exc_info=(type(r), r, r.__traceback__),
+                )
+                raise r
 
     # ---- loops ---------------------------------------------------------
 
