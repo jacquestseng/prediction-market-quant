@@ -3312,7 +3312,17 @@ class Runner:
                 if yes_axis_limit <= _yb:
                     would_cross = True
             if would_cross:
-                logger.debug(
+                # Audit-42: write a `rejected_post_only_preflight` DB
+                # row so the operator can SEE the rejection on
+                # /positions. Pre-fix the silent `return` meant a
+                # market like KXWTAMATCH-26MAY27KOSVOL (no_bid=$0.85
+                # no_ask=$0.86, bot wants BUY NO @ $0.86 = at the ask
+                # → would cross) had its signal disappear with no
+                # downstream artifact. Mirrors the audit-23.6 pattern
+                # for `rejected_cap`. Lightweight intent-only row;
+                # client_order_id generated locally, no real order is
+                # sent to Kalshi.
+                logger.info(
                     "preflight_post_only_cross_skipped",
                     extra={
                         "ticker": qr.market_ticker,
@@ -3325,6 +3335,33 @@ class Runner:
                         "src": "snap" if _snap is not None else "rest",
                     },
                 )
+                try:
+                    rejected_order = Order(
+                        market_ticker=qr.market_ticker,
+                        side=qr_side,  # type: ignore[arg-type]
+                        action=qr_action,  # type: ignore[arg-type]
+                        quantity=max(1, int(size) if size > 0 else 1),
+                        limit_price=qr.fair_value,
+                        time_in_force=(
+                            "good_till_canceled" if is_maker
+                            else "immediate_or_cancel"
+                        ),
+                        client_order_id=new_client_order_id(primary_module),
+                        mode=self.settings.mode,
+                        post_only=is_maker,
+                        order_group_id=None,
+                        rationale=qr.rationale,
+                        venue=order_venue,  # type: ignore[arg-type]
+                        outcome_id=getattr(market, "outcome_id", None),
+                    )
+                    db.insert_order(
+                        order=rejected_order,
+                        mode=self.settings.mode,
+                        status="rejected_post_only_preflight",
+                        module_id=primary_module,
+                    )
+                except Exception:
+                    pass
                 return
         order = Order(
             market_ticker=qr.market_ticker,
