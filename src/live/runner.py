@@ -3194,9 +3194,13 @@ class Runner:
                     )
                 else:
                     stale_ids.append(_oid)
-            if kept_at_close_price:
-                # Don't place a new order — the existing one is fine.
-                return
+            # Audit-38 follow-up: ALWAYS cancel stale orders even when
+            # keeping a close-price one. The pre-this-edit version
+            # returned early when kept_at_close_price=True without
+            # cancelling stale_ids — leaking the F22 disaster if two
+            # resting orders existed (one close-price OK, one stale).
+            # Now: cancel stales first, THEN decide whether to skip
+            # placement.
             for _stale in stale_ids:
                 try:
                     await self.client.cancel_order(_stale)
@@ -3232,6 +3236,11 @@ class Runner:
             # in-flight. Same rationale as the _on_fill invalidation.
             if stale_ids:
                 self._flb_outstanding_cache = (0.0, {})
+            # Audit-38: after cancelling any stales, if we kept a
+            # close-price order, skip the new placement — the kept
+            # order is already serving the quote intent.
+            if kept_at_close_price:
+                return
         # Audit-24 P8: pre-flight "post-only cross" check. Kalshi
         # rejects maker orders that would cross the book ('post only
         # cross' 400) because a post-only order isn't allowed to
@@ -3902,12 +3911,36 @@ class Runner:
 
             # PM uses Θ × C × p × (1-p) banker's-rounded; let
             # fees.polymarket_us_fee_for_fill compute it.
+            #
+            # Audit-39 CRITICAL: pre-fix called with wrong kwargs
+            # `qty=delta, is_maker=False` against actual signature
+            # `(*, price, quantity, role)`. The bare except swallowed
+            # the TypeError → every PM fill recorded fee=$0. Latent
+            # because PM was paper-mode, but activates instantly on
+            # PMQ_PM_B1_READY=1 → P&L would over-report by ~$0.0125/
+            # contract at p=0.5, and maker REBATES (negative fee) would
+            # NEVER be credited even when a post_only fill happens.
+            # Fix: correct kwargs + log failures instead of swallowing.
+            # Role defaults to "taker" (conservative — higher fee, never
+            # under-charges). When PM goes live, infer maker role from
+            # the originating order's post_only flag via raw_json lookup
+            # — deferred until PMQ_PM_B1_READY=1 deployment so the maker
+            # rebate path can be tested end-to-end.
             from src.core.fees import polymarket_us_fee_for_fill
             try:
                 fee = polymarket_us_fee_for_fill(
-                    qty=delta, price=fill_price, is_maker=False,
+                    price=fill_price, quantity=delta, role="taker",
                 )
-            except Exception:
+            except Exception as exc:
+                logger.warning(
+                    "pm_fill_fee_calc_failed",
+                    extra={
+                        "ticker": ticker,
+                        "price": str(fill_price),
+                        "qty": delta,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    },
+                )
                 fee = Decimal("0")
 
             f = Fill(

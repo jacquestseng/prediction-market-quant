@@ -169,9 +169,16 @@ class TriangularArbStrategy(Strategy):
         resolution but Kalshi's close_time may differ per leg if some
         legs have already settled — we want the LATEST). Returns None
         if no leg has a usable deadline."""
+        # Audit-39: use shared effective_deadline helper (audit-30 P14)
+        # so multi-outcome events where some legs close early via
+        # expected_expiration_time are correctly captured. Pre-fix
+        # `close_time or expiration_time` could over-estimate TTR on
+        # markets where eet < close_time (e.g. tournament championship
+        # markets in a bracket).
+        from src.core.deadlines import effective_deadline
         deadlines = []
         for s in siblings:
-            d = s.close_time or s.expiration_time
+            d = effective_deadline(s) or s.close_time or s.expiration_time
             if d is not None:
                 deadlines.append(d)
         if not deadlines:

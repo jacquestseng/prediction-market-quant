@@ -4910,7 +4910,12 @@ def _page_performance(query: dict | None = None) -> str:
     # without having to scroll to a chart on /fills. Audit-23.7: render
     # per-module CLV cards so LIP MM vs FLB profitability is visible
     # without averaging them out.
-    clv = _clv_summary(mode=flt_mode or None, days=30)
+    # Audit-39: removed unused full-aggregate _clv_summary call (was
+    # bound to `clv` but never read — every consumer below passes
+    # module_id explicitly). Saved one full-table DB scan per /performance
+    # page load. The all-modules CLV would also have blended LIP MM
+    # round-trip noise unless audit-33 P5's exclude_lip_mm default got
+    # ported here too; deleting eliminates that latent concern.
 
     def _clv_card(label: str, s: Optional[dict]) -> str:
         if s is None:

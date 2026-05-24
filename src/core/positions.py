@@ -19,12 +19,15 @@ fill volume we expect (≤10k/day live).
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Optional
 
 from src.core import db
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -126,12 +129,40 @@ def _signed_qty(row: dict) -> int:
 
     BUY YES → +qty.   SELL YES → −qty.
     BUY NO  → −qty (long NO == short YES).   SELL NO → +qty.
+
+    Audit-39: validates action ∈ {buy, sell} and side ∈ {yes, no}. A
+    malformed row (action=None, action="transfer", side="other") was
+    pre-fix silently treated as BUY YES — silently corrupting position
+    accounting on any data-integrity hole. Now: WARN-log and treat the
+    unknown action as buy (preserving pre-fix behavior so positions
+    calls don't crash) but the operator sees the anomaly.
     """
     qty = int(row["qty"])
-    if row["action"] == "sell":
+    action = row["action"]
+    if action == "sell":
         qty = -qty
+    elif action != "buy":
+        logger.warning(
+            "positions_unknown_action",
+            extra={
+                "action": str(action),
+                "side": str(row["side"]),
+                "ticker": str(row["market_ticker"]) if "market_ticker" in row.keys() else "?",
+                "row_id": row["id"] if "id" in row.keys() else None,
+            },
+        )
+        # Treat as buy (no negation) — preserves pre-fix behavior.
     if row["side"] == "no":
         qty = -qty
+    elif row["side"] != "yes":
+        logger.warning(
+            "positions_unknown_side",
+            extra={
+                "side": str(row["side"]),
+                "action": str(action),
+                "row_id": row["id"] if "id" in row.keys() else None,
+            },
+        )
     return qty
 
 

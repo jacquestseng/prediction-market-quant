@@ -611,6 +611,243 @@ load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
 
+- **audit-39 (2026-05-24)** — Final deep-audit wave; CRITICAL PM fee
+  bug + audit-38 edge-case fix + 3 MEDIUM cleanup. 6 regression tests
+  added; 751/751 passing.
+
+  **CRITICAL fix — PM fill fee silently $0** (`src/live/runner.py`
+  `_on_pm_fill`). Pre-fix called `polymarket_us_fee_for_fill(qty=delta,
+  is_maker=False, ...)` against actual signature `(*, price, quantity,
+  role)` — raised TypeError, caught by bare except → fee=Decimal("0")
+  for every PM fill. Latent because PM is paper-mode (no real fills
+  ingested via this path), but activates instantly on
+  PMQ_PM_B1_READY=1 → P&L over-stated by ~$0.0125/contract at p=0.5,
+  and the maker REBATE path (negative fee) would NEVER be credited
+  even on post_only fills. Fix: corrected kwargs (`quantity=delta`,
+  `role="taker"`), log failure path instead of swallowing. Maker
+  rebate detection deferred to a future audit (needs PM order-update
+  schema to surface the role; or look up post_only via orders.raw_json).
+  New regression test `test_pm_fee_fn_signature_unchanged` pins the
+  function signature so a rename trips the test before silently
+  re-introducing the bug.
+
+  **HIGH fix (audit-38 follow-up) — multi-resting-order leak**
+  (`src/live/runner.py`). Audit-38 shipped smart cancel-replace but
+  used a `kept_at_close_price → return` short-circuit that skipped the
+  stale-order cancel loop entirely. If a market had two resting
+  maker orders (one close-price OK, one stale at a different price),
+  the stale one stayed on the book — the F22 disaster pattern. Fix:
+  reorder so stale_ids cancel ALWAYS runs first, then `return` if a
+  close-price was kept. Defensive test pins the new ordering.
+
+  **MEDIUM — triangular_arb deadline alignment**
+  (`src/strategies/triangular_arb.py:174`). `_event_ttr_days` was
+  using `s.close_time or s.expiration_time` — same audit-30 P12 bug
+  class FLB had pre-fix. For multi-outcome events where some legs
+  close early via expected_expiration_time (e.g., a tournament
+  championship market in a bracket), TTR was over-estimated. Fix:
+  use the shared `effective_deadline()` helper. Latent because
+  triangular_arb is paper-mode override; activates on promotion.
+
+  **MEDIUM — positions._signed_qty defensive logging**
+  (`src/core/positions.py:131`). Pre-fix any malformed action
+  (action=None, action="transfer", side="other") silently treated as
+  BUY YES. Now: WARN-log `positions_unknown_action` /
+  `positions_unknown_side` so data-integrity holes are visible to the
+  operator. Behavior preserved (treat unknown as buy) so positions
+  calls don't crash mid-page-render.
+
+  **LOW — dashboard dead-code cleanup** (`src/live/project_dashboard.py
+  :4913`). Removed unused `clv = _clv_summary(mode=flt_mode or None,
+  days=30)` — bound but never read, executed a full-table DB scan per
+  /performance page load. Would also have needed audit-33 P5's
+  `exclude_lip_mm=True` port to avoid blending LIP MM round-trip noise
+  into the headline number; deleting eliminates both concerns.
+
+  **Findings considered but NOT fixed** (verified clean or out-of-scope):
+  - WS user_fills NO-side convention (runner.py:2589): audit agent
+    flagged divergence from REST translation, but careful re-read
+    confirmed both paths converge to the same `side='yes' fill_price=
+    yes_px` representation for the same trade. No fix needed.
+  - `BayesianCalibrator.kelly_size_dollars` doesn't pass `venue=`:
+    no PM caller exists; latent class.
+  - `triangular_arb` per-leg Kelly ignores correlation: per-event cap
+    bounds it (5% × K legs ≤ per_event cap), and the strategy is
+    paper-mode. Defer until promotion.
+  - `cmd_cancel_orders` uses per-order cancel instead of batch: works,
+    just burns ~5× more rate-limit budget than batch. Optimization,
+    not correctness.
+  - `cmd_panic_stop` truncates at 200 resting orders: latent (we
+    rarely have >200 resting); operator-action fix not bot-safety.
+  - Missing `idx_orders_market_ticker` index: perf only, all hot
+    queries bounded by other predicates.
+
+- **audit-38 (2026-05-24)** — Smart cancel-replace fix — the REAL
+  drought root cause.
+
+  Operator pushed back on the audit-36 "market conditions" verdict:
+  "31.9h means something is probably wrong." Right. Deeper investigation
+  via live DB reconstruction found the actual bottleneck.
+
+  Drought timeline reconstruction on KXVOTEHUBTRUMPUPDOWN-26MAY28
+  (fresh non-saturated FLB candidate, 2026-05-24 14:46 UTC):
+  - 8 signals fired over 25 min as bid wobbled $0.74↔$0.76
+  - 2 orders placed at $0.74, BOTH cancelled within 90s (cancel-
+    replace on every 1¢ bid tick)
+  - 1 more attempt at $0.75 → `rejected_post_only_cross` (bid had
+    moved making $0.75 the ask)
+  - Net: **ZERO fills** on a fresh market the bot signaled 8 times.
+
+  Root cause: the audit-23.18 F22 cancel-before-replace fix (correct
+  for the KXKLAR $0.18→$0.01 crash that left stacked stale orders at
+  $0.14/$0.04/$0.01) was too aggressive — it cancelled the resting
+  order on EVERY price-different signal, regardless of how small the
+  delta. 1¢ bid wobble triggered cancel-replace; orders churned
+  without ever resting long enough to be hit by a taker.
+
+  Fix (`src/live/runner.py`): SMART cancel-replace. Keep the resting
+  order when BOTH:
+   (a) its limit_price is within SMART_CANCEL_TOLERANCE (1¢+eps)
+       of the new quote price, AND
+   (b) its qty >= new desired qty (no upsize needed).
+  Either condition unmet → cancel-replace as before. Preserves the
+  F22 stale-defense (≥2¢ moves still cancel) while eliminating the
+  1¢ wobble churn.
+
+  **Audit-38b (same day) — pre-flight post_only_cross uses live snap.**
+  Same staleness bug class as audit-26 spread filter + audit-37
+  sibling-edge. Pre-flight check used REST-cached `market.{yes,no}
+  _bid`. When REST was minutes stale (verified live on 2026-05-24
+  15:11:48 KXVOTEHUB attempt: REST yes_bid=0.74 yes_ask=0.76 → bot
+  tried buy @ 0.75 → pre-flight passed → Kalshi 400 because LIVE bid
+  had moved to 0.75 making 0.75 the ask). Fix: prefer
+  `execution.latest_snap(ticker)`, fall back to REST when no snap
+  available. Logs include `src` field (snap|rest) for forensics.
+
+  Tests: 4 audit-38 + audit-38b verification through audit-39
+  follow-up. Activates on next `pmq restart`.
+
+- **audit-37 (2026-05-24)** — 7 deep-audit fixes (V2 endpoints
+  CRITICAL + 6 more). Three parallel agents covered areas audit-35/
+  36 didn't (kalshi venue client, backtest correctness,
+  news_killswitch + polymarket). 10 regression tests; 741 passing
+  at commit time.
+
+  **CRITICAL 1 — V2 endpoint migration** (`src/core/venues/kalshi.py`).
+  Pre-fix `batch_cancel_orders` POSTed `{"order_ids": [...]}` to
+  `/portfolio/orders/batch_cancel` — wrong method, wrong path, wrong
+  body shape vs the V2 spec (research/kalshi_docs/api_reference/
+  batch_cancel_orders_v2.md): DELETE `/portfolio/events/orders/batched`
+  with `{"orders": [{"order_id": "..."}]}`. **Verified live on
+  2026-05-12 logs** where news_killswitch batch_cancel got `404 page
+  not found`, silently disarming the documented batch-cancel defense
+  (the per-order fallback at news_killswitch.py:301 fired and prevented
+  actual losses, but the documented primary path was broken as
+  shipped). Also migrated `batch_create_orders` (unused, latent) and
+  single `cancel_order` (legacy path still works on Kalshi side as of
+  2026-05-24 — they extended deprecation silently). Extended
+  KalshiClient.delete() to accept json_body for DELETE-with-body.
+
+  **CRITICAL 2 — paramsearch SELL YES bug**
+  (`src/backtest/run_flb_paramsearch.py`). Pre-session-19 canonical
+  form: `_decide_action` returned ("sell", p) on the longshot branch.
+  Live FLB always BUYs the favorite side (flb_canonical_form memory);
+  SELL paths don't exist. Paramsearch results were structurally
+  non-comparable to live behavior. Fix: longshot becomes BUY NO @
+  (1 - yes_price); `_settle_pnl` now takes side explicitly.
+
+  **HIGH 3 — PM PMQ_PM_B1_READY ack gate** (`src/core/venues/base.py
+  :113`). Pre-fix `_assert_writable` only checked `mode == 'live'`
+  for Polymarket; the PMQ_PM_B1_READY=1 ack was enforced ONCE at
+  runner startup. Any separate CLI process (`pmq flatten`,
+  `pmq panic-stop`) instantiating PolymarketClient bypassed it.
+  Fix: defense-in-depth at the venue gate.
+
+  **HIGH 4 — news_killswitch pause-state persistence**
+  (`src/live/news_killswitch.py`). Pre-fix `_paused_until` used
+  `time.monotonic()` — lost on runner restart inside the 60s
+  RE_QUOTE_PAUSE_SECONDS window. Worst case: news event crashes the
+  runner → restart → empty pause map → FLB/LIP MM re-quote into
+  toxic post-news regime, silently disarming the Mitts-Ofir defense
+  exactly when it matters most. Fix: switched to `time.time()` (unix
+  wall-clock), persist to `logs/news_paused.json` atomically on every
+  state change, reload on `__init__` dropping expired entries.
+
+  **HIGH 5 — cross-strike sibling-edge stale data**
+  (`src/live/runner.py:2099`). Pre-fix `_flb_best_sibling_edge_cached`
+  rebuild read `Market.{yes,no}_bid` from the REST-cached `_markets`
+  dict (refreshed every ~minutes). Within the 10s cache rebuild
+  cadence the cached edge_lo could be tens-of-seconds stale on
+  fast-moving strikes → sibling-edge ranking lied → strategy deferred
+  to a supposedly-better sibling whose real book had widened past
+  band. Fix: prefer `execution.latest_snap(tk).best_yes_bid/best_no_bid`;
+  fall back to Market dataclass when no snap exists. Added
+  `ExecutionLayer.latest_snap()` public getter.
+
+  **MEDIUM 6 — category cap outstanding overhang**
+  (`src/core/risk_manager.py:1620`). Pre-fix the per_category cap
+  check reused `outstanding_event` (event-scoped sum) for the
+  category-level outstanding term — under-counted category overhang
+  when multiple events in the same category had in-flight orders.
+  Latent in FLB-only mode (per_module 35% binds first vs per_category
+  20% × N categories) but materializes when a 2nd live module
+  activates. Fix: new `_outstanding_category_notional` helper that
+  scans submitted orders + maps `market_ticker → category` via the
+  in-memory `_market_categories` cache (populated by
+  `register_market_metadata` on every book update).
+
+- **audit-36 (2026-05-24)** — 6 bug fixes + initial drought
+  diagnosis (mis-attributed to "market conditions" — audit-38
+  found the real cause).
+
+  Live probe found 27 in-band markets (out of 5000 open) — almost
+  all in 2 KXMVE series with mostly one-sided spreads that fail the
+  spread filter. Initially diagnosed as supply-side, but audit-38
+  found that even when the bot DID find a fresh candidate
+  (KXVOTEHUB), cancel-replace churn killed every order before it
+  could fill. The audit-36 diagnosis was incomplete.
+
+  **HIGH 1 — `cap_reject_streak` reset only when cap WASN'T binding**
+  (`src/live/runner.py:2986`). Pre-fix any `size > 0` cleared the
+  15-streak counter; on a saturated ticker a cap-headroom flicker
+  admitting 1 contract reset the streak so the 30-min cooldown never
+  engaged. The audit-33 narrative explicitly flagged this as deferred;
+  audit-36 fixed it. Now: only reset when `size >= intent_n` (cap
+  was NOT binding).
+
+  **HIGH 2 — `db_rollup` zeroed historical n_signals**
+  (`src/core/db.py:1413`, `src/core/db_rollup.py:215`). The supervisor's
+  daily housekeeping ran `materialize(since_days=30)` while signals
+  are 7d-retained per audit-33. Days 8-30 had no signal data and
+  `int(sig_counts.get(...,0))` silently overwrote historical n_signals
+  to 0 on every materialize pass — breaking /analyze + weekly-report
+  historical signal counts. Fix: `upsert_daily_pnl` uses `COALESCE(?,
+  n_signals)`; `db_rollup` passes None when sig_counts has no entry.
+
+  **HIGH 3 — startup_repair cancels filled orders**
+  (`src/core/startup_repair.py:166`). Race window: snapshot resting →
+  cancel API call → in between Kalshi-side fill → local row silently
+  flipped to 'cancelled', losing attribution until next reconcile.
+  Fix: reorder backfill BEFORE cancel; cancel pass checks
+  `SELECT COUNT(*) FROM fills WHERE client_order_id = ?` before
+  marking 'cancelled'.
+
+  **MEDIUM 4 — weekly_report `_paper_session_days` globs
+  session_*.jsonl** (`src/reports/weekly_report.py:127`). Same bug
+  class state_writer.py:52 already documents fixing for STATE.md.
+  Pre-fix counted fills_*.jsonl rotated files too, over-counting.
+
+  **MEDIUM 5 — state_writer `_module_status` sources from
+  ALL_MANIFESTS** (`src/live/state_writer.py:293`). Same audit-35
+  anti-pattern fixed in `readiness_check.py:387`. New strategies
+  added via the audit-24 P3 manifest workflow now auto-appear in
+  STATE.md status. DISABLED_BY_DESIGN hoisted to module level.
+
+  **LOW 6 — registry import-time uniqueness check**
+  (`src/strategies/registry.py:48`). A copy-paste module_id typo
+  would otherwise silently shadow whichever strategy
+  `get_manifest()` finds first.
+
 - **audit-35 (2026-05-23)** — Deep audit wave #2 + project hygiene.
 
   Operator pushed deeper after audit-34: "do a deep audit of
