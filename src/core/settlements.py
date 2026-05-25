@@ -319,7 +319,7 @@ def apply_lifecycle_settlement(payload: dict) -> bool:
                 extra={
                     "ticker": ticker,
                     "settled_ts": settled_ts,
-                    "msg": (
+                    "detail": (
                         "settled event received without result and no "
                         "prior resolution row exists; settlement ts lost"
                     ),

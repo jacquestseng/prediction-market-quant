@@ -1151,14 +1151,26 @@ def cmd_panic_stop(args) -> int:
                 if str(client.settings.mode) not in ("live", "demo"):
                     print(f"  Kalshi mode={client.settings.mode}; nothing to cancel")
                     return 0
-                data = await client.get(
-                    "/portfolio/orders",
-                    params={"status": "resting", "limit": 200},
-                )
-                ids = [
-                    o["order_id"] for o in (data.get("orders") or [])
-                    if o.get("order_id")
-                ]
+                # Audit-43: paginate so we don't silently miss anything
+                # if >1000 orders are resting (the panic case can have
+                # FLB + LIP MM both quoting at full cap during a crash).
+                ids: list[str] = []
+                cursor: str | None = None
+                for _ in range(20):
+                    params = {"status": "resting", "limit": 1000}
+                    if cursor:
+                        params["cursor"] = cursor
+                    data = await client.get(
+                        "/portfolio/orders", params=params,
+                    )
+                    ids.extend(
+                        o["order_id"]
+                        for o in (data.get("orders") or [])
+                        if o.get("order_id")
+                    )
+                    cursor = data.get("cursor") or data.get("next_cursor")
+                    if not cursor:
+                        break
                 if ids:
                     await client.batch_cancel_orders(ids)
                     print(f"  Kalshi: cancelled {len(ids)} resting orders")
@@ -2349,13 +2361,26 @@ def cmd_cancel_orders(args) -> int:
         cli = KalshiClient()
         await cli.aopen()
         try:
-            # Pull canonical resting orders from Kalshi REST
-            data = await cli.get("/portfolio/orders",
-                                 params={"status": "resting", "limit": 200})
-            resting = data.get("orders", []) or []
+            # Audit-43: paginate (was capped at 200) + use batch_cancel
+            # (5× cheaper on rate limit + atomic vs the per-order loop
+            # which left zombies on partial-failure).
+            kids: set[str] = set()
+            cursor: str | None = None
+            for _ in range(20):
+                params = {"status": "resting", "limit": 1000}
+                if cursor:
+                    params["cursor"] = cursor
+                data = await cli.get("/portfolio/orders", params=params)
+                kids.update(
+                    o["order_id"]
+                    for o in (data.get("orders") or [])
+                    if o.get("order_id")
+                )
+                cursor = data.get("cursor") or data.get("next_cursor")
+                if not cursor:
+                    break
             # Filter to module via local orders table lookup. Kalshi's
             # /portfolio/orders doesn't expose our local module_id.
-            kids = {o["order_id"] for o in resting}
             with db.cursor() as c:
                 qmarks = ",".join(["?"] * len(kids)) if kids else "''"
                 c.execute(
@@ -2376,23 +2401,26 @@ def cmd_cancel_orders(args) -> int:
                     print(f"  WOULD CANCEL {kid[:12]}... "
                           f"{info.get('market_ticker', '?')}")
                 return 0
-            n_cancelled = 0
+            if not target_kids:
+                print("Nothing to cancel.")
+                return 0
+            try:
+                await cli.batch_cancel_orders(target_kids)
+            except Exception as exc:
+                print(f"  BATCH CANCEL FAILED: {exc}")
+                return 1
+            with db.cursor() as c:
+                qmarks = ",".join(["?"] * len(target_kids))
+                c.execute(
+                    f"UPDATE orders SET status='cancelled' "
+                    f"WHERE kalshi_order_id IN ({qmarks})",
+                    target_kids,
+                )
             for kid in target_kids:
-                try:
-                    await cli.cancel_order(kid)
-                    info = local.get(kid, {})
-                    print(f"  CANCELLED {kid[:12]}... "
-                          f"{info.get('market_ticker', '?')}")
-                    with db.cursor() as c:
-                        c.execute(
-                            "UPDATE orders SET status='cancelled' "
-                            "WHERE kalshi_order_id=?",
-                            (kid,),
-                        )
-                    n_cancelled += 1
-                except Exception as exc:
-                    print(f"  FAILED {kid[:12]}...: {exc}")
-            print(f"\n{n_cancelled} order(s) cancelled.")
+                info = local.get(kid, {})
+                print(f"  CANCELLED {kid[:12]}... "
+                      f"{info.get('market_ticker', '?')}")
+            print(f"\n{len(target_kids)} order(s) cancelled.")
             return 0
         finally:
             await cli.aclose()

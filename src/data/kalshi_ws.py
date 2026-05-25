@@ -664,11 +664,11 @@ class KalshiWS:
             return
 
         if t in ("ok", "unsubscribed"):
-            logger.debug("ws_ack", extra={"msg": msg})
+            logger.debug("ws_ack", extra={"raw": msg})
             return
 
         if t == "error":
-            logger.error("ws_error", extra={"msg": msg})
+            logger.error("ws_error", extra={"raw": msg})
             return
 
         body = msg.get("msg", {}) or {}
@@ -753,7 +753,7 @@ class KalshiWS:
                     if asyncio.iscoroutine(res):
                         await res
                 except Exception:
-                    logger.exception("trade_callback_failed", extra={"msg": msg})
+                    logger.exception("trade_callback_failed", extra={"raw": msg})
             return
 
         if t == "fill":
@@ -763,7 +763,7 @@ class KalshiWS:
                     if asyncio.iscoroutine(res):
                         await res
                 except Exception:
-                    logger.exception("fill_callback_failed", extra={"msg": msg})
+                    logger.exception("fill_callback_failed", extra={"raw": msg})
             return
 
         if t in ("ticker", "market_lifecycle_v2", "market_positions", "user_orders"):

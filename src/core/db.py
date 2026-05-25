@@ -500,6 +500,68 @@ def wal_checkpoint(*, mode: str = "TRUNCATE") -> None:
         pass
 
 
+def db_size_stats() -> dict[str, float]:
+    """Return file/used/freelist sizes in MB.
+
+    Audit-43: the supervisor's db_size_growing alert used to measure
+    raw file size, which conflated live data with freelist pages
+    (deleted-row pages SQLite holds onto without VACUUM). With
+    auto_vacuum=0 the freelist accumulates indefinitely — observed
+    112 MB file with only 26 MB used after 18d of normal ops. Alert
+    now uses `used_mb`; `compact_db()` is run when freelist% gets
+    high so file size eventually catches up.
+    """
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute("PRAGMA page_size")
+        page_size = int(cur.fetchone()[0])
+        cur.execute("PRAGMA page_count")
+        page_count = int(cur.fetchone()[0])
+        cur.execute("PRAGMA freelist_count")
+        freelist = int(cur.fetchone()[0])
+        mb = lambda n: round(n * page_size / (1024 * 1024), 2)
+        return {
+            "file_mb": mb(page_count),
+            "used_mb": mb(page_count - freelist),
+            "freelist_mb": mb(freelist),
+            "freelist_pct": (
+                round(100.0 * freelist / page_count, 1)
+                if page_count else 0.0
+            ),
+        }
+    except Exception:
+        return {
+            "file_mb": 0.0, "used_mb": 0.0,
+            "freelist_mb": 0.0, "freelist_pct": 0.0,
+        }
+
+
+def compact_db() -> dict[str, float]:
+    """Run VACUUM to reclaim freelist pages to OS.
+
+    Holds an EXCLUSIVE lock for the duration (typically a few seconds
+    at our DB size). Only call from the supervisor's daily housekeeping
+    block when no other process is mid-write. Returns before/after
+    `db_size_stats()` for logging.
+    """
+    before = db_size_stats()
+    try:
+        conn = get_conn()
+        conn.execute("VACUUM")
+    except Exception:
+        # Best-effort — VACUUM failure isn't actionable mid-trading.
+        return {"before_mb": before.get("file_mb", 0.0), "after_mb": -1.0}
+    after = db_size_stats()
+    return {
+        "before_mb": before.get("file_mb", 0.0),
+        "after_mb": after.get("file_mb", 0.0),
+        "reclaimed_mb": round(
+            before.get("file_mb", 0.0) - after.get("file_mb", 0.0), 2
+        ),
+    }
+
+
 def _ensure_schema_columns(conn: sqlite3.Connection) -> None:
     """Lightweight migrations for column-adds since v1 release.
 

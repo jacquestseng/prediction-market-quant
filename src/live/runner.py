@@ -2705,7 +2705,7 @@ class Runner:
                     self._markets[ticker] = m
                     logger.info(
                         "user_fill_market_rehydrated",
-                        extra={"ticker": ticker, "msg": "fetched from REST"},
+                        extra={"ticker": ticker, "detail": "fetched from REST"},
                     )
                 except Exception as exc:
                     # Even if REST fails, we MUST still book the fill
@@ -2715,7 +2715,7 @@ class Runner:
                     logger.warning(
                         "user_fill_market_rehydrate_failed",
                         extra={"ticker": ticker, "error": str(exc),
-                               "msg": "fill will be booked with synthetic market"},
+                               "detail": "fill will be booked with synthetic market"},
                     )
                     m = Market(
                         ticker=ticker, event_ticker=ticker,
@@ -3322,11 +3322,22 @@ class Runner:
                 # for `rejected_cap`. Lightweight intent-only row;
                 # client_order_id generated locally, no real order is
                 # sent to Kalshi.
+                # Audit-43: rename `module` → `module_id` here. Python's
+                # logging reserves the LogRecord attribute `module` (the
+                # source module name); passing it via `extra=` raises
+                # KeyError("Attempt to overwrite 'module' in LogRecord")
+                # at the `logger.info` call. The exception propagates out
+                # through `_on_book` → `_notify`, killing the ENTIRE
+                # quote-attempt path before the rejected-order DB write
+                # below ever runs. Live symptom: fresh in-band tickers
+                # got 100+ signals over hours but ZERO orders / zero
+                # rejected_post_only_preflight DB rows — the operator
+                # saw a drought despite full cap headroom.
                 logger.info(
                     "preflight_post_only_cross_skipped",
                     extra={
                         "ticker": qr.market_ticker,
-                        "module": primary_module,
+                        "module_id": primary_module,
                         "qr_side": qr_side,
                         "qr_action": qr_action,
                         "limit": str(limit),
@@ -4106,7 +4117,7 @@ class Runner:
                 },
             )
         except Exception:
-            logger.exception("pm_fill_handler_crashed", extra={"msg": msg})
+            logger.exception("pm_fill_handler_crashed", extra={"raw": msg})
 
     async def _run_pm_ws(self) -> None:
         """Spawn the PM WS consume loop. Crashes are logged but don't

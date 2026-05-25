@@ -371,7 +371,7 @@ class PolymarketWS:
 
         # Error on a subscription
         if "error" in msg:
-            logger.warning("pmus_ws_error", extra={"msg": msg})
+            logger.warning("pmus_ws_error", extra={"raw": msg})
             return
 
         sub_type = msg.get("subscription_type")

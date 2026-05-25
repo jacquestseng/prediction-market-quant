@@ -562,33 +562,57 @@ async def _run_daily_snapshot_block(loop: asyncio.AbstractEventLoop, today: date
             print(f"[supervisor] db prune failed: {exc}", flush=True)
 
         try:
-            from src.core.db import DB_PATH as _DB_PATH
-            sz_mb = (
-                _DB_PATH.stat().st_size / (1024 * 1024)
-                if _DB_PATH.exists() else 0.0
+            # Audit-43: measure USED size (page_count - freelist), not
+            # raw file size. SQLite's auto_vacuum=0 means deleted-row
+            # pages stay in the file as freelist until a VACUUM runs.
+            # Pre-fix the alert fired at file_mb > 100 even when used
+            # was 26 MB and the rest was reclaimable freelist — falsely
+            # implying prune was stalling.
+            from src.core.db import db_size_stats, compact_db
+            stats = db_size_stats()
+            used_mb = stats.get("used_mb", 0.0)
+            file_mb = stats.get("file_mb", 0.0)
+            freelist_pct = stats.get("freelist_pct", 0.0)
+            print(
+                f"[supervisor] db size: file={file_mb:.1f} MB "
+                f"used={used_mb:.1f} MB freelist={freelist_pct:.0f}%",
+                flush=True,
             )
-            print(f"[supervisor] db size: {sz_mb:.1f} MB", flush=True)
-            if sz_mb > 100.0:
+            # Auto-VACUUM when freelist > 50% AND file > 50 MB. Keeps
+            # the file from growing unboundedly across weeks of normal
+            # prune cycles without burning the EXCLUSIVE lock daily.
+            if freelist_pct > 50.0 and file_mb > 50.0:
                 try:
-                    # Audit-33 (2026-05-23): real bloaters are signals
-                    # (~30-100k rows/day), market_mids (~600 rows/min ×
-                    # n_markets), and heartbeats (1440/day). fills + orders
-                    # are tiny by comparison. Daily housekeeping prunes
-                    # signals(7d), market_mids(7d), heartbeats(30d),
-                    # alerts(90d) automatically. If size keeps growing
-                    # past this threshold, the prune block is either
-                    # stalling or retention is too generous for the
-                    # current write rate.
+                    vac = await asyncio.wait_for(
+                        loop.run_in_executor(None, compact_db),
+                        timeout=60.0,
+                    )
+                    print(
+                        f"[supervisor] db vacuum: "
+                        f"reclaimed {vac.get('reclaimed_mb', 0):.1f} MB "
+                        f"({vac.get('before_mb', 0):.1f} → "
+                        f"{vac.get('after_mb', 0):.1f})",
+                        flush=True,
+                    )
+                except asyncio.TimeoutError:
+                    print("[supervisor] db vacuum exceeded 60s", flush=True)
+                except Exception as exc:
+                    print(f"[supervisor] db vacuum failed: {exc}", flush=True)
+            # Real warning: USED data exceeds threshold. Prune retention
+            # too generous OR write rate too high. Signals/market_mids
+            # retention dials are the lever (7d each).
+            if used_mb > 100.0:
+                try:
                     alerts.warn(
                         "db_size_growing",
-                        f"pmq.sqlite is {sz_mb:.1f} MB; the daily prune "
-                        f"block should be holding signals/market_mids/"
-                        f"heartbeats. Check supervisor.out.log for a "
-                        f"recent '[supervisor] db prune:' line — if "
-                        f"absent for >24h, prune may be stalling. "
-                        f"Manual fallback: prune_old_signals(retention_days=3) "
-                        f"+ prune_old_market_mids(retention_days=3).",
-                        size_mb=round(sz_mb, 1),
+                        f"pmq.sqlite used={used_mb:.1f} MB (file "
+                        f"{file_mb:.1f} MB, freelist {freelist_pct:.0f}%). "
+                        f"Daily housekeeping runs signals(7d), "
+                        f"market_mids(7d), heartbeats(30d), alerts(90d). "
+                        f"Manual fallback if growing: "
+                        f"prune_old_signals(retention_days=3) + "
+                        f"prune_old_market_mids(retention_days=3).",
+                        size_mb=round(used_mb, 1),
                     )
                 except Exception:
                     pass

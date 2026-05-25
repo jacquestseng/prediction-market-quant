@@ -192,6 +192,7 @@ def category_breakdown(
     module_id: Optional[str] = None,
     mode: Optional[str] = None,
     days: int = 30,
+    exclude_lip_mm: bool = True,
 ) -> list[dict]:
     """Realised P&L + win rate by Le-2026 domain (politics / sports /
     macro / crypto / weather / entertainment / other).
@@ -199,6 +200,12 @@ def category_breakdown(
     Returns a list of dicts:
         {domain, n_settled, n_won, win_rate, total_contracts,
          realised_pnl_dollars, avg_realised_per_contract}
+
+    Audit-43: `exclude_lip_mm=True` mirrors `clv_summary` (audit-33 P5)
+    — LIP MM round-trips close at random outcomes vs true_p, so per-
+    domain stats look worse than the directional strategies' actual
+    edge unless LIP fills are excluded. Pass `module_id='lip_mm'` for
+    LIP-specific drilldowns.
     """
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     where_parts = ["r.settlement_value_cents IS NOT NULL", "f.ts >= ?"]
@@ -206,6 +213,8 @@ def category_breakdown(
     if module_id:
         where_parts.append("f.module_id = ?")
         params.append(module_id)
+    elif exclude_lip_mm:
+        where_parts.append("f.module_id != 'lip_mm'")
     if mode:
         where_parts.append("f.mode = ?")
         params.append(mode)
@@ -320,13 +329,15 @@ def fee_type_breakdown(
     module_id: Optional[str] = None,
     mode: Optional[str] = None,
     days: int = 30,
+    exclude_lip_mm: bool = True,
 ) -> list[dict]:
     """Realised P&L by Kalshi fee_type (quadratic / quadratic_with_maker_fees /
     flat / no_fee / standard / unknown).
 
     Settled fills only. Reveals whether the bot is profitable in the
     expensive-fee tier (where maker pays 25% × taker) vs the no-maker-fee
-    tier (most markets, post-session-19 fee model).
+    tier (most markets, post-session-19 fee model). Audit-43: defaults
+    exclude LIP MM round-trip noise; see [[lip_mm_metric_is_not_clv]].
     """
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     where_parts = ["r.settlement_value_cents IS NOT NULL", "f.ts >= ?"]
@@ -334,6 +345,8 @@ def fee_type_breakdown(
     if module_id:
         where_parts.append("f.module_id = ?")
         params.append(module_id)
+    elif exclude_lip_mm:
+        where_parts.append("f.module_id != 'lip_mm'")
     if mode:
         where_parts.append("f.mode = ?")
         params.append(mode)
@@ -423,6 +436,7 @@ def ttc_bucket_breakdown(
     module_id: Optional[str] = None,
     mode: Optional[str] = None,
     days: int = 90,
+    exclude_lip_mm: bool = True,
 ) -> list[dict]:
     """Realised P&L by time-to-close bucket at fill time.
 
@@ -432,7 +446,7 @@ def ttc_bucket_breakdown(
     locks capital longer, so a strategy that's only profitable on
     sub-3-day fills tells a different story than one that's profitable
     across the horizon. Helps decide whether to widen/tighten the
-    LIP MM `MAX_HORIZON_DAYS=45` cap.
+    LIP MM `MAX_HORIZON_DAYS=45` cap. Audit-43: defaults exclude LIP MM.
     """
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     where_parts = ["r.settlement_value_cents IS NOT NULL", "f.ts >= ?"]
@@ -440,6 +454,8 @@ def ttc_bucket_breakdown(
     if module_id:
         where_parts.append("f.module_id = ?")
         params.append(module_id)
+    elif exclude_lip_mm:
+        where_parts.append("f.module_id != 'lip_mm'")
     if mode:
         where_parts.append("f.mode = ?")
         params.append(mode)

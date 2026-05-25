@@ -103,6 +103,12 @@ def fetch_settle_prices(
             "is currently 404."
         )
 
+    # Audit-43: yfinance logs ERROR for every 404 (off-cycle ZQ contract
+    # months that don't exist). We probe 12 months but only 6-8 trade
+    # actively, so each fedwatch_refresh tick produces 4-6 ERROR lines.
+    # Demote yfinance to CRITICAL so only true library failures surface.
+    logging.getLogger("yfinance").setLevel(logging.CRITICAL)
+
     if month_codes is None:
         month_codes = list(MONTH_CODES.keys())
 

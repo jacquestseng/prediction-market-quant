@@ -673,7 +673,7 @@ class KalshiClient:
                 extra={
                     "ticker": order.market_ticker,
                     "client_order_id": order.client_order_id,
-                    "msg": (
+                    "detail": (
                         "REFUSED: Kalshi order in live/demo mode missing "
                         "order_group_id. The 15s server-side circuit "
                         "breaker would not cover this order. Caller must "
