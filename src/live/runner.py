@@ -1802,6 +1802,27 @@ class Runner:
                 "position_subscription_check_failed",
                 extra={"error": f"{type(exc).__name__}: {exc}"},
             )
+
+        # Audit-44: also keep tickers with resting maker orders
+        # subscribed. A ticker with a quote resting on Kalshi but no
+        # filled position (qty=0) used to fall out of the keep-set
+        # when the book moved out of band, leaving the order on the
+        # venue with no book updates flowing to trigger smart cancel-
+        # replace. The order would sit on Kalshi until settlement.
+        # Now: union outstanding-order tickers so the strategy keeps
+        # seeing book updates and can decide to cancel/replace as
+        # the book moves.
+        outstanding_order_tickers: set[str] = set()
+        try:
+            from src.core.db import get_outstanding_order_tickers
+            outstanding_order_tickers = get_outstanding_order_tickers(
+                venue="kalshi",
+            )
+        except Exception as exc:
+            logger.warning(
+                "outstanding_order_subscription_check_failed",
+                extra={"error": f"{type(exc).__name__}: {exc}"},
+            )
         watch_tickers = {m.ticker for m in watch}
         missing = position_tickers - watch_tickers
         for t in missing:
@@ -1882,6 +1903,7 @@ class Runner:
             )
 
         # Final subscribe set = watchlist + position-held tickers
+        # + tickers with resting orders (audit-44)
         # + triangular_arb event-sibling sets.
         # Audit-22 C1: also DROP stale tickers — anything currently
         # subscribed that's neither in the new watchlist nor backing an
@@ -1890,7 +1912,10 @@ class Runner:
         # (settled markets stayed subscribed, generating noise and
         # rate-limit pressure for hours after they closed).
         all_tickers = sorted(
-            watch_tickers | position_tickers | triarb_tickers
+            watch_tickers
+            | position_tickers
+            | outstanding_order_tickers
+            | triarb_tickers
         )
         keep = set(all_tickers)
         prior = list(self.ws.tickers)
@@ -1966,6 +1991,9 @@ class Runner:
                     if mapping.lookup(venue="kalshi", ticker=m.ticker)
                 ),
                 "n_position_held_added": len(missing),
+                "n_outstanding_order_held_added": len(
+                    outstanding_order_tickers - watch_tickers - position_tickers
+                ),
                 "n_subscribed_total": len(all_tickers),
                 "n_event_siblings_indexed": sum(
                     1 for legs in (

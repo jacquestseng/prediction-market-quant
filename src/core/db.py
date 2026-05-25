@@ -562,6 +562,35 @@ def compact_db() -> dict[str, float]:
     }
 
 
+def get_outstanding_order_tickers(*, venue: str = "kalshi") -> set[str]:
+    """Tickers with at least one resting order on the venue.
+
+    Audit-44: the watchlist refresh used to keep tickers subscribed
+    only when they were FLB-eligible OR held a non-zero position.
+    A ticker with a resting maker order but no fills yet (position
+    qty=0) could get unsubscribed when the book moved out of band —
+    leaving the order to sit on Kalshi until market settlement
+    with no book updates flowing to trigger smart cancel-replace.
+
+    Status values treated as "resting": only `'submitted'`. Other
+    statuses (`'filled'`, `'cancelled'`, `'rejected*'`, `'expired'`)
+    are terminal. Only live/demo orders count — paper orders never
+    leave the simulator.
+    """
+    try:
+        conn = get_conn()
+        rows = conn.execute(
+            "SELECT DISTINCT market_ticker FROM orders "
+            "WHERE status = 'submitted' "
+            "  AND mode IN ('live','demo') "
+            "  AND COALESCE(venue, 'kalshi') = ?",
+            (venue,),
+        ).fetchall()
+        return {r["market_ticker"] for r in rows if r["market_ticker"]}
+    except Exception:
+        return set()
+
+
 def _ensure_schema_columns(conn: sqlite3.Connection) -> None:
     """Lightweight migrations for column-adds since v1 release.
 
