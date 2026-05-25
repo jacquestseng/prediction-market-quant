@@ -142,7 +142,7 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of audit-23.18 (2026-05-13):
 
 - **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq`. Polymarket added as second venue per revised P5.
-- **~28,000 LOC src + 10,000 LOC tests, 644 tests (all passing).** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~40s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
+- **~28,000 LOC src + 10,000 LOC tests, 760 tests (all passing) as of audit-44.** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~50s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
 - **Modules** (current optimized config — see `flb_config.py` + `lip_mm_config.py` for tuned constants):
   - **Module 0 lip_mm** — Kalshi-only market maker. Post-at-inside with AS-derived ceiling + skew floor (NOT canonical Avellaneda-Stoikov — see `lip_mm_canonical_form` memory). Cap=15 per market, hard ceiling 2×cap, aggregate 100. **Audit-23.15 EV gates**: two-sided rebate gate (single-sided fills back off to no-rebate score), cross-strike correlation guard (`event_position_fn`), annualized-return gate `MIN_LIP_ANNUALIZED_RETURN_PCT=2%`, realistic `LIP_QUALIFYING_FRACTION=0.65` discount on rebate accrual, hard horizon `MAX_HORIZON_DAYS=45`. Excluded series: sports player props (KXMLBHR/HIT/KS/etc), in-play (KXNHLFIRSTGOAL, KXNBASPREAD), intraday crypto/index, news-driven (KXLLM*, KXALBUMEQUIV), and all daily/weekly/monthly oil+gas (KXAAAGASD/M, KXWTID/M, KXBRENT*).
   - **Module 5 flb_residual** — favorite-longshot residual; **session-19 canonical form: always BUY the favorite side** (no SELL paths). Tuned: favorite band `[0.75, 0.97]`, longshot `[0.03, 0.25]` (audit-26 widened from [0.78, 0.97] / [0.01, 0.22]), max TTR 30d, Kelly 0.25, edge floor $0.003, min annualized EV 5%, min TTR 60min. Per-ticker cap 12, aggregate 200. **Audit-23.16**: per-Bürgi-band realised win rate tracking via `analytics.flb_band_breakdown` — surfaces band-specific underperformance before aggregate kill criterion trips.
@@ -450,6 +450,36 @@ MM earned $0 actual rebate at $100 bankroll" — not a test, but
 load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
+
+- **audit-44 (2026-05-25)** — Resting-order subscription gap.
+  Operator-flagged. Pre-fix: a ticker with a maker quote resting on
+  Kalshi but no filled position (qty=0) could drop off the watchlist
+  on the next 5-min refresh if the book moved out of the FLB band.
+  With no book updates flowing, the smart cancel-replace path
+  (audit-38) couldn't fire — order sat on Kalshi until market
+  settlement, accumulating -EV exposure on a quote the strategy no
+  longer considered valid.
+
+  Fix: new `db.get_outstanding_order_tickers()` helper returns the
+  ticker set with `status='submitted'` live/demo orders. Runner's
+  `_build_watchlist` unions it into the subscribe keep-set alongside
+  positions and triangular_arb siblings. Logged as
+  `n_outstanding_order_held_added` in the `watchlist_built` event so
+  the operator can verify retention from STATE.md / log tails.
+  4 regression tests, 760/760 passing. Verified live: first
+  post-restart `watchlist_built` (02:13:22 UTC) emitted the new key.
+
+  Notes for future operators:
+  - **GTC is correct for makers.** Cancelling and re-placing loses
+    Kalshi queue position (FIFO at price level). The audit-38 1¢
+    smart cancel-replace is the right primitive — cancel only when
+    the price is wrong, not just because time passed.
+  - **Restart cancels all resting orders** via startup_repair
+    (`cancel_resting=True` default, audit-23.18). Strategy re-
+    evaluates fresh after restart — expected, not a bug.
+  - **Settlement auto-cancels** any remaining resting orders venue-
+    side, so even an audit-44-gap order would have eventually
+    cleared without the fix.
 
 - **audit-43 (2026-05-24)** — Project streamlining + the REAL drought
   root cause (logger CRITICAL). Tests 756/756 passing (+1 regression
