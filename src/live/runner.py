@@ -5203,11 +5203,21 @@ class Runner:
                 return {}
             return {ticker: pos.yes_contracts for ticker, pos in snap.items()}
 
+        # Audit-45: snap_fn lets the stale-quote sweep prefer the
+        # runner's WS-fresh book snapshot over a per-ticker REST
+        # fetch (saves REST calls + uses fresher data).
+        def _snap_fn(ticker: str):
+            try:
+                return self.execution.latest_snap(ticker)
+            except Exception:
+                return None
+
         try:
             await _reconcile_loop(
                 self.client, self._stop,
                 position_book_fn=_position_book,
                 balance_fn=_balance_fn,
+                snap_fn=_snap_fn,
             )
         except asyncio.CancelledError:
             raise

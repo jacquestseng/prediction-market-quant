@@ -142,7 +142,7 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of audit-23.18 (2026-05-13):
 
 - **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq`. Polymarket added as second venue per revised P5.
-- **~28,000 LOC src + 10,000 LOC tests, 760 tests (all passing) as of audit-44.** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~50s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
+- **~28,000 LOC src + 10,000 LOC tests, 768 tests (all passing) as of audit-45.** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~50s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
 - **Modules** (current optimized config — see `flb_config.py` + `lip_mm_config.py` for tuned constants):
   - **Module 0 lip_mm** — Kalshi-only market maker. Post-at-inside with AS-derived ceiling + skew floor (NOT canonical Avellaneda-Stoikov — see `lip_mm_canonical_form` memory). Cap=15 per market, hard ceiling 2×cap, aggregate 100. **Audit-23.15 EV gates**: two-sided rebate gate (single-sided fills back off to no-rebate score), cross-strike correlation guard (`event_position_fn`), annualized-return gate `MIN_LIP_ANNUALIZED_RETURN_PCT=2%`, realistic `LIP_QUALIFYING_FRACTION=0.65` discount on rebate accrual, hard horizon `MAX_HORIZON_DAYS=45`. Excluded series: sports player props (KXMLBHR/HIT/KS/etc), in-play (KXNHLFIRSTGOAL, KXNBASPREAD), intraday crypto/index, news-driven (KXLLM*, KXALBUMEQUIV), and all daily/weekly/monthly oil+gas (KXAAAGASD/M, KXWTID/M, KXBRENT*).
   - **Module 5 flb_residual** — favorite-longshot residual; **session-19 canonical form: always BUY the favorite side** (no SELL paths). Tuned: favorite band `[0.75, 0.97]`, longshot `[0.03, 0.25]` (audit-26 widened from [0.78, 0.97] / [0.01, 0.22]), max TTR 30d, Kelly 0.25, edge floor $0.003, min annualized EV 5%, min TTR 60min. Per-ticker cap 12, aggregate 200. **Audit-23.16**: per-Bürgi-band realised win rate tracking via `analytics.flb_band_breakdown` — surfaces band-specific underperformance before aggregate kill criterion trips.
@@ -450,6 +450,32 @@ MM earned $0 actual rebate at $100 bankroll" — not a test, but
 load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
+
+- **audit-45 (2026-05-25)** — Stale-quote band-violation gap.
+  Discovered during the operator-requested defense audit ("make
+  sure all the layered defenses work correctly"). Audit-44 keeps
+  the WS subscription alive on tickers with resting orders, but
+  smart cancel-replace (audit-38) only fires when a NEW signal
+  does. A ticker that rolls out of the FLB band silences signals
+  entirely — our $0.85 BUY NO stays resting even after the bid
+  drops to $0.70, becoming a "sitting-duck magnet" for sellers
+  who'd price-improve themselves by filling our generous limit
+  ($0.15 loss per contract vs current market).
+
+  Fix: new `reconcile.cancel_stale_resting_orders(snap_fn=...)`
+  added to the 5-min fast reconcile cycle. For each resting BUY
+  order: compute the current ASK on the same side (using runner's
+  WS-fresh snap when available, REST fallback otherwise). If our
+  limit STRICTLY exceeds the ask, cancel — our maker order has
+  become a worse-than-market taker. Strict `>` keeps at-the-ask
+  orders alive (legitimate maker queue-priority play). Logs as
+  `stale_quote_cancelled` + raises a WARNING alert with count for
+  operator visibility. 8 regression tests, 768/768 passing.
+
+  Bounded by 5-min reconcile cadence so worst-case window for a
+  stale magnet is 5 minutes. Per-event cap already bounds the
+  loss in that window. SELL orders skipped (no SELL strategy is
+  active).
 
 - **audit-44 (2026-05-25)** — Resting-order subscription gap.
   Operator-flagged. Pre-fix: a ticker with a maker quote resting on

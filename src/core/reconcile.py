@@ -824,6 +824,152 @@ async def cancel_duplicate_resting_orders(client: KalshiClient) -> int:
     return cancelled
 
 
+async def cancel_stale_resting_orders(
+    client: KalshiClient,
+    *,
+    snap_fn=None,
+) -> int:
+    """Audit-45: cancel resting orders whose limit has crossed the
+    current best ask on the same side.
+
+    The gap this closes: smart cancel-replace (audit-38) only fires
+    when a new strategy signal does. A ticker can roll OUT of the
+    FLB band (e.g., NO bid drops 0.85 → 0.70) without any new
+    signal firing — the resting BUY NO @ $0.85 then sits as a
+    sitting-duck "magnet" for sellers who'd price-improve themselves
+    by filling our generous limit (we'd buy at $0.85 when the
+    market is now ~$0.70).
+
+    Detection: for each resting order, fetch the current book and
+    compare. If our BUY limit >= current ask on the same side
+    (i.e., would-cross territory), cancel — our maker order has
+    effectively become a worse-than-market taker. Audit-44 ensures
+    the ticker is still subscribed so the runner has a live snap;
+    we prefer the snap over a fresh REST fetch when available.
+
+    Tolerance: STRICT `>` against the ask. At-or-below the ask is
+    fine (a maker quote can rest below the ask and wait for a
+    seller). Above the ask means the book moved through us.
+
+    Returns count cancelled.
+    """
+    try:
+        data = await client.get(
+            "/portfolio/orders",
+            params={"status": "resting", "limit": 1000},
+        )
+    except Exception as exc:
+        logger.warning(
+            "stale_quote_sweep_fetch_failed",
+            extra={"error": f"{type(exc).__name__}: {exc}"},
+        )
+        return 0
+    resting = data.get("orders") or []
+    if not resting:
+        return 0
+    from decimal import Decimal as _Dec
+    cancelled = 0
+    for o in resting:
+        ticker = o.get("ticker")
+        action = o.get("action")  # 'buy' / 'sell'
+        side = o.get("side")  # 'yes' / 'no'
+        limit_str = o.get("yes_price_dollars")
+        oid = o.get("order_id")
+        if not (ticker and action and side and limit_str and oid):
+            continue
+        # FLB is BUY-only on the favorite side; SELL paths are out
+        # of scope for the stale-magnet risk (no SELL in any active
+        # strategy as of audit-44). Skip silently — keeps the check
+        # surgical to where the risk exists.
+        if action != "buy":
+            continue
+        try:
+            our_limit = _Dec(str(limit_str))
+        except Exception:
+            continue
+        # Resolve current best ask on the SAME SIDE.
+        # On Kalshi the orderbook returns BIDS only; ask on side X =
+        # 1 - bid on opposite side. Prefer the runner's live snap
+        # cache (audit-37 — snap is fresher than REST); fall back to
+        # a per-ticker REST fetch.
+        snap = None
+        if snap_fn is not None:
+            try:
+                snap = snap_fn(ticker)
+            except Exception:
+                snap = None
+        if (snap is not None
+                and getattr(snap, "best_yes_bid", None) is not None
+                and getattr(snap, "best_no_bid", None) is not None):
+            yes_bid = snap.best_yes_bid
+            no_bid = snap.best_no_bid
+        else:
+            # REST fallback. One extra GET per resting order in the
+            # snap-miss path; bounded by total resting count (~tens).
+            try:
+                m = await client.get_market(ticker)
+                yes_bid = m.yes_bid
+                no_bid = m.no_bid
+            except Exception:
+                continue
+            if yes_bid is None or no_bid is None:
+                continue
+        if side == "yes":
+            same_side_ask = _Dec(str(1)) - _Dec(str(no_bid))
+        else:
+            same_side_ask = _Dec(str(1)) - _Dec(str(yes_bid))
+        # Strict greater-than: at-the-ask is still a legitimate maker
+        # rest (queue-priority play). Cross-the-ask is the stale
+        # magnet.
+        if our_limit <= same_side_ask:
+            continue
+        try:
+            await client.cancel_order(oid)
+            cancelled += 1
+            cid = o.get("client_order_id")
+            if cid:
+                try:
+                    with db.cursor() as c:
+                        c.execute(
+                            "UPDATE orders SET status='cancelled' "
+                            "WHERE client_order_id = ? AND status='submitted'",
+                            (cid,),
+                        )
+                except Exception:
+                    pass
+            logger.info(
+                "stale_quote_cancelled",
+                extra={
+                    "ticker": ticker, "action": action, "side": side,
+                    "our_limit": str(our_limit),
+                    "current_ask": str(same_side_ask),
+                    "gap_cents": int(
+                        (our_limit - same_side_ask) * _Dec(100)
+                    ),
+                    "order_id": oid,
+                },
+            )
+        except Exception as exc:
+            logger.warning(
+                "stale_quote_cancel_failed",
+                extra={
+                    "ticker": ticker, "order_id": oid,
+                    "error": f"{type(exc).__name__}: {exc}",
+                },
+            )
+    if cancelled:
+        from src.live import alerts
+        alerts.warn(
+            "stale_quote_cancelled",
+            f"Audit-45: cancelled {cancelled} resting orders whose "
+            f"limit had crossed the current ask — bid had moved "
+            f"through us. Common when the favorite drops out of the "
+            f"FLB band without a new signal firing.",
+            n_cancelled=cancelled,
+        )
+    return cancelled
+
+
 async def enforce_caps(client: KalshiClient) -> int:
     """Audit-23.14.4: proactive cap-breach response.
 
@@ -989,7 +1135,8 @@ def _event_from_ticker(ticker: str) -> str:
 
 async def reconcile_loop(client: KalshiClient, stop_event: asyncio.Event,
                          *, position_book_fn=None,
-                         balance_fn=None) -> None:
+                         balance_fn=None,
+                         snap_fn=None) -> None:
     """`position_book_fn` is an optional zero-arg callable returning the
     bot's current position view (`{ticker: net_yes_contracts}`). When set,
     each cycle also reconciles positions and fires CRITICAL on drift.
@@ -1076,6 +1223,20 @@ async def reconcile_loop(client: KalshiClient, stop_event: asyncio.Event,
                     await cancel_duplicate_resting_orders(client)
                 except Exception as exc:
                     logger.warning("dup_cancel_error",
+                                   extra={"error": str(exc)})
+                # Audit-45: cancel resting BUY orders whose limit has
+                # crossed the current ask on the same side. Catches
+                # the band-violation gap left by audit-38 smart cancel-
+                # replace (only fires when a NEW signal does — a
+                # ticker that rolls out of the FLB band silences new
+                # signals, leaving the order as a sitting-duck magnet
+                # for sellers).
+                try:
+                    await cancel_stale_resting_orders(
+                        client, snap_fn=snap_fn,
+                    )
+                except Exception as exc:
+                    logger.warning("stale_quote_sweep_error",
                                    extra={"error": str(exc)})
                 last_fast = now
         except Exception as exc:
