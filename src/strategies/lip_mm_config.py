@@ -268,9 +268,9 @@ FAST_MOVE_SUPPRESSION_SECONDS: int = 300
 #
 # 2) FLB / Bürgi favorite-longshot zone: Bürgi/Deng/Whelan 2025 Table 4
 #    shows the favorite-longshot price residual is largest at the
-#    EXTREMES of [0, 1]:
-#      [0.78, 0.99]  → favorite zone, FLB BUYS the favorite (long YES)
-#      [0.01, 0.22]  → longshot zone, FLB BUYS the longshot side (also long)
+#    EXTREMES of [0, 1] (current tuned bands per flb_config audit-26):
+#      [0.75, 0.97]  → favorite zone, FLB BUYS the favorite (long YES)
+#      [0.03, 0.25]  → longshot zone, FLB BUYS the longshot side (also long)
 #    In both zones, a market maker quoting two-sided accumulates
 #    inventory on the OPPOSITE side of FLB's directional bet (e.g., at
 #    mid $0.84 lip_mm's ask fills give it short YES = long NO, which is

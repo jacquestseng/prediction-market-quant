@@ -156,11 +156,11 @@ class FLBResidualStrategy(Strategy):
     #      only when the runner's module-level rollup misfires —
     #      MIAKSTOWERS28-class regression class.)
     #
-    # The avg_favorite_price assumption is 0.85 — the midpoint of the
-    # entry band [0.78, 0.97]. If the FLB universe materially shifts
-    # toward 0.97 favorites the caps overstate; toward 0.78 they
-    # understate. Both directions remain bounded by the runner's hard
-    # per-event/per-module cap rollup (collateral-aware in dollars).
+    # The avg_favorite_price assumption is 0.85 — approximately the
+    # midpoint of the entry band [0.75, 0.97]. If the FLB universe
+    # materially shifts toward 0.97 favorites the caps overstate; toward
+    # 0.75 they understate. Both directions remain bounded by the runner's
+    # hard per-event/per-module cap rollup (collateral-aware in dollars).
     MAX_PER_TICKER_CONTRACTS = 12  # fallback / test default
     MAX_AGGREGATE_CONTRACTS = 200  # fallback / test default
     _AVG_FAVORITE_PRICE_FOR_CAPS = Decimal("0.85")
@@ -515,11 +515,11 @@ class FLBResidualStrategy(Strategy):
         #     → This is the SAME Bürgi residual on the opposite side
         #
         # The universe selector (runner._build_watchlist) qualifies a
-        # market when EITHER yes_ask ∈ [0.78, 0.99] OR yes_bid ∈
-        # [0.01, 0.22]. Both ranges describe the same physical market
-        # from opposite perspectives. The strategy then routes to BUY
-        # FAVORITE (NEVER buy longshot — Bürgi shows longshots are
-        # OVERPRICED, buying them would be -EV).
+        # market when EITHER yes_ask ∈ [0.75, 0.97] OR yes_bid ∈
+        # [0.03, 0.25] (audit-26 bands). Both ranges describe the same
+        # physical market from opposite perspectives. The strategy then
+        # routes to BUY FAVORITE (NEVER buy longshot — Bürgi shows
+        # longshots are OVERPRICED, buying them would be -EV).
         #
         # Determine favorite side. Use the ASK (conservative reference
         # price — what we'd actually pay as a taker, and what we calibrate
