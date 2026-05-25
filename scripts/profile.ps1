@@ -64,8 +64,32 @@ function pmq {
             # Convenience: stop then start in one call. Equivalent to
             # `pmq stop && pmq start` but works even when the chain
             # operator (`&&`) is unavailable (legacy Windows PowerShell 5.1).
+            #
+            # Audit-46 reliability fix (operator-reported "doesn't seem
+            # to work a lot"): after stop returns we poll the process
+            # list until it's empty before calling start. The pre-fix
+            # 500ms sleep was too short — Windows takes 1-3s to reap
+            # force-killed processes, and `pmq start` refuses if any
+            # "src.live.supervisor" pattern still matches. Also: 2s
+            # post-drain wait so SQLite WAL + log file handles fully
+            # release before the new supervisor opens them.
             & $MyInvocation.MyCommand.Name "stop"
-            Start-Sleep -Milliseconds 500
+            $drainDeadline = (Get-Date).AddSeconds(15)
+            while ((Get-Date) -lt $drainDeadline) {
+                $remaining = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.supervisor*" -or $_.CommandLine -like "*src.live.runner*" }
+                if (-not $remaining) { break }
+                Start-Sleep -Milliseconds 500
+            }
+            $remaining = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.supervisor*" -or $_.CommandLine -like "*src.live.runner*" }
+            if ($remaining) {
+                Write-Host "WARNING: stale supervisor/runner processes still present after 15s drain — start may fail." -ForegroundColor Yellow
+                $remaining | ForEach-Object { Write-Host "  PID $($_.ProcessId)  $($_.CommandLine.Substring(0, [Math]::Min(60, $_.CommandLine.Length)))" }
+            }
+            # Defensive: also clear the PID lock file in case stop's
+            # cleanup raced.
+            $pidFile = Join-Path $proj "logs\_supervisor.pid"
+            if (Test-Path $pidFile) { Remove-Item $pidFile -Force -ErrorAction SilentlyContinue }
+            Start-Sleep -Seconds 2
             & $MyInvocation.MyCommand.Name "start"
         }
         "stop" {
@@ -103,6 +127,17 @@ function pmq {
                 $stragglers = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.supervisor*" -or $_.CommandLine -like "*src.live.runner*" }
                 if ($stragglers) {
                     $stragglers | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+                    # Audit-46: wait for the force-killed PIDs to
+                    # actually vanish from the process list. Windows
+                    # marks them terminated immediately but the
+                    # entries can linger 1-3s in Win32_Process —
+                    # `pmq start` would refuse spawning a new one.
+                    $killDeadline = (Get-Date).AddSeconds(10)
+                    while ((Get-Date) -lt $killDeadline) {
+                        $still2 = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.supervisor*" -or $_.CommandLine -like "*src.live.runner*" }
+                        if (-not $still2) { break }
+                        Start-Sleep -Milliseconds 500
+                    }
                     Write-Host "Force-killed."
                 }
             }
