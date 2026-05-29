@@ -134,40 +134,25 @@ class OpenMeteoEnsembleProvider(EnsembleProvider):
         # fetch. Background prefetcher should have primed this.
         return None
 
-    def prefetch(
-        self,
-        *,
-        station: str,
-        valid_date: date_cls,
-        variable: Variable,
-    ) -> Optional[EnsembleForecast]:
-        """Synchronous live fetch — for the background prefetcher loop
-        and the CLI ``pmq weather-prefetch`` command. Persists the
-        forecast to ``data_cache/weather/`` on success."""
+    def _http_payload(
+        self, *, station: str, variable: Variable,
+    ) -> Optional[dict]:
+        """ONE Open-Meteo HTTP call covering ALL ``forecast_days`` days for
+        (station, variable). Returns the raw JSON payload or None.
+
+        AUDIT-54: this is the single network call. The old code made a
+        SEPARATE HTTP request per (station, valid_date) even though one
+        response already contains all 7 days — a 6× API-budget waste that
+        tripped Open-Meteo's daily limit (HTTP 429) once the station set
+        grew. Callers extract each date from the one payload."""
         latlon = STATION_LATLON.get(station)
         if latlon is None:
-            logger.warning(
-                "openmeteo_unknown_station",
-                extra={"station": station},
-            )
+            logger.warning("openmeteo_unknown_station", extra={"station": station})
             return None
         if variable not in _VAR_TO_OM:
-            logger.warning(
-                "openmeteo_unknown_variable",
-                extra={"variable": variable},
-            )
+            logger.warning("openmeteo_unknown_variable", extra={"variable": variable})
             return None
-
-        om_param, agg = _VAR_TO_OM[variable]
-        # Audit-50.3 CRITICAL FIX: pass station-local timezone so
-        # Open-Meteo returns hourly times in local time. The daily
-        # aggregation then groups by local date = the NWS climatological
-        # day Kalshi settles against. Pre-fix used "UTC" which split
-        # the local-day window across UTC days for non-UTC stations.
-        # Example pre-fix bug: KXHIGHNY-26MAY30 settles on local 00-24
-        # May 30 EDT (UTC-4); pre-fix we fetched UTC 00-24 May 30 which
-        # is 20:00 May 29 EDT to 20:00 May 30 EDT, missing the late-
-        # afternoon peak in summer NYC.
+        om_param, _agg = _VAR_TO_OM[variable]
         station_tz = timezone_for_station(station)
         params = {
             "latitude": f"{latlon[0]:.4f}",
@@ -186,56 +171,85 @@ class OpenMeteoEnsembleProvider(EnsembleProvider):
         except (httpx.HTTPError, httpx.TimeoutException) as exc:
             logger.warning(
                 "openmeteo_http_error",
-                extra={
-                    "station": station,
-                    "variable": variable,
-                    "err": f"{type(exc).__name__}: {exc}",
-                },
+                extra={"station": station, "variable": variable,
+                       "err": f"{type(exc).__name__}: {exc}"},
             )
             return None
         if r.status_code != 200:
             logger.warning(
                 "openmeteo_bad_status",
-                extra={
-                    "station": station,
-                    "variable": variable,
-                    "status": r.status_code,
-                    "body": r.text[:200],
-                },
+                extra={"station": station, "variable": variable,
+                       "status": r.status_code, "body": r.text[:200]},
             )
             return None
         try:
-            payload = r.json()
+            return r.json()
         except ValueError as exc:
-            logger.warning(
-                "openmeteo_bad_json",
-                extra={"station": station, "err": str(exc)},
-            )
+            logger.warning("openmeteo_bad_json", extra={"station": station, "err": str(exc)})
             return None
 
+    def _parse_and_cache(
+        self, *, payload: dict, station: str, valid_date: date_cls,
+        variable: Variable,
+    ) -> Optional[EnsembleForecast]:
+        om_param, agg = _VAR_TO_OM[variable]
         forecast = _parse_openmeteo(
-            payload=payload,
-            station=station,
-            valid_date=valid_date,
-            variable=variable,
-            models=self.models,
-            agg=agg,
-            om_param=om_param,
+            payload=payload, station=station, valid_date=valid_date,
+            variable=variable, models=self.models, agg=agg, om_param=om_param,
         )
         if forecast is None:
             return None
         self.cache.write(forecast)
-        logger.info(
-            "openmeteo_prefetch_ok",
-            extra={
-                "station": station,
-                "valid_date": valid_date.isoformat(),
-                "variable": variable,
-                "n_members": forecast.n_members,
-                "providers": forecast.providers,
-            },
-        )
         return forecast
+
+    def prefetch_days(
+        self, *, station: str, variable: Variable,
+        dates: Iterable[date_cls],
+    ) -> int:
+        """ONE HTTP call → cache a forecast for EACH requested date.
+        Returns the count cached. The audit-54 budget fix: 1 call per
+        (station, variable) regardless of how many days."""
+        payload = self._http_payload(station=station, variable=variable)
+        if payload is None:
+            return 0
+        ok = 0
+        for d in dates:
+            if self._parse_and_cache(
+                payload=payload, station=station, valid_date=d, variable=variable,
+            ) is not None:
+                ok += 1
+        logger.info(
+            "openmeteo_prefetch_days_ok",
+            extra={"station": station, "variable": variable, "n_days_cached": ok},
+        )
+        return ok
+
+    def prefetch(
+        self,
+        *,
+        station: str,
+        valid_date: date_cls,
+        variable: Variable,
+    ) -> Optional[EnsembleForecast]:
+        """Single-date synchronous live fetch (CLI / one-off). Prefer
+        ``prefetch_days`` for multi-day prefetch to avoid redundant calls."""
+        if variable not in _VAR_TO_OM:
+            logger.warning("openmeteo_unknown_variable", extra={"variable": variable})
+            return None
+        payload = self._http_payload(station=station, variable=variable)
+        if payload is None:
+            return None
+        fc = self._parse_and_cache(
+            payload=payload, station=station, valid_date=valid_date,
+            variable=variable,
+        )
+        if fc is not None:
+            logger.info(
+                "openmeteo_prefetch_ok",
+                extra={"station": station, "valid_date": valid_date.isoformat(),
+                       "variable": variable, "n_members": fc.n_members},
+            )
+        return fc
 
     def prefetch_many(
         self,
@@ -244,20 +258,16 @@ class OpenMeteoEnsembleProvider(EnsembleProvider):
         valid_dates: Iterable[date_cls],
         variables: Iterable[Variable],
     ) -> int:
-        """Prefetch a Cartesian product of (station, valid_date, variable).
-        Returns the number of successful fetches. Used by the CLI and
-        the background loop. Each combination is one HTTP call; the call
-        budget is the product size (small in practice — 6 stations ×
-        7 days × 1 variable = 42 calls)."""
+        """Prefetch (station, variable) over all valid_dates. Audit-54:
+        ONE HTTP call per (station, variable) — all dates extracted from
+        the single response — so the call budget is stations × variables
+        (e.g. 15 × 1 = 15), NOT × days. Returns the count of cached
+        (station, date, variable) forecasts."""
+        dates = list(valid_dates)
         ok = 0
         for s in stations:
-            for d in valid_dates:
-                for v in variables:
-                    fc = self.prefetch(
-                        station=s, valid_date=d, variable=v,
-                    )
-                    if fc is not None:
-                        ok += 1
+            for v in variables:
+                ok += self.prefetch_days(station=s, variable=v, dates=dates)
         return ok
 
 

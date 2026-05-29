@@ -133,16 +133,18 @@ def prefetch_once(
     vrs = list(variables) if variables is not None else list(PREFETCH_VARIABLES)
     ok = 0
     fail = 0
+    # Audit-54: ONE HTTP call per (station, variable) covering ALL days —
+    # prefetch_days extracts every date from the single response. The old
+    # triple loop made a separate call per date (6× the requests), which
+    # tripped Open-Meteo's daily limit (HTTP 429) once the station set
+    # grew to 15. Now stations × variables calls (e.g. 15), not × days.
     for s in sts:
-        for d in dts:
-            for v in vrs:
-                fc = prov.prefetch(
-                    station=s, valid_date=d, variable=v,  # type: ignore[arg-type]
-                )
-                if fc is None:
-                    fail += 1
-                else:
-                    ok += 1
+        for v in vrs:
+            cached = prov.prefetch_days(
+                station=s, variable=v, dates=dts,  # type: ignore[arg-type]
+            )
+            ok += cached
+            fail += max(0, len(dts) - cached)
     # Audit-52: T+0 observation prefetch. Pull each active station's
     # observed daily extreme so far (NWS) for ITS OWN current local day,
     # for every temperature variable, so the strategy's hot-path nowcast
