@@ -444,9 +444,12 @@ def test_exclusion_prefixes_match_real_kalshi_series():
     assert is_lip_excluded("KXAAAGASM-26MAY31-5.00") is True
     assert is_excluded_series("KXAAAGASD-26MAY15-5.00") is True
 
-    # POTUS approval — re-enabled per F9
+    # POTUS approval-rating ladder: audit-54 EXCLUDED it from FLB after a
+    # settled-fill review (net -$11.72; -$17.52 loss on 2026-05-29) — it
+    # is a continuous-quantity strike ladder (sister of KXTRUEV/KXINXU),
+    # not a binary FLB favorite. (lip_mm exclusion is separate/unchanged.)
     assert is_lip_excluded("KXAPRPOTUS-26MAY15-40.3") is False
-    assert is_excluded_series("KXAPRPOTUS-26MAY15-40.3") is False
+    assert is_excluded_series("KXAPRPOTUS-26MAY15-40.3") is True
 
     # Sports player props — still excluded (genuine variance)
     assert is_lip_excluded("KXMLBHR-26MAY09-PLAYER") is True

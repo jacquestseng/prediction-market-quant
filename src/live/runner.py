@@ -1946,13 +1946,18 @@ class Runner:
                 "weather_ensemble" not in self._disabled_modules
             )
             if _weather_enabled:
+                # Audit-54: Kalshi's series_ticker filter is EXACT-MATCH,
+                # so we probe the actual live series tickers (KXHIGHTATL,
+                # KXHIGHLAX, KXLOWTMIA, ...) — NOT the base prefix "KXHIGH",
+                # which returned ~nothing and starved the strategy to zero
+                # emissions for the entire audit-50→53 window.
                 from src.strategies.weather_config import (
-                    WEATHER_SERIES_PREFIXES,
+                    weather_probe_series_tickers,
                 )
                 from src.strategies.weather_ensemble import (
                     parse_weather_ticker,
                 )
-                for series_prefix in WEATHER_SERIES_PREFIXES:
+                for series_prefix in weather_probe_series_tickers():
                     try:
                         markets_w, _ = await self.client.get_markets(
                             status="open",
@@ -2824,7 +2829,7 @@ class Runner:
         try:
             ticker = str(msg.get("market_ticker") or "")
             if not ticker:
-                logger.info("user_fill_no_ticker", extra=msg)
+                logger.info("user_fill_no_ticker", extra={"payload": msg})
                 return
             side = str(msg.get("side") or "yes")
             action = str(msg.get("action") or "buy")
@@ -2877,7 +2882,7 @@ class Runner:
                 qty = int(qty_dec.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
                 fee = Decimal(fee_str)
             except (ArithmeticError, ValueError):
-                logger.warning("user_fill_parse_failed", extra=msg)
+                logger.warning("user_fill_parse_failed", extra={"payload": msg})
                 return
             # NOTE on side: Kalshi's "side" field on the fill describes
             # the market side our fill was on. For a SELL YES fill the
@@ -2885,7 +2890,7 @@ class Runner:
             # is the YES-side price regardless. So our domain Fill needs
             # the same convention as the strategy/paper path.
             if qty <= 0 or fill_price <= 0:
-                logger.info("user_fill_zero_qty_or_price", extra=msg)
+                logger.info("user_fill_zero_qty_or_price", extra={"payload": msg})
                 return
             ts_ms = msg.get("ts_ms")
             if ts_ms is not None:
@@ -2925,7 +2930,7 @@ class Runner:
                         if row and row["module_id"]:
                             module_id = str(row["module_id"])
             except Exception:
-                logger.exception("user_fill_module_lookup_failed", extra=msg)
+                logger.exception("user_fill_module_lookup_failed", extra={"payload": msg})
 
             f = Fill(
                 market_ticker=ticker, side=side,  # type: ignore[arg-type]
@@ -3075,7 +3080,7 @@ class Runner:
             except Exception:
                 logger.exception("maker_pair_kalshi_handle_failed")
         except Exception:
-            logger.exception("user_fill_handler_failed", extra=msg)
+            logger.exception("user_fill_handler_failed", extra={"payload": msg})
 
     # Audit-23.9: rejection-streak suppression. After this many consecutive
     # 'rejected_cap' rows on (module, ticker) we silently skip until the
@@ -4153,7 +4158,7 @@ class Runner:
             order_id = str(msg.get("order_id") or "")
             ticker = str(msg.get("market_slug") or "")
             if not order_id or not ticker:
-                logger.info("pm_fill_no_order_or_ticker", extra=msg)
+                logger.info("pm_fill_no_order_or_ticker", extra={"payload": msg})
                 return
             delta = int(msg.get("delta_quantity") or 0)
             if delta <= 0:
@@ -4161,10 +4166,10 @@ class Runner:
             try:
                 fill_price = Decimal(str(msg.get("price") or "0"))
             except (ArithmeticError, ValueError):
-                logger.warning("pm_fill_price_parse_failed", extra=msg)
+                logger.warning("pm_fill_price_parse_failed", extra={"payload": msg})
                 return
             if fill_price <= 0:
-                logger.info("pm_fill_zero_price", extra=msg)
+                logger.info("pm_fill_zero_price", extra={"payload": msg})
                 return
             # PM "side" maps to YES (buy) / NO (sell) on the binary
             # contract under the canonical YES-axis convention. PM
@@ -4223,7 +4228,7 @@ class Runner:
                             if row["action"]:
                                 action = str(row["action"])
             except Exception:
-                logger.exception("pm_fill_module_lookup_failed", extra=msg)
+                logger.exception("pm_fill_module_lookup_failed", extra={"payload": msg})
 
             # PM uses Θ × C × p × (1-p) banker's-rounded; let
             # fees.polymarket_us_fee_for_fill compute it.

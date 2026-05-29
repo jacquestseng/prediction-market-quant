@@ -84,28 +84,37 @@ if the city isn't already in CITY_STATION_MAP."""
 # city-code recogniser in `parse_weather_ticker`.
 CITY_STATION_MAP: dict[str, str] = {
     # Kalshi-series-suffix city code → NWS station ICAO (settle source).
-    # VERIFIED audit-50.2 via live probe of Kalshi /v2/markets?series_ticker=...
-    # — the 6 currently-active KXHIGH series suffixes are NY/LAX/CHI/MIA/DEN/AUS.
-    # Other entries are forward-looking for series Kalshi may add (BOS/PHL etc).
-    "NY":  "KNYC",   # KXHIGHNY → Central Park (NWS settle)
+    #
+    # AUDIT-54 CORRECTION: the audit-50.2 "verified" set (NY/LAX/CHI/MIA/
+    # DEN/AUS under the KXHIGH<CITY> form) was WRONG. A live audit of the
+    # `market_mids` table shows Kalshi's actual active high-temp series
+    # use the prefix **KXHIGHT<CITY>** (extra T) for 12 cities, plus a
+    # legacy KXHIGHLAX (no T). Low-temp uses **KXLOWT<CITY>**. The city
+    # codes below are the ACTUAL live suffixes; the parser (_SERIES_BASES)
+    # strips the KXHIGHT/KXLOWT/KXHIGH base first, leaving these codes.
+    #
+    # Live KXHIGHT cities (verified): ATL BOS DAL HOU LV MIN NOLA OKC PHX
+    # SATX SEA SFO. Legacy KXHIGHLAX: LAX. KXLOWT: AUS LAX MIA.
+    "ATL":  "KATL",   # Atlanta Hartsfield
+    "BOS":  "KBOS",   # Boston Logan
+    "DAL":  "KDFW",   # Dallas (NWS Dallas-Fort Worth climate station)
+    "HOU":  "KIAH",   # Houston Intercontinental
+    "LV":   "KLAS",   # Las Vegas McCarran/Harry Reid
+    "MIN":  "KMSP",   # Minneapolis-St. Paul
+    "NOLA": "KMSY",   # New Orleans Louis Armstrong
+    "OKC":  "KOKC",   # Oklahoma City Will Rogers
+    "PHX":  "KPHX",   # Phoenix Sky Harbor
+    "SATX": "KSAT",   # San Antonio International
+    "SEA":  "KSEA",   # Seattle-Tacoma
+    "SFO":  "KSFO",   # San Francisco International
+    "LAX":  "KLAX",   # Los Angeles International (also legacy KXHIGHLAX)
+    "AUS":  "KAUS",   # Austin-Bergstrom (KXLOWTAUS)
+    "MIA":  "KMIA",   # Miami International (KXLOWTMIA)
+    # --- retained for tests / forward-looking (not currently live) ---
+    "NY":  "KNYC",   # Central Park — used by synthetic tests
     "NYC": "KNYC",
-    "LAX": "KLAX",   # KXHIGHLAX → Los Angeles International
-    "LA":  "KLAX",
-    "CHI": "KORD",   # KXHIGHCHI → Chicago O'Hare
-    "ORD": "KORD",
-    "MIA": "KMIA",   # KXHIGHMIA → Miami International
-    "DEN": "KDEN",   # KXHIGHDEN → Denver International
-    "AUS": "KAUS",   # KXHIGHAUS → Austin-Bergstrom International
-    "PHI": "KPHL",   # Philadelphia (not yet active)
-    "PHL": "KPHL",
-    "BOS": "KBOS",   # Boston Logan (not yet active)
-    "ATL": "KATL",   # Atlanta Hartsfield
-    "DFW": "KDFW",   # Dallas-Fort Worth
-    "HOU": "KIAH",   # Houston Intercontinental
-    "SEA": "KSEA",   # Seattle-Tacoma
-    "SFO": "KSFO",   # San Francisco
-    "PDX": "KPDX",   # Portland OR
-    "MSP": "KMSP",   # Minneapolis-St. Paul
+    "CHI": "KORD",   # Chicago O'Hare
+    "DEN": "KDEN",   # Denver International
 }
 
 # Latitude / longitude for each station — needed by the Open-Meteo
@@ -127,6 +136,12 @@ STATION_LATLON: dict[str, tuple[float, float]] = {
     "KSFO": (37.6213, -122.3790),
     "KPDX": (45.5898, -122.5951),
     "KMSP": (44.8848, -93.2223),
+    # Audit-54: stations for the live KXHIGHT cities not previously mapped.
+    "KLAS": (36.0840, -115.1537),   # Las Vegas
+    "KMSY": (29.9934, -90.2581),    # New Orleans
+    "KOKC": (35.3931, -97.6007),    # Oklahoma City
+    "KPHX": (33.4342, -112.0116),   # Phoenix
+    "KSAT": (29.5337, -98.4698),    # San Antonio
 }
 
 
@@ -162,6 +177,12 @@ STATION_TIMEZONE: dict[str, str] = {
     "KSFO": "America/Los_Angeles",
     "KPDX": "America/Los_Angeles",
     "KMSP": "America/Chicago",
+    # Audit-54 additions.
+    "KLAS": "America/Los_Angeles",
+    "KMSY": "America/Chicago",
+    "KOKC": "America/Chicago",
+    "KPHX": "America/Phoenix",   # Arizona does NOT observe DST
+    "KSAT": "America/Chicago",
 }
 
 
@@ -513,6 +534,33 @@ def station_for_city(city_code: str) -> str | None:
     return CITY_STATION_MAP.get(city_code.upper())
 
 
+# Audit-54: the ACTUAL live weather series tickers (verified from the
+# `market_mids` table). Kalshi's GET /markets `series_ticker` filter is
+# EXACT-MATCH, so the runner's universe probe must query these full series
+# tickers — probing the base prefix "KXHIGH" returns ~nothing. Append a
+# city here when Kalshi opens a new series (one-line change).
+LIVE_HIGH_TEMP_CITIES: tuple[str, ...] = (
+    "ATL", "BOS", "DAL", "HOU", "LV", "MIN",
+    "NOLA", "OKC", "PHX", "SATX", "SEA", "SFO",
+)
+LIVE_LOW_TEMP_CITIES: tuple[str, ...] = ("AUS", "LAX", "MIA")
+
+
+def weather_probe_series_tickers() -> tuple[str, ...]:
+    """Exact series tickers for the runner's universe probe to query."""
+    out = [f"KXHIGHT{c}" for c in LIVE_HIGH_TEMP_CITIES]
+    out.append("KXHIGHLAX")  # legacy no-T high-temp series
+    out += [f"KXLOWT{c}" for c in LIVE_LOW_TEMP_CITIES]
+    return tuple(out)
+
+
+def stations_for_live_series() -> tuple[str, ...]:
+    """NWS stations behind the live series — the prefetcher's target set."""
+    cities = set(LIVE_HIGH_TEMP_CITIES) | set(LIVE_LOW_TEMP_CITIES) | {"LAX"}
+    out = {CITY_STATION_MAP[c] for c in cities if c in CITY_STATION_MAP}
+    return tuple(sorted(out))
+
+
 __all__ = [
     "WEATHER_SERIES_PREFIXES",
     "CITY_STATION_MAP",
@@ -548,4 +596,8 @@ __all__ = [
     "POSTERIOR_MAX_ENSEMBLE_SPREAD_F",
     "is_weather_series",
     "station_for_city",
+    "LIVE_HIGH_TEMP_CITIES",
+    "LIVE_LOW_TEMP_CITIES",
+    "weather_probe_series_tickers",
+    "stations_for_live_series",
 ]

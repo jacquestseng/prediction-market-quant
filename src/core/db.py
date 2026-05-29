@@ -853,10 +853,27 @@ def insert_fill(
                     trade_id,
                 ),
             )
-        except sqlite3.IntegrityError:
-            # uniqueness collision = already inserted via JSONL backfill
-            # or duplicate WS delivery (uq_fills_trade_id partial index).
-            pass
+        except sqlite3.IntegrityError as e:
+            # Audit-54: ONLY swallow the trade_id uniqueness collision
+            # (already inserted via JSONL backfill or duplicate WS
+            # delivery — uq_fills_trade_id partial index). Any OTHER
+            # integrity failure (NOT NULL / CHECK / a future constraint)
+            # is a genuinely-dropped fill that would silently corrupt
+            # position + P&L + daily-loss accounting — log it loudly and
+            # re-raise so it can't vanish unnoticed.
+            msg = str(e).lower()
+            if "uq_fills_trade_id" in msg or "unique" in msg:
+                return
+            from src.core.logging import get_logger as _gl
+            _gl(__name__).error(
+                "insert_fill_integrity_error",
+                extra={
+                    "ticker": fill.market_ticker,
+                    "trade_id": trade_id,
+                    "err": str(e),
+                },
+            )
+            raise
 
 
 def insert_signal(*, signal: Signal, mode: str, was_acted_on: bool = False) -> None:

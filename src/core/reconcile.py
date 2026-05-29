@@ -1006,8 +1006,15 @@ async def enforce_caps(client: KalshiClient) -> int:
     if not resting:
         return 0
 
-    # Bankroll for cap math
-    bankroll = Decimal(str(s.bankroll_for("live")))
+    # Bankroll for cap math.
+    # Audit-54: source from the REAL live Kalshi cash balance, not
+    # ``s.bankroll_for("live")`` — with KALSHI_BANKROLL_USD_LIVE unset the
+    # latter returns the $1000 cold-start fallback, so this proactive
+    # cap-breach sweep computed per-event caps 2-3x too large (vs real
+    # ~$456 equity) and under-cancelled breaching resting orders. This
+    # matches the runner's order-time cap basis (dynamic equity ≈ cash).
+    _bal = db.latest_live_balance_usd(venue="kalshi")
+    bankroll = _bal if _bal is not None else Decimal(str(s.bankroll_for("live")))
     cum = Decimal("0")
     try:
         for p in list_positions(include_closed=True, mode_filter="live"):

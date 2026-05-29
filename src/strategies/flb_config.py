@@ -1097,6 +1097,18 @@ EXCLUDED_SERIES_PREFIXES = (
     #     a mathematical favorite but a tail-risk counterparty.
     #     Live: KXNBAOVERTIME-26MAY30SASOKC-OT, 1 fill today.
     "KXNBAOVERTIME",   # NBA overtime occurrence (in-play tail variance)
+    # ----------------------------------------------------------------
+    # Audit-54 (2026-05-29): POTUS approval-rating strike ladder. Data-
+    # driven: a settled-fill PnL-by-series review found KXAPRPOTUS net
+    # -$11.72 over 2 markets (incl. KXAPRPOTUS-26MAY29-39.7 settling YES
+    # for -$17.52 on 2026-05-29). It is a CONTINUOUS-QUANTITY strike
+    # ladder on the approval % (strikes 39.7, 40.0, ...) — the exact
+    # structural class as the already-excluded KXTRUEV (spot ladder,
+    # audit-25) and KXINXU (index ladder, audit-51): the "favorite"
+    # flips on a continuous underlying re-rating, not a binary-event
+    # probability, so the Bürgi residual is undefined. The flagged-for-
+    # review note in the audit-51 FLB report played out as a real loss.
+    "KXAPRPOTUS",      # POTUS approval-rating % strike ladder
 )
 
 

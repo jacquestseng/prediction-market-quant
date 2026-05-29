@@ -70,13 +70,12 @@ the corresponding variable here AND add the city prefix to
 ``WEATHER_SERIES_PREFIXES`` in ``weather_config``. The runner's
 universe probe will then pick them up automatically."""
 
-PREFETCH_STATIONS_ACTIVE: tuple[str, ...] = (
-    "KNYC", "KLAX", "KORD", "KMIA", "KDEN", "KAUS",
-)
-"""Stations with currently-active Kalshi KXHIGH series (verified live
-audit-50.3). The forward-looking stations in ``CITY_STATION_MAP``
-(BOS/PHL/ATL/...) are NOT prefetched until Kalshi opens series for
-them — saves ~60% of API budget."""
+PREFETCH_STATIONS_ACTIVE: tuple[str, ...] = ()
+"""Audit-54: superseded by ``weather_config.stations_for_live_series()``
+(derived from the verified-live KXHIGHT/KXLOWT city set). Kept as an empty
+override hook; ``active_stations()`` falls through to the config-derived
+set. The audit-50.3 value (NY/LAX/CHI/MIA/DEN/AUS) was wrong — those were
+never the live high-temp cities."""
 
 
 def active_stations() -> tuple[str, ...]:
@@ -93,16 +92,16 @@ def active_stations() -> tuple[str, ...]:
     variables = 270 HTTP calls per cycle. Now: 6 stations × 1
     variable = 6 calls per day × 6 days = ~36 calls per cycle.
     """
-    parser_stations = set(CITY_STATION_MAP.values())
     provider_stations = set(STATION_LATLON.keys())
-    eligible = parser_stations & provider_stations
-    confirmed = set(PREFETCH_STATIONS_ACTIVE) & eligible
-    if confirmed:
-        return tuple(sorted(confirmed))
-    # Fallback: if PREFETCH_STATIONS_ACTIVE is somehow stale (e.g.
-    # all confirmed stations removed), don't return empty — fall back
-    # to the full eligible set so the prefetcher still does SOMETHING.
-    return tuple(sorted(eligible))
+    # Audit-54: derive from the verified-live KXHIGHT/KXLOWT city set.
+    from src.strategies.weather_config import stations_for_live_series
+    live = set(stations_for_live_series()) & provider_stations
+    if PREFETCH_STATIONS_ACTIVE:
+        live &= set(PREFETCH_STATIONS_ACTIVE)
+    if live:
+        return tuple(sorted(live))
+    # Fallback: never return empty so the prefetcher still does SOMETHING.
+    return tuple(sorted(set(CITY_STATION_MAP.values()) & provider_stations))
 
 
 def upcoming_dates(*, max_days: int = int(MAX_TIME_TO_RESOLUTION_DAYS)) -> tuple[date_cls, ...]:

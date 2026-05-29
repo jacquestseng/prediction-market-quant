@@ -118,6 +118,29 @@ def test_parse_high_single_strike():
     assert wt.variable == "high_f"
 
 
+def test_parse_real_kalshi_kxhight_series():
+    """Audit-54: the LIVE Kalshi convention is KXHIGHT<CITY> / KXLOWT<CITY>
+    (extra T), with KXHIGHLAX as a legacy no-T form. The pre-fix parser
+    split KXHIGHTATL -> city 'TATL' -> no station -> SKIP, starving the
+    strategy to ~0 emissions. Verify all live forms parse."""
+    wt = parse_weather_ticker("KXHIGHTATL-26MAY25-T78")
+    assert wt is not None and wt.station == "KATL" and wt.variable == "high_f"
+    assert wt.strike_kind == "gt" and wt.strike_low == 78.0
+    wt = parse_weather_ticker("KXHIGHTSEA-26MAY25-B65.5")
+    assert wt is not None and wt.station == "KSEA" and wt.strike_kind == "between"
+    wt = parse_weather_ticker("KXLOWTMIA-26MAY25-T72")
+    assert wt is not None and wt.station == "KMIA" and wt.variable == "low_f"
+    wt = parse_weather_ticker("KXHIGHLAX-26MAY25-T70")  # legacy no-T
+    assert wt is not None and wt.station == "KLAX" and wt.variable == "high_f"
+    # The probe-series + station helpers expose the live set.
+    from src.strategies.weather_config import (
+        weather_probe_series_tickers, stations_for_live_series,
+    )
+    probe = weather_probe_series_tickers()
+    assert "KXHIGHTATL" in probe and "KXHIGHLAX" in probe and "KXLOWTMIA" in probe
+    assert "KATL" in stations_for_live_series()
+
+
 def test_parse_low_lax():
     wt = parse_weather_ticker("KXLOWLAX-26JUN05-T50")
     assert wt is not None
@@ -359,7 +382,10 @@ def test_nowcast_forces_certain_yes_when_obs_passes_strike(monkeypatch):
     snap = _make_snap(yes_bid="0.40", no_bid="0.52")
     sigs = list(asyncio.run(strat.on_orderbook(snap, m)))
     assert len(sigs) == 1 and sigs[0].side == "yes"
-    assert sigs[0].fair_value >= Decimal("0.97")  # clamped-certain
+    # fair_value is the maker quote (yes_bid 0.40 + 1¢); the certainty is
+    # in the posterior, surfaced via the rationale.
+    assert sigs[0].fair_value == Decimal("0.41")
+    assert "post=0.9800" in sigs[0].rationale
     assert "nowcast_obs=80.0" in sigs[0].rationale
 
 
@@ -558,7 +584,10 @@ def test_strategy_emits_buy_yes_when_ensemble_says_high_probability(monkeypatch)
     assert s.side == "yes"
     assert s.action == "buy"
     assert s.urgency == "maker_only"
-    assert s.fair_value > Decimal("0.90")
+    # Audit-54: fair_value is the maker LIMIT (bid+1¢ = 0.50+0.01), NOT
+    # the posterior. The posterior (~1.0) lives in the rationale.
+    assert s.fair_value == Decimal("0.51")
+    assert "post=" in s.rationale
 
 
 def test_strategy_emits_buy_no_when_ensemble_says_unlikely(monkeypatch):
@@ -896,14 +925,15 @@ def test_weather_forecast_table_schema_present():
 
 
 def test_weather_prefetcher_active_stations_intersection():
-    """The prefetcher only covers stations the parser AND provider both
-    know — i.e. the intersection that can produce usable forecasts."""
+    """The prefetcher only covers stations behind a LIVE series that the
+    provider also knows the lat/lon for. Audit-54: KNYC is NOT included —
+    NYC has no live KXHIGH/KXLOW series (only KXRAIN/KXTEMP)."""
     from src.live.weather_prefetcher import active_stations
-    stations = active_stations()
-    assert "KNYC" in stations
-    assert "KLAX" in stations
-    # KMIA in CITY_STATION_MAP + STATION_LATLON
-    assert "KMIA" in stations
+    stations = set(active_stations())
+    assert "KLAX" in stations   # KXHIGHLAX + KXLOWTLAX
+    assert "KMIA" in stations   # KXLOWTMIA
+    assert "KATL" in stations   # KXHIGHTATL
+    assert "KNYC" not in stations  # no live high/low-temp NYC series
 
 
 # ---- Audit-50.3 fixes -----------------------------------------------------
@@ -923,18 +953,22 @@ def test_timezone_for_station_returns_iana_names():
 
 
 def test_prefetcher_restricted_to_active_stations():
-    """Audit-50.3: prefetcher targets only stations with currently-
-    active Kalshi series, saving ~60% of API budget."""
-    from src.live.weather_prefetcher import (
-        active_stations, PREFETCH_VARIABLES, PREFETCH_STATIONS_ACTIVE,
+    """Audit-54: prefetcher targets the VERIFIED-LIVE station set derived
+    from weather_config.stations_for_live_series() (the real KXHIGHT/
+    KXLOWT cities). Corrects the audit-50.3 belief that BOS wasn't live —
+    KXHIGHTBOS IS a live series."""
+    from src.live.weather_prefetcher import active_stations, PREFETCH_VARIABLES
+    from src.strategies.weather_config import (
+        stations_for_live_series, STATION_LATLON,
     )
-    stations = active_stations()
-    # Must NOT include forward-looking stations like BOS / PHL.
-    assert "KBOS" not in stations
-    assert "KPHL" not in stations
-    # MUST include the 6 currently-active.
-    assert set(stations) == set(PREFETCH_STATIONS_ACTIVE)
-    # And variables restricted to high_f only.
+    stations = set(active_stations())
+    # Equals the live-series stations intersected with provider-known.
+    assert stations == set(stations_for_live_series()) & set(STATION_LATLON)
+    # The live high-temp cities ARE present (KBOS/KATL/KPHX were wrongly
+    # excluded pre-fix).
+    assert {"KATL", "KBOS", "KPHX", "KSEA"} <= stations
+    # Forward-looking-only stations (no live series) are NOT included.
+    assert "KPHL" not in stations and "KPDX" not in stations
     assert PREFETCH_VARIABLES == ("high_f",)
 
 

@@ -262,16 +262,20 @@ floor for the binomial CI on a single-member tail probability."""
 class WeatherTicker:
     """Parsed Kalshi weather market identifier.
 
-    AUDIT-50.2 — verified against live Kalshi /v2/markets via probe of
-    KXHIGHNY/LAX/CHI/MIA/DEN/AUS. The canonical format is:
+    AUDIT-54 — the real live convention (verified from market_mids) is:
 
-      KX<VAR><CITY>-<YYMMMDD>-<STRIKE>
+      KXHIGHT<CITY>-<YYMMMDD>-<STRIKE>   high temp (most cities)
+      KXLOWT<CITY>-<YYMMMDD>-<STRIKE>    low temp
+      KXHIGHLAX-<YYMMMDD>-<STRIKE>       legacy high-temp (LAX only, no T)
 
     Examples:
-      KXHIGHNY-26MAY29-T85    high in NYC on 2026-05-29, "above 85°F"
-      KXHIGHLAX-26MAY29-T66   strike_type=less → below 66°F
-      KXHIGHLAX-26MAY29-B72.5 band → between floor 72 and cap 73
+      KXHIGHTATL-26MAY25-T78   Atlanta high ≥78°F  (strike_type greater)
+      KXHIGHTSEA-26MAY25-B65.5 Seattle band 65-66°F (between)
+      KXLOWTMIA-26MAY25-T72    Miami low
+      KXHIGHLAX-26MAY25-T70    legacy LAX high
 
+    (The audit-50.x docstring claimed KXHIGH<CITY> with NY/LAX/CHI/MIA/
+    DEN/AUS — that was WRONG; the parser skipped 12/13 real cities.)
     City lives in the SERIES PREFIX, not the event subkey.
 
     Strike interpretation is derived from Market.raw (``strike_type`` +
@@ -293,6 +297,10 @@ class WeatherTicker:
 
 
 _SERIES_TO_VAR: dict[str, Variable] = {
+    # Audit-54: Kalshi's live high/low-temp series use the KXHIGHT /
+    # KXLOWT prefix (extra T); KXHIGH is the legacy LAX-only form.
+    "KXHIGHT":    "high_f",
+    "KXLOWT":     "low_f",
     "KXHIGH":     "high_f",
     "KXLOW":      "low_f",
     "KXRAIN":     "rain_in",
@@ -318,7 +326,9 @@ _MONTH_MAP: dict[str, int] = {
 # "KXTROPICAL" doesn't match before "KXTROP" if we ever add the latter.
 _SERIES_BASES: tuple[str, ...] = (
     "KXTROPICAL",
-    "KXHIGH",
+    "KXHIGHT",   # audit-54: live high-temp prefix (KXHIGHTATL etc.) —
+    "KXLOWT",    # MUST precede KXHIGH/KXLOW so the longer base matches first
+    "KXHIGH",    # legacy (KXHIGHLAX)
     "KXLOW",
     "KXRAIN",
     "KXSNOW",
@@ -1016,7 +1026,15 @@ class WeatherEnsembleStrategy(Strategy):
                 market_ticker=market.ticker,
                 side=side,  # type: ignore[arg-type]
                 action="buy",
-                fair_value=post_d,
+                # AUDIT-54 FIX: fair_value is the LIMIT PRICE we post at
+                # (Kalshi convention — runner uses limit_price=fair_value).
+                # Pre-fix this was the POSTERIOR (post_d, e.g. 0.98), so a
+                # maker BUY posted at the posterior CROSSED the ask and was
+                # rejected by the post-only preflight → 0 weather orders/
+                # fills. It must be the bid+1¢ maker quote, exactly like
+                # FLB (flb_residual.py:837). The posterior lives in the
+                # rationale + weather_forecasts row for analytics.
+                fair_value=quote_price,
                 confidence=conf,
                 urgency="maker_only",
                 horizon_seconds=max(60, int(ttr_days * 86400.0)),

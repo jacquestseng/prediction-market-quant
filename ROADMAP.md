@@ -1,9 +1,9 @@
 # ROADMAP — prediction-market-quant
 
-**Last updated**: 2026-05-29 (audit-52)
+**Last updated**: 2026-05-29 (audit-54)
 **Owner**: jacquestseng
-**Status of FLB**: LIVE on Kalshi, the validated alpha. Audit-51 closed 3 live exclusion gaps (KXINXU/KXNBATEAMTOTAL/KXNBAOVERTIME).
-**Status of weather_ensemble**: PAPER on Kalshi, feature-complete for forward test. Audit-51 hardening (4-model **grand ensemble** GEFS+ECMWF+ICON+GEM = 143 members, integer-settlement discretization, posterior humility clamp [0.02,0.98], station-bias OFF, book-quality gate, universe-parse fix) + audit-52 **T+0 nowcasting** (NWS observed daily-high folded into same-day posteriors as a monotone bound — the top edge, now DONE) and dead-code streamlining. Two data vendors by design: Open-Meteo (forecast distribution) + NWS api.weather.gov (realized truth). Awaiting 30 settled paper fills + positive CLV to promote. **Next: EMOS/NGR empirical calibration once ≥60 settled days exist.**
+**Status of FLB**: LIVE on Kalshi. Net −$22.91 over 53 settled (87% hit) — losses concentrated on continuous-quantity strike ladders, not a broken thesis. Audit-51/54 closed live exclusion gaps (KXINXU/KXNBATEAMTOTAL/KXNBAOVERTIME/**KXAPRPOTUS**). The edge is real on the valid binary-favorite universe; small-N tail (one favorite-upset = full-collateral loss, cap-bounded) needs more samples.
+**Status of weather_ensemble**: PAPER on Kalshi. **Audit-54 found it had NEVER traded a real market** — two bugs (wrong ticker convention `KXHIGHT<CITY>` not `KXHIGH<CITY>`; Signal `fair_value=posterior` crossed the ask) — both now FIXED, so it should finally quote real markets. Built: 4-model grand ensemble (143 members), integer-settlement discretization, posterior clamp [0.02,0.98], station-bias OFF, book-quality gate, T+0 NWS nowcasting, two-vendor data. Awaiting first real maker fills → 30 settled paper fills + positive CLV to promote. **Next: validate real maker flow → nowcast-certain TAKER escalation (top cash-flow lever) → EMOS/NGR calibration.**
 
 ---
 

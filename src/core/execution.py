@@ -54,6 +54,11 @@ from src.core.risk_manager import RiskManager
 # protection is meaningful only when we're actually about to send a
 # write to Kalshi.
 PRE_PLACEMENT_MAX_BID_DRIFT_DOLLARS = Decimal("0.01")
+# Audit-54: stale-cached-book abort threshold. Looser than the (dead,
+# now-removed) 1¢ scanner-drift check so normal book wobble — handled by
+# smart cancel-replace — doesn't throttle fills; only a genuinely stale
+# cached book (WS gap) vs the live snap aborts placement.
+PRE_PLACEMENT_STALE_BOOK_DRIFT_DOLLARS = Decimal("0.05")
 
 
 class PrePlacementPriceMoved(RuntimeError):
@@ -557,25 +562,39 @@ class ExecutionLayer:
             module_id=module_id,
             venue_default_mode=venue_default_mode,
         )
-        if (
-            effective_mode in ("live", "demo")
-            and scanner_yes_bid is not None
-            and market.yes_bid is not None
-        ):
-            drift = abs(market.yes_bid - scanner_yes_bid)
-            if drift > PRE_PLACEMENT_MAX_BID_DRIFT_DOLLARS:
-                logger.warning(
-                    "pre_placement_drift_abort",
-                    extra={
-                        "ticker": order.market_ticker,
-                        "scanner_bid": str(scanner_yes_bid),
-                        "live_bid": str(market.yes_bid),
-                        "drift": str(drift),
-                    },
-                )
-                raise PrePlacementPriceMoved(
-                    order.market_ticker, scanner_yes_bid, market.yes_bid
-                )
+        # Audit-54 FIX: the prior implementation compared
+        # ``market.yes_bid`` against ``scanner_yes_bid`` — but the runner
+        # passed ``scanner_yes_bid=market.yes_bid`` (the SAME object), so
+        # the drift was ALWAYS 0 and this guard could NEVER fire (a dead
+        # safety check on the live FLB path). The crossing-the-ask case is
+        # already covered by the runner's post_only_cross preflight
+        # (audit-38b, live-snap based). What was missing is a STALE-CACHED-
+        # BOOK guard: if the runner's cached ``market`` book has drifted
+        # far from the live WS snapshot (a WS gap / slow refresh), the
+        # order + cap math were built on stale prices. Compare cached vs
+        # the live WS snap and abort only on a LARGE divergence (5¢) so we
+        # never throttle the normal 1¢ wobble that smart cancel-replace
+        # already handles — this protects without hurting fill throughput.
+        if effective_mode in ("live", "demo") and market.yes_bid is not None:
+            live_snap = self.latest_snap(order.market_ticker)
+            live_yes_bid = (
+                live_snap.best_yes_bid if live_snap is not None else None
+            )
+            if live_yes_bid is not None:
+                drift = abs(market.yes_bid - live_yes_bid)
+                if drift > PRE_PLACEMENT_STALE_BOOK_DRIFT_DOLLARS:
+                    logger.warning(
+                        "pre_placement_stale_book_abort",
+                        extra={
+                            "ticker": order.market_ticker,
+                            "cached_bid": str(market.yes_bid),
+                            "live_bid": str(live_yes_bid),
+                            "drift": str(drift),
+                        },
+                    )
+                    raise PrePlacementPriceMoved(
+                        order.market_ticker, market.yes_bid, live_yes_bid
+                    )
 
         # Per CLAUDE.md P6 (revised): each venue has an independent mode.
         # Per audit-24 P2: per-module override (from
