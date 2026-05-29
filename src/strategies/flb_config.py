@@ -125,12 +125,13 @@ TUNED_MIN_ANNUALIZED_EV_PCT = 0.05
 # highest-ROI bucket — and the static $0.003 floor blocks marginal
 # long-TTR opportunities that would have realised ~$0.13/contract.
 #
-# Della Vedova 2026 (research/papers/dellavedova_2026_execution_not_information.pdf
-# §4) confirms the structural cause: 70% of bot edge is lifecycle
-# timing — early entry has more residual mispricing because price
-# discovery hasn't compressed it yet. A long-TTR favorite with
-# edge_lo=$0.0018 is empirically a BETTER trade than a 1h favorite
-# with edge_lo=$0.005.
+# Della Vedova 2026 §4.6 + §5.1 documents the structural mechanism:
+# ~70% of bot edge is lifecycle timing — early entry catches residual
+# mispricing before discovery-phase compression. Empirically (OUR
+# audit-23.11 FLB fills, not Della Vedova's data): a long-TTR
+# favorite with edge_lo=$0.0018 outperforms a 1h favorite with
+# edge_lo=$0.005. DV provides the mechanism (edge collapses near
+# resolution); the per-bucket ROI numbers above are FLB-specific.
 #
 # Implementation: keep the $0.003 floor for short-TTR (where the
 # audit-23.11 ROI was marginal) and relax to $0.0015 for the
@@ -209,22 +210,52 @@ def edge_floor_for(ttr_days):
     return Decimal(str(round(interp, 6)))
 
 
-# ---- Della Vedova lifecycle-timing multiplier (audit-25) ----
+# ---- Lifecycle-timing Kelly multiplier (audit-25; audit-49 citation cleanup) ----
 #
-# Della Vedova 2026 (research/papers/dellavedova_2026_execution_not_information.pdf)
-# decomposes Polymarket bot edge into ~70% lifecycle timing (entering
-# BEFORE the discovery-phase compression) and ~30% spread capture. The
-# median profitable bot trade is 8.1 days before resolution; trades
-# entered <1 day before resolution have markedly lower realized edge
-# even when the Bayesian calibrator emits the same `edge_lo`.
+# What Della Vedova 2026
+# (research/papers/dellavedova_2026_execution_not_information.pdf) actually
+# claims (re-read 2026-05-28 to scrub a loose citation in the audit-25
+# original comment):
+#   - §4.6 decomposition: bot ROI splits ~70% lifecycle timing /
+#     ~30% within-period (limit-order placement). Shared variance
+#     with forecasting is <4% — execution is nearly orthogonal to
+#     directional accuracy.
+#   - §5.1: edge is LARGEST far from resolution and SMALLEST near it.
+#     Median profitable bot trade is 8.1 days before resolution
+#     (vs 3.1 days for active retail). Trades entered <1 day before
+#     resolution have markedly lower realised edge even when the
+#     Bayesian calibrator emits the same edge_lo.
+#   - §5.3 Table 6: bot edge persists across all DTR buckets but is
+#     STRUCTURALLY LARGER in the long-DTR buckets (30-90d, 90-365d,
+#     >365d). DV's empirical "sweet spot" is long-DTR, not 1-7d.
 #
-# Empirical TTR-bucketed FLB ROI from the audit-23.11 changelog
-# (the same data that drove the 60-min lower bound + 30-day upper
-# bound):
+# What our `lifecycle_multiplier` does and why it's consistent with DV:
+#   We shrink Kelly when TTR is SHORT and keep full Kelly when TTR is
+#   long. DV documents edge collapse near resolution, so penalising
+#   late-stage entries with a smaller position is structurally aligned
+#   — we're sizing DOWN where DV documents less edge. We are NOT sizing
+#   UP late-stage entries; the multiplier is bounded in [FLOOR, 1.0].
+#
+# What is NOT from Della Vedova (audit-49 correction):
+#   The "1-7d realised +15.72% ROI" line below is OUR empirical
+#   observation from audit-23.11's FLB-specific TTR-bucketed fills,
+#   not a Della Vedova finding. The 5d FULL_SIZE floor is OUR design
+#   choice calibrated to DV's 8.1d median, but the specific curve is
+#   ours. DV is the mechanism citation (edge decays toward resolution),
+#   not the curve-shape endorsement.
+#
+# Empirical TTR-bucketed FLB ROI from the audit-23.11 changelog (OUR
+# data, not Della Vedova's) — same observations that drove the 60-min
+# lower bound + 30-day upper bound:
 #     <1h:    ROI -1.65%   (blocked by MIN_TTR_MINUTES=60)
 #     1-6h:   ROI +0.89%   (kept but marginal)
 #     6-24h:  ROI +12.28%
-#     1-7d:   ROI +15.72%  (the Della Vedova sweet spot)
+#     1-7d:   ROI +15.72%  (FLB empirical peak — note: DV's own
+#                           "sweet spot" is structurally long-DTR
+#                           (>30d) per his §5.3 Table 6; our 1-7d
+#                           peak reflects FLB's specific microstructure
+#                           where the calibrator's prior under-prices
+#                           medium-horizon favorites)
 #     7-30d:  unobserved at the time but capped by MAX_TTR_DAYS
 #
 # The implementation strategy: leave the calibrator's `edge_lo`
@@ -261,10 +292,13 @@ def edge_floor_for(ttr_days):
 LIFECYCLE_SHORT_TTR_DAYS = 1.0 / 24.0  # 1 hour
 
 # At or above this TTR the multiplier is 1.0 (no reduction). Della
-# Vedova's median profitable bot trade is 8.1d — using 5d as the
-# "full size" floor captures the bulk of the sweet spot without
-# being so high that most FLB candidates get penalised. The
-# annualized-EV gate already filters thin-edge long-TTR markets.
+# Vedova's median profitable bot trade is 8.1d (his §5.1) — using 5d
+# as the FULL_SIZE floor stays slightly below his median so we don't
+# under-size most candidates while still catching the "edge collapses
+# near resolution" regime. (DV's own data shows edge largest in
+# >30d buckets; we don't reach for those because the annualized-EV
+# gate + 30d MAX_TTR already filter them.) The annualized-EV gate
+# also filters thin-edge long-TTR markets before they hit this curve.
 LIFECYCLE_FULL_SIZE_DAYS = 5.0
 
 # Minimum multiplier at the short end. 0.4 = -60% size reduction for
@@ -283,11 +317,17 @@ LIFECYCLE_PRIORITY_EXPONENT = 0.5
 
 
 def lifecycle_multiplier(ttr_days: float) -> float:
-    """Della Vedova (2026) lifecycle-timing Kelly multiplier.
+    """Lifecycle-timing Kelly multiplier (audit-25; audit-49 citation cleanup).
+
+    Mechanism citation: Della Vedova 2026 §5.1 — edge collapses near
+    resolution; bot edge ~70% lifecycle timing per §4.6. Curve shape
+    is OUR design (calibrated to audit-23.11 empirical FLB ROI), not
+    a direct DV prescription; see the block comment above for the
+    citation breakdown.
 
     Returns a scalar in ``[LIFECYCLE_SIZE_FLOOR, 1.0]`` that callers
     multiply by their Kelly-derived contract count. The multiplier is
-    NEVER >1.0 — short-TTR trades shrink, sweet-spot trades stay at
+    NEVER >1.0 — short-TTR trades shrink, longer-TTR trades stay at
     the Kelly target.
 
     Curve:
@@ -991,6 +1031,72 @@ EXCLUDED_SERIES_PREFIXES = (
     # the variant for the next week's market.
     "KXTRUMPPHOTO",    # Trump photographed EVERY day in N-day window
     "KXTRUMPPHOTOB",   # sister variant (next week)
+    # ----------------------------------------------------------------
+    # Audit-48 (2026-05-27): four additions surfaced by a settled-fills
+    # P&L review. Each one matches a structural class the existing list
+    # already excludes; the prefix was simply missing.
+    #
+    # The Bürgi/Deng/Whelan 2025 FLB calibration (156,986 observations,
+    # BURGI_BUCKET_WR_CEILING in src/core/bayesian_calibration.py) was
+    # measured on SINGLE-EVENT BINARY markets — one game, one election,
+    # one FOMC outcome. The residual is undefined for (a) continuous-
+    # underlying strike ladders, (b) multi-leg conjunctions, (c) single-
+    # play gamma-variance markets. All four additions below fall into
+    # an already-excluded class:
+    # ----------------------------------------------------------------
+    # (a) Stock-price strike ladders — sister of KXTRUEV (excluded
+    #     audit-25). Price is an option-like distribution on a moving
+    #     spot, not a probability re-rating. Bot losses:
+    #       KXTRUTHSOCIAL-26MAY23-T220:  -$8.94 settled (5 fills, 56 qty)
+    #       KXKLAR-26MAYCONS-122000000:  -$1.46 settled (4 fills, 20 qty)
+    "KXTRUTHSOCIAL",   # Truth Social/DJT stock-price strike ladder
+    "KXKLAR",          # Klaviyo close-price/consensus strike ladder
+    # ----------------------------------------------------------------
+    # (b) Multi-game series-score conjunction. KXNBASERIESSCORE-NYK40
+    #     resolves YES iff NYK wins the series in exactly 4-0. As each
+    #     NYK win lands, P(YES) drifts upward monotonically — the bot's
+    #     short-NO position has NEGATIVE theta, same dynamic as already-
+    #     excluded KXTRUMPPHOTO (audit-30 P10). Bürgi's binary horse-
+    #     race calibration is undefined for multi-leg conjunctions.
+    #     Bot loss: KXNBASERIESSCORE-26CLENYKECF-NYK40 -$10.32 settled
+    #     (3 fills, 12 qty — repeatedly re-entered as NYK swept).
+    "KXNBASERIESSCORE",  # NBA series exact-score conjunction
+    # ----------------------------------------------------------------
+    # (c) WNBA point spread — gamma-variance sister of KXNBASPREAD /
+    #     KXMLBSPREAD / KXNHLSPREAD (already excluded audit-23.18 F14).
+    #     Continuous-quantity spread markets are flipped by single
+    #     plays; same microstructure failure mode. Currently held one
+    #     open position (KXWNBASPREAD-26MAY27PHXNY-PHX10, -7 qty @ 0.11);
+    #     no settled fills yet but the structural argument is identical
+    #     to the already-excluded sister leagues. Cap-bounded loss, but
+    #     no reason to keep adding to the class.
+    "KXWNBASPREAD",    # WNBA point spread (sister of KXNBASPREAD)
+    # ----------------------------------------------------------------
+    # Audit-51 (2026-05-29): three live-money exclusion gaps surfaced
+    # by an FLB operational-soundness audit. Each was being filled on
+    # KALSHI_MODE=live RIGHT NOW (open positions on 2026-05-29) and
+    # each matches a structural class the list already excludes — the
+    # prefix was simply missing (same whack-a-mole as audit-48).
+    #
+    # (a) S&P 500 intraday HOURLY level ladder — sister of the already-
+    #     excluded KXSPX (hourly) and KXINXMAXM (monthly max). Continuous-
+    #     underlying strike ladder (e.g. KXINXU-26MAY29H1600-T7624.9999):
+    #     the "favorite" NO @ ~$0.89 flips on index ticks / macro
+    #     headlines, not on probability re-rating. Bürgi residual is
+    #     undefined for this microstructure (same reasoning as KXBTC/
+    #     KXSPX). Live: 2 fills today, 11 contracts open.
+    "KXINXU",          # S&P 500 hourly index level ladder (sister of KXSPX)
+    # (b) NBA team-level total points — single-play gamma-variance
+    #     sister of the already-excluded KXNBATOTAL / KXMLBTEAMTOTAL.
+    #     One basket flips the favorite mid; continuous-quantity whipsaw.
+    #     Live: KXNBATEAMTOTAL-26MAY30SASOKC-SAS113, 1 fill today.
+    "KXNBATEAMTOTAL",  # NBA team total points (sister of KXNBATOTAL)
+    # (c) NBA overtime (will the game go to OT) — single-game in-play
+    #     outcome, same lottery-counterparty class as the excluded NBA
+    #     in-play family (KXNBA1HWINNER etc). The NO @ $0.93 favorite is
+    #     a mathematical favorite but a tail-risk counterparty.
+    #     Live: KXNBAOVERTIME-26MAY30SASOKC-OT, 1 fill today.
+    "KXNBAOVERTIME",   # NBA overtime occurrence (in-play tail variance)
 )
 
 

@@ -1,8 +1,14 @@
-"""Tuned parameters for Module 6 (informed_flow_fader).
+"""Tuned retail-flow / sybil-detection thresholds — consumed by
+``src/strategies/retail_flow.py`` and Module 8
+(``cross_venue_retail_fade``).
 
-Thresholds chosen as starter values; will be refit by
-`src/backtest/run_iff_paramsearch.py` once we have ≥30 days of paper
-fills.
+Originally the config for Module 6 (informed_flow_fader) which was
+removed in audit-49 after its thesis was empirically inverted on the
+Kalshi 2024 corpus. The thresholds + Akey/Liu mechanics remain useful
+for the deferred cross-venue retail fade so we keep this module as
+the single source of truth. The file name (``iff_config.py``) is
+preserved for git-blame continuity; future renames are fine if
+desired.
 
 References:
 - research/papers/akey_gregoire_harvie_martineau_2026_who_wins.pdf

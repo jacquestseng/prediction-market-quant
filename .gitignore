@@ -62,6 +62,12 @@ logs/
 cache/
 .cache/
 
+# Audit-50 weather_ensemble forecast cache — populated at runtime
+# from GEFS/ECMWF fetchers + offline backfill. Files are large (~1MB
+# per station-day) and regeneratable from the upstream model archive.
+data_cache/weather/*.json
+!data_cache/weather/.gitkeep
+
 # Temporary files
 *.tmp
 *.temp

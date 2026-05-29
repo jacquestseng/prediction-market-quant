@@ -156,7 +156,10 @@ def _format(week_end: date) -> str:
     lines.append("| Module | Sortino | Sharpe | Hit rate | Ann return on capital | Max DD | Fills |")
     lines.append("|---|---:|---:|---:|---:|---:|---:|")
     week_start_dt = datetime.combine(week_start, datetime.min.time(), tzinfo=timezone.utc)
-    for mid in ("lip_mm", "flb_residual", "cme_macro"):
+    for mid in (
+        "lip_mm", "flb_residual", "cme_macro",
+        "triangular_arb", "weather_ensemble",
+    ):
         try:
             df = fills_dataframe(module_id=mid, since=week_start_dt)
         except Exception:

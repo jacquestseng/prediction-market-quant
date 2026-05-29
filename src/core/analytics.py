@@ -1167,6 +1167,274 @@ def universe_scan_summary(*, days: int = 1) -> dict:
     return out
 
 
+# ---- Weather ensemble drilldown (audit-50.2) ------------------------------
+
+
+def weather_forward_test_progress(
+    *,
+    mode: str = "paper",
+    min_fills_for_promotion: int = 30,
+) -> dict:
+    """Audit-50.2: forward-test gate progress for weather_ensemble.
+
+    Returns a dict driving the /weather dashboard "promotion progress"
+    panel:
+
+        {
+          "n_settled_fills":  17,
+          "n_emissions":      45,
+          "avg_clv_per_contract": 0.014,
+          "fill_rate_pct":    37.8,    # 17/45
+          "gate_pct":         56.6,    # 17/30
+          "remaining_fills":  13,
+          "gate_passes":      False,
+        }
+
+    Honest about the live forward-test gate semantics from CLAUDE.md
+    P6.c: ≥30 settled fills AND positive average CLV per contract.
+    """
+    with db.cursor() as c:
+        c.execute(
+            """SELECT COUNT(*) AS n
+                 FROM weather_forecasts
+                WHERE mode = ?""",
+            (mode,),
+        )
+        n_emissions = int(c.fetchone()["n"])
+
+        c.execute(
+            """SELECT COUNT(*) AS n_settled,
+                      AVG(
+                        CASE WHEN f.action = 'buy'
+                             THEN ((mr.settlement_value_cents / 100.0) - CAST(f.fill_price AS REAL)) *
+                                  CASE WHEN f.side = 'yes' THEN 1.0 ELSE -1.0 END
+                             ELSE 0.0
+                        END
+                      ) AS avg_clv
+                 FROM fills f
+                 JOIN market_resolutions mr
+                   ON mr.market_ticker = f.market_ticker
+                WHERE f.module_id = 'weather_ensemble'
+                  AND f.mode = ?
+                  AND (mr.settlement_value_cents / 100.0) IS NOT NULL""",
+            (mode,),
+        )
+        row = c.fetchone()
+        n_settled = int(row["n_settled"] or 0)
+        avg_clv = float(row["avg_clv"] or 0.0)
+
+    fill_rate = (
+        (100.0 * n_settled / n_emissions) if n_emissions > 0 else 0.0
+    )
+    gate_pct = min(
+        100.0, 100.0 * n_settled / max(1, min_fills_for_promotion),
+    )
+    gate_passes = (
+        n_settled >= min_fills_for_promotion and avg_clv > 0.0
+    )
+    return {
+        "n_settled_fills": n_settled,
+        "n_emissions": n_emissions,
+        "avg_clv_per_contract": round(avg_clv, 4),
+        "fill_rate_pct": round(fill_rate, 1),
+        "gate_pct": round(gate_pct, 1),
+        "remaining_fills": max(
+            0, min_fills_for_promotion - n_settled,
+        ),
+        "gate_passes": gate_passes,
+        "min_fills_for_promotion": min_fills_for_promotion,
+    }
+
+
+def weather_per_station_breakdown(
+    *, mode: str = "paper",
+) -> list[dict]:
+    """Per-station breakdown of emissions, fills, and CLV. Drives the
+    dashboard's per-city table on /weather.
+    """
+    with db.cursor() as c:
+        c.execute(
+            """SELECT wf.station,
+                      COUNT(*) AS n_emissions,
+                      AVG(wf.posterior) AS avg_posterior,
+                      AVG(wf.market_mid) AS avg_mid,
+                      AVG(wf.edge) AS avg_edge,
+                      AVG(wf.bias_correction) AS avg_bias,
+                      AVG(wf.ensemble_stdev) AS avg_spread
+                 FROM weather_forecasts wf
+                WHERE wf.mode = ?
+                GROUP BY wf.station
+                ORDER BY n_emissions DESC""",
+            (mode,),
+        )
+        rows = [dict(r) for r in c.fetchall()]
+        # Per-station fills (joining fills + weather_forecasts on ticker).
+        c.execute(
+            """SELECT wf.station,
+                      COUNT(DISTINCT f.id) AS n_fills,
+                      SUM(
+                        CASE WHEN f.action = 'buy'
+                             THEN (COALESCE((mr.settlement_value_cents / 100.0), 0) -
+                                   CAST(f.fill_price AS REAL)) *
+                                  CASE WHEN f.side = 'yes' THEN f.qty ELSE -f.qty END
+                             ELSE 0.0
+                        END
+                      ) AS pnl_usd
+                 FROM weather_forecasts wf
+                 JOIN fills f ON f.market_ticker = wf.market_ticker
+                            AND f.module_id = 'weather_ensemble'
+                            AND f.mode = ?
+                 LEFT JOIN market_resolutions mr
+                        ON mr.market_ticker = f.market_ticker
+                GROUP BY wf.station""",
+            (mode,),
+        )
+        fills_by_station = {
+            r["station"]: (int(r["n_fills"] or 0), float(r["pnl_usd"] or 0.0))
+            for r in c.fetchall()
+        }
+    out: list[dict] = []
+    for r in rows:
+        st = r["station"]
+        n_fills, pnl = fills_by_station.get(st, (0, 0.0))
+        out.append({
+            "station": st,
+            "n_emissions": int(r["n_emissions"] or 0),
+            "n_fills": n_fills,
+            "pnl_usd": round(pnl, 2),
+            "avg_posterior": round(float(r["avg_posterior"] or 0.0), 3),
+            "avg_mid": round(float(r["avg_mid"] or 0.0), 3),
+            "avg_edge": round(float(r["avg_edge"] or 0.0), 3),
+            "avg_bias": round(float(r["avg_bias"] or 0.0), 2),
+            "avg_ensemble_spread": round(float(r["avg_spread"] or 0.0), 2),
+        })
+    return out
+
+
+def weather_recent_emissions(
+    *, mode: str = "paper", limit: int = 20,
+) -> list[dict]:
+    """Most-recent emissions for the dashboard live feed."""
+    with db.cursor() as c:
+        c.execute(
+            """SELECT ts, market_ticker, station, variable, valid_date,
+                      strike_kind, strike_low, strike_high,
+                      posterior, market_mid, edge, edge_floor,
+                      ensemble_mean, ensemble_stdev, ensemble_n_members,
+                      bias_correction, providers, ttr_days,
+                      side, quote_price, desired_size, confidence,
+                      le_adjustment, forecast_age_hours
+                 FROM weather_forecasts
+                WHERE mode = ?
+                ORDER BY ts DESC
+                LIMIT ?""",
+            (mode, int(limit)),
+        )
+        return [dict(r) for r in c.fetchall()]
+
+
+def weather_calibration_summary(
+    *, mode: str = "paper",
+) -> dict:
+    """Posterior calibration vs realised outcome — one of the load-
+    bearing diagnostic metrics for weather_ensemble.
+
+    Buckets emissions by posterior decile and reports the realised
+    YES rate within each bucket. A well-calibrated ensemble produces
+    a 1:1 diagonal (posterior 0.7 → 70% of those markets settle YES).
+    """
+    with db.cursor() as c:
+        c.execute(
+            """SELECT wf.posterior,
+                      (mr.settlement_value_cents / 100.0) AS settlement_value
+                 FROM weather_forecasts wf
+                 JOIN fills f ON f.market_ticker = wf.market_ticker
+                            AND f.module_id = 'weather_ensemble'
+                            AND f.mode = ?
+                 JOIN market_resolutions mr
+                   ON mr.market_ticker = wf.market_ticker
+                WHERE mr.settlement_value_cents IS NOT NULL""",
+            (mode,),
+        )
+        rows = c.fetchall()
+    if not rows:
+        return {"buckets": [], "n_total": 0}
+    buckets: dict[int, dict] = {i: {"n": 0, "wins": 0} for i in range(10)}
+    for r in rows:
+        try:
+            p = float(r["posterior"])
+            sv = float(r["settlement_value"])
+        except (TypeError, ValueError):
+            continue
+        idx = min(9, max(0, int(p * 10)))
+        buckets[idx]["n"] += 1
+        if sv >= 0.5:
+            buckets[idx]["wins"] += 1
+    out_buckets = []
+    for i in range(10):
+        b = buckets[i]
+        if b["n"] > 0:
+            out_buckets.append({
+                "bucket": f"{i*10}-{(i+1)*10}%",
+                "n": b["n"],
+                "actual_yes_rate": round(b["wins"] / b["n"], 3),
+                "predicted_mid": round((i + 0.5) / 10.0, 3),
+            })
+    return {"buckets": out_buckets, "n_total": len(rows)}
+
+
+def weather_cache_status() -> dict:
+    """Inspect ``data_cache/weather/`` to report on prefetcher health.
+
+    Returns:
+      n_files: int
+      n_stations: int (unique stations in cache)
+      oldest_file_age_hours: float
+      newest_file_age_hours: float
+    """
+    from pathlib import Path
+    from src.data.ensemble_forecast import DEFAULT_CACHE_ROOT
+    root: Path = DEFAULT_CACHE_ROOT
+    if not root.exists():
+        return {
+            "n_files": 0, "n_stations": 0,
+            "oldest_file_age_hours": None,
+            "newest_file_age_hours": None,
+            "root": str(root),
+        }
+    files = list(root.glob("*.json"))
+    files = [f for f in files if f.name != "station_bias.json"]
+    if not files:
+        return {
+            "n_files": 0, "n_stations": 0,
+            "oldest_file_age_hours": None,
+            "newest_file_age_hours": None,
+            "root": str(root),
+        }
+    import time as _t
+    now = _t.time()
+    stations: set[str] = set()
+    ages = []
+    for f in files:
+        # Filenames are <STATION>_<DATE>_<VAR>.json
+        try:
+            stations.add(f.stem.split("_", 1)[0])
+        except IndexError:
+            pass
+        try:
+            ages.append((now - f.stat().st_mtime) / 3600.0)
+        except OSError:
+            pass
+    return {
+        "n_files": len(files),
+        "n_stations": len(stations),
+        "oldest_file_age_hours": round(max(ages), 1) if ages else None,
+        "newest_file_age_hours": round(min(ages), 1) if ages else None,
+        "stations": sorted(stations),
+        "root": str(root),
+    }
+
+
 __all__ = [
     "flb_band_breakdown",
     "category_breakdown",
@@ -1177,4 +1445,10 @@ __all__ = [
     "lip_net_edge_summary",
     "per_module_risk_metrics",
     "universe_scan_summary",
+    # Audit-50.2 weather drilldown.
+    "weather_forward_test_progress",
+    "weather_per_station_breakdown",
+    "weather_recent_emissions",
+    "weather_calibration_summary",
+    "weather_cache_status",
 ]

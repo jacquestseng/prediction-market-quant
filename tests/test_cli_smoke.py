@@ -72,3 +72,42 @@ def test_violations_no_positions_exit_zero():
     from src.cli import cmd_violations
     rc = cmd_violations(args=type("A", (), {})())
     assert rc == 0
+
+
+def test_violations_bankroll_sourced_from_runner_dynamic_equity(monkeypatch):
+    """Audit-46 regression: `pmq violations` must source the displayed
+    bankroll from `RiskManager.dynamic_equity()` — exactly what the
+    runner enforces caps against — NOT the static `bankroll_for(mode)`
+    config fallback.
+
+    Pre-fix the audit-35 implementation called `p.mtm_usd` (a non-
+    existent attribute), so the try block silently raised and bankroll
+    fell back to `bankroll_for(mode_used)` = $1000 cold-start default
+    on a live account with `KALSHI_BANKROLL_USD_LIVE` unset — 2-3×
+    inflated vs the real per-event/per-module caps. The operator was
+    making decisions against bogus headroom numbers.
+
+    This test pins the contract: cmd_violations MUST call into
+    RiskManager.dynamic_equity. Bypasses the early-return-on-no-
+    positions path by stubbing list_positions.
+    """
+    from decimal import Decimal
+    from src import cli as _cli
+    import src.core.risk_manager as _rm_mod
+
+    captured: dict = {"called": False}
+
+    class _SpyRM(_rm_mod.RiskManager):
+        def dynamic_equity(self):  # type: ignore[override]
+            captured["called"] = True
+            return Decimal("777.77")
+
+    monkeypatch.setattr(_rm_mod, "RiskManager", _SpyRM, raising=True)
+    # The early-return-on-no-positions path skips the bankroll header,
+    # but RiskManager.dynamic_equity() is called BEFORE the positions
+    # query. Even with an empty positions table the spy must fire.
+    _cli.cmd_violations(args=type("A", (), {})())
+    assert captured["called"], (
+        "cmd_violations did NOT call RiskManager.dynamic_equity; the "
+        "CLI bankroll source has drifted from the runner."
+    )

@@ -402,41 +402,6 @@ def check_cme_macro() -> KillCheck:
     )
 
 
-def check_informed_flow_fader() -> KillCheck:
-    """Module 6 (informed_flow_fader). Same shape as FLB residual:
-    3 consecutive weeks where ALL of (hit_rate < 75%, weekly Sortino
-    < 0, ann_return_on_locked_capital_pct < 1%) hold.
-
-    Hit-rate floor is 75% (more permissive than FLB's 85%) because
-    fades are inherently noisier than favorite buys — Akey 2026's
-    informed-flow identification has lower precision than the Bürgi
-    favorite-longshot regression. 75% leaves room for the noise without
-    masking a genuinely-broken strategy.
-    """
-    rates = _weekly_hit_rates("informed_flow_fader")
-    sortinos = _weekly_sortinos("informed_flow_fader")
-    if len(rates) < 3 or len(sortinos) < 3:
-        return KillCheck(
-            "informed_flow_fader", False, 3, "insufficient data",
-            {"rates": rates, "sortinos": sortinos},
-        )
-    last3_r = rates[-3:]
-    last3_s = sortinos[-3:]
-    n_breach = sum(
-        1 for r, s in zip(last3_r, last3_s)
-        if r < 0.75 and s < 0
-    )
-    breached = n_breach == 3
-    return KillCheck(
-        "informed_flow_fader",
-        breached=breached,
-        distance=3 - n_breach,
-        reason=("3 consecutive weeks: hit<75% AND Sortino<0" if breached
-                else f"{n_breach}/3 dual-breach weeks"),
-        snapshot={"last3_rates": last3_r, "last3_sortinos": last3_s},
-    )
-
-
 def check_triangular_arb() -> KillCheck:
     """Module 11 (triangular_arb). Audit-25.
 
@@ -494,12 +459,46 @@ def check_triangular_arb() -> KillCheck:
     )
 
 
+def check_weather_ensemble() -> KillCheck:
+    """Module 12 (weather_ensemble). Audit-50.
+
+    Same shape as lip_mm: 3 consecutive weeks of NEGATIVE WEEKLY
+    SORTINO. Hit-rate is NOT a reliable kill metric for weather because
+    the strategy trades probabilistic-edge markets (60% true → market
+    at 50% = take YES) where 40% of fills will lose by construction —
+    the value is in CLV/ROI, not hit rate. Sortino captures the
+    downside-weighted PnL story directly.
+
+    Sortino floor mirrors lip_mm because both strategies have similar
+    cash-flow shapes (high frequency, modest per-trade edge). If a
+    different threshold makes sense after we have ≥30 settled paper
+    fills, the calibration moves here.
+    """
+    sortinos = _weekly_sortinos("weather_ensemble")
+    if len(sortinos) < 3:
+        return KillCheck(
+            "weather_ensemble", False, 3, "insufficient data",
+            {"sortinos": sortinos},
+        )
+    last3 = sortinos[-3:]
+    n_neg = sum(1 for s in last3 if s < 0)
+    breached = n_neg == 3
+    return KillCheck(
+        "weather_ensemble",
+        breached=breached,
+        distance=3 - n_neg,
+        reason=("3 consecutive weeks of negative Sortino" if breached
+                else f"{n_neg}/3 negative weeks"),
+        snapshot={"last3_sortinos": last3, "all": sortinos},
+    )
+
+
 CHECKS = {
     "lip_mm": check_lip_mm,
     "flb_residual": check_flb_residual,
     "cme_macro": check_cme_macro,
-    "informed_flow_fader": check_informed_flow_fader,
     "triangular_arb": check_triangular_arb,
+    "weather_ensemble": check_weather_ensemble,
 }
 
 
@@ -640,8 +639,8 @@ __all__ = [
     "check_lip_mm",
     "check_flb_residual",
     "check_cme_macro",
-    "check_informed_flow_fader",
     "check_triangular_arb",
+    "check_weather_ensemble",
     "run_all_checks",
     "evaluate_and_apply",
     "load_disabled_modules",

@@ -179,10 +179,13 @@ strategy** scope, NOT a per-Kalshi-module port scope. Specifically:
   calibrator is venue-agnostic; Module 5 will run on PM markets via
   universe expansion once ≥30 days of .US trade data is collected.
   Defer the file split until that recalibration is meaningful.
-- The `informed_flow_fader` (Module 6) already operates on arbitrary
-  venues via the `Market.venue` field; PM trades flow through its
-  retail-pressure window naturally once PM trade WS is decorated
-  with `outcome_id` from `outcome_mappings.yaml`.
+- (Audit-49 update — superseded:) the `informed_flow_fader` (Module 6)
+  was originally designed venue-agnostic via the `Market.venue` field.
+  Module 6 was removed in audit-49 (thesis empirically inverted on
+  Kalshi 2024). Its retail-pressure + sybil-cluster primitives
+  (`retail_flow.py` + `iff_config.py`) are preserved for Module 8
+  `cross_venue_retail_fade` which inherits the same venue-agnostic
+  design once `outcome_mappings.yaml` is populated.
 
 **Alternatives considered:**
 - Full per-module port (`polymarket_market_maker.py`,

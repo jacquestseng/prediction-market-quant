@@ -33,8 +33,8 @@ from src.core.strategy_manifest import StrategyManifest
 from src.strategies.lip_market_maker import MANIFEST as LIP_MM_MANIFEST
 from src.strategies.flb_residual import MANIFEST as FLB_RESIDUAL_MANIFEST
 from src.strategies.cme_macro import MANIFEST as CME_MACRO_MANIFEST
-from src.strategies.informed_flow_fader import MANIFEST as IFF_MANIFEST
 from src.strategies.triangular_arb import MANIFEST as TRIANGULAR_ARB_MANIFEST
+from src.strategies.weather_ensemble import MANIFEST as WEATHER_ENSEMBLE_MANIFEST
 from src.strategies.cross_venue import (
     MANIFEST_LEAD_LAG,
     MANIFEST_RETAIL_FADE,
@@ -45,12 +45,25 @@ from src.strategies.cross_venue import (
 # Ordering: Kalshi-only first (no cache dependencies), then cross-venue
 # (need runner._cross_venue_cache, which the runner constructs before
 # calling _init_strategies but lives nearer the cross-venue init path).
+#
+# Audit-49 (2026-05-28): informed_flow_fader (Module 6) removed — its
+# thesis was inverted on the Kalshi 2024 corpus (Sortino = -30) and the
+# module had been disabled at capital=0 since session-12. Its shared
+# helper logic (retail_flow.py + iff_config.py thresholds) is preserved
+# for the cross_venue_retail_fade strategy which reuses the primitives.
+#
+# Audit-50 (2026-05-28): weather_ensemble (Module 12) added — Tier 1
+# pick per ROADMAP.md §4.1. Ships in paper mode via the override
+# pre-installed at logs/module_modes.json. The strategy is independent
+# of which ensemble provider is wired (see src/data/ensemble_forecast.py);
+# paper-mode validation runs against MockEnsembleProvider until live
+# GEFS/ECMWF fetchers come online.
 ALL_MANIFESTS: tuple[StrategyManifest, ...] = (
     LIP_MM_MANIFEST,
     FLB_RESIDUAL_MANIFEST,
     CME_MACRO_MANIFEST,
-    IFF_MANIFEST,
     TRIANGULAR_ARB_MANIFEST,
+    WEATHER_ENSEMBLE_MANIFEST,
     MANIFEST_LEAD_LAG,
     MANIFEST_RETAIL_FADE,
     MANIFEST_CALIBRATION_RESIDUAL,

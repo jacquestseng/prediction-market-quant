@@ -7,7 +7,7 @@ logic could disable a healthy module silently. These tests cover:
 - check_lip_mm: 3 consecutive negative-Sharpe weeks
 - check_flb_residual: per-band weighted hit-rate target (Bürgi)
 - check_cme_macro: 5 consecutive misses
-- check_informed_flow_fader: dual-condition (hit_rate < 75% AND Sortino < 0)
+- check_triangular_arb: dual-condition (hit_rate < 80% AND Sortino < 0)
 - run_all_checks: returns one entry per module
 """
 from __future__ import annotations
@@ -29,7 +29,6 @@ from src.core.kill_criteria import (
     check_lip_mm,
     check_flb_residual,
     check_cme_macro,
-    check_informed_flow_fader,
     run_all_checks,
 )
 
@@ -98,23 +97,18 @@ def test_check_cme_macro_no_data():
     assert "insufficient" in result.reason
 
 
-def test_check_informed_flow_fader_no_data():
-    _wipe_daily_pnl("informed_flow_fader")
-    result = check_informed_flow_fader()
-    assert isinstance(result, KillCheck)
-    assert not result.breached
-
-
 def test_run_all_checks_returns_one_per_module():
-    """Audit-25: 5 strategies have kill criteria (lip_mm, flb_residual,
-    cme_macro, informed_flow_fader, triangular_arb). cross_venue_*
-    are observe-only so they don't have kill criteria yet."""
+    """Audit-50: 5 strategies have kill criteria (lip_mm, flb_residual,
+    cme_macro, triangular_arb, weather_ensemble). cross_venue_* are
+    observe-only so they don't have kill criteria yet.
+    informed_flow_fader removed audit-49 (thesis empirically inverted
+    on Kalshi 2024 corpus). weather_ensemble added audit-50."""
     results = run_all_checks()
     assert len(results) == 5
     module_ids = {r.module_id for r in results}
     assert module_ids == {
         "lip_mm", "flb_residual", "cme_macro",
-        "informed_flow_fader", "triangular_arb",
+        "triangular_arb", "weather_ensemble",
     }
 
 

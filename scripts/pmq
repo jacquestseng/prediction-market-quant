@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Linux equivalent of scripts/profile.ps1 — the `pmq` dispatcher.
+#
+# Installation:
+#   sudo cp scripts/pmq /usr/local/bin/pmq && sudo chmod +x /usr/local/bin/pmq
+# OR (no sudo):
+#   mkdir -p ~/.local/bin && cp scripts/pmq ~/.local/bin/pmq && chmod +x ~/.local/bin/pmq
+#   (ensure ~/.local/bin is on $PATH in ~/.bashrc / ~/.zshrc)
+#
+# Then: pmq start | pmq stop | pmq status | pmq <any-cli-subcommand>
+#
+# Matches the Windows profile.ps1 behaviour: backgrounded supervisor
+# survives shell close, foreground CLI for query commands.
+
+set -euo pipefail
+
+# Project root: discovered from this script's location (works after a
+# project move). Matches the .vbs path-discovery pattern.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJ="$(cd "$SCRIPT_DIR/.." && pwd)"
+PY="$PROJ/venv/bin/python"
+
+if [ ! -x "$PY" ]; then
+    echo "error: $PY not found. Create the venv first:" >&2
+    echo "  cd $PROJ && python3 -m venv venv && venv/bin/pip install -r requirements.txt" >&2
+    exit 1
+fi
+
+cmd="${1:-help}"
+shift || true
+
+case "$cmd" in
+    start)
+        # Background supervisor under nohup. systemd is preferred for
+        # production VPS deployments (see scripts/pmq-supervisor.service).
+        cd "$PROJ"
+        nohup "$PY" -m src.live.supervisor \
+            >> logs/supervisor.out.log 2>> logs/supervisor.err.log &
+        echo $! > logs/supervisor.pid
+        echo "supervisor started, pid=$(cat logs/supervisor.pid)"
+        ;;
+    stop)
+        cd "$PROJ"
+        if [ -f logs/supervisor.pid ]; then
+            pid="$(cat logs/supervisor.pid)"
+            kill -TERM "$pid" 2>/dev/null || true
+            # Wait up to 10s for graceful shutdown
+            for _ in $(seq 1 10); do
+                kill -0 "$pid" 2>/dev/null || break
+                sleep 1
+            done
+            kill -KILL "$pid" 2>/dev/null || true
+            rm -f logs/supervisor.pid
+            echo "supervisor stopped"
+        else
+            echo "no supervisor.pid found (already stopped or never started via pmq)"
+        fi
+        ;;
+    *)
+        # All other subcommands delegate to the CLI. The CLI handles
+        # everything from status to readiness to backtest to violations.
+        cd "$PROJ"
+        exec "$PY" -m src.cli "$cmd" "$@"
+        ;;
+esac

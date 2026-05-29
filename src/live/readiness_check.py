@@ -361,8 +361,7 @@ async def run_readiness_checks(*, target_mode: str = "live") -> list[CheckResult
     want_live = target_mode in ("live", "demo")
     pm_live = os.environ.get("POLYMARKET_MODE") == "live" and want_live
     # Audit-23.9: only gate the modules that are ACTUALLY trading.
-    # Pre-fix the readiness check included informed_flow_fader (which
-    # is instantiated with capital_allocation=0.0 and never trades) +
+    # Pre-fix the readiness check included observe-only modules + the
     # cross-venue scaffolds (enabled=False), all returning "0 fills"
     # and FAILing promotion forever even when the live-money-trading
     # modules passed. The two real Kalshi modules right now are
@@ -384,9 +383,20 @@ async def run_readiness_checks(*, target_mode: str = "live") -> list[CheckResult
     from src.strategies.registry import ALL_MANIFESTS
     from src.core.kill_criteria import load_disabled_modules
     _disabled = set((load_disabled_modules() or {}).keys())
+    # Audit-47: filter on the manifest's `forward_test_gated` flag so the
+    # readiness CLI and the runner's gate stay aligned (single source of
+    # truth in StrategyManifest). Pre-fix audit-35's manifest-driven
+    # filter excluded only cross_venue_* and operator-disabled, so it
+    # accidentally included cme_macro (FOMC-event-driven, 0 fills,
+    # always FAIL) while the runner's hardcoded list excluded it.
+    # Operator saw `pmq readiness` FAIL on cme_macro every call while
+    # the runner cheerfully started in live mode — undermining the
+    # pre-flight signal. See test_forward_test_gate_parity.
+    _gateable_ids = {m.module_id for m in ALL_MANIFESTS if m.forward_test_gated}
     active_modules = [
         m.module_id for m in ALL_MANIFESTS
         if m.module_id not in _disabled
+        and m.module_id in _gateable_ids
     ]
     # Filter Kalshi-only / PM-only as needed. Cross-venue scaffolds
     # need outcome_mappings.yaml + capital>0 to actually trade; they
@@ -396,7 +406,7 @@ async def run_readiness_checks(*, target_mode: str = "live") -> list[CheckResult
     pm_modules = [
         m for m in active_modules
         if m.startswith("cross_venue_")
-        or m in ("flb_residual", "informed_flow_fader")
+        or m in ("flb_residual",)
     ]
     # Audit-24 P2: a module overridden to 'paper' via
     # logs/module_modes.json is NOT writing live regardless of the

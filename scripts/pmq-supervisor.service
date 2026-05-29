@@ -1,0 +1,63 @@
+# systemd unit for the pmq supervisor — Linux equivalent of
+# scripts/install-autostart.ps1's Windows Task Scheduler entry.
+#
+# Installation (per-user, no sudo — preferred for paper-mode VPS):
+#   mkdir -p ~/.config/systemd/user
+#   cp scripts/pmq-supervisor.service ~/.config/systemd/user/
+#   # Edit the User= / WorkingDirectory= placeholders below to your
+#   # values, then:
+#   systemctl --user daemon-reload
+#   systemctl --user enable pmq-supervisor.service
+#   systemctl --user start pmq-supervisor.service
+#   loginctl enable-linger $USER         # survive logout
+#
+# Status checks:
+#   systemctl --user status pmq-supervisor
+#   journalctl --user -u pmq-supervisor -f
+#
+# For system-wide install (live-money production VPS), drop into
+# /etc/systemd/system/ and use plain `systemctl ...` instead.
+
+[Unit]
+Description=pmq supervisor — prediction-market-quant trading runner
+After=network-online.target time-sync.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# REPLACE these two with your VPS user + project path:
+# User=jacques
+# WorkingDirectory=/home/jacques/prediction-market-quant
+
+# venv path — Linux uses bin/, not Scripts/
+ExecStart=/home/REPLACE_ME/prediction-market-quant/venv/bin/python -m src.live.supervisor
+
+# Environment loading — same contract as the PowerShell profile:
+# secrets live in ~/.keys/.env.master (the user-level shared file),
+# project-local .env adds KALSHI_MODE / POLYMARKET_MODE only.
+EnvironmentFile=-%h/.keys/.env.master
+EnvironmentFile=-%h/prediction-market-quant/.env
+
+# Restart-on-failure with backoff. Mirrors the Windows Task Scheduler
+# "3 retries on failure" config but with finer control.
+Restart=on-failure
+RestartSec=30
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+# Resource caps — keep the supervisor from runaway memory growth on
+# a small VPS (1-2GB RAM is typical for paper-mode).
+MemoryMax=512M
+TasksMax=64
+
+# Logging via journald (use `journalctl --user -u pmq-supervisor`).
+StandardOutput=journal
+StandardError=journal
+
+# Graceful shutdown — give the supervisor 30s to drain runner state,
+# cancel resting orders, and flush DB writes before SIGKILL.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

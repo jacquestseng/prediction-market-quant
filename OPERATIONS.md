@@ -13,9 +13,17 @@ the live state. This file tells you *what to do*; STATE tells you
 ## Audit-26 quick reference (2026-05-18)
 
 **Active strategy**: `flb_residual` (the alpha, live on Kalshi).
-**Paper-mode override**: `triangular_arb` (new, paper-only until
-forward-test gate clears with 30 settled fills + positive CLV).
-**Disabled**: `lip_mm`, `informed_flow_fader`, `cross_venue_*` (3).
+**Paper-mode override**: `triangular_arb`, `weather_ensemble`
+(audit-50, new, paper-only until forward-test gate clears with 30
+settled fills + positive CLV per module).
+**Disabled**: `lip_mm`, `cross_venue_*` (3).
+**Removed audit-49 (2026-05-28)**: `informed_flow_fader` (Module 6) —
+thesis empirically inverted on Kalshi 2024 corpus per session-12.
+**Added audit-50 (2026-05-28)**: `weather_ensemble` (Module 12) —
+GFS-GEFS + ECMWF Open Data vs Kalshi `KXHIGH/KXLOW/KXRAIN` city
+markets; paper-mode launch. See `ROADMAP.md` for the strategy roadmap
+going forward and `docs/VPS_MIGRATION.md` for the Chicago/NoVA VPS
+migration checklist.
 
 **Audit-26 changes that need a `pmq restart` to activate:**
 - FLB favorite band lowered to `[0.75, 0.97]` (was 0.78) — ~30% more
@@ -65,6 +73,44 @@ see `runner._flb_outstanding_on_ticker_cached` (10s TTL).
 pmq clear-module-mode triangular_arb
 pmq stop; pmq start
 ```
+
+**Promote weather_ensemble to live** (after ≥30 paper fills + positive CLV):
+```powershell
+pmq weather-status      # check the forward-test gate first
+pmq clear-module-mode weather_ensemble
+pmq stop; pmq start
+```
+Before promotion, also run the offline bias fit so live trading uses
+empirical station bias rather than literature priors:
+```powershell
+venv\Scripts\python.exe -m src.backtest.run_weather_ensemble --fit-bias
+```
+That writes `data_cache/weather/station_bias.json`. Repeat monthly to
+keep the per-station calibration current.
+
+**Weather-ensemble daily ops** (audit-50.3):
+- `pmq weather-status` — forward-test gate progress + cache state +
+  per-station breakdown (same data as the dashboard `/weather` tab).
+- `pmq weather-prefetch` — synchronous Open-Meteo prefetch into
+  `data_cache/weather/`. Use to seed cache on first deploy or after
+  long idle periods. The runner runs the same logic on a background
+  task every 30 min automatically.
+- Dashboard discovery path: **Dashboard → Strategies → click the
+  weather_ensemble drilldown card** (audit-50.3: `/weather` is no
+  longer a top-nav item — it lives under Strategies). The drilldown
+  card on `/strategies` is the canonical entry point. Direct deep
+  links to `/weather` still work for bookmarks.
+- On the `/weather` page itself: a visual paper/live toggle at top
+  (📝 Paper green pill, 💰 Live red pill) replaces the audit-50.2
+  text-link mode switcher. The "Effective module mode" caption to
+  the right shows the actual order routing — even when you switch
+  the view to "Live" the effective mode is whatever the override
+  says (paper, until you promote).
+- The strategy is fully autonomous in paper-mode once the runner is
+  up. No operator intervention needed during the 30-fill validation
+  window unless `pmq weather-status` shows the cache going stale
+  (`Newest age > 8h`) — in which case Open-Meteo may be down; the
+  strategy will fail-CLOSED and stop emitting until forecasts refresh.
 
 ---
 
@@ -280,7 +326,7 @@ revised). Promotion sequence:
    The runner subscribes to PM markets, persists trades, but never
    writes orders.
 3. Run a positive-Sortino backtest for each PM-relevant active
-   module (`flb_residual`, `informed_flow_fader`, any `cross_venue_*`).
+   module (`flb_residual`, any `cross_venue_*`).
 4. Verify private-WS user-fill ingestion end-to-end on paper:
    place a paper-mode order, simulate a fill via the PM private WS,
    confirm `pm_fill_recorded` appears in logs and the position book

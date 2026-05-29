@@ -113,14 +113,14 @@ def test_different_modules_under_cap_allowed():
         module_id="flb_residual",
         mid_at_fill=Decimal("0.40"),
     )
-    # iff (informed_flow_fader) wants to open on Polymarket.US.
-    # Combined notional = $4 (flb) + $4 (iff new order) = $8.
+    # cross_venue_lead_lag wants to open on Polymarket.US.
+    # Combined notional = $4 (flb) + $4 (lead_lag new order) = $8.
     # On default $1000 bankroll, 7% cap = $70, so $8 is well under.
     o = _mk_order(ticker="pm-fomc", venue="polymarket", qty=10, price="0.40")
     ok, reasons = rm.evaluate(
         order=o,
         market=_mk_market(ticker="pm-fomc", venue="polymarket"),
-        module_id="informed_flow_fader",
+        module_id="cross_venue_lead_lag",
     )
     assert ok, f"unexpected reasons: {reasons}"
 
@@ -136,12 +136,12 @@ def test_different_modules_over_cap_blocked():
         module_id="flb_residual",
         mid_at_fill=Decimal("0.40"),
     )
-    # iff opens $30 on PM — combined would be $80 > $70 (7% cap)
+    # cross_venue_lead_lag opens $30 on PM — combined would be $80 > $70 (7% cap)
     o = _mk_order(ticker="pm-fomc", venue="polymarket", qty=75, price="0.40")
     ok, reasons = rm.evaluate(
         order=o,
         market=_mk_market(ticker="pm-fomc", venue="polymarket"),
-        module_id="informed_flow_fader",
+        module_id="cross_venue_lead_lag",
     )
     assert not ok
     assert any("cross_venue_outcome_cap_exceeded" in r for r in reasons)

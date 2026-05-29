@@ -1,10 +1,12 @@
-"""Retail-flow scoring primitives — shared by Module 6 (informed_flow_fader)
-and Module 8 (cross_venue_retail_fade).
+"""Retail-flow scoring primitives — consumed by Module 8
+(cross_venue_retail_fade).
 
-These were originally private helpers inside informed_flow_fader.py.
-Stage 3 promotes them to a public module so the cross-venue retail fade
-can score the same retail signature across both venues without
-duplicating logic.
+Originally extracted from the (now-removed audit-49) informed_flow_fader
+strategy so the cross-venue retail fade could score the same retail
+signature across both venues without duplicating logic. The single-venue
+parent module was removed when its thesis was empirically inverted on
+the Kalshi 2024 corpus, but these primitives + Akey/Liu mechanics remain
+load-bearing for the deferred cross-venue module.
 
 Per CLAUDE.md P3 + research/papers/akey_gregoire_harvie_martineau_2026
 + research/papers/liu_2026_wisdom_insider_sybil:

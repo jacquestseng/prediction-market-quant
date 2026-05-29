@@ -1,0 +1,210 @@
+"""Background ensemble prefetcher for the weather_ensemble strategy.
+
+The strategy's ``on_orderbook`` hot path reads forecasts from the cache
+only — it never blocks on network I/O. This module's job is to keep
+that cache warm by periodically pulling fresh GEFS + ECMWF members
+from Open-Meteo into ``data_cache/weather/``.
+
+Schedule:
+  Default cadence is every PREFETCH_INTERVAL_SECONDS (default 30 min).
+  Open-Meteo refreshes its mirror after each GFS cycle (every 6h),
+  so 30-min cadence is well-aligned: we'll see fresh data within ~30
+  min of model publication.
+
+Targets:
+  We prefetch the Cartesian product of:
+    stations  — active stations only (PREFETCH_STATIONS_ACTIVE ∩ known)
+    dates     — today through (today + MAX_TIME_TO_RESOLUTION_DAYS)
+    variables — PREFETCH_VARIABLES (currently just high_f — the only
+                Kalshi weather series live today, audit-50.3)
+
+  Currently 6 stations × 6 days × 1 var = 36 HTTP calls per refresh,
+  well inside the Open-Meteo 600/hr rate limit. Each call now returns
+  the 4-model grand ensemble (GEFS+ECMWF+ICON+GEM ≈ 143 members,
+  audit-51) — one call per (station, date, variable) regardless of
+  model count.
+
+Failure mode:
+  Per-call failures are logged WARNING and don't block other calls.
+  A full-loop failure logs ERROR and the loop sleeps + retries — the
+  cache stays at the last-successful state, the strategy fail-CLOSED
+  on stale forecasts (>MAX_FORECAST_AGE_HOURS).
+
+Reference:
+  audit-50.2 — keeps the cache warm so paper-mode forward-testing
+  actually produces signals.
+"""
+from __future__ import annotations
+
+import asyncio
+import time
+from datetime import date as date_cls, datetime, timedelta, timezone
+from typing import Iterable, Optional
+
+from src.core.logging import get_logger
+from src.data.ensemble_forecast import CachedFileProvider
+from src.data.open_meteo_ensemble import OpenMeteoEnsembleProvider
+from src.strategies.weather_config import (
+    CITY_STATION_MAP,
+    MAX_TIME_TO_RESOLUTION_DAYS,
+    STATION_LATLON,
+)
+
+logger = get_logger(__name__)
+
+
+PREFETCH_INTERVAL_SECONDS: float = 30 * 60.0
+"""Default 30 min — close to half of the GEFS 6h cycle so we capture
+fresh data quickly after publication."""
+
+
+PREFETCH_VARIABLES: tuple[str, ...] = ("high_f",)
+"""Audit-50.3: restricted to the variable Kalshi currently has live
+series for. Live probe verified KXHIGH<CITY> exists for NY/LAX/CHI/MIA/
+DEN/AUS today, KXLOW/KXRAIN/KXSNOW do NOT have active series. Pre-fix
+the prefetcher burned 200/270 HTTP calls on variables Kalshi doesn't
+trade.
+
+Expansion path: when Kalshi adds KXLOW/KXRAIN/KXSNOW series, append
+the corresponding variable here AND add the city prefix to
+``WEATHER_SERIES_PREFIXES`` in ``weather_config``. The runner's
+universe probe will then pick them up automatically."""
+
+PREFETCH_STATIONS_ACTIVE: tuple[str, ...] = (
+    "KNYC", "KLAX", "KORD", "KMIA", "KDEN", "KAUS",
+)
+"""Stations with currently-active Kalshi KXHIGH series (verified live
+audit-50.3). The forward-looking stations in ``CITY_STATION_MAP``
+(BOS/PHL/ATL/...) are NOT prefetched until Kalshi opens series for
+them — saves ~60% of API budget."""
+
+
+def active_stations() -> tuple[str, ...]:
+    """Return the stations the prefetcher should cover.
+
+    Audit-50.3: the set is now (a) stations with currently-active
+    Kalshi series — verified live by probing the API — INTERSECTED
+    with (b) stations the parser + provider both know. This avoids
+    spending API budget on stations Kalshi doesn't trade for, while
+    keeping the forward-looking station list intact for when Kalshi
+    expands coverage.
+
+    Pre-audit-50.3: returned all 15 lat/lon-known stations × 3
+    variables = 270 HTTP calls per cycle. Now: 6 stations × 1
+    variable = 6 calls per day × 6 days = ~36 calls per cycle.
+    """
+    parser_stations = set(CITY_STATION_MAP.values())
+    provider_stations = set(STATION_LATLON.keys())
+    eligible = parser_stations & provider_stations
+    confirmed = set(PREFETCH_STATIONS_ACTIVE) & eligible
+    if confirmed:
+        return tuple(sorted(confirmed))
+    # Fallback: if PREFETCH_STATIONS_ACTIVE is somehow stale (e.g.
+    # all confirmed stations removed), don't return empty — fall back
+    # to the full eligible set so the prefetcher still does SOMETHING.
+    return tuple(sorted(eligible))
+
+
+def upcoming_dates(*, max_days: int = int(MAX_TIME_TO_RESOLUTION_DAYS)) -> tuple[date_cls, ...]:
+    """Return [today, today+1, ..., today+max_days] in UTC."""
+    today = datetime.now(timezone.utc).date()
+    return tuple(today + timedelta(days=i) for i in range(max_days + 1))
+
+
+def prefetch_once(
+    *,
+    provider: Optional[OpenMeteoEnsembleProvider] = None,
+    stations: Optional[Iterable[str]] = None,
+    dates: Optional[Iterable[date_cls]] = None,
+    variables: Optional[Iterable[str]] = None,
+) -> dict:
+    """Run ONE prefetch pass (synchronous). Returns a stats dict for
+    operator visibility.
+
+    Stats:
+      n_ok      — calls that returned a forecast and wrote to cache
+      n_fail    — calls that returned None
+      n_total   — total calls attempted
+      duration_s — wall-clock seconds
+    """
+    started = time.monotonic()
+    prov = provider or OpenMeteoEnsembleProvider()
+    sts = list(stations) if stations is not None else list(active_stations())
+    dts = list(dates) if dates is not None else list(upcoming_dates())
+    vrs = list(variables) if variables is not None else list(PREFETCH_VARIABLES)
+    ok = 0
+    fail = 0
+    for s in sts:
+        for d in dts:
+            for v in vrs:
+                fc = prov.prefetch(
+                    station=s, valid_date=d, variable=v,  # type: ignore[arg-type]
+                )
+                if fc is None:
+                    fail += 1
+                else:
+                    ok += 1
+    duration = time.monotonic() - started
+    return {
+        "n_ok": ok,
+        "n_fail": fail,
+        "n_total": ok + fail,
+        "duration_s": round(duration, 1),
+        "stations": len(sts),
+        "dates": len(dts),
+        "variables": len(vrs),
+    }
+
+
+async def run_prefetcher_loop(
+    *,
+    interval_seconds: float = PREFETCH_INTERVAL_SECONDS,
+    provider: Optional[OpenMeteoEnsembleProvider] = None,
+    stop_event: Optional[asyncio.Event] = None,
+) -> None:
+    """Long-running async task: prefetch forecasts every
+    ``interval_seconds``. The runner's startup logic creates this as
+    a background task alongside the WS / persistence loops.
+
+    The HTTP work runs in a thread executor so we don't block the
+    runner's event loop. Per-cycle stats are logged INFO; failures
+    WARN (Open-Meteo occasionally rate-limits; the next cycle picks
+    up on the cache where it left off).
+    """
+    logger.info(
+        "weather_prefetcher_starting",
+        extra={"interval_s": interval_seconds},
+    )
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            logger.info("weather_prefetcher_stopping")
+            return
+        try:
+            stats = await asyncio.to_thread(prefetch_once, provider=provider)
+            logger.info("weather_prefetch_cycle_ok", extra=stats)
+        except Exception as exc:  # pragma: no cover (defensive)
+            logger.warning(
+                "weather_prefetch_cycle_failed",
+                extra={"err": f"{type(exc).__name__}: {exc}"},
+            )
+        # Sleep but wake early if stop_event is set.
+        if stop_event is not None:
+            try:
+                await asyncio.wait_for(
+                    stop_event.wait(), timeout=interval_seconds,
+                )
+                # Event set during sleep — exit loop on next iteration.
+            except asyncio.TimeoutError:
+                pass
+        else:
+            await asyncio.sleep(interval_seconds)
+
+
+__all__ = [
+    "PREFETCH_INTERVAL_SECONDS",
+    "PREFETCH_VARIABLES",
+    "active_stations",
+    "upcoming_dates",
+    "prefetch_once",
+    "run_prefetcher_loop",
+]

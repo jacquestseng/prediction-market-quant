@@ -196,5 +196,10 @@ MANIFEST = StrategyManifest(
     # still calls check_cme_macro by ID; that's fine.
     kill_criterion_name="check_cme_macro",
     make=_make_cme_macro,
+    # Audit-47: FOMC-event-driven; cannot accumulate 30 paper fills
+    # under normal operation. Gated by the 5-FOMC-miss criterion in
+    # CLAUDE.md §I instead. Both runner gate + readiness CLI honour
+    # this flag so they agree.
+    forward_test_gated=False,
 )
 

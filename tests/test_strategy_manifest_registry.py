@@ -25,16 +25,19 @@ def test_registry_lists_all_seven_strategies():
     ALL_MANIFESTS; deletions go through a PR that explicitly removes
     BOTH the strategy file AND its registry entry.
 
-    Audit-25 added triangular_arb (Module 11). The test name is
-    preserved for git-blame continuity even though the set is now 8."""
+    Audit-25 added triangular_arb (Module 11). Audit-49 removed
+    informed_flow_fader (Module 6) — thesis empirically inverted on
+    Kalshi 2024 corpus. Audit-50 added weather_ensemble (Module 12)
+    — Tier 1 pick per ROADMAP.md §4.1. The test name is preserved
+    for git-blame continuity even though the set is now 8."""
     from src.strategies.registry import ALL_MANIFESTS
     ids = [m.module_id for m in ALL_MANIFESTS]
     assert set(ids) == {
         "lip_mm",
         "flb_residual",
         "cme_macro",
-        "informed_flow_fader",
-        "triangular_arb",  # Audit-25
+        "triangular_arb",      # Audit-25
+        "weather_ensemble",    # Audit-50
         "cross_venue_lead_lag",
         "cross_venue_retail_fade",
         "cross_venue_calibration_residual",
@@ -65,7 +68,6 @@ def test_kalshi_modules_filter():
     assert "lip_mm" in ids
     assert "flb_residual" in ids
     assert "cme_macro" in ids
-    assert "informed_flow_fader" in ids
     # cross-venue ones must be filtered out
     assert "cross_venue_lead_lag" not in ids
 
@@ -79,7 +81,7 @@ def test_backtest_supported_filter():
     assert "lip_mm" in ids
     assert "flb_residual" in ids
     assert "cme_macro" in ids
-    assert "informed_flow_fader" not in ids  # not backtest-supported
+    assert "cross_venue_lead_lag" not in ids  # not backtest-supported
 
 
 def test_make_lip_mm_factory_produces_wired_strategy():
@@ -119,14 +121,6 @@ def test_make_cme_macro_factory():
     strat = _make_cme_macro(MagicMock())
     assert isinstance(strat, CMEMacroStrategy)
     assert strat.module_id == "cme_macro"
-
-
-def test_make_iff_factory():
-    from src.strategies.informed_flow_fader import _make_iff, InformedFlowFader
-    strat = _make_iff(MagicMock())
-    assert isinstance(strat, InformedFlowFader)
-    assert strat.module_id == "informed_flow_fader"
-    assert strat.capital_allocation == 0.0  # observe-only
 
 
 def test_make_cross_venue_factories_use_book_cache():
@@ -188,7 +182,7 @@ def test_runner_init_uses_registry():
     import re
     bad = re.search(
         r"^\s+(LIPMarketMaker|FLBResidualStrategy|CMEMacroStrategy|"
-        r"InformedFlowFader|CrossVenueLeadLagStrategy|"
+        r"CrossVenueLeadLagStrategy|"
         r"CrossVenueRetailFadeStrategy|"
         r"CrossVenueCalibrationResidualStrategy)\(\s*\n\s*module_id=",
         src, flags=re.MULTILINE,

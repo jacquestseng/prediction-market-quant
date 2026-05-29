@@ -6,13 +6,18 @@ one new kill-criteria function. **You never edit `runner.py`.**
 
 The current roster (`pmq strategies`):
 
-- `lip_mm` — Kalshi maker (currently disabled by operator)
+- `lip_mm` — Kalshi maker (currently disabled by operator pending
+  bankroll-gated re-enable with concentration refactor)
 - `flb_residual` — Kalshi favorite-longshot residual (the alpha — LIVE)
-- `cme_macro` — Kalshi FOMC vs CME ZQ futures gap
-- `informed_flow_fader` — venue-agnostic retail-flow fader
+- `cme_macro` — Kalshi FOMC vs CME ZQ futures gap (event-driven idle)
+- `triangular_arb` — Kalshi multi-outcome simplex residual (paper)
 - `cross_venue_lead_lag` / `cross_venue_retail_fade` /
   `cross_venue_calibration_residual` — gated on
   `config/outcome_mappings.yaml`
+
+See `ROADMAP.md` at the project root for the queued strategies
+(Weather ensemble, Yang PM-US longshot maker, LIP concentration
+refactor) and rationale.
 
 Estimated time: 2–4 hours for a competent strategy + tests.
 

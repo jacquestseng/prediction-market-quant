@@ -206,7 +206,10 @@ def _format_report(day: date) -> str:
     lines.append("| Module | Sortino | Sharpe | Hit rate | Profit factor | Ann ret on capital | Max DD | Fills |")
     lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
     cutoff = datetime.now(timezone.utc) - timedelta(days=30)
-    module_ids = [s.module_id for s in stats] or ["lip_mm", "flb_residual", "cme_macro"]
+    module_ids = [s.module_id for s in stats] or [
+        "lip_mm", "flb_residual", "cme_macro",
+        "triangular_arb", "weather_ensemble",
+    ]
     for mid in module_ids:
         try:
             df = fills_dataframe(module_id=mid, since=cutoff)

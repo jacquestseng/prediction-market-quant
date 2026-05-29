@@ -569,6 +569,10 @@ _NAV_ITEMS = [
     # day-to-day trading state. See _page_analyze for the data sources.
     ("/analyze", "Analyze", "diagnose"),
     ("/alerts", "Alerts", "diagnose"),
+    # Audit-50.3: /weather moved OUT of the top nav into the
+    # /strategies drilldown. The dedicated tab cluttered Diagnose;
+    # operators now access the weather drilldown via the prominent
+    # CTA on /strategies. The route stays active for direct linking.
     ("/markets", "Markets", "configure"),
     ("/strategies", "Strategies", "configure"),
     ("/promotion", "Gates", "ops"),
@@ -2952,7 +2956,6 @@ _MODULE_VENUES: dict[str, tuple[str, ...]] = {
     "lip_mm": ("kalshi",),
     "flb_residual": ("kalshi", "polymarket"),
     "cme_macro": ("kalshi",),
-    "informed_flow_fader": ("kalshi", "polymarket"),
     "cross_venue_lead_lag": ("kalshi",),  # reads PM, trades K
     "cross_venue_retail_fade": ("kalshi", "polymarket"),
     "cross_venue_calibration_residual": ("kalshi", "polymarket"),
@@ -4372,7 +4375,7 @@ def _page_now(query: dict | None = None) -> str:
     # cluttering the at-a-glance view with information that doesn't act.
     # Inactive modules collapse into a one-line footer below the grid.
     _ALL_MODULES = (
-        "lip_mm", "flb_residual", "informed_flow_fader",
+        "lip_mm", "flb_residual",
         "cme_macro", "triangular_arb", "cross_venue_retail_fade",
     )
     try:
@@ -5074,7 +5077,7 @@ def _page_performance(query: dict | None = None) -> str:
         _mod_list = _amids()
     except Exception:
         _mod_list = ("flb_residual", "lip_mm", "cme_macro",
-                     "informed_flow_fader", "cross_venue_retail_fade")
+                     "cross_venue_retail_fade")
     sort_labels = []
     sort_live = []
     sort_bt = []
@@ -5114,7 +5117,7 @@ def _page_performance(query: dict | None = None) -> str:
     body += '<div class="section-title">Per-module risk-adjusted <span class="caption">last 30d · live vs backtest comparison</span></div>'
     cards: list[str] = []
     _perf_all = (
-        "lip_mm", "flb_residual", "informed_flow_fader",
+        "lip_mm", "flb_residual",
         "cme_macro", "triangular_arb", "cross_venue_retail_fade",
     )
     try:
@@ -5228,7 +5231,7 @@ def _page_performance_drill(
     # Show MZ calibration block above the no-fills notice — it has its
     # own "insufficient data" message and operators want to see the
     # forecaster status even pre-fills.
-    if module_id in ("flb_residual", "informed_flow_fader"):
+    if module_id in ("flb_residual",):
         body += _mz_diagnostic_block(module_id)
     if m is None:
         body += (
@@ -5377,8 +5380,6 @@ def _page_performance_drill(
     elif module_id == "lip_mm":
         body += _lip_drilldown_html()
         body += _module_orders_vs_fills_html("lip_mm", label="LIP MM")
-    elif module_id == "informed_flow_fader":
-        body += _iff_drilldown_html()
 
     # Recent fills for this module
     try:
@@ -5888,57 +5889,6 @@ def _lip_drilldown_html() -> str:
             num_cols={1, 2, 3},
         )
     return out
-
-
-def _iff_drilldown_html() -> str:
-    """Module 6: signal funnel (signals → orders → fills).
-
-    Session-16 fix: was using ``was_acted_on`` from the signals table
-    which is never written (default 0 forever). Now derives "orders"
-    from the orders table, which is the actual signal-of-action.
-    """
-    out = '<div class="section-title">Module 6 signal funnel <span class="caption">last 14d</span></div>'
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=14)).isoformat()
-    try:
-        with db.cursor() as c:
-            c.execute(
-                "SELECT COUNT(*) AS n FROM signals "
-                " WHERE module_id='informed_flow_fader' AND ts >= ?",
-                (cutoff,),
-            )
-            n_sig = (c.fetchone()["n"]) or 0
-            c.execute(
-                "SELECT COUNT(*) AS n FROM orders "
-                " WHERE module_id='informed_flow_fader' AND ts >= ?",
-                (cutoff,),
-            )
-            n_ord = (c.fetchone()["n"]) or 0
-            c.execute(
-                "SELECT COUNT(*) AS n FROM fills "
-                " WHERE module_id='informed_flow_fader' AND ts >= ?",
-                (cutoff,),
-            )
-            n_fill = (c.fetchone()["n"]) or 0
-    except Exception:
-        return out + '<div class="empty">db error</div>'
-    funnel = (
-        '<div class="surface p-3">'
-        f'<div class="flex justify-between items-center text-sm">'
-        f'<div><span style="color:var(--fg-2);">Signals</span> '
-        f'<span class="mono ml-2">{n_sig}</span></div>'
-        f'<div style="color:var(--fg-2);">→</div>'
-        f'<div><span style="color:var(--fg-2);">Orders</span> '
-        f'<span class="mono ml-2">{n_ord}</span> '
-        f'<span class="text-xs" style="color:var(--fg-2);">'
-        f'({(n_ord/max(1,n_sig)*100):.0f}% of signals)</span></div>'
-        f'<div style="color:var(--fg-2);">→</div>'
-        f'<div><span style="color:var(--fg-2);">Fills</span> '
-        f'<span class="mono ml-2">{n_fill}</span> '
-        f'<span class="text-xs" style="color:var(--fg-2);">'
-        f'({(n_fill/max(1,n_ord)*100):.1f}% of orders)</span></div>'
-        f'</div></div>'
-    )
-    return out + funnel
 
 
 # ---- /markets ------------------------------------------------------------
@@ -10324,6 +10274,22 @@ def _equity_curve_chart(labels: list[str], total_series: list[float],
     )
 
 
+# Audit-50.3 reorg: per-module drilldown pages. Modules listed here
+# get a CTA card on the /strategies page. The drilldown route still
+# exists as a top-level URL for deep linking but the canonical
+# discovery path is via /strategies.
+_MODULE_DRILLDOWNS = {
+    "weather_ensemble": {
+        "url": "/weather",
+        "icon": "🌦",
+        "sub": (
+            "ensemble posterior vs market mid · forward-test gate "
+            "progress · per-station calibration · recent emissions"
+        ),
+    },
+}
+
+
 _STRATEGY_DOSSIER = {
     "lip_mm": {
         "thesis": "Earn LIP rebate + maker discount + Avellaneda-Stoikov edge by quoting both sides of LIP-eligible Kalshi markets.",
@@ -10349,18 +10315,6 @@ _STRATEGY_DOSSIER = {
         "risk": "capital lockup until settlement; Le politics 60-85¢ band noisier",
         "p6c_metric": "hit_rate ≥ 85% AND Sortino > 0 AND ann. return on locked cap ≥ 1%",
     },
-    "informed_flow_fader": {
-        "thesis": "Fade retail (small-clip + off-hours + lifting) flow that has just moved the price; quote at calibrated reversion target.",
-        "papers": [
-            "research/papers/akey_gregoire_harvie_martineau_2026_who_wins.pdf",
-            "research/papers/liu_2026_wisdom_insider_sybil.pdf",
-        ],
-        "income": "reversion alpha ≈ deviation × reversion_fraction × confidence",
-        "edge_size": "noisier than FLB; needs sybil filter to stay in retail-flow regime",
-        "venues": "Kalshi + Polymarket.US (venue-agnostic by construction)",
-        "risk": "false-positive fade against insider flow → adverse hit; sybil cluster guard mitigates",
-        "p6c_metric": "hit_rate ≥ 75% AND Sortino > 0 (3-week kill)",
-    },
     "cme_macro": {
         "thesis": "Trade Kalshi macro markets (FOMC, CPI) against CME Fed Funds futures implied probability when divergence > 5¢.",
         "papers": ["research/papers/diercks_katz_wright_2026_kalshi_macro_markets.pdf"],
@@ -10382,7 +10336,398 @@ _STRATEGY_DOSSIER = {
         "risk": "depends on outcome-mapping correctness; false-positive lock just blocks legal trades",
         "p6c_metric": "TBD when activated",
     },
+    "weather_ensemble": {
+        "thesis": "Trade Kalshi KXHIGH/KXLOW/KXRAIN markets when the 143-member multi-model grand ensemble (GEFS+ECMWF+ICON+GEM) P(round(high) crosses strike) deviates from the market mid by more than the TTR-scaled edge floor (5-12¢). Retail uses the deterministic NWS point forecast; the ensemble captures the full tail distribution. Le 2026 confirms the direction (weather prices too extreme at short horizons).",
+        "papers": [
+            "research/papers/le_2026_decomposing_crowd_wisdom.pdf",
+            "research/papers/burgi_deng_whelan_2025_makers_takers_kalshi.pdf",
+        ],
+        "income": "per-trade edge 8-15% on T-1/T-0 markets (vs FLB's 1-3%) — asymmetry is the deterministic→distribution gap at the tails",
+        "edge_size": "Tier 1 / top pick (ROADMAP §4.1). Audit-50 paper-mode launch; audit-51 hardened (grand ensemble, integer-settlement discretization, posterior humility clamp, bias-off forward test). Promotion gated on 30 settled fills + positive CLV (P6.c).",
+        "venues": "Kalshi only (PM-US has no weather markets at present)",
+        "risk": "ensemble over-confidence at the tails (mitigated by the [0.02,0.98] posterior clamp + multi-model dispersion) and unvalidated station bias (mitigated by running bias-OFF until the empirical fit). Top un-captured edge: T+0 observed-temp nowcasting (roadmap).",
+        "p6c_metric": "weekly Sortino ≥ 0 (3-week kill window; same shape as lip_mm)",
+    },
 }
+
+
+def _page_weather(query: dict | None = None) -> str:
+    """Weather-ensemble forward-test drilldown (audit-50.2).
+
+    Five panels:
+
+      1. Forward-test gate progress (KPI cards + progress bar)
+      2. Ensemble + cache health
+      3. Per-station breakdown
+      4. Posterior calibration (decile reliability table)
+      5. Recent emissions log (live ticker)
+
+    The query supports ``?mode=paper|live`` so the operator can
+    compare paper and live progress on the same UI without round-
+    tripping CLI flags.
+    """
+    from src.core import analytics as _A
+    from src.core.module_modes import (
+        load_module_modes as _lmm,
+        effective_mode_for_module as _eff_mode,
+    )
+    from src.core.kill_criteria import load_disabled_modules as _ldm
+    from src.strategies.weather_ensemble import (
+        MAX_FORECAST_AGE_HOURS,
+        MIN_MEMBERS_FOR_TRADE,
+    )
+    from src.strategies.weather_config import (
+        EDGE_FLOOR_DAY_0, EDGE_FLOOR_DAY_4_PLUS,
+        MIN_TIME_TO_RESOLUTION_MINUTES,
+        MAX_TIME_TO_RESOLUTION_DAYS,
+        ENSEMBLE_MODELS,
+        POSTERIOR_TAIL_FLOOR,
+        APPLY_LITERATURE_BIAS_PRIORS,
+    )
+
+    qs = query or {}
+    mode = (qs.get("mode") or "paper").strip().lower()
+    if mode not in ("paper", "live", "demo"):
+        mode = "paper"
+
+    # Module state — disabled vs paper-override vs live.
+    disabled = "weather_ensemble" in (_ldm() or {})
+    overrides = _lmm() or {}
+    settings_mode_local = "paper"
+    try:
+        from src.core.config import get_settings as _gs
+        settings_mode_local = str(_gs().mode)
+    except Exception:
+        pass
+    eff_mode = _eff_mode(
+        module_id="weather_ensemble",
+        venue_default_mode=settings_mode_local,
+        overrides=overrides,
+    )
+
+    # ---- Breadcrumb back to /strategies (audit-50.3 reorg) ----
+    body = (
+        '<div class="text-xs mb-3" style="color:var(--fg-3);">'
+        '<a href="/strategies" style="color:var(--fg-2);">'
+        '&larr; Strategies</a> · '
+        '<span style="color:var(--fg-1);">weather_ensemble drilldown</span>'
+        '</div>'
+        '<div class="text-xs text-gray-500 mb-3">'
+        'Module 12 · Tier 1 / top pick · Le 2026 §3 weather-domain '
+        'ensemble residual · maker-only on Kalshi KXHIGH city markets'
+        '</div>'
+    )
+
+    # ---- Visual paper/live toggle (audit-50.3 reorg) ----
+    paper_active = (mode == "paper")
+    live_active = (mode == "live")
+    body += (
+        '<div class="surface p-2 mb-4" style="display:flex; '
+        'align-items:center; gap:0.75rem;">'
+        '<span class="text-xs uppercase" '
+        'style="color:var(--fg-3); letter-spacing:0.08em;">View</span>'
+        '<a href="/weather?mode=paper" '
+        f'class="pill {"good" if paper_active else "muted"}" '
+        'style="text-decoration:none; padding:0.4rem 1rem; '
+        f'font-weight:{"700" if paper_active else "500"}; '
+        'border:1px solid '
+        f'{"var(--good)" if paper_active else "transparent"};">'
+        '📝 Paper</a>'
+        '<a href="/weather?mode=live" '
+        f'class="pill {"bad" if live_active else "muted"}" '
+        'style="text-decoration:none; padding:0.4rem 1rem; '
+        f'font-weight:{"700" if live_active else "500"}; '
+        'border:1px solid '
+        f'{"var(--bad)" if live_active else "transparent"};">'
+        '💰 Live</a>'
+        '<span class="text-xs ml-auto" style="color:var(--fg-3);">'
+        f'Effective module mode: <code>{html.escape(eff_mode)}</code>'
+        '</span>'
+        '</div>'
+    )
+
+    # ---- Module status pill ----
+    if disabled:
+        status_pill = (
+            '<span class="pill bad">DISABLED</span> '
+            '<span class="text-xs text-gray-500">via '
+            'logs/disabled_modules.json</span>'
+        )
+    elif "weather_ensemble" in overrides:
+        status_pill = (
+            f'<span class="pill warn">{html.escape(eff_mode)}*</span> '
+            f'<span class="text-xs text-gray-500">'
+            f'per-module override · logs/module_modes.json</span>'
+        )
+    else:
+        status_pill = (
+            f'<span class="pill good">{html.escape(eff_mode)}</span> '
+            f'<span class="text-xs text-gray-500">'
+            f'venue default (KALSHI_MODE)</span>'
+        )
+    body += (
+        '<div class="section-title">Module status</div>'
+        f'<div class="surface p-3 mb-4 text-sm">{status_pill}</div>'
+    )
+
+    # ---- Forward-test progress ----
+    progress = _A.weather_forward_test_progress(mode=mode)
+    cards = ""
+    cards += _kpi_card(
+        "Settled paper fills",
+        f'{progress["n_settled_fills"]} / {progress["min_fills_for_promotion"]}',
+        tone="good" if progress["gate_passes"] else "warn",
+        sub=(f'{progress["gate_pct"]}% to promotion · '
+             f'{progress["remaining_fills"]} more needed'),
+    )
+    cards += _kpi_card(
+        "Avg CLV per contract",
+        f'${progress["avg_clv_per_contract"]:+.4f}',
+        tone=(
+            "good" if progress["avg_clv_per_contract"] > 0
+            else "bad" if progress["avg_clv_per_contract"] < 0
+            else ""
+        ),
+        sub=("positive required for live promotion (P6.c)"
+             if progress["avg_clv_per_contract"] <= 0
+             else "above promotion floor"),
+    )
+    cards += _kpi_card(
+        "Emissions logged",
+        f'{progress["n_emissions"]}',
+        sub=f'fill rate {progress["fill_rate_pct"]}%',
+    )
+    cards += _kpi_card(
+        "P6.c gate",
+        "PASSES" if progress["gate_passes"] else "BLOCKED",
+        tone="good" if progress["gate_passes"] else "bad",
+        sub="≥30 settled fills AND avg CLV > 0",
+    )
+    body += (
+        '<div class="section-title">Forward-test gate '
+        '<span class="caption">CLAUDE.md P6.c · '
+        '<code>pmq clear-module-mode weather_ensemble</code> once it passes</span></div>'
+        f'<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-5">{cards}</div>'
+    )
+
+    # ---- Ensemble + cache health ----
+    cache = _A.weather_cache_status()
+    cache_cards = ""
+    n_files = cache.get("n_files") or 0
+    if n_files == 0:
+        cache_cards += _kpi_card(
+            "Forecast cache",
+            "EMPTY",
+            tone="bad",
+            sub=('run <code>pmq weather-prefetch</code> '
+                 'to seed; the runner prefetcher does this every 30 min'),
+        )
+    else:
+        newest = cache.get("newest_file_age_hours")
+        newest_str = f'{newest:.1f}h' if newest is not None else '—'
+        oldest = cache.get("oldest_file_age_hours")
+        oldest_str = f'{oldest:.1f}h' if oldest is not None else '—'
+        cache_cards += _kpi_card(
+            "Forecast cache",
+            f'{n_files} files',
+            tone=(
+                "good" if newest is not None and newest < MAX_FORECAST_AGE_HOURS
+                else "warn"
+            ),
+            sub=f'newest {newest_str} · oldest {oldest_str} · '
+                f'stale threshold {MAX_FORECAST_AGE_HOURS:.0f}h',
+        )
+        cache_cards += _kpi_card(
+            "Stations covered",
+            str(cache.get("n_stations") or 0),
+            sub=", ".join(cache.get("stations", []) or []) or "—",
+        )
+    cache_cards += _kpi_card(
+        "Edge floor",
+        f"{int(EDGE_FLOOR_DAY_0*100)}¢ — {int(EDGE_FLOOR_DAY_4_PLUS*100)}¢",
+        sub="TTR-scaled per audit-50.2",
+    )
+    cache_cards += _kpi_card(
+        "TTR window",
+        f"{MIN_TIME_TO_RESOLUTION_MINUTES}min - "
+        f"{MAX_TIME_TO_RESOLUTION_DAYS:.0f}d",
+        sub=f"min ensemble members = {MIN_MEMBERS_FOR_TRADE}",
+    )
+    cache_cards += _kpi_card(
+        "Grand ensemble",
+        f"{len(ENSEMBLE_MODELS)} models",
+        sub="GEFS+ECMWF+ICON+GEM ≈ 143 members (audit-51)",
+    )
+    cache_cards += _kpi_card(
+        "Posterior clamp",
+        f"[{POSTERIOR_TAIL_FLOOR:.2f}, {1-POSTERIOR_TAIL_FLOOR:.2f}]",
+        sub="finite-ensemble humility — no 0/1 certainty (audit-51)",
+    )
+    cache_cards += _kpi_card(
+        "Station bias",
+        "LITERATURE" if APPLY_LITERATURE_BIAS_PRIORS else "OFF (fit-only)",
+        tone=("warn" if APPLY_LITERATURE_BIAS_PRIORS else "good"),
+        sub="bias-off = clean forward test; fitted file always wins",
+    )
+    body += (
+        '<div class="section-title">Ensemble + cache health</div>'
+        f'<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-5">{cache_cards}</div>'
+    )
+
+    # ---- Per-station breakdown ----
+    by_station = _A.weather_per_station_breakdown(mode=mode)
+    body += (
+        '<div class="section-title">Per-station performance</div>'
+        '<div class="surface overflow-x-auto mb-5"><table class="pmq">'
+        '<thead><tr>'
+        '<th>station</th><th>emissions</th><th>fills</th>'
+        '<th>P&L ($)</th><th>avg post</th><th>avg mid</th>'
+        '<th>avg edge</th><th>avg bias (°F)</th><th>avg spread (°F)</th>'
+        '</tr></thead><tbody>'
+    )
+    if by_station:
+        for r in by_station:
+            tone_pnl = "good" if r["pnl_usd"] > 0 else ("bad" if r["pnl_usd"] < 0 else "")
+            body += (
+                f'<tr>'
+                f'<td class="mono">{html.escape(r["station"])}</td>'
+                f'<td class="num">{r["n_emissions"]}</td>'
+                f'<td class="num">{r["n_fills"]}</td>'
+                f'<td class="num"><span class="{tone_pnl}">${r["pnl_usd"]:+.2f}</span></td>'
+                f'<td class="num">{r["avg_posterior"]}</td>'
+                f'<td class="num">{r["avg_mid"]}</td>'
+                f'<td class="num">{r["avg_edge"]:+.3f}</td>'
+                f'<td class="num">{r["avg_bias"]:+.2f}</td>'
+                f'<td class="num">{r["avg_ensemble_spread"]}</td>'
+                f'</tr>'
+            )
+    else:
+        body += (
+            '<tr><td colspan="9" class="text-xs" '
+            'style="color:var(--fg-3); padding:1rem; text-align:center;">'
+            'No emissions yet — the runner has not produced any '
+            'weather_ensemble signals in this mode. Check '
+            '<code>pmq weather-status</code> for cache + module state.'
+            '</td></tr>'
+        )
+    body += '</tbody></table></div>'
+
+    # ---- Calibration table ----
+    cal = _A.weather_calibration_summary(mode=mode)
+    body += (
+        '<div class="section-title">Posterior calibration '
+        '<span class="caption">expected vs realised YES rate · '
+        'ideal = 1:1 diagonal</span></div>'
+    )
+    if cal["n_total"] == 0:
+        body += (
+            '<div class="surface p-3 mb-5 text-xs text-gray-500">'
+            f'No settled-fill calibration data yet (n = {cal["n_total"]}). '
+            'Need fills to settle before calibration can be computed; '
+            'check back after the first weather market settles.'
+            '</div>'
+        )
+    else:
+        body += '<div class="surface overflow-x-auto mb-5"><table class="pmq">'
+        body += (
+            '<thead><tr>'
+            '<th>posterior bucket</th><th>n</th>'
+            '<th>predicted (mid)</th><th>actual YES rate</th><th>residual</th>'
+            '</tr></thead><tbody>'
+        )
+        for b in cal["buckets"]:
+            residual = b["actual_yes_rate"] - b["predicted_mid"]
+            tone = (
+                "good" if abs(residual) < 0.05
+                else "warn" if abs(residual) < 0.15
+                else "bad"
+            )
+            body += (
+                f'<tr>'
+                f'<td class="mono">{b["bucket"]}</td>'
+                f'<td class="num">{b["n"]}</td>'
+                f'<td class="num">{b["predicted_mid"]}</td>'
+                f'<td class="num">{b["actual_yes_rate"]}</td>'
+                f'<td class="num"><span class="{tone}">{residual:+.3f}</span></td>'
+                f'</tr>'
+            )
+        body += '</tbody></table></div>'
+
+    # ---- Recent emissions ----
+    recent = _A.weather_recent_emissions(mode=mode, limit=20)
+    body += (
+        '<div class="section-title">Recent emissions '
+        '<span class="caption">most-recent 20 weather signals · '
+        f'mode={html.escape(mode)}</span></div>'
+    )
+    if not recent:
+        body += (
+            '<div class="surface p-3 text-xs text-gray-500">'
+            'No emissions in <code>weather_forecasts</code>. The strategy '
+            'is wired but has not produced any signals — either the '
+            'forecast cache is empty, ensemble spread is outside '
+            'POSTERIOR_MIN/MAX, or no Kalshi weather markets match the '
+            'TTR window. Check <code>pmq weather-status</code>.'
+            '</div>'
+        )
+    else:
+        body += '<div class="surface overflow-x-auto mb-5"><table class="pmq">'
+        body += (
+            '<thead><tr>'
+            '<th>ts</th><th>ticker</th><th>station</th><th>strike</th>'
+            '<th>posterior</th><th>mid</th><th>edge</th><th>side</th>'
+            '<th>qty</th><th>conf</th><th>fc_n</th><th>fc_age</th>'
+            '<th>providers</th>'
+            '</tr></thead><tbody>'
+        )
+        for r in recent:
+            strike_disp = (
+                f"{r['strike_kind']} {r['strike_low']:.1f}"
+                + (f"-{r['strike_high']:.1f}" if r.get("strike_high") else "")
+            )
+            edge_tone = (
+                "good" if r["edge"] > 0
+                else "bad" if r["edge"] < 0
+                else ""
+            )
+            qty_disp = (
+                "—" if r["desired_size"] is None else str(r["desired_size"])
+            )
+            body += (
+                f'<tr>'
+                f'<td class="text-xs">{html.escape(_fmt_pt_short(r["ts"]))}</td>'
+                f'<td class="mono text-xs">'
+                f'<a href="/trace?ticker={html.escape(r["market_ticker"])}">'
+                f'{html.escape(r["market_ticker"])}</a></td>'
+                f'<td class="mono">{html.escape(r["station"])}</td>'
+                f'<td class="mono text-xs">{html.escape(strike_disp)}</td>'
+                f'<td class="num">{r["posterior"]:.3f}</td>'
+                f'<td class="num">{r["market_mid"]:.3f}</td>'
+                f'<td class="num"><span class="{edge_tone}">'
+                f'{r["edge"]:+.3f}</span></td>'
+                f'<td class="mono">{html.escape(r["side"])}</td>'
+                f'<td class="num">{qty_disp}</td>'
+                f'<td class="num">{r["confidence"]:.2f}</td>'
+                f'<td class="num">{r["ensemble_n_members"]}</td>'
+                f'<td class="num text-xs">{r["forecast_age_hours"]:.1f}h</td>'
+                f'<td class="text-xs">{html.escape(r["providers"])}</td>'
+                f'</tr>'
+            )
+        body += '</tbody></table></div>'
+
+    # ---- Footer with operator commands ----
+    body += (
+        '<div class="chart-hint mb-5">'
+        '<strong>Operator commands</strong>: '
+        '<code>pmq weather-status</code> = same data in a CLI dump · '
+        '<code>pmq weather-prefetch</code> = force a fresh cache refresh · '
+        '<code>pmq backtest weather_ensemble --fit-bias</code> = rebuild '
+        'per-station bias fit from settled history · '
+        '<code>pmq clear-module-mode weather_ensemble</code> = '
+        'promote to live (only after the P6.c gate passes above).'
+        '</div>'
+    )
+    return _layout("Weather", body, active_path="/weather", active_mode=mode)
 
 
 def _page_strategies(_query: dict | None = None) -> str:
@@ -10532,6 +10877,15 @@ def _page_strategies(_query: dict | None = None) -> str:
                         f'<code class="text-xs block">'
                         f'pmq set-module-mode {mid} paper</code>'
                     )
+                # Audit-50.3: per-module drilldown link in actions cell.
+                if mid in _MODULE_DRILLDOWNS:
+                    _cfg = _MODULE_DRILLDOWNS[mid]
+                    actions += (
+                        f'<a href="{_cfg["url"]}" '
+                        f'class="text-xs block mt-1" '
+                        f'style="color:var(--good);">'
+                        f'{_cfg["icon"]} Drilldown &rarr;</a>'
+                    )
             return (
                 f'<tr>'
                 f'<td><a href="/performance?module={mid}" '
@@ -10543,6 +10897,41 @@ def _page_strategies(_query: dict | None = None) -> str:
                 f'<td>{kill_label}</td>'
                 f'<td class="text-xs">{actions}</td>'
                 f'</tr>'
+            )
+
+        # ---- Module drilldowns (audit-50.3 reorg) ----
+        # Modules that have a dedicated drilldown page get a CTA card
+        # here. Currently: weather_ensemble (the audit-50.2 /weather
+        # page lives under /strategies now). Future modules add an
+        # entry to ``_MODULE_DRILLDOWNS`` below.
+        _drilldown_cards = ""
+        for mid, cfg in _MODULE_DRILLDOWNS.items():
+            # Only render if the module is in the active set.
+            if mid in {m.module_id for m in active_manifests}:
+                _drilldown_cards += (
+                    f'<a href="{cfg["url"]}" '
+                    'class="surface p-3 hover:bg-gray-800" '
+                    'style="text-decoration:none; display:block;">'
+                    f'<div class="text-xs uppercase tracking-wider mb-1" '
+                    f'style="color:var(--fg-3);">{cfg["icon"]} drilldown</div>'
+                    f'<div class="text-sm font-semibold mb-1">'
+                    f'{html.escape(mid)}</div>'
+                    f'<div class="text-xs" style="color:var(--fg-2);">'
+                    f'{html.escape(cfg["sub"])}</div>'
+                    f'<div class="text-xs mt-2" style="color:var(--fg-3);">'
+                    f'View &rarr;</div>'
+                    '</a>'
+                )
+        if _drilldown_cards:
+            body += (
+                '<div class="text-xs uppercase tracking-wider mb-2" '
+                'style="color:var(--fg-2);">'
+                'Module drilldowns '
+                '<span style="color:var(--fg-3);">'
+                'forward-test progress, calibration, recent emissions'
+                '</span></div>'
+                '<div class="grid grid-cols-1 md:grid-cols-3 gap-3 mb-5">'
+                + _drilldown_cards + '</div>'
             )
 
         # ---- ACTIVE table (primary view) ----
@@ -10674,14 +11063,13 @@ def _page_strategies(_query: dict | None = None) -> str:
         "lip_mm": "K only",
         "flb_residual": "K + PM",
         "cme_macro": "K only",
-        "informed_flow_fader": "K + PM",
         "triangular_arb": "K only (multi-outcome events)",
         "cross_venue_lead_lag": "PM→K (read PM, trade K)",
         "cross_venue_retail_fade": "K + PM",
         "cross_venue_calibration_residual": "K ↔ PM (cheaper side)",
     }
     for mid in (
-        "lip_mm", "flb_residual", "cme_macro", "informed_flow_fader",
+        "lip_mm", "flb_residual", "cme_macro",
         "triangular_arb",
         "cross_venue_lead_lag", "cross_venue_retail_fade",
         "cross_venue_calibration_residual",
@@ -11909,16 +12297,16 @@ def _page_research(_query: dict | None = None) -> str:
          "modules": "cme_macro", "claim": "Kalshi macro markets vs CME implieds.",
          "code": "src/strategies/cme_macro.py"},
         {"file": "papers/akey_gregoire_harvie_martineau_2026_who_wins.pdf", "principle": "P2 supporting",
-         "modules": "informed_flow_fader (planned)",
+         "modules": "cross_venue_retail_fade (deferred)",
          "claim": "Identifying informed flow on prediction markets.",
-         "code": "src/strategies/informed_flow_fader.py"},
+         "code": "src/strategies/retail_flow.py + src/strategies/cross_venue.py"},
         {"file": "papers/mitts_ofir_2026_iran_taylor_swift_informed_trading.pdf", "principle": "S1",
          "modules": "news_killswitch", "claim": "Insider profit pre-news; killswitch is the EV-positive defense.",
          "code": "src/live/news_killswitch.py"},
         {"file": "papers/liu_2026_wisdom_insider_sybil.pdf", "principle": "S2 (planned)",
-         "modules": "informed_flow_fader (planned)",
+         "modules": "cross_venue_retail_fade (deferred)",
          "claim": "Sybil signatures on prediction markets.",
-         "code": "src/strategies/informed_flow_fader.py"},
+         "code": "src/strategies/retail_flow.py (has_sybil_cluster)"},
         {"file": "papers/feng_2026_minority_report_earnings_drift.pdf", "principle": "S4 (planned)",
          "modules": "(future news_drift module)",
          "claim": "Post-news drift in event markets.",
@@ -12133,6 +12521,7 @@ _ROUTES = {
     "/promotion": _page_promotion,
     "/system": _page_system,
     "/strategies": _page_strategies,
+    "/weather": _page_weather,   # Audit-50.2 weather_ensemble drilldown
     "/backtests": _page_backtests,
     "/lab": _page_lab,           # Audit-25: A/B simulator
     # Off-nav but still reachable (linked from inside other pages, the

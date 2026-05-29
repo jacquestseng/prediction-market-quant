@@ -451,6 +451,25 @@ async def test_flb_excludes_sports_player_props():
 
 
 @pytest.mark.asyncio
+async def test_flb_excludes_audit51_live_gaps():
+    """Audit-51: three exclusion gaps that were being filled on LIVE
+    money (open positions 2026-05-29) before the prefix was added. Each
+    matches a structural class the list already excludes.
+
+    - KXINXU: S&P 500 hourly index level ladder (sister of KXSPX).
+    - KXNBATEAMTOTAL: NBA team total points (sister of KXNBATOTAL).
+    - KXNBAOVERTIME: NBA overtime occurrence (in-play tail variance).
+    """
+    from src.strategies.flb_config import is_excluded_series
+    assert is_excluded_series("KXINXU-26MAY29H1600-T7624.9999")
+    assert is_excluded_series("KXNBATEAMTOTAL-26MAY30SASOKC-SAS113")
+    assert is_excluded_series("KXNBAOVERTIME-26MAY30SASOKC-OT")
+    # Sanity: the existing index ladder + NBA total exclusions still hold.
+    assert is_excluded_series("KXSPX-26MAY29H1600-T5000")
+    assert is_excluded_series("KXNBATOTAL-26MAY30SASOKC-T220")
+
+
+@pytest.mark.asyncio
 async def test_flb_fee_aware_gate_nonstandard_tighter():
     """Session-19: `quadratic_with_maker_fees` series charge 25% × taker
     as maker fee. For a marginal-edge entry (just above the $0.003

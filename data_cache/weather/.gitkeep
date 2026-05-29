@@ -1,0 +1,8 @@
+Weather ensemble forecast cache. Files here are produced by the
+audit-50 weather_ensemble strategy + offline backfill tool.
+
+Format:
+  <station>_<YYYY-MM-DD>_<variable>.json    — one ensemble per file
+  station_bias.json                          — empirical bias fits (optional)
+
+Both are gitignored by data_cache/.gitignore.

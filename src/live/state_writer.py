@@ -235,8 +235,9 @@ def _kill_criteria_summary() -> list[dict]:
 
 
 _REPORTED_MODULES = (
-    "lip_mm", "flb_residual", "cme_macro", "informed_flow_fader",
+    "lip_mm", "flb_residual", "cme_macro",
     "triangular_arb",
+    "weather_ensemble",  # Audit-50
     "cross_venue_lead_lag", "cross_venue_retail_fade",
     "cross_venue_calibration_residual",
 )
@@ -309,7 +310,10 @@ def _module_status(metrics: dict[str, dict], kc: list[dict]) -> dict[str, str]:
     except Exception:
         # Fallback to literal if registry import fails (defensive — keeps
         # STATE.md rendering even with a manifest typo).
-        module_ids = ["lip_mm", "flb_residual", "cme_macro", "triangular_arb"]
+        module_ids = [
+            "lip_mm", "flb_residual", "cme_macro",
+            "triangular_arb", "weather_ensemble",
+        ]
     out: dict[str, str] = {}
     for mid in module_ids:
         if mid in breached:

@@ -1402,6 +1402,102 @@ def cmd_strategies(args) -> int:
     return 0
 
 
+def cmd_weather_status(args) -> int:
+    """Audit-50.2: forward-test progress + cache state for weather_ensemble.
+
+    Same data the dashboard /weather tab shows, in CLI form. Operators
+    use this as the quick "is paper-mode forward testing producing
+    useful data" check.
+    """
+    from src.core import analytics as _A
+    from src.core.kill_criteria import load_disabled_modules
+    from src.core.module_modes import (
+        load_module_modes, effective_mode_for_module,
+    )
+    from src.core.config import get_settings
+    s = get_settings()
+    disabled = load_disabled_modules()
+    overrides = load_module_modes()
+    if "weather_ensemble" in disabled:
+        print("weather_ensemble is DISABLED via logs/disabled_modules.json")
+        print(f"  reason: {disabled['weather_ensemble'].get('reason','?')}")
+        return 0
+    eff = effective_mode_for_module(
+        module_id="weather_ensemble",
+        venue_default_mode=str(s.mode),
+        overrides=overrides,
+    )
+    print(f"weather_ensemble effective mode: {eff}"
+          + (" (per-module override)"
+             if "weather_ensemble" in overrides else " (venue default)"))
+    print()
+    progress = _A.weather_forward_test_progress(mode=eff)
+    print("Forward-test gate (CLAUDE.md P6.c):")
+    print(f"  Settled paper fills: {progress['n_settled_fills']}"
+          f" / {progress['min_fills_for_promotion']}"
+          f"  ({progress['gate_pct']}% to promotion)")
+    print(f"  Avg CLV per contract: ${progress['avg_clv_per_contract']:+.4f}"
+          f"  ({'positive — passes' if progress['avg_clv_per_contract'] > 0 else 'negative — blocks'})")
+    print(f"  Emissions logged:     {progress['n_emissions']}"
+          f"  (fill rate {progress['fill_rate_pct']}%)")
+    print(f"  Gate state:           "
+          f"{'PASSES' if progress['gate_passes'] else 'BLOCKED'}")
+    print()
+    cache = _A.weather_cache_status()
+    print("Forecast cache:")
+    print(f"  Root: {cache.get('root','?')}")
+    print(f"  Files: {cache.get('n_files',0)}  "
+          f"  Stations covered: {cache.get('n_stations',0)}")
+    if cache.get("newest_file_age_hours") is not None:
+        print(f"  Newest age: {cache['newest_file_age_hours']}h  "
+              f"  Oldest age: {cache['oldest_file_age_hours']}h")
+    else:
+        print("  Cache is EMPTY — run `pmq weather-prefetch` to seed.")
+    if cache.get("stations"):
+        print(f"  Stations: {', '.join(cache['stations'])}")
+    print()
+    by_station = _A.weather_per_station_breakdown(mode=eff)
+    if by_station:
+        print("Per-station (top 10):")
+        print(f"  {'station':8s} {'emis':>5s} {'fills':>5s} "
+              f"{'pnl':>9s} {'avg_post':>9s} {'avg_mid':>8s} "
+              f"{'avg_edge':>9s}")
+        for r in by_station[:10]:
+            print(f"  {r['station']:8s} {r['n_emissions']:>5d} "
+                  f"{r['n_fills']:>5d} ${r['pnl_usd']:>8.2f}  "
+                  f"{r['avg_posterior']:>9.3f} {r['avg_mid']:>8.3f}  "
+                  f"{r['avg_edge']:>+9.3f}")
+    else:
+        print("No emissions yet (mode=%s)." % eff)
+    return 0
+
+
+def cmd_weather_prefetch(args) -> int:
+    """Audit-50.2: force a synchronous Open-Meteo prefetch pass into
+    ``data_cache/weather/``. Used to seed the cache, debug provider
+    issues, or refresh after a long idle period.
+    """
+    from src.live.weather_prefetcher import (
+        prefetch_once, active_stations, upcoming_dates,
+        PREFETCH_VARIABLES,
+    )
+    sts = active_stations()
+    dts = upcoming_dates()
+    vrs = PREFETCH_VARIABLES
+    print(f"Prefetching {len(sts)} station(s) × {len(dts)} day(s) × "
+          f"{len(vrs)} variable(s) = "
+          f"{len(sts)*len(dts)*len(vrs)} HTTP calls to Open-Meteo...")
+    stats = prefetch_once()
+    print(f"  done in {stats['duration_s']}s.")
+    print(f"  OK: {stats['n_ok']}   FAIL: {stats['n_fail']}"
+          f"   TOTAL: {stats['n_total']}")
+    if stats["n_fail"] > 0:
+        print("  Some fetches failed — check logs/runner.out.log for "
+              "open_meteo_* warnings.")
+        return 1
+    return 0
+
+
 def cmd_disabled_modules(args) -> int:
     """List currently disabled modules + when + why."""
     from src.core.kill_criteria import load_disabled_modules
@@ -1601,6 +1697,19 @@ def build_parser() -> argparse.ArgumentParser:
              "default capital, effective mode, and disabled/active "
              "status (one-stop view; audit-24 P3)",
     ).set_defaults(func=cmd_strategies)
+
+    # Audit-50.2: weather_ensemble operations.
+    sub.add_parser(
+        "weather-status",
+        help="forward-test progress + cache state for weather_ensemble "
+             "(same data as the dashboard /weather tab)",
+    ).set_defaults(func=cmd_weather_status)
+
+    sub.add_parser(
+        "weather-prefetch",
+        help="synchronous Open-Meteo prefetch into data_cache/weather/ "
+             "— seeds the cache so the strategy hot path can read locally",
+    ).set_defaults(func=cmd_weather_prefetch)
 
     sp = sub.add_parser(
         "readiness",
@@ -1829,16 +1938,17 @@ def cmd_violations(args) -> int:
     # `dynamic_equity = cash + positions_MTM` per audit-24 P7 — the
     # CLI was reading the static `bankroll_for(mode)` config value,
     # so operator-displayed "per_event_cap" diverged from what the
-    # runner actually allows. Fall back to static bankroll if the
-    # dynamic-equity path fails (cold DB, no positions).
+    # runner actually allows. Audit-46 (2026-05-25): the audit-35
+    # implementation called `p.mtm_usd` (no such attribute on
+    # Position) so the try silently raised and bankroll fell back
+    # to `bankroll_for(mode_used)` — for live with
+    # `KALSHI_BANKROLL_USD_LIVE` UNSET that is the $1000 static
+    # default (cold-start fallback), 2-3× the real venue cash on
+    # this account. Delegate to `RiskManager.dynamic_equity()` so
+    # the CLI is by construction equal to the runner.
     try:
-        from src.core.positions import list_positions as _lp
-        from decimal import Decimal as _Dec
-        cash = float(s.bankroll_for(mode_used))
-        mtm = 0.0
-        for p in _lp(include_closed=False, mode_filter=mode_used):
-            mtm += float(p.mtm_usd or _Dec("0"))
-        bankroll = cash + mtm
+        from src.core.risk_manager import RiskManager as _RM
+        bankroll = float(_RM(settings=s).dynamic_equity())
     except Exception:
         bankroll = float(s.bankroll_for(mode_used))
     per_event_cap = bankroll * float(s.per_event_cap_pct)

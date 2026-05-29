@@ -217,3 +217,78 @@ def test_same_source_overwrites_itself():
     )
     # Per current code: same-source second insert is dropped.
     assert inserted_again is False
+
+
+def test_same_source_none_cents_does_not_warn(caplog):
+    """Audit-46 regression: Kalshi WS market_lifecycle emits two
+    `determined` events per ticker — the first with
+    settlement_value, the second without (cents=None). Pre-fix the
+    upsert compared `0 != None` as inequality and fired
+    `market_resolution_value_changed_same_source` 17×/day for
+    completely-agreeing settlements, drowning genuine Kalshi
+    corrections in noise.
+
+    Only warn when BOTH sides have a value AND those values differ.
+    """
+    import logging
+    ticker = "TEST-NONE-CENTS"
+    _wipe_resolution(ticker)
+    # First event: WS with full value
+    db.upsert_market_resolution(
+        market_ticker=ticker,
+        market_result="no",
+        settled_ts="2026-05-25T15:20:21+00:00",
+        source="ws_lifecycle",
+        settlement_value_cents=0,
+    )
+    # Second event: WS replay missing the settlement_value field
+    with caplog.at_level(logging.WARNING, logger="src.core.db"):
+        db.upsert_market_resolution(
+            market_ticker=ticker,
+            market_result="no",
+            settled_ts="2026-05-25T15:20:23+00:00",
+            source="ws_lifecycle",
+            settlement_value_cents=None,
+        )
+    warnings = [
+        r for r in caplog.records
+        if r.message == "market_resolution_value_changed_same_source"
+    ]
+    assert warnings == [], (
+        "WS replay with cents=None must NOT trigger value-changed "
+        "warning when result agrees; got: "
+        f"{[(w.message, getattr(w, 'extra', {})) for w in warnings]}"
+    )
+
+
+def test_same_source_genuine_cents_change_still_warns(caplog):
+    """Negative control for the audit-46 fix: a REAL Kalshi
+    correction (cents 100 → 50 with same source and same result)
+    must STILL fire the warning so the operator notices.
+    """
+    import logging
+    ticker = "TEST-CORRECTION"
+    _wipe_resolution(ticker)
+    db.upsert_market_resolution(
+        market_ticker=ticker,
+        market_result="yes",
+        settled_ts="2026-05-25T15:20:21+00:00",
+        source="rest_settlements",
+        settlement_value_cents=100,
+    )
+    with caplog.at_level(logging.WARNING, logger="src.core.db"):
+        db.upsert_market_resolution(
+            market_ticker=ticker,
+            market_result="yes",
+            settled_ts="2026-05-25T15:20:23+00:00",
+            source="rest_settlements",
+            settlement_value_cents=50,  # genuine correction
+        )
+    warnings = [
+        r for r in caplog.records
+        if r.message == "market_resolution_value_changed_same_source"
+    ]
+    assert len(warnings) == 1, (
+        "Real value correction must still warn; got "
+        f"{len(warnings)} warnings"
+    )

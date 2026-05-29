@@ -66,7 +66,6 @@ from src.strategies.cross_venue import (
     _CrossVenueBookCache,
 )
 from src.strategies.flb_residual import FLBResidualStrategy
-from src.strategies.informed_flow_fader import InformedFlowFader
 from src.strategies.lip_market_maker import LIPMarketMaker
 from src.strategies.cme_macro import CMEMacroStrategy
 from src.core.outcome_mappings import get_outcome_mappings, reload as reload_mappings
@@ -501,16 +500,25 @@ def assert_kalshi_live_gating(*, active_module_ids: list[str]) -> None:
     # The 30-day calendar gate and the backtest gate were both removed
     # (they said nothing meaningful about whether the strategy works).
     #
-    # Audit-23.13: align with readiness_check.py's filter — only gate
-    # the modules that actually TRADE on Kalshi (lip_mm, flb_residual).
-    # Pre-fix the runner gated cme_macro (FOMC-event-driven, gated by
-    # the standalone 5-FOMC-miss criterion in CLAUDE.md §I) and
-    # informed_flow_fader (instantiated with capital_allocation=0.0,
-    # never fills) — both forced rc=86 with "0 fills" failures even
-    # when lip_mm and flb_residual cleared the gate. The readiness
-    # check filters these out (readiness_check.py:313); the runner
-    # must do the same to avoid a paper→live skew.
-    _GATED_KALSHI_MODULES = frozenset({"lip_mm", "flb_residual"})
+    # Audit-47: source the gateable-module set from the manifest's
+    # `forward_test_gated` flag (single source of truth shared with
+    # readiness_check.py). Pre-fix the runner hardcoded
+    # `frozenset({"lip_mm", "flb_residual"})` here while readiness
+    # rebuilt the same list from ALL_MANIFESTS (audit-35), and the two
+    # drifted: readiness gated `cme_macro` (0 fills, always FAIL) while
+    # the runner did not, so `pmq readiness` spuriously failed every
+    # call. With this flag both call sites agree by construction;
+    # test_forward_test_gate_parity pins it.
+    #
+    # Modules excluded by the manifest flag:
+    #   - cme_macro (forward_test_gated=False): FOMC-event-driven,
+    #     can't accumulate 30 paper fills under normal operation. Has
+    #     its own 5-FOMC-miss criterion in CLAUDE.md §I.
+    from src.strategies.registry import ALL_MANIFESTS
+    _GATED_KALSHI_MODULES = frozenset(
+        m.module_id for m in ALL_MANIFESTS
+        if m.venue_kind == "kalshi" and m.forward_test_gated
+    )
     # Audit-24 P2: filter modules whose per-module override demotes
     # them out of live mode. If lip_mm is overridden to 'paper' via
     # logs/module_modes.json, it's not actually going to write to Kalshi
@@ -617,7 +625,7 @@ def assert_polymarket_live_gating(*, active_module_ids: list[str]) -> None:
     # not relevant here. Module 3 cme_macro is Kalshi-only.
     pm_relevant = [
         m for m in active_module_ids
-        if m.startswith("cross_venue_") or m in ("flb_residual", "informed_flow_fader")
+        if m.startswith("cross_venue_") or m in ("flb_residual",)
     ]
     # Audit-24 P2: filter modules whose per-module override demotes them
     # out of live mode (same rationale as the Kalshi gate above). A
@@ -773,10 +781,13 @@ class Runner:
         # Kalshi WS (_on_book) and the Polymarket WS (_on_pm_book).
         self._cross_venue_cache = _CrossVenueBookCache()
 
-        # Strategies. Capital allocation rebalanced to admit Module 6
-        # (informed_flow_fader) and the cross-venue skeletons. Modules
-        # 7-9 default to 0% allocation (observe-only); they earn capital
-        # only after backtest + paper validation.
+        # Strategies. Capital allocation rebalanced to admit the
+        # cross-venue skeletons. Cross-venue modules 7-9 default to
+        # 0% allocation (observe-only); they earn capital only after
+        # backtest + paper validation + outcome_mappings.yaml populated.
+        # Audit-49 (2026-05-28): informed_flow_fader (Module 6) removed
+        # from registry — thesis empirically inverted on Kalshi 2024
+        # corpus, disabled at capital=0 since session-12.
         # Audit P0-16: maker-pair watchdog for cross-venue strategies.
         # Tracks pairs of (Kalshi order, PM order) for the same outcome
         # and cancels the opposing leg on first fill. Forward-looking:
@@ -1267,6 +1278,22 @@ class Runner:
                     "news_killswitch", self._news_killswitch_loop(),
                 ),
             ]
+            # Audit-50.2: weather_ensemble background prefetcher. Keeps
+            # the data_cache/weather/ directory primed with fresh GFS+ECMWF
+            # ensemble forecasts so the strategy's hot path can read
+            # cache-only without blocking on Open-Meteo HTTP calls.
+            # Skipped if the module is disabled.
+            if "weather_ensemble" not in self._disabled_modules:
+                try:
+                    from src.live.weather_prefetcher import run_prefetcher_loop
+                    tasks.append(_supervised_loop(
+                        "weather_prefetcher", run_prefetcher_loop(),
+                    ))
+                except Exception as exc:
+                    logger.warning(
+                        "weather_prefetcher_wire_failed",
+                        extra={"err": f"{type(exc).__name__}: {exc}"},
+                    )
             # Reconciliation: only meaningful when we have real fills on
             # the venue. Paper/backtest have no Kalshi-side state to
             # compare against. Per CLAUDE.md G2 + the session-7 audit:
@@ -1902,9 +1929,78 @@ class Runner:
                 extra={"error": f"{type(exc).__name__}: {exc}"},
             )
 
+        # Audit-50: weather_ensemble universe probe. Weather markets
+        # (KXHIGH / KXLOW / KXRAIN / ...) aren't typically LIP-eligible
+        # so the LIP probe misses them, and FLB has KXHIGH/KXLOW/KXRAIN
+        # in EXCLUDED_SERIES_PREFIXES so the FLB scan also won't catch
+        # them. We probe by series_ticker for each weather series the
+        # strategy supports. Cost: 6 series × ~200 markets = ≤1200
+        # GET /markets calls per 5min refresh, well within the 100/s
+        # Basic-tier budget.
+        weather_tickers: set[str] = set()
+        try:
+            # Only probe if weather_ensemble is enabled. The check is
+            # cheap (one dict lookup) and saves the API budget on
+            # operators who've disabled the module.
+            _weather_enabled = (
+                "weather_ensemble" not in self._disabled_modules
+            )
+            if _weather_enabled:
+                from src.strategies.weather_config import (
+                    WEATHER_SERIES_PREFIXES,
+                )
+                from src.strategies.weather_ensemble import (
+                    parse_weather_ticker,
+                )
+                for series_prefix in WEATHER_SERIES_PREFIXES:
+                    try:
+                        markets_w, _ = await self.client.get_markets(
+                            status="open",
+                            limit=200,
+                            series_ticker=series_prefix,
+                        )
+                    except Exception:
+                        continue
+                    for m_obj in (markets_w or []):
+                        if not m_obj or not m_obj.ticker:
+                            continue
+                        # Cheap structural parse gate — drops markets
+                        # whose city/strike we can't reason about so
+                        # we don't burn WS slots on parse-failures.
+                        # Audit-51: pass market= so the AUTHORITATIVE
+                        # Market.raw strike fields are used. Without it,
+                        # markets whose strike lives only in raw (not in
+                        # the ticker suffix) were dropped here → never
+                        # subscribed → never traded (lost volume).
+                        if parse_weather_ticker(
+                            m_obj.ticker, market=m_obj
+                        ) is None:
+                            continue
+                        # TTR window: skip far-future or already-closed.
+                        if m_obj.close_time is not None:
+                            dt = m_obj.close_time - now
+                            if dt < min_horizon or dt > timedelta(days=7):
+                                continue
+                        self._markets[m_obj.ticker] = m_obj
+                        weather_tickers.add(m_obj.ticker)
+                if weather_tickers:
+                    logger.info(
+                        "weather_universe_probed",
+                        extra={
+                            "n_series": len(WEATHER_SERIES_PREFIXES),
+                            "n_tickers": len(weather_tickers),
+                        },
+                    )
+        except Exception as exc:
+            logger.warning(
+                "weather_universe_probe_failed",
+                extra={"error": f"{type(exc).__name__}: {exc}"},
+            )
+
         # Final subscribe set = watchlist + position-held tickers
         # + tickers with resting orders (audit-44)
-        # + triangular_arb event-sibling sets.
+        # + triangular_arb event-sibling sets
+        # + weather_ensemble series probe (audit-50).
         # Audit-22 C1: also DROP stale tickers — anything currently
         # subscribed that's neither in the new watchlist nor backing an
         # open position. Pre-fix add_tickers was append-only so the
@@ -1916,6 +2012,7 @@ class Runner:
             | position_tickers
             | outstanding_order_tickers
             | triarb_tickers
+            | weather_tickers
         )
         keep = set(all_tickers)
         prior = list(self.ws.tickers)
@@ -2306,6 +2403,128 @@ class Runner:
         self._flb_outstanding_cache = (now, outstanding)
         return int(outstanding.get(ticker, 0))
 
+    def _weather_best_sibling_edge_cached(
+        self, event_ticker: str, this_ticker: str,
+    ) -> Optional[float]:
+        """Audit-50.3: best sibling-strike |edge_net| in the same event
+        for weather_ensemble. Mirrors the FLB sibling-edge cache shape:
+        rebuild every 10s by iterating watched markets, compute the
+        ensemble posterior + edge per market, and return the per-event
+        max excluding ``this_ticker``.
+
+        Implementation: dict keyed by event_ticker → list[(ticker, |edge|)].
+        Per-call cost = one dict lookup + a max() over the event's strikes.
+
+        Fail-OPEN: any exception during rebuild returns None for the
+        calling strategy (= emit normally). The per-event cap envelope
+        is the safety net.
+        """
+        import time
+        cache_attr = "_weather_sibling_cache"
+        cache = getattr(self, cache_attr, (0.0, {}))
+        now = time.monotonic()
+        if now - cache[0] < 10.0:
+            per_event = cache[1].get(event_ticker, {})
+            best = max(
+                (e for t, e in per_event.items() if t != this_ticker),
+                default=None,
+            )
+            return best
+
+        # Rebuild — only consider weather markets in our cache.
+        from collections import defaultdict
+        try:
+            from src.strategies.weather_ensemble import (
+                parse_weather_ticker,
+                _posterior,
+            )
+            from src.data.ensemble_forecast import CachedFileProvider
+            from src.data.nws_station_bias import station_bias as _bias
+            cache_prov = CachedFileProvider()
+            new_map: dict[str, dict[str, float]] = defaultdict(dict)
+            for ticker, market in self._markets.items():
+                wt = parse_weather_ticker(ticker, market=market)
+                if wt is None:
+                    continue
+                if not market.event_ticker:
+                    continue
+                if (
+                    market.yes_bid is None or market.no_bid is None
+                ):
+                    continue
+                fc = cache_prov.fetch(
+                    station=wt.station,
+                    valid_date=wt.valid_date,
+                    variable=wt.variable,
+                )
+                if fc is None or fc.n_members < 20:
+                    continue
+                from dataclasses import replace as _r
+                fc = _r(fc, bias_correction=float(
+                    _bias(station=wt.station, variable=wt.variable),
+                ))
+                post = _posterior(fc, wt)
+                if post is None:
+                    continue
+                # Approximate mid from yes_bid + derived ask.
+                yes_ask = 1.0 - float(market.no_bid)
+                mid = (float(market.yes_bid) + yes_ask) / 2.0
+                edge_abs = abs(post - mid)
+                new_map[market.event_ticker][ticker] = edge_abs
+            setattr(self, cache_attr, (now, dict(new_map)))
+            per_event = new_map.get(event_ticker, {})
+            return max(
+                (e for t, e in per_event.items() if t != this_ticker),
+                default=None,
+            )
+        except Exception:
+            return None
+
+    def _module_outstanding_on_ticker(
+        self, module_id: str, ticker: str,
+    ) -> int:
+        """Audit-50: generic per-(module, ticker) outstanding-qty helper.
+
+        Mirrors ``_flb_outstanding_on_ticker_cached`` but parameterised
+        on module_id. New strategies (audit-50 weather_ensemble + any
+        future module) call this instead of duplicating the cache
+        bookkeeping.
+
+        Internal cache keyed by module_id with a 10s TTL — same posture
+        as the FLB helper. Fail-open on DB hiccups; the runner's
+        per-event/module dollar caps remain the safety net.
+        """
+        import time
+        cache_attr = f"_module_outstanding_cache__{module_id}"
+        cache: tuple[float, dict[str, int]] = getattr(
+            self, cache_attr, (0.0, {}),
+        )
+        now = time.monotonic()
+        if now - cache[0] < 10.0:
+            return int(cache[1].get(ticker, 0))
+        from src.core import db
+        outstanding: dict[str, int] = {}
+        try:
+            mode = str(self.settings.mode)
+            with db.cursor() as c:
+                c.execute(
+                    "SELECT market_ticker, qty FROM orders "
+                    "WHERE status = 'submitted' "
+                    "  AND kalshi_order_id IS NOT NULL "
+                    "  AND module_id = ? "
+                    "  AND mode = ?",
+                    (module_id, mode),
+                )
+                for row in c.fetchall():
+                    t = row["market_ticker"]
+                    outstanding[t] = (
+                        outstanding.get(t, 0) + abs(int(row["qty"]))
+                    )
+        except Exception:
+            outstanding = {}
+        setattr(self, cache_attr, (now, outstanding))
+        return int(outstanding.get(ticker, 0))
+
     def _lip_aggregate_position_cached(self) -> int:
         """Symmetric cache for LIP MM. Same 10s TTL + fail-open
         semantics as the FLB cache — see `_flb_aggregate_position_cached`.
@@ -2556,11 +2775,12 @@ class Runner:
                         pass
 
         # Dispatch the public-trade event to strategies that react to
-        # them (Module 6 informed_flow_fader builds its retail-pressure
-        # window from these events). Module 0 / 5 / 3 currently no-op
-        # in on_trade. We don't gate by ticker subscription here — a
-        # strategy may want to track a market it doesn't actively quote
-        # (universe-wide retail-flow analysis is a future use case).
+        # them (cross_venue_retail_fade builds its retail-pressure window
+        # from these events via retail_flow.py helpers). lip_mm / flb /
+        # cme_macro currently no-op in on_trade. We don't gate by ticker
+        # subscription here — a strategy may want to track a market it
+        # doesn't actively quote (universe-wide retail-flow analysis is
+        # a future use case).
         market = self._markets.get(ticker)
         if market is not None:
             for s in self.strategies:

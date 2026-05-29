@@ -80,6 +80,19 @@ Per-manifest fields:
       that have their own ad-hoc gating (cme_macro's 5-FOMC-miss
       rule) or no gate.
 
+  forward_test_gated : bool
+      True (default) = subject to the P6.c forward-test gate
+      (n>=30 settled paper fills + positive average CLV per contract
+      before live promotion). False = excluded from the gate; the
+      module has its own ad-hoc P6.c criterion or is event-driven
+      with sparse fills that cannot satisfy n>=30 under normal
+      operation. cme_macro is the canonical False (FOMC-event-driven,
+      gated by the standalone 5-FOMC-miss criterion in CLAUDE.md
+      §I instead). NOTE: this flag is the SINGLE SOURCE OF TRUTH for
+      both ``runner.assert_kalshi_live_gating()`` and
+      ``readiness_check.run_readiness_checks()``. They must read from
+      here so they cannot drift (see test_forward_test_gate_parity).
+
   make : Callable[[Runner], Strategy]
       Factory that takes the runner and returns a fully wired
       Strategy. Closes over runner state for the callbacks it needs.
@@ -113,6 +126,11 @@ class StrategyManifest:
     # imports — runner is defined in src/live/runner.py which imports
     # from src/strategies/ which would import this module).
     make: Callable[[Any], Any]
+    # Audit-47: True (default) = subject to the P6.c forward-test gate.
+    # False = module has ad-hoc P6.c criterion (cme_macro: 5-FOMC-miss
+    # rule in §I). Both runner gate + readiness CLI read this flag so
+    # they cannot drift; see test_forward_test_gate_parity.
+    forward_test_gated: bool = True
 
 
 __all__ = ["StrategyManifest"]

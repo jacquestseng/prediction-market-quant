@@ -345,6 +345,42 @@ CREATE TABLE IF NOT EXISTS daily_pnl_kill_switch (
     updated_ts TEXT NOT NULL,      -- ISO UTC of last write
     PRIMARY KEY (date, mode)
 );
+
+CREATE TABLE IF NOT EXISTS weather_forecasts (
+    -- Audit-50.2: weather_ensemble strategy emission log. Captures the
+    -- ensemble posterior + market mid + edge at the moment of each
+    -- Signal emission. Drives the dashboard /weather tab's calibration
+    -- panel + forward-test progress + per-station diagnostics.
+    -- One row per emission (NOT per fill — that's the fills table).
+    ts TEXT NOT NULL,               -- ISO UTC emission timestamp
+    mode TEXT NOT NULL,             -- 'paper' | 'live' | 'demo'
+    market_ticker TEXT NOT NULL,
+    station TEXT NOT NULL,          -- e.g. 'KNYC'
+    variable TEXT NOT NULL,         -- 'high_f' | 'low_f' | 'rain_in' | ...
+    valid_date TEXT NOT NULL,       -- YYYY-MM-DD market settlement date
+    strike_kind TEXT NOT NULL,      -- 'gt' | 'lt' | 'between'
+    strike_low REAL NOT NULL,
+    strike_high REAL,               -- NULL for non-band markets
+    posterior REAL NOT NULL,        -- ensemble P(strike condition)
+    market_mid REAL NOT NULL,       -- yes_mid at emit time
+    edge REAL NOT NULL,             -- posterior - market_mid
+    edge_floor REAL NOT NULL,       -- TTR-scaled floor applied
+    ensemble_mean REAL NOT NULL,    -- bias-corrected ensemble mean
+    ensemble_stdev REAL NOT NULL,
+    ensemble_n_members INTEGER NOT NULL,
+    bias_correction REAL NOT NULL,  -- per-station value applied
+    providers TEXT NOT NULL,        -- comma-joined, e.g. 'gefs,ecmwf'
+    ttr_days REAL NOT NULL,
+    side TEXT NOT NULL,             -- 'yes' | 'no'
+    quote_price REAL NOT NULL,
+    desired_size INTEGER,           -- the strategy's Kelly-derived size
+    confidence REAL NOT NULL,       -- includes Le adjustment
+    le_adjustment REAL NOT NULL,
+    forecast_age_hours REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_weather_fc_ticker ON weather_forecasts(market_ticker);
+CREATE INDEX IF NOT EXISTS idx_weather_fc_ts ON weather_forecasts(ts);
+CREATE INDEX IF NOT EXISTS idx_weather_fc_mode_ts ON weather_forecasts(mode, ts);
 """
 
 # Source precedence for market_resolutions upsert. Higher number = more
@@ -845,6 +881,78 @@ def insert_signal(*, signal: Signal, mode: str, was_acted_on: bool = False) -> N
                 1 if was_acted_on else 0,
             ),
         )
+
+
+def insert_weather_forecast(
+    *,
+    mode: str,
+    market_ticker: str,
+    station: str,
+    variable: str,
+    valid_date: str,
+    strike_kind: str,
+    strike_low: float,
+    strike_high: float | None,
+    posterior: float,
+    market_mid: float,
+    edge: float,
+    edge_floor: float,
+    ensemble_mean: float,
+    ensemble_stdev: float,
+    ensemble_n_members: int,
+    bias_correction: float,
+    providers: str,
+    ttr_days: float,
+    side: str,
+    quote_price: float,
+    desired_size: int | None,
+    confidence: float,
+    le_adjustment: float,
+    forecast_age_hours: float,
+) -> None:
+    """Audit-50.2: persist a weather_ensemble emission for dashboard
+    + calibration tracking. One row per emit (not per fill).
+
+    The dashboard /weather tab joins this against the fills table to
+    show forward-test progress, calibration, and per-station drift.
+    Pruned by ``prune_old_weather_forecasts``; default 30-day window.
+    """
+    with cursor() as c:
+        c.execute(
+            """INSERT INTO weather_forecasts (
+                ts, mode, market_ticker, station, variable, valid_date,
+                strike_kind, strike_low, strike_high,
+                posterior, market_mid, edge, edge_floor,
+                ensemble_mean, ensemble_stdev, ensemble_n_members,
+                bias_correction, providers, ttr_days, side, quote_price,
+                desired_size, confidence, le_adjustment, forecast_age_hours
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                _ts_now(), mode, market_ticker, station, variable, valid_date,
+                strike_kind, strike_low, strike_high,
+                posterior, market_mid, edge, edge_floor,
+                ensemble_mean, ensemble_stdev, ensemble_n_members,
+                bias_correction, providers, ttr_days, side, quote_price,
+                desired_size, confidence, le_adjustment, forecast_age_hours,
+            ),
+        )
+
+
+def prune_old_weather_forecasts(*, retention_days: int = 30) -> int:
+    """Delete weather_forecasts rows older than retention_days. Same
+    retention posture as signals. Best-effort."""
+    from datetime import datetime, timedelta, timezone
+    cutoff = (
+        datetime.now(timezone.utc) - timedelta(days=retention_days)
+    ).isoformat()
+    try:
+        with cursor() as c:
+            c.execute(
+                "DELETE FROM weather_forecasts WHERE ts < ?", (cutoff,),
+            )
+            return c.rowcount
+    except Exception:
+        return 0
 
 
 def prune_old_signals(*, retention_days: int = 30) -> int:
@@ -1415,12 +1523,27 @@ def upsert_market_resolution(
                 # the row because the existing record is canonical
                 # until evidence to the contrary; logging surfaces the
                 # divergence for manual review.
-                if (
-                    existing["source"] == source
-                    and (
-                        str(existing["market_result"]) != str(market_result)
-                        or existing["settlement_value_cents"] != settlement_value_cents
-                    )
+                # Audit-46 (2026-05-25): treat None cents as "no
+                # information" rather than a contradicting value. The
+                # Kalshi WS market_lifecycle channel emits multiple
+                # `determined` events for the same ticker — the first
+                # carries settlement_value, the next omits it (cents
+                # parses to None). Comparing 0 vs None as inequality
+                # produced 17/20MB false-positive warnings in the
+                # supervisor log over a single day, drowning genuine
+                # Kalshi corrections in noise. Real corrections always
+                # arrive WITH a value; if incoming/existing is None we
+                # have no second observation to compare against.
+                cents_disagree = (
+                    existing["settlement_value_cents"] is not None
+                    and settlement_value_cents is not None
+                    and existing["settlement_value_cents"] != settlement_value_cents
+                )
+                result_disagree = (
+                    str(existing["market_result"]) != str(market_result)
+                )
+                if existing["source"] == source and (
+                    result_disagree or cents_disagree
                 ):
                     import logging as _logging
                     _logging.getLogger(__name__).warning(
