@@ -144,16 +144,62 @@ def prefetch_once(
                     fail += 1
                 else:
                     ok += 1
+    # Audit-52: T+0 observation prefetch. Pull each active station's
+    # observed daily extreme so far (NWS) for ITS OWN current local day,
+    # for every temperature variable, so the strategy's hot-path nowcast
+    # fold-in is a sub-ms cache read. One HTTP call per (station, temp var).
+    obs_ok = _prefetch_observations(stations=sts, variables=vrs)
     duration = time.monotonic() - started
     return {
         "n_ok": ok,
         "n_fail": fail,
         "n_total": ok + fail,
+        "n_obs_ok": obs_ok,
         "duration_s": round(duration, 1),
         "stations": len(sts),
         "dates": len(dts),
         "variables": len(vrs),
     }
+
+
+def _prefetch_observations(
+    *, stations: Iterable[str], variables: Iterable[str],
+) -> int:
+    """Fetch + cache each station's observed daily extreme so far for its
+    current STATION-LOCAL day. Temperature variables only. Returns the
+    count of successful writes. Best-effort — per-station failures are
+    swallowed (the strategy fail-OPENs to pure-forecast)."""
+    from zoneinfo import ZoneInfo
+    from datetime import datetime, timezone
+    from src.data.nws_observations import (
+        fetch_observed_extreme, write_observed_extreme,
+    )
+    from src.strategies.weather_config import timezone_for_station
+
+    now = datetime.now(timezone.utc)
+    temp_vars = [v for v in variables if v in ("high_f", "low_f")]
+    ok = 0
+    for s in stations:
+        try:
+            local_today = now.astimezone(
+                ZoneInfo(timezone_for_station(s))
+            ).date()
+        except Exception:
+            continue
+        for v in temp_vars:
+            try:
+                obs = fetch_observed_extreme(
+                    station=s, variable=v, local_date=local_today, now=now,
+                )
+            except Exception:
+                obs = None
+            if obs is not None:
+                try:
+                    write_observed_extreme(obs)
+                    ok += 1
+                except Exception:
+                    pass
+    return ok
 
 
 async def run_prefetcher_loop(

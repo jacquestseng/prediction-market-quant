@@ -370,6 +370,22 @@ from decimal import Decimal as _Decimal
 MAX_BOOK_SPREAD: _Decimal = _Decimal("0.20")
 
 
+# ---- T+0 nowcasting (audit-52) --------------------------------------------
+#
+# For a market settling on the CURRENT station-local day, fold the realized
+# observed daily extreme (NWS api.weather.gov) into the ensemble as a hard
+# monotone bound: realized daily-max >= observed-high-so-far. This is the
+# top un-captured edge (ROADMAP §4.1) — once the observed high passes the
+# strike the "high >= strike" contract is settled-certain. See
+# src/data/nws_observations.py for the rationale + fail-OPEN semantics.
+ENABLE_T0_NOWCAST: bool = True
+
+# Observed-obs cache staleness: a same-day observed extreme is a MONOTONE
+# bound so a slightly stale obs is still valid (just less tight); this only
+# guards against a long-dead prefetcher serving hours-old data near the peak.
+NOWCAST_OBS_MAX_AGE_HOURS: float = 6.0
+
+
 # ---- Station-bias policy (audit-51) ---------------------------------------
 #
 # The literature °C priors in BIAS_DEFAULTS_C are UNVALIDATED guesses that
@@ -523,6 +539,8 @@ __all__ = [
     "ENSEMBLE_MODELS",
     "POSTERIOR_TAIL_FLOOR",
     "MAX_BOOK_SPREAD",
+    "ENABLE_T0_NOWCAST",
+    "NOWCAST_OBS_MAX_AGE_HOURS",
     "LE_WEATHER_SLOPE_SHORT_HORIZON",
     "LE_CONFIDENCE_BOOST",
     "LE_CONFIDENCE_PENALTY",

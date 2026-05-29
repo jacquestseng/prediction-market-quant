@@ -1402,13 +1402,17 @@ def weather_cache_status() -> dict:
             "newest_file_age_hours": None,
             "root": str(root),
         }
-    files = list(root.glob("*.json"))
-    files = [f for f in files if f.name != "station_bias.json"]
-    if not files:
+    all_json = [f for f in root.glob("*.json") if f.name != "station_bias.json"]
+    # Audit-52: separate FORECAST files (<STATION>_<DATE>_<VAR>.json) from
+    # OBSERVATION files (obs_<STATION>_<DATE>_<VAR>.json — T+0 nowcast).
+    files = [f for f in all_json if not f.name.startswith("obs_")]
+    obs_files = [f for f in all_json if f.name.startswith("obs_")]
+    if not files and not obs_files:
         return {
             "n_files": 0, "n_stations": 0,
             "oldest_file_age_hours": None,
             "newest_file_age_hours": None,
+            "n_obs_files": 0, "obs_newest_age_hours": None,
             "root": str(root),
         }
     import time as _t
@@ -1425,11 +1429,19 @@ def weather_cache_status() -> dict:
             ages.append((now - f.stat().st_mtime) / 3600.0)
         except OSError:
             pass
+    obs_ages = []
+    for f in obs_files:
+        try:
+            obs_ages.append((now - f.stat().st_mtime) / 3600.0)
+        except OSError:
+            pass
     return {
         "n_files": len(files),
         "n_stations": len(stations),
         "oldest_file_age_hours": round(max(ages), 1) if ages else None,
         "newest_file_age_hours": round(min(ages), 1) if ages else None,
+        "n_obs_files": len(obs_files),
+        "obs_newest_age_hours": round(min(obs_ages), 1) if obs_ages else None,
         "stations": sorted(stations),
         "root": str(root),
     }

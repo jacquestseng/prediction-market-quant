@@ -303,6 +303,92 @@ def test_strategy_skips_pathological_wide_spread(monkeypatch):
     assert list(asyncio.run(strat.on_orderbook(snap, m))) == []
 
 
+def test_obs_cache_write_read_roundtrip(monkeypatch, tmp_path):
+    """Audit-52: ObservedExtreme write→read roundtrip; stale/old-date
+    obs return None."""
+    import src.data.nws_observations as no
+    from datetime import datetime as _dt, date as _d
+    monkeypatch.setattr(no, "DEFAULT_CACHE_ROOT", tmp_path)
+    now = _dt(2026, 5, 29, 20, 0, tzinfo=UTC)
+    obs = no.ObservedExtreme(
+        station="KNYC", local_date=_d(2026, 5, 29), variable="high_f",
+        value_f=78.5, n_obs=12, as_of=now,
+    )
+    no.write_observed_extreme(obs)
+    got = no.read_cached_observed(
+        station="KNYC", variable="high_f", local_date=_d(2026, 5, 29),
+        now=now,
+    )
+    assert got is not None and got.value_f == 78.5 and got.n_obs == 12
+    # Wrong date → miss.
+    assert no.read_cached_observed(
+        station="KNYC", variable="high_f", local_date=_d(2026, 5, 30),
+        now=now,
+    ) is None
+    # Stale (as_of 12h old, max_age 6h) → None.
+    assert no.read_cached_observed(
+        station="KNYC", variable="high_f", local_date=_d(2026, 5, 29),
+        now=now + timedelta(hours=12), max_age_hours=6.0,
+    ) is None
+
+
+def test_nowcast_forces_certain_yes_when_obs_passes_strike(monkeypatch):
+    """Audit-52: on a T+0 market, an observed high already past the strike
+    makes the posterior settled-certain (clamped 0.98) regardless of a
+    COOL ensemble — the strategy flips to BUY YES."""
+    from src.data import nws_station_bias as nb
+    nb.reset_cache_for_tests()
+    monkeypatch.setattr(nb, "BIAS_FILE_PATH",
+                        nb.BIAS_FILE_PATH.parent / "missing.json")
+    import src.data.nws_observations as no
+    now = datetime(2026, 5, 29, 20, 0, tzinfo=UTC)  # 16:00 EDT, local 5/29
+
+    def fake_read(*, station, variable, local_date, now=None,
+                  max_age_hours=6.0):
+        return no.ObservedExtreme(
+            station=station, local_date=local_date, variable=variable,
+            value_f=80.0, n_obs=10, as_of=now or datetime.now(UTC),
+        )
+    monkeypatch.setattr(no, "read_cached_observed", fake_read)
+    # COOL ensemble — without nowcast P(≥75)≈0 → would BUY NO.
+    prov = MockEnsembleProvider(mean=60.0, stdev=3.0, n_members=82,
+                                issued_at=now)
+    strat = WeatherEnsembleStrategy(provider=prov, now_fn=lambda: now)
+    # valid_date 2026-05-29 == station-local today; tight book; far TTR.
+    m = _make_market(yes_bid="0.40", no_bid="0.52", close_in_hours=31)
+    snap = _make_snap(yes_bid="0.40", no_bid="0.52")
+    sigs = list(asyncio.run(strat.on_orderbook(snap, m)))
+    assert len(sigs) == 1 and sigs[0].side == "yes"
+    assert sigs[0].fair_value >= Decimal("0.97")  # clamped-certain
+    assert "nowcast_obs=80.0" in sigs[0].rationale
+
+
+def test_nowcast_ignored_for_future_day_market(monkeypatch):
+    """Audit-52: nowcast applies ONLY to the current station-local day.
+    A future-day market ignores observations (mean-60 ensemble → BUY NO)."""
+    from src.data import nws_station_bias as nb
+    nb.reset_cache_for_tests()
+    monkeypatch.setattr(nb, "BIAS_FILE_PATH",
+                        nb.BIAS_FILE_PATH.parent / "missing.json")
+    import src.data.nws_observations as no
+
+    def fake_read(*, station, variable, local_date, now=None,
+                  max_age_hours=6.0):  # pragma: no cover - must NOT be hit
+        return no.ObservedExtreme(
+            station=station, local_date=local_date, variable=variable,
+            value_f=99.0, n_obs=10, as_of=now or datetime.now(UTC),
+        )
+    monkeypatch.setattr(no, "read_cached_observed", fake_read)
+    prov = MockEnsembleProvider(mean=60.0, stdev=3.0, n_members=82,
+                                issued_at=NOW)
+    strat = WeatherEnsembleStrategy(provider=prov, now_fn=_now_fn)
+    # now=5/28 16:00 (NOW), market valid 5/29 → future day → no nowcast.
+    m = _make_market()  # KXHIGHNY-26MAY29-T75, valid 2026-05-29
+    snap = _make_snap()
+    sigs = list(asyncio.run(strat.on_orderbook(snap, m)))
+    assert len(sigs) == 1 and sigs[0].side == "no"  # ensemble, not obs
+
+
 def test_preferred_markets_uses_raw_strike(monkeypatch):
     """Audit-51: a market whose strike lives ONLY in Market.raw (ticker
     suffix unparseable) must still be admitted to the universe — it was
@@ -519,16 +605,6 @@ def test_strategy_skips_when_edge_below_floor(monkeypatch):
 
 
 # ---- Le-slope correction --------------------------------------------------
-
-
-def test_le_shrink_pulls_mid_toward_half():
-    from src.strategies.weather_ensemble import _le_shrink_toward_half
-    # mid = 0.85, slope = 0.83 → corrected = 0.5 + 0.83*0.35 = 0.7905
-    out = _le_shrink_toward_half(Decimal("0.85"), 0.83)
-    assert abs(float(out) - 0.7905) < 1e-3
-    # mid = 0.5 stays at 0.5
-    out2 = _le_shrink_toward_half(Decimal("0.50"), 0.83)
-    assert abs(float(out2) - 0.50) < 1e-3
 
 
 # ---- Direction-conflict guard --------------------------------------------

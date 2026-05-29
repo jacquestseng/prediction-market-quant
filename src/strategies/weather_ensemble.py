@@ -80,9 +80,10 @@ The math (decision rule):
 Implementation notes for future maintainers:
 
   - The strategy is independent of WHICH provider is wired. Tests use
-    MockEnsembleProvider directly. Production wires whatever
-    make_default_provider returns. To swap in live GEFS, edit
-    src/data/gfs_ensemble.py — no strategy change.
+    MockEnsembleProvider directly. Production reads the cache-only
+    provider from ensemble_forecast.make_default_provider; the
+    background prefetcher (open_meteo_ensemble) fills that cache. To
+    change the live source, edit the prefetcher — no strategy change.
 
   - Forecast staleness: a forecast older than MAX_FORECAST_AGE_HOURS
     is treated as unavailable. We refuse to act on stale data
@@ -125,46 +126,60 @@ WHAT IS VALIDATED vs WHAT IS NOT (read before "improving" this module):
       PURE ensemble edge. A FITTED bias file always wins when present.
     - Book-quality gate (MAX_BOOK_SPREAD): no edge calc against a
       phantom mid on a broken book (audit-51).
+    - T+0 NOWCASTING (audit-52): for a market settling on the current
+      station-local day, the realized observed daily extreme (NWS
+      api.weather.gov — the SETTLEMENT SOURCE) is folded into every
+      member as a hard monotone bound (high_f → max(member, obs)).
+      Once obs-high-so-far ≥ strike the contract is settled-certain.
+      This is the largest edge the forecast alone can't see. See
+      src/data/nws_observations.py.
     - Multi-strike ranking: siblings in one event share the per-event
       cap; we defer to the highest-|edge| strike (audit-50.3).
     - Paper-mode override + forward-test gate keep this OFF live money.
 
   NOT YET VALIDATED (the forward test exists to settle these — and
   these are the highest-value places to improve next, roughly ranked):
-    1. T+0 NOWCASTING is the single biggest un-captured edge. As the
-       climatological day progresses, the observed-high-so-far hard-
-       constrains the daily max (if it already hit 78°F, P(high ≥ 78)
-       = 1 regardless of forecast). The ensemble ignores realized obs.
-       Plan: pull the day's hourly OBSERVED temps (Open-Meteo archive /
-       `past_hours`) and fold them in monotonically — for a "≥strike"
-       market, posterior = 1 if obs_max_so_far ≥ strike, else combine
-       remaining-day forecast with the floor. Highest expected $/effort;
-       deferred only because the monotone merge must be exactly right.
-    2. Empirical CALIBRATION (EMOS/NGR) + station bias FIT. The
+    1. Empirical CALIBRATION (EMOS/NGR) + station bias FIT. The
        `--fit-bias` tool exists but needs ≥60 settled days. Once the
        dashboard calibration table (predicted vs realised by decile)
        has data, replace the static POSTERIOR_TAIL_FLOOR + zero-bias
        with a fitted reliability curve. This subsumes both the bias
        prior and the clamp into one data-driven post-processor.
-    3. Edge floors, Kelly fraction (0.20), Le confidence boost/penalty
+    2. Edge floors, Kelly fraction (0.20), Le confidence boost/penalty
        are conservative DESIGN CHOICES, not tuned. Re-tune AFTER ≥30
        settled fills show the realised hit-rate vs posterior calibration.
-    4. The exact Kalshi "greater"/"less" boundary (≥ vs >) is inferred
+    3. The exact Kalshi "greater"/"less" boundary (≥ vs >) is inferred
        from a live probe (audit-50.3), not the rules text. The ½°F
        discretization dominates this ≤0.5°F nuance, but pin it verbatim
        if you can pull the settlement rule.
-    5. Only `high_f` is traded today (KXLOW/KXRAIN/KXSNOW have no live
+    4. Only `high_f` is traded today (KXLOW/KXRAIN/KXSNOW have no live
        Kalshi series — see weather_prefetcher.PREFETCH_VARIABLES).
        Expanding is a one-line append there + a WEATHER_SERIES_PREFIXES
        entry; the rest of the pipeline is variable-generic.
 
-  DATA-SOURCE & FREQUENCY rationale (audit-51): Open-Meteo is the right
-  source — it re-publishes GEFS/ECMWF/ICON/GEM as clean JSON (no GRIB2
-  decode, no auth) and elevation-downscales to the station. We do NOT
-  pull more often than 30 min: the underlying models only run ~4×/day
-  (00/06/12/18Z), so the forecast is unchanged between runs; what moves
-  fast is the market mid, which we already get via the WS book in real
-  time. Faster forecast polling would burn API budget for zero signal.
+  DATA SOURCES — should there be only one? NO (deliberate, audit-52):
+    - FORECAST DISTRIBUTION (our edge vs retail's point estimate):
+      Open-Meteo, which re-publishes a 4-model grand ensemble (GEFS +
+      ECMWF + ICON + GEM) as clean JSON — no GRIB2 decode, no auth, and
+      it elevation-downscales to the station. The multi-model pooling
+      is itself the diversification WITHIN the forecast: no single
+      model can blow up the posterior.
+    - REALIZED TRUTH / nowcast: NWS api.weather.gov observations — the
+      SETTLEMENT source's own data. Using a SECOND, independent vendor
+      for the T+0 path means we are not single-vendor on the highest-
+      confidence trades, and the nowcast is grounded in exactly what
+      settles. (Open-Meteo down → we lose forecasts but obs still flow,
+      and vice-versa; either way we fail-open/closed safely.)
+    A third forecast vendor (direct NOMADS/ECMWF GRIB) was REJECTED:
+    it adds cfgrib/eccodes weight and the grand ensemble already covers
+    model-diversity. Revisit only if Open-Meteo reliability disappoints.
+
+  FREQUENCY (audit-51/52): forecasts are pulled every 30 min — the
+  underlying models only run ~4×/day (00/06/12/18Z) so the forecast is
+  unchanged between runs; what moves fast is the market mid (WS-real-
+  time). Observations are pulled on the SAME 30-min cycle, which is the
+  one input where fresher matters (obs update hourly); the monotone-
+  bound property means a slightly stale same-day obs is still correct.
 
 HOW THIS MODULE STAYS OUT OF FLB'S WAY (structural isolation):
   - FLB excludes KXHIGH/KXLOW/KXRAIN in EXCLUDED_SERIES_PREFIXES, so
@@ -205,8 +220,10 @@ from src.data.nws_station_bias import station_bias
 from src.strategies.base import Strategy
 from src.strategies.weather_config import (
     EDGE_FLOOR_CENTS,
+    ENABLE_T0_NOWCAST,
     KELLY_FRACTION,
     MAX_BOOK_SPREAD,
+    NOWCAST_OBS_MAX_AGE_HOURS,
     LE_CONFIDENCE_BOOST,
     LE_CONFIDENCE_PENALTY,
     LE_WEATHER_SLOPE_SHORT_HORIZON,
@@ -611,6 +628,35 @@ class WeatherEnsembleStrategy(Strategy):
         )
         return max(10, min(cap, int(self.MAX_AGGREGATE_CONTRACTS)))
 
+    # ---- T+0 nowcast ---------------------------------------------------
+
+    def _observed_extreme(self, wt: "WeatherTicker", now: datetime):
+        """Return the cached observed daily extreme for THIS market iff it
+        settles on the current station-local day; else None. Hot-path
+        cache read only (the prefetcher does the NWS network fetch).
+        Fail-OPEN: any error returns None → pure-forecast posterior."""
+        if not ENABLE_T0_NOWCAST:
+            return None
+        if wt.variable not in ("high_f", "low_f"):
+            return None
+        try:
+            from zoneinfo import ZoneInfo
+            from src.strategies.weather_config import timezone_for_station
+            tz = ZoneInfo(timezone_for_station(wt.station))
+            local_today = now.astimezone(tz).date()
+            if wt.valid_date != local_today:
+                return None  # nowcast only applies to the current local day
+            from src.data.nws_observations import read_cached_observed
+            return read_cached_observed(
+                station=wt.station,
+                variable=wt.variable,
+                local_date=wt.valid_date,
+                now=now,
+                max_age_hours=NOWCAST_OBS_MAX_AGE_HOURS,
+            )
+        except Exception:
+            return None
+
     # ---- Domain filter -------------------------------------------------
 
     def domain_filter(self, market: Market) -> bool:
@@ -730,6 +776,28 @@ class WeatherEnsembleStrategy(Strategy):
                 return ()
             if spread > POSTERIOR_MAX_ENSEMBLE_SPREAD_F:
                 return ()
+
+        # Audit-52: T+0 NOWCAST fold-in. For a market settling on the
+        # CURRENT station-local day, the realized daily extreme is already
+        # partly determined — the daily MAX can't fall below the observed
+        # high-so-far (symmetric for MIN). Fold that monotone bound into
+        # every member: high_f → max(member, obs); low_f → min(member, obs).
+        # NB: applied AFTER the spread gate, so a collapsed-by-nowcast
+        # ensemble (obs already past the strike → near-certain) is NOT
+        # skipped by the MIN_SPREAD "no edge" guard — that high-confidence
+        # trade is exactly what we want. Fail-OPEN: no obs → pure forecast.
+        nowcast_obs: Optional[float] = None
+        if wt.variable in ("high_f", "low_f"):
+            obs = self._observed_extreme(wt, now)
+            if obs is not None:
+                nowcast_obs = obs.value_f
+                corrected = tuple(m + float(bias) for m in fc.members)
+                if wt.variable == "high_f":
+                    adj = tuple(max(m, obs.value_f) for m in corrected)
+                else:  # low_f
+                    adj = tuple(min(m, obs.value_f) for m in corrected)
+                # Bias already baked into adj → carry bias_correction=0.
+                fc = _replace(fc, members=adj, bias_correction=0.0)
 
         # Compute posterior P(strike-condition).
         post = _posterior(fc, wt)
@@ -896,7 +964,9 @@ class WeatherEnsembleStrategy(Strategy):
             f"{('-' + str(wt.strike_high)) if wt.strike_high else ''}) "
             f"post={post:.4f} mid={mid} edge={edge:+.4f} "
             f"edge_floor={edge_floor} edge_net={edge_net:+.4f} "
-            f"bias={bias:+.2f} fc_n={fc.n_members} fc_spread={spread:.2f} "
+            f"bias={bias:+.2f} "
+            f"{('nowcast_obs=%.1f ' % nowcast_obs) if nowcast_obs is not None else ''}"
+            f"fc_n={fc.n_members} fc_spread={spread:.2f} "
             f"fc_age_h={fc.age_seconds(now)/3600:.1f} ttr_d={ttr_days:.2f} "
             f"le_adj={le_adjustment:+.2f} conf={conf:.2f} "
             f"providers={','.join(fc.providers)}"
@@ -1049,26 +1119,6 @@ def _clamp_posterior(p: float) -> float:
     return max(floor, min(1.0 - floor, p))
 
 
-def _le_shrink_toward_half(mid: Decimal, slope: float) -> Decimal:
-    """Le's slope correction expressed as a mid → corrected_mid map.
-
-    AUDIT-50.2: this helper is RETAINED for the analytics layer (the
-    dashboard shows what Le's expected truth-price would be on each
-    market) but is NO LONGER USED in the strategy edge calculation —
-    see ``_le_confidence_adjustment`` for the new principled use.
-    Pre-audit-50.2 the strategy applied this to the mid before
-    computing edge, which double-counted: the ensemble is already our
-    best estimate of truth.
-
-    Le's model: ``true_p = 0.5 + slope × (mkt_p - 0.5)`` for weather
-    at short horizons (slope < 1).
-    """
-    mid_f = float(mid)
-    corrected = 0.5 + slope * (mid_f - 0.5)
-    corrected = max(0.01, min(0.99, corrected))
-    return Decimal(str(round(corrected, 4)))
-
-
 def _le_confidence_adjustment(
     *, mid: Decimal, edge: Decimal,
 ) -> float:
@@ -1143,14 +1193,12 @@ def _make_weather_ensemble(runner: object) -> "WeatherEnsembleStrategy":
     pattern. The runner caches the aggregate-position helper with a
     short TTL — same posture as FLB.
 
-    Provider construction: uses ``make_default_provider`` from
-    gfs_ensemble. In the audit-50 cold-start build this returns a
-    CachedFileProvider only (paper mode reads pre-populated forecasts
-    from ``data_cache/weather/``). When the operator wires live GEFS
-    + ECMWF, edit ``make_default_provider`` — the strategy does not
-    need to change.
+    Provider construction: ``make_default_provider`` returns a cache-only
+    ``CachedFileProvider`` (the strategy hot path never blocks on
+    network). The background prefetcher fills the cache with the 4-model
+    grand ensemble; the strategy reads it sub-ms.
     """
-    from src.data.gfs_ensemble import make_default_provider
+    from src.data.ensemble_forecast import make_default_provider
     s = runner.settings
 
     # Aggregate position helper cache — mirror FLB's _flb_aggregate_position_cached

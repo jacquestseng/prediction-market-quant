@@ -10383,6 +10383,7 @@ def _page_weather(query: dict | None = None) -> str:
         ENSEMBLE_MODELS,
         POSTERIOR_TAIL_FLOOR,
         APPLY_LITERATURE_BIAS_PRIORS,
+        ENABLE_T0_NOWCAST,
     )
 
     qs = query or {}
@@ -10568,6 +10569,19 @@ def _page_weather(query: dict | None = None) -> str:
         "LITERATURE" if APPLY_LITERATURE_BIAS_PRIORS else "OFF (fit-only)",
         tone=("warn" if APPLY_LITERATURE_BIAS_PRIORS else "good"),
         sub="bias-off = clean forward test; fitted file always wins",
+    )
+    n_obs_files = cache.get("n_obs_files") or 0
+    obs_age = cache.get("obs_newest_age_hours")
+    obs_age_str = f"{obs_age:.1f}h" if obs_age is not None else "—"
+    cache_cards += _kpi_card(
+        "T+0 nowcast (NWS obs)",
+        ("ON · %d cached" % n_obs_files) if ENABLE_T0_NOWCAST else "OFF",
+        tone=(
+            "good" if (ENABLE_T0_NOWCAST and n_obs_files) else
+            ("warn" if ENABLE_T0_NOWCAST else "muted")
+        ),
+        sub=f"observed daily-high folded into same-day posteriors · "
+            f"newest obs {obs_age_str} (audit-52)",
     )
     body += (
         '<div class="section-title">Ensemble + cache health</div>'

@@ -4,12 +4,13 @@ This module is the SEAM between the strategy and the (heavy, network-
 dependent, GRIB2-decoding) ensemble providers. The strategy talks only
 to ``EnsembleForecast`` instances; the providers below produce them.
 
-Design intent (audit-50, 2026-05-28):
-  - The strategy is independent of how forecasts are sourced. In
-    tests + paper mode we use ``MockEnsembleProvider``; in production
-    a real provider (``CompositeProvider`` over GEFS + ECMWF) fetches
-    live data. This keeps the strategy file pure-Python and testable
-    without cfgrib/eccodes/herbie installed.
+Design intent (audit-50; streamlined audit-52):
+  - The strategy is independent of how forecasts are sourced. In tests
+    we use ``MockEnsembleProvider``; in production the strategy reads a
+    cache-only ``CachedFileProvider`` (via ``make_default_provider``)
+    that a background ``OpenMeteoEnsembleProvider`` fills with the
+    4-model grand ensemble. This keeps the strategy file pure-Python and
+    testable without cfgrib/eccodes/herbie installed.
   - Caching is provider-side, not strategy-side. The strategy expects
     a fresh-enough forecast every call; freshness checks live on the
     forecast object's ``issued_at`` field.
@@ -28,12 +29,11 @@ from __future__ import annotations
 import json
 import math
 import statistics
-import threading
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
-from datetime import date as date_cls, datetime, timedelta, timezone
+from dataclasses import dataclass
+from datetime import date as date_cls, datetime, timezone
 from pathlib import Path
-from typing import Iterable, Literal, Optional
+from typing import Literal, Optional
 
 from src.core.logging import get_logger
 
@@ -153,13 +153,10 @@ class EnsembleProvider(ABC):
     Concrete implementations:
       - ``MockEnsembleProvider`` — deterministic, used in tests.
       - ``CachedFileProvider`` — reads pre-fetched forecasts from
-        ``data_cache/weather/`` so a runner restart doesn't re-download.
-      - ``NomadsGEFSProvider`` — live NOAA NOMADS HTTP pull (in
-        gfs_ensemble.py).
-      - ``ECMWFOpenDataProvider`` — live ECMWF Open Data pull (in
-        ecmwf_open_data.py).
-      - ``CompositeProvider`` — combines multiple providers, weighting
-        members per weather_config.{GEFS,ECMWF}_WEIGHT.
+        ``data_cache/weather/`` (the production hot-path provider).
+      - ``OpenMeteoEnsembleProvider`` (open_meteo_ensemble.py) — the live
+        4-model grand-ensemble fetch run by the background prefetcher,
+        which writes through to the cache the strategy reads.
     """
 
     @abstractmethod
@@ -405,86 +402,22 @@ class CachedFileProvider(EnsembleProvider):
         tmp.replace(path)
 
 
-# ---- Composite provider ----------------------------------------------------
+# ---- Default provider factory ----------------------------------------------
 
 
-class CompositeProvider(EnsembleProvider):
-    """Combine multiple providers into a single ensemble.
+def make_default_provider(*, cache_root: Optional[Path] = None) -> EnsembleProvider:
+    """Construct the production hot-path provider.
 
-    Tries each provider in order; uses the first that returns a forecast,
-    UNLESS ``combine=True``, in which case it unions all members from
-    all returning providers (this is how we get the 82-member GEFS+ECMWF
-    ensemble). Bias correction is taken from the FIRST provider that
-    reports one — composite weighting of bias is not statistically
-    well-defined.
+    The strategy's on_orderbook hot path must NEVER block on network I/O,
+    so the production provider is cache-only (``CachedFileProvider``). The
+    background prefetcher (``OpenMeteoEnsembleProvider`` over the 4-model
+    grand ensemble — see weather_config.ENSEMBLE_MODELS) and the
+    ``pmq weather-prefetch`` CLI write fresh forecasts into
+    ``data_cache/weather/``; the strategy reads them sub-ms.
 
-    A composite is conservatively "fresh" only if ALL contributing
-    forecasts are fresh; the strategy refuses to act on a mixed
-    fresh+stale picture.
+    Tests pass ``MockEnsembleProvider`` directly and don't call this.
     """
-
-    def __init__(
-        self,
-        providers: Iterable[EnsembleProvider],
-        *,
-        combine: bool = True,
-    ) -> None:
-        self.providers = list(providers)
-        self.combine = combine
-        self._lock = threading.Lock()
-
-    def fetch(
-        self,
-        *,
-        station: str,
-        valid_date: date_cls,
-        variable: Variable,
-    ) -> Optional[EnsembleForecast]:
-        if not self.providers:
-            return None
-        with self._lock:
-            results: list[EnsembleForecast] = []
-            for p in self.providers:
-                try:
-                    fc = p.fetch(
-                        station=station,
-                        valid_date=valid_date,
-                        variable=variable,
-                    )
-                except Exception as exc:  # pragma: no cover
-                    logger.warning(
-                        "ensemble_provider_error",
-                        extra={
-                            "provider": type(p).__name__,
-                            "err": f"{type(exc).__name__}: {exc}",
-                        },
-                    )
-                    continue
-                if fc is None:
-                    continue
-                if not self.combine:
-                    return fc
-                results.append(fc)
-            if not results:
-                return None
-            # Combine into a single forecast. Pick the most-recent
-            # issued_at; union all members. Bias correction = mean.
-            combined_members = tuple(m for fc in results for m in fc.members)
-            providers_tag = tuple(
-                p for fc in results for p in fc.providers
-            )
-            # Earliest issued_at — composite freshness = oldest member
-            issued_at = min(fc.issued_at for fc in results)
-            bias = statistics.fmean(fc.bias_correction for fc in results)
-            return EnsembleForecast(
-                station=station,
-                valid_date=valid_date,
-                variable=variable,
-                members=combined_members,
-                issued_at=issued_at,
-                providers=providers_tag,
-                bias_correction=bias,
-            )
+    return CachedFileProvider(root=cache_root) if cache_root else CachedFileProvider()
 
 
 __all__ = [
@@ -493,6 +426,6 @@ __all__ = [
     "EnsembleProvider",
     "MockEnsembleProvider",
     "CachedFileProvider",
-    "CompositeProvider",
+    "make_default_provider",
     "DEFAULT_CACHE_ROOT",
 ]

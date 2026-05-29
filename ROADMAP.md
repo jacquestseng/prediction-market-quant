@@ -1,9 +1,9 @@
 # ROADMAP — prediction-market-quant
 
-**Last updated**: 2026-05-29 (audit-51)
+**Last updated**: 2026-05-29 (audit-52)
 **Owner**: jacquestseng
 **Status of FLB**: LIVE on Kalshi, the validated alpha. Audit-51 closed 3 live exclusion gaps (KXINXU/KXNBATEAMTOTAL/KXNBAOVERTIME).
-**Status of weather_ensemble**: PAPER on Kalshi, hardened in audit-51 — 4-model **grand ensemble** (GEFS+ECMWF+ICON+GEM = 143 members), integer-settlement discretization, posterior humility clamp [0.02,0.98], station-bias OFF (clean forward test), book-quality gate, universe-parse fix (recovers dropped markets). Awaiting 30 settled paper fills + positive CLV to promote. **Top un-captured edge: T+0 observed-temperature nowcasting** (see §4.1).
+**Status of weather_ensemble**: PAPER on Kalshi, feature-complete for forward test. Audit-51 hardening (4-model **grand ensemble** GEFS+ECMWF+ICON+GEM = 143 members, integer-settlement discretization, posterior humility clamp [0.02,0.98], station-bias OFF, book-quality gate, universe-parse fix) + audit-52 **T+0 nowcasting** (NWS observed daily-high folded into same-day posteriors as a monotone bound — the top edge, now DONE) and dead-code streamlining. Two data vendors by design: Open-Meteo (forecast distribution) + NWS api.weather.gov (realized truth). Awaiting 30 settled paper fills + positive CLV to promote. **Next: EMOS/NGR empirical calibration once ≥60 settled days exist.**
 
 ---
 
@@ -180,13 +180,19 @@ edge).
     phantom mid on a broken book.
   - **Universe-parse fix** — pass `market=` so raw-strike-only markets
     aren't silently dropped from the watchlist (recovers volume).
-- **TOP NEXT EDGE — T+0 observed-temperature nowcasting** (deferred,
-  highest $/effort): as the climatological day progresses the observed
-  high-so-far hard-constrains the daily max. Fold Open-Meteo `past_hours`
-  observed temps into the posterior monotonically (P=1 once obs ≥ strike
-  on a "≥" market). Then **EMOS/NGR empirical calibration** + station
-  bias fit once ≥60 settled days exist (subsumes the static clamp + the
-  zero-bias default into one fitted reliability curve).
+- **T+0 nowcasting — DONE (audit-52).** The observed daily high-so-far
+  (NWS api.weather.gov, the settlement source) is folded into every
+  ensemble member as a hard monotone bound on a same-day market:
+  `high_f → max(member, obs)`. Once obs ≥ strike the "≥strike" contract
+  is settled-certain (posterior clamps to 0.98, pricing residual
+  settlement-source risk). Second data vendor by design (see status
+  line). Files: `src/data/nws_observations.py` + obs prefetch in
+  `weather_prefetcher.py` + fold-in in `weather_ensemble.on_orderbook`.
+- **NEXT EDGE — EMOS/NGR empirical calibration** + station-bias fit once
+  ≥60 settled days exist: replace the static POSTERIOR_TAIL_FLOOR +
+  zero-bias default with a fitted reliability curve (subsumes both into
+  one data-driven post-processor). The dashboard calibration table
+  (predicted vs realised by decile) is the input.
 - **What**: strategy at `src/strategies/weather_ensemble.py` trading
   Kalshi `KXHIGH` / `KXLOW` / `KXRAIN` series. Compute
   `P(round(high) crosses strike)` from the grand ensemble; trade when
@@ -207,14 +213,20 @@ edge).
   know GRIB2).
 - **Effort**: 3-5 days for paper-mode emission, +1 week for hardening
   + bias-correction historical fit.
-- **Layout to build**:
+- **Actual layout (as built; streamlined audit-52)**:
   - `src/strategies/weather_ensemble.py` (strategy + MANIFEST)
-  - `src/strategies/weather_config.py` (per-city strikes, thresholds)
-  - `src/data/ecmwf_open_data.py` (GRIB2 ingest)
-  - `src/data/gfs_ensemble.py` (NOMADS ingest)
-  - `src/data/nws_station_bias.py` (one-time historical fit)
-  - `src/backtest/run_weather_ensemble.py` (replay vs settlements)
-  - `tests/test_weather_ensemble.py` (filter chain + signal emission)
+  - `src/strategies/weather_config.py` (allowlist, thresholds, all knobs)
+  - `src/data/ensemble_forecast.py` (EnsembleForecast + providers +
+    `make_default_provider` cache-only hot-path factory)
+  - `src/data/open_meteo_ensemble.py` (live 4-model grand-ensemble fetch)
+  - `src/data/nws_observations.py` (NWS obs → T+0 nowcast, audit-52)
+  - `src/data/nws_station_bias.py` (bias loader; fit gated on data)
+  - `src/live/weather_prefetcher.py` (background forecast + obs prefetch)
+  - `src/backtest/run_weather_ensemble.py` (replay vs settlements;
+    `--fit-bias` once settled history exists)
+  - `tests/test_weather_ensemble.py`
+  - REMOVED audit-52 (dead stubs): `gfs_ensemble.py`, `ecmwf_open_data.py`,
+    `CompositeProvider`, `_le_shrink_toward_half`.
 - **Promotion**: paper override, then 30 settled fills + positive CLV
   per Section J of CLAUDE.md → live.
 
