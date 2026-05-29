@@ -28,11 +28,11 @@ Estimated time: 2–4 hours for a competent strategy + tests.
 `src/strategies/<your_strategy>.py`
 
 ```python
-from src.strategies.base import StrategyBase
+from src.strategies.base import Strategy   # the ABC (NOT "StrategyBase")
 from src.core.domain import Signal
 from src.core.strategy_manifest import StrategyManifest
 
-class YourStrategy(StrategyBase):
+class YourStrategy(Strategy):
     module_id = "your_strategy"
 
     def __init__(self, *, capital_allocation: float = 0.10, ...) -> None:
@@ -124,12 +124,49 @@ Pattern: copy FLB test cases from `tests/test_strategies.py` and
 ## 7. Restart and validate
 
 ```powershell
-pmq stop && pmq start
+pmq restart             # audit-53: now also cycles the dashboard, so
+                        # code changes actually show. (stop+start is fine
+                        # too; restart is the one-shot.)
 pmq strategies          # confirm the new module appears with mode `paper*`
                         # (the `*` indicates the per-module override)
 ```
 
 FLB continues live. The new module quotes paper.
+
+## 7.5. VERIFY AGAINST REAL VENUE DATA (do not skip — audit-54 lesson)
+
+**Passing unit tests is NOT proof the module works.** Weather was
+non-functional for FOUR audits (50→53) while every unit test passed,
+because the tests asserted the parser against the parser's *own
+assumptions* — and the real Kalshi series convention was different
+(`KXHIGHT<CITY>`, not the assumed `KXHIGH<CITY>`). The bug was only
+found by looking at the `market_mids` table (real captured data) by hand.
+
+Before trusting any new module, verify its parsing/universe logic against
+**actual venue responses**, not fixtures you wrote:
+
+1. **Confirm the real ticker/series shape.** Query what the venue actually
+   sends, e.g.:
+   ```
+   venv/Scripts/python.exe -c "import sqlite3; c=sqlite3.connect('db/pmq.sqlite'); \
+   print(sorted({r[0].split('-')[0] for r in c.execute(\"SELECT DISTINCT market_ticker FROM market_mids WHERE market_ticker LIKE 'KX<YOURPREFIX>%'\")}))"
+   ```
+   Make your parser handle exactly those, and add a regression test that
+   pins the *real* shapes (see `test_parse_real_kalshi_kxhight_series`).
+2. **Confirm the universe probe returns markets.** Kalshi's
+   `series_ticker` filter is EXACT-MATCH — probing a base prefix returns
+   nothing. Enumerate the real series (see
+   `weather_config.weather_probe_series_tickers`).
+3. **Confirm the Signal posts at a valid price.** The runner uses
+   `limit_price = qr.fair_value`. `fair_value` MUST be the price you post
+   at (e.g. bid+1¢ for a maker), NOT a "fair value"/posterior — or the
+   order crosses the ask and is rejected (the audit-54 weather bug).
+4. **Watch it actually emit + place in paper.** After restart, confirm
+   rows appear (signals/orders tables, the module's dashboard tab). Zero
+   activity ≠ "no opportunities" — it's usually a parse/price bug.
+
+A captured-real-fixture contract test (`tests/test_real_ticker_contracts.py`)
+exists for the parsers; extend it for your series.
 
 ## 8. Promote to live (when ready)
 

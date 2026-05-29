@@ -142,7 +142,7 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of audit-23.18 (2026-05-13):
 
 - **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq`. Polymarket added as second venue per revised P5.
-- **~30,500 LOC src + 11,000 LOC tests, 834 tests (all passing) as of audit-54.** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~45s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
+- **~57,300 LOC src + 20,500 LOC tests, 839 tests (all passing) as of audit-54b.** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~45s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
 - **Modules** (current optimized config — see `flb_config.py` + `lip_mm_config.py` for tuned constants):
   - **Module 0 lip_mm** — Kalshi-only market maker. Post-at-inside with AS-derived ceiling + skew floor (NOT canonical Avellaneda-Stoikov — see `lip_mm_canonical_form` memory). Cap=15 per market, hard ceiling 2×cap, aggregate 100. **Audit-23.15 EV gates**: two-sided rebate gate (single-sided fills back off to no-rebate score), cross-strike correlation guard (`event_position_fn`), annualized-return gate `MIN_LIP_ANNUALIZED_RETURN_PCT=2%`, realistic `LIP_QUALIFYING_FRACTION=0.65` discount on rebate accrual, hard horizon `MAX_HORIZON_DAYS=45`. Excluded series: sports player props (KXMLBHR/HIT/KS/etc), in-play (KXNHLFIRSTGOAL, KXNBASPREAD), intraday crypto/index, news-driven (KXLLM*, KXALBUMEQUIV), and all daily/weekly/monthly oil+gas (KXAAAGASD/M, KXWTID/M, KXBRENT*).
   - **Module 5 flb_residual** — favorite-longshot residual; **session-19 canonical form: always BUY the favorite side** (no SELL paths). Tuned: favorite band `[0.75, 0.97]`, longshot `[0.03, 0.25]` (audit-26 widened from [0.78, 0.97] / [0.01, 0.22]), max TTR 30d, Kelly 0.25, edge floor $0.003, min annualized EV 5%, min TTR 60min. Per-ticker cap 12, aggregate 200. **Audit-23.16**: per-Bürgi-band realised win rate tracking via `analytics.flb_band_breakdown` — surfaces band-specific underperformance before aggregate kill criterion trips.
@@ -450,6 +450,47 @@ MM earned $0 actual rebate at $100 bankroll" — not a test, but
 load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
+
+- **audit-54b (2026-05-29)** — Post-fix verification sweep (3 parallel
+  audit agents) + forward-test-validity fixes + doc reorg. 839 passing.
+  Agents confirmed audits 51-54 are SOUND (FLB math/exclusions/caps/fill-
+  dedup; weather paper isolation airtight via the `mode=effective_mode`
+  dispatch). Fixes applied:
+  - **Weather forecast staleness was undetectable** (`issued_at=now()`):
+    freshness measured FETCH time, so a live prefetcher always read
+    age≈0 and the MAX_FORECAST_AGE_HOURS gate only caught a fully-dead
+    prefetcher. Now stamps the most-recent 6-hourly MODEL CYCLE boundary
+    → staleness + the calibration `forecast_age_hours` column are honest.
+  - **CachedFileProvider 24h→8h** so a forecast from a now-inactive
+    station ages out instead of lingering tradeable.
+  - **Extreme-market guard** (`WEATHER_MIN/MAX_MARKET_MID` 0.10/0.90):
+    weather emissions were dominated by tail-priced markets (mid 0.015/
+    0.935) where an uncalibrated ensemble edge is least trustworthy and
+    the posterior clamp doesn't protect (posterior mid-range, MARKET
+    extreme) — they'd poison the forward-test CLV. Skipped unless nowcast-
+    certain. Relax once bias/EMOS calibration lands.
+  - **Per-module paper defense-in-depth** in `execution._place_real`:
+    the venue gates key on GLOBAL mode, so they don't protect a paper-
+    OVERRIDDEN module under KALSHI_MODE=live — weather's isolation rested
+    solely on the dispatch. Now `_place_real` re-resolves the per-module
+    effective mode and refuses a real order for any paper-overridden
+    module. (Verified weather only simulates paper on the live book.)
+  - **M3 follow-up**: `enforce_caps` no longer double-counts realised
+    P&L (already in the cash balance) when the real balance is available.
+  - **Contract-test layer** (`tests/test_real_ticker_contracts.py`):
+    pins REAL captured Kalshi ticker shapes (the systemic gap that let
+    weather be non-functional for 4 audits while unit tests passed).
+    docs/ADD_STRATEGY.md §7.5 codifies "verify against real venue data."
+  - **Doc reorg**: ADD_STRATEGY base-class fix (Strategy not StrategyBase)
+    + `pmq restart`; OPERATIONS.md live-gate + promotion flow corrected to
+    the forward-test gate (the old "30 calendar days + backtest" / `cli
+    promote` text was dangerously stale in the runbook); CLAUDE.md LOC
+    (30.5k→57.3k); registry.py stale Mock-provider comment.
+  - **DEFERRED tech-debt (documented, not urgent):** split
+    `project_dashboard.py` (12.7k LOC) into `src/live/dashboard/` per-tab;
+    extract runner per-strategy cache helpers; trim the CLAUDE.md
+    changelog (≤audit-40 → archive); remove vestigial `scanner_yes_bid`
+    param. None affect correctness.
 
 - **audit-54 (2026-05-29)** — Deep project bug sweep: weather was NON-
   FUNCTIONAL (2 bugs), FLB money-loss selection fix, + 4 correctness

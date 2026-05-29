@@ -391,6 +391,25 @@ from decimal import Decimal as _Decimal
 MAX_BOOK_SPREAD: _Decimal = _Decimal("0.20")
 
 
+# ---- Extreme-market guard (audit-54b) -------------------------------------
+#
+# During the forward-test phase (station bias OFF + no EMOS calibration
+# yet), SKIP markets priced at the extremes (mid < MIN or > MAX) UNLESS the
+# trade is nowcast-certain (the observed daily high has already determined
+# the outcome). Rationale: at a 1.5¢ market, an uncalibrated ensemble
+# claiming 36% is far more likely uncorrected ensemble bias than a real
+# 34¢ edge — and the posterior clamp does NOT protect, because the
+# POSTERIOR is mid-range while the MARKET is the extreme. Le's thesis
+# (retail ignores ensemble dispersion) bites hardest on MID-priced markets
+# where dispersion actually moves the answer. Without this guard the
+# forward-test CLV would be dominated by extreme-market bets whose edge is
+# the least trustworthy thing the strategy computes. Relax (toward 0.02/
+# 0.98, matching the posterior clamp) once station bias is fitted + EMOS
+# calibration lands and we trust the tail probabilities.
+WEATHER_MIN_MARKET_MID: _Decimal = _Decimal("0.10")
+WEATHER_MAX_MARKET_MID: _Decimal = _Decimal("0.90")
+
+
 # ---- T+0 nowcasting (audit-52) --------------------------------------------
 #
 # For a market settling on the CURRENT station-local day, fold the realized
@@ -587,6 +606,8 @@ __all__ = [
     "ENSEMBLE_MODELS",
     "POSTERIOR_TAIL_FLOOR",
     "MAX_BOOK_SPREAD",
+    "WEATHER_MIN_MARKET_MID",
+    "WEATHER_MAX_MARKET_MID",
     "ENABLE_T0_NOWCAST",
     "NOWCAST_OBS_MAX_AGE_HOURS",
     "LE_WEATHER_SLOPE_SHORT_HORIZON",

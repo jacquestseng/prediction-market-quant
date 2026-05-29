@@ -236,6 +236,8 @@ from src.strategies.weather_config import (
     POSTERIOR_MIN_ENSEMBLE_SPREAD_F,
     POSTERIOR_TAIL_FLOOR,
     QUOTE_REFRESH_SECONDS,
+    WEATHER_MIN_MARKET_MID,
+    WEATHER_MAX_MARKET_MID,
     CITY_STATION_MAP,
     WEATHER_SERIES_PREFIXES,
     edge_floor_for_horizon,
@@ -829,6 +831,26 @@ class WeatherEnsembleStrategy(Strategy):
         # and small edges are high-quality.
         edge_floor = edge_floor_for_horizon(ttr_days)
         if abs(edge) < edge_floor:
+            return ()
+
+        # Audit-54b: extreme-market guard. Skip markets priced at the
+        # extremes (where an uncalibrated ensemble edge is least
+        # trustworthy and the posterior clamp doesn't protect — the
+        # POSTERIOR is mid-range, the MARKET is extreme) UNLESS the trade
+        # is nowcast-certain (the observed high already determined the
+        # outcome, so the edge is realized, not a bias artifact). This
+        # keeps the high-confidence cash-flow trades while preventing the
+        # forward-test CLV from being dominated by tail bets.
+        nowcast_certain = (
+            nowcast_obs is not None
+            and (
+                post <= POSTERIOR_TAIL_FLOOR + 1e-9
+                or post >= 1.0 - POSTERIOR_TAIL_FLOOR - 1e-9
+            )
+        )
+        if not nowcast_certain and (
+            mid < WEATHER_MIN_MARKET_MID or mid > WEATHER_MAX_MARKET_MID
+        ):
             return ()
 
         # Determine direction + price.

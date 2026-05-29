@@ -330,7 +330,12 @@ class CachedFileProvider(EnsembleProvider):
         self,
         *,
         root: Optional[Path] = None,
-        max_age_hours: float = 24.0,
+        # Audit-54b: 8h (was 24h) to match the strategy's
+        # MAX_FORECAST_AGE_HOURS. Combined with the model-cycle issued_at
+        # stamp, a forecast from a now-inactive station (dropped from the
+        # live set) ages out of the cache instead of lingering 24h and
+        # being tradeable. Belt to the strategy's own freshness check.
+        max_age_hours: float = 8.0,
     ) -> None:
         self.root = root or DEFAULT_CACHE_ROOT
         self.max_age_hours = max_age_hours

@@ -355,11 +355,23 @@ def _parse_openmeteo(
     if not members_out:
         return None
 
-    # Use the model run time as issued_at. Open-Meteo's
-    # `generationtime_ms` doesn't include the model-run timestamp
-    # directly, so use UTC now (forecasts are typically fresh seconds
-    # after model availability).
-    issued_at = datetime.now(timezone.utc)
+    # AUDIT-54b FIX: stamp issued_at with the most-recent 6-hourly MODEL
+    # CYCLE boundary (00/06/12/18Z) ≤ now, NOT raw now(). The models only
+    # run every 6h, so the forecast's true age is "time since the cycle",
+    # and a maker that prefetches every 30 min would otherwise ALWAYS read
+    # age≈0 — defeating the MAX_FORECAST_AGE_HOURS staleness gate (it would
+    # only catch a fully-dead prefetcher, never genuinely old model data)
+    # and making the weather_forecasts.forecast_age_hours column
+    # meaningless for calibration. Flooring to the cycle makes both
+    # honest: a live prefetcher re-stamps to the new cycle every 6h; a dead
+    # one lets age cross 8h and the strategy fails-CLOSED. (Open-Meteo
+    # doesn't expose the exact model-run timestamp, so the cycle floor is
+    # the conservative proxy; it can still under-detect Open-Meteo serving
+    # a stale cycle — a rarer, separate concern.)
+    _now = datetime.now(timezone.utc)
+    issued_at = _now.replace(
+        hour=(_now.hour // 6) * 6, minute=0, second=0, microsecond=0,
+    )
     return EnsembleForecast(
         station=station,
         valid_date=valid_date,

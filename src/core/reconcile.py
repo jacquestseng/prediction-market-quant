@@ -1013,18 +1013,26 @@ async def enforce_caps(client: KalshiClient) -> int:
     # cap-breach sweep computed per-event caps 2-3x too large (vs real
     # ~$456 equity) and under-cancelled breaching resting orders. This
     # matches the runner's order-time cap basis (dynamic equity ≈ cash).
+    # Audit-54b: when the REAL live balance is available it ALREADY
+    # reflects settled realised P&L (the venue settles winnings into cash),
+    # so we must NOT re-add cum_realised — that double-counts (the runner's
+    # dynamic_bankroll deliberately doesn't re-add it either). Only the
+    # static cold-start fallback (bankroll_for) needs +cum, since it's a
+    # fixed config number with no P&L baked in.
     _bal = db.latest_live_balance_usd(venue="kalshi")
-    bankroll = _bal if _bal is not None else Decimal(str(s.bankroll_for("live")))
-    cum = Decimal("0")
-    try:
-        for p in list_positions(include_closed=True, mode_filter="live"):
-            if p.realised_pnl_usd is not None:
-                cum += p.realised_pnl_usd
-            elif p.partial_realised_pnl_usd is not None:
-                cum += p.partial_realised_pnl_usd
-    except Exception:
-        pass
-    bankroll = bankroll + cum
+    if _bal is not None:
+        bankroll = _bal
+    else:
+        cum = Decimal("0")
+        try:
+            for p in list_positions(include_closed=True, mode_filter="live"):
+                if p.realised_pnl_usd is not None:
+                    cum += p.realised_pnl_usd
+                elif p.partial_realised_pnl_usd is not None:
+                    cum += p.partial_realised_pnl_usd
+        except Exception:
+            pass
+        bankroll = Decimal(str(s.bankroll_for("live"))) + cum
     per_event_cap = (
         bankroll * Decimal(str(s.per_event_cap_pct))
     ).quantize(Decimal("0.01"))

@@ -775,7 +775,36 @@ class ExecutionLayer:
         only (no demo environment per CLAUDE.md P5/P6). A future bug or
         refactor in the venue client cannot bypass this layer.
         """
+        # AUDIT-54b: PER-MODULE defense-in-depth. The venue gates below
+        # key on the GLOBAL mode, so they do NOT protect a paper-OVERRIDDEN
+        # module (e.g. weather_ensemble) running while KALSHI_MODE=live —
+        # that isolation rests entirely on the place() dispatch
+        # (mode=effective_mode → _place_paper). Re-resolve the per-module
+        # effective mode HERE so a paper-overridden module can NEVER place
+        # a real order even if the dispatch were ever bypassed. This is the
+        # second layer the operator relies on for "weather only simulates."
         order_venue = getattr(order, "venue", "kalshi")
+        try:
+            from src.core.module_modes import effective_mode_for_module
+            _venue_default = (
+                self.settings.polymarket_mode
+                if order_venue == "polymarket" else self.settings.mode
+            )
+            _eff = effective_mode_for_module(
+                module_id=module_id, venue_default_mode=_venue_default,
+            )
+            if _eff not in ("live", "demo"):
+                raise ModeViolation(
+                    f"_place_real reached for module={module_id!r} whose "
+                    f"effective mode is {_eff!r} (paper override). Refusing "
+                    f"to place a REAL order — per-module paper isolation."
+                )
+        except ModeViolation:
+            raise
+        except Exception:
+            # Never let the guard's own failure open a hole; if mode
+            # resolution errors, fall through to the venue gates below.
+            pass
         if order_venue == "kalshi":
             if self.settings.mode not in ("live", "demo"):
                 raise ModeViolation(

@@ -55,9 +55,10 @@ from src.strategies.cross_venue import (
 # Audit-50 (2026-05-28): weather_ensemble (Module 12) added — Tier 1
 # pick per ROADMAP.md §4.1. Ships in paper mode via the override
 # pre-installed at logs/module_modes.json. The strategy is independent
-# of which ensemble provider is wired (see src/data/ensemble_forecast.py);
-# paper-mode validation runs against MockEnsembleProvider until live
-# GEFS/ECMWF fetchers come online.
+# of which ensemble provider is wired (see src/data/ensemble_forecast.py).
+# Audit-51 shipped the LIVE 4-model grand ensemble via Open-Meteo
+# (open_meteo_ensemble.py); audit-54 fixed the ticker convention so it
+# actually trades real markets. Tests use MockEnsembleProvider.
 ALL_MANIFESTS: tuple[StrategyManifest, ...] = (
     LIP_MM_MANIFEST,
     FLB_RESIDUAL_MANIFEST,

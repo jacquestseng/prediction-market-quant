@@ -665,11 +665,20 @@ to find pid, focus the parent terminal, Ctrl+C). Or set
 | `live` | PROD | real orders | requires P6.c gate |
 
 To change mode, set `KALSHI_MODE=demo` (or live) in the shell or in
-`.env` and restart the supervisor. The runner refuses `live` mode
-unless:
+`.env` and restart the supervisor. The runner refuses `live` mode (rc=86)
+unless the **forward-test gate (CLAUDE.md P6.c)** passes for every active
+forward-test-gated module on that venue:
 
-- `logs/paper/` contains 30 distinct calendar days of session logs, AND
-- a positive-return backtest exists for every active module.
+- **≥30 settled PAPER fills**, AND
+- **positive average CLV per contract** on those fills.
+
+(Audit-23.8 REMOVED the old "30 calendar days of session logs + positive
+backtest" gate — neither measured execution edge. The gate now reads the
+SQLite `fills` table directly. cme_macro is exempt — `forward_test_gated=
+False`, gated by the 5-FOMC-miss kill criterion instead. Run
+`pmq readiness --mode=live` to check; the runner re-checks at startup.
+Escape hatch: `PMQ_FORWARD_TEST_GATE_OVERRIDE=<module>` fires a CRITICAL
+alert + banner.)
 
 ---
 
@@ -818,25 +827,34 @@ truly stuck**; this loses everything since the snapshot.
 
 ---
 
-## Promoting a module
+## Promoting a module (current process — audit-54b)
 
-To go from `paper` to `demo`:
+Promotion is PER-MODULE via the `module_modes.json` override, not a
+global `demo`/`live` flip. There is no `src.cli promote` command (that
+was a pre-audit-24 design). The flow:
 
-1. `python -m src.cli promote MODULE` returns "ELIGIBLE".
-2. Set `KALSHI_MODE=demo` in `.env`.
-3. Restart supervisor.
-4. Watch the dashboard for one cycle to confirm the order_group_id is
-   created and orders carry it.
+1. **Paper forward-test.** New modules ship with a `paper` override
+   (`pmq set-module-mode <module> paper`), so even under `KALSHI_MODE=
+   live` they route through the paper simulator. They accrue paper fills
+   against the LIVE book.
+2. **Check the gate.** `pmq readiness --mode=live` reports each module's
+   forward-test status: needs **≥30 settled paper fills + positive avg
+   CLV per contract** (P6.c). The module's dashboard tab shows progress
+   (e.g. `/weather` → X/30).
+3. **Promote.** When the gate passes: `pmq clear-module-mode <module>`
+   then `pmq restart`. The runner re-checks the gate at startup and
+   refuses (rc=86) if it doesn't pass. Log the decision in
+   `notes/decisions.md`.
+4. **Watch the first live cycle** in real time.
 
-To go from `demo` to `live` (real money):
+Escape hatch (small-bankroll first-live): `PMQ_FORWARD_TEST_GATE_OVERRIDE=
+<module>` in `.env` bypasses the gate for that module — fires a CRITICAL
+alert + red banner every startup. The real safety net then is the
+bankroll cap + daily-loss kill switch.
 
-1. Two consecutive weeks of green demo runs.
-2. `python -m src.cli promote MODULE` still ELIGIBLE.
-3. Log the decision in `notes/decisions.md` with date and rationale.
-4. Set `KALSHI_MODE=live` in `.env`.
-5. Restart supervisor.
-6. Watch the FIRST cycle in real time — the supervisor's restart
-   logic is your friend, but a buggy live deploy can lose money fast.
+(Kalshi `demo` mode still exists for testing order plumbing with fake
+money, but it's not part of the standard promotion path — paper-against-
+live-book is the validated forward test.)
 
 ---
 
