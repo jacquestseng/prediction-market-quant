@@ -86,11 +86,21 @@ function pmq {
                 $remaining | ForEach-Object { Write-Host "  PID $($_.ProcessId)  $($_.CommandLine.Substring(0, [Math]::Min(60, $_.CommandLine.Length)))" }
             }
             # Defensive: also clear the PID lock file in case stop's
-            # cleanup raced.
+            # cleanup raced. (The runner's own _runner.pid lock is left
+            # alone — its atomic stale-reclaim handles a crashed holder;
+            # clearing it while a runner lives would defeat the guard.)
             $pidFile = Join-Path $proj "logs\_supervisor.pid"
             if (Test-Path $pidFile) { Remove-Item $pidFile -Force -ErrorAction SilentlyContinue }
             Start-Sleep -Seconds 2
             & $MyInvocation.MyCommand.Name "start"
+            # Audit-53: ALSO cycle the dashboard. Pre-fix, `pmq restart`
+            # only restarted supervisor+runner, so DASHBOARD CODE changes
+            # (new tabs, KPI cards, etc.) never appeared after a restart —
+            # the operator saw "it's not updating" because the long-lived
+            # dashboard process kept serving stale code. The dashboard
+            # holds no trading state (read-only over the DB), so cycling
+            # it is safe and makes a restart reflect ALL code changes.
+            & $MyInvocation.MyCommand.Name "dashboard"
         }
         "stop" {
             # Graceful shutdown via sentinel file (Windows can't deliver
@@ -124,9 +134,17 @@ function pmq {
                 Write-Host "Supervisor + runner exited gracefully."
             } else {
                 Write-Host "Graceful timeout - force-killing remaining processes." -ForegroundColor Yellow
+                # Audit-53: TREE-kill (taskkill /T) so a venv launcher
+                # stub's base-python child can't be orphaned (the
+                # "restart doesn't update" bug — an orphaned runner kept
+                # trading old code). Kill SUPERVISORS first so they stop
+                # respawning the runner, then runners.
+                $supKill = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.supervisor*" }
+                $supKill | ForEach-Object { & taskkill /F /T /PID $_.ProcessId 2>$null | Out-Null }
+                Start-Sleep -Milliseconds 500
                 $stragglers = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.supervisor*" -or $_.CommandLine -like "*src.live.runner*" }
                 if ($stragglers) {
-                    $stragglers | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+                    $stragglers | ForEach-Object { & taskkill /F /T /PID $_.ProcessId 2>$null | Out-Null }
                     # Audit-46: wait for the force-killed PIDs to
                     # actually vanish from the process list. Windows
                     # marks them terminated immediately but the

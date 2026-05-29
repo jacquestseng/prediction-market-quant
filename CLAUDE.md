@@ -142,7 +142,7 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of audit-23.18 (2026-05-13):
 
 - **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq`. Polymarket added as second venue per revised P5.
-- **~30,500 LOC src + 11,000 LOC tests, 827 tests (all passing) as of audit-52.** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~45s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
+- **~30,500 LOC src + 11,000 LOC tests, 833 tests (all passing) as of audit-53.** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~45s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
 - **Modules** (current optimized config — see `flb_config.py` + `lip_mm_config.py` for tuned constants):
   - **Module 0 lip_mm** — Kalshi-only market maker. Post-at-inside with AS-derived ceiling + skew floor (NOT canonical Avellaneda-Stoikov — see `lip_mm_canonical_form` memory). Cap=15 per market, hard ceiling 2×cap, aggregate 100. **Audit-23.15 EV gates**: two-sided rebate gate (single-sided fills back off to no-rebate score), cross-strike correlation guard (`event_position_fn`), annualized-return gate `MIN_LIP_ANNUALIZED_RETURN_PCT=2%`, realistic `LIP_QUALIFYING_FRACTION=0.65` discount on rebate accrual, hard horizon `MAX_HORIZON_DAYS=45`. Excluded series: sports player props (KXMLBHR/HIT/KS/etc), in-play (KXNHLFIRSTGOAL, KXNBASPREAD), intraday crypto/index, news-driven (KXLLM*, KXALBUMEQUIV), and all daily/weekly/monthly oil+gas (KXAAAGASD/M, KXWTID/M, KXBRENT*).
   - **Module 5 flb_residual** — favorite-longshot residual; **session-19 canonical form: always BUY the favorite side** (no SELL paths). Tuned: favorite band `[0.75, 0.97]`, longshot `[0.03, 0.25]` (audit-26 widened from [0.78, 0.97] / [0.01, 0.22]), max TTR 30d, Kelly 0.25, edge floor $0.003, min annualized EV 5%, min TTR 60min. Per-ticker cap 12, aggregate 200. **Audit-23.16**: per-Bürgi-band realised win rate tracking via `analytics.flb_band_breakdown` — surfaces band-specific underperformance before aggregate kill criterion trips.
@@ -450,6 +450,44 @@ MM earned $0 actual rebate at $100 bankroll" — not a test, but
 load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
+
+- **audit-53 (2026-05-29)** — "`pmq restart` doesn't update" root cause +
+  single-instance hardening. 833/833 passing (+6 lock tests).
+
+  **ROOT CAUSE of "restart doesn't update": `pmq restart` never cycled
+  the DASHBOARD.** It restarted supervisor+runner only (dashboard is a
+  separate process tree), so the long-lived dashboard kept serving STALE
+  CODE — new tabs/KPI cards from a deploy never appeared after a restart,
+  reading as "it's not updating." Fix: `pmq restart` now also runs
+  `pmq dashboard` (the dashboard is read-only over the DB, no trading
+  state, so cycling it is safe). Runner code DID reload on restart all
+  along (proven: the new `_runner.pid` lock is held by the live runner).
+
+  **Single-instance hardening (defense in depth).** A new atomic
+  `src/core/singleton_lock.py` (O_CREAT|O_EXCL + cross-platform PID
+  liveness + stale reclaim, biased to refuse on ambiguity so a live
+  account is NEVER double-traded):
+  - **Runner lock** (`logs/_runner.pid`, NEW) — the runner had NO
+    single-instance guard; now only one runner can ever trade. A live
+    holder → refuse with rc=87 + CRITICAL alert instead of silent
+    double-trading.
+  - **Supervisor lock** rewritten from the old non-atomic
+    check-then-write (a real TOCTOU race) to the atomic primitive.
+  - `pmq stop`/`restart` force-kill now uses `taskkill /F /T` (tree
+    kill), supervisor-first, so a venv launcher-stub's base-python
+    child can't be orphaned.
+
+  **Honest note on the investigation:** a suspected "duplicate
+  supervisor" condition was chased first; it turned out the apparent
+  doubling was (a) the normal Windows venv `python.exe` stub+base PID
+  pair — one logical process shows as two PIDs — and (b) a diagnostic
+  filter (`-match 'src.live'`) self-matching the investigator's own
+  shells. There was NOT a second trading bot. The locks above are still
+  correct hardening (the supervisor TOCTOU race and the total absence of
+  a runner lock were real gaps), kept on their own merit. A healthy
+  single instance = 6 `python.exe` PIDs (sup/run/dash × stub+base);
+  filter on `Name='python.exe' -and CommandLine -like '*-m src.live.*'`
+  to count true bot processes.
 
 - **audit-52 (2026-05-29)** — Weather Module 12 feature-completion +
   streamlining (operator: "finish all that's left on the roadmap; build

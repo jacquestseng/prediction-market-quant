@@ -5655,6 +5655,39 @@ def main() -> int:
     ap.add_argument("--max-seconds", type=int, default=0, help="0 = run forever")
     args = ap.parse_args()
 
+    # Audit-53: atomic single-instance lock. The real safety net against
+    # the duplicate-supervisor / orphaned-runner failure mode — only ONE
+    # runner may ever trade the live Kalshi account, regardless of how
+    # many supervisors or `pmq start` races spawn a runner. A stale lock
+    # (dead PID) is reclaimed automatically; a LIVE holder makes us refuse
+    # with rc=87 so the operator (and supervisor logs) see the conflict
+    # instead of silently double-trading.
+    from pathlib import Path as _Path
+    from src.core.config import LOGS_DIR
+    from src.core import singleton_lock
+    _runner_lock = _Path(LOGS_DIR) / "_runner.pid"
+    _ok, _holder = singleton_lock.acquire(_runner_lock)
+    if not _ok:
+        msg = (
+            f"runner_singleton_refused: another runner (pid={_holder}) "
+            f"already holds {_runner_lock}. Refusing to start a SECOND "
+            f"runner on the same account. If no runner is actually "
+            f"running, delete {_runner_lock} and retry."
+        )
+        logger.critical(msg)
+        print(f"[runner] {msg}", file=sys.stderr, flush=True)
+        try:
+            from src.core.db import insert_alert
+            insert_alert(
+                severity="critical",
+                code="runner_singleton_refused",
+                message=msg,
+                payload={"holder_pid": _holder},
+            )
+        except Exception:
+            pass
+        return 87
+
     runner = Runner()
     _install_sigint(runner)
 
@@ -5680,6 +5713,12 @@ def main() -> int:
         # JSONL before we propagate the non-zero exit.
         logger.exception("runner_unhandled_exception")
         return 1
+    finally:
+        # Audit-53: release the single-instance lock so the supervisor's
+        # next restart (or a manual `pmq start`) acquires it cleanly. A
+        # hard crash that skips this is handled by the stale-PID reclaim
+        # in singleton_lock.acquire.
+        singleton_lock.release(_runner_lock)
     return 0
 
 

@@ -1380,41 +1380,29 @@ def _pid_alive(pid: int) -> bool:
 def _acquire_supervisor_lock() -> bool:
     """Try to claim SUPERVISOR_LOCK_PATH. Returns True on success.
 
-    Audit-22 P0: prevents two supervisors → two runners → double-fill on
-    the same Kalshi account. Stale lock (dead PID) is reclaimed.
+    Audit-22 P0 / audit-53: prevents two supervisors → two runners →
+    double-fill on the same Kalshi account. Now uses the ATOMIC
+    ``singleton_lock`` (O_CREAT|O_EXCL) instead of the old non-atomic
+    check-then-write, which had a TOCTOU race that let two near-
+    simultaneous launches both win. Stale lock (dead PID) is reclaimed.
+    The runner ALSO holds its own atomic lock (defense in depth) so even
+    a supervisor-lock miss can't produce two trading runners.
     """
-    SUPERVISOR_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
-    if SUPERVISOR_LOCK_PATH.exists():
-        try:
-            existing_pid = int((SUPERVISOR_LOCK_PATH.read_text() or "0").strip())
-        except (ValueError, OSError):
-            existing_pid = 0
-        if existing_pid and existing_pid != os.getpid() and _pid_alive(existing_pid):
-            print(
-                f"[supervisor] another supervisor is running (pid={existing_pid}). "
-                f"Refusing to start. If this is wrong, delete {SUPERVISOR_LOCK_PATH}.",
-                flush=True,
-            )
-            return False
-    try:
-        SUPERVISOR_LOCK_PATH.write_text(str(os.getpid()), encoding="utf-8")
-        return True
-    except OSError as e:
-        print(f"[supervisor] could not write lockfile: {e}", flush=True)
-        return False
+    from src.core import singleton_lock
+    ok, holder = singleton_lock.acquire(SUPERVISOR_LOCK_PATH)
+    if not ok:
+        print(
+            f"[supervisor] another supervisor holds {SUPERVISOR_LOCK_PATH} "
+            f"(pid={holder}). Refusing to start. If no supervisor is "
+            f"actually running, delete that file.",
+            flush=True,
+        )
+    return ok
 
 
 def _release_supervisor_lock() -> None:
-    try:
-        if SUPERVISOR_LOCK_PATH.exists():
-            try:
-                pid = int((SUPERVISOR_LOCK_PATH.read_text() or "0").strip())
-            except (ValueError, OSError):
-                pid = 0
-            if pid == os.getpid() or pid == 0:
-                SUPERVISOR_LOCK_PATH.unlink()
-    except OSError:
-        pass
+    from src.core import singleton_lock
+    singleton_lock.release(SUPERVISOR_LOCK_PATH)
 
 
 def main() -> int:
