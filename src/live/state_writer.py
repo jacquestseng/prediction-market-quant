@@ -253,9 +253,28 @@ DISABLED_BY_DESIGN = frozenset({
 def _module_metrics(*, days: int = 30) -> dict[str, dict]:
     out: dict[str, dict] = {}
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    # Audit-56b: scope each module's STATE.md metrics to its EFFECTIVE
+    # mode (mirrors daily/weekly reports + the /strategies dashboard).
+    # Otherwise a paper-override module's paper metrics blend with live
+    # FLB on the operator's primary at-a-glance surface, and any module
+    # with mixed-mode history silently blends.
+    try:
+        from src.core.module_modes import effective_mode_for_module as _eff
+        from src.core.config import get_settings as _gs
+        _venue_default = str(_gs().mode or "paper")
+    except Exception:
+        _eff = None  # type: ignore[assignment]
+        _venue_default = "paper"
     for mid in _REPORTED_MODULES:
         try:
-            df = fills_dataframe(module_id=mid, since=cutoff)
+            _mid_mode = (
+                _eff(module_id=mid, venue_default_mode=_venue_default)
+                if _eff is not None else None
+            )
+        except Exception:
+            _mid_mode = None
+        try:
+            df = fills_dataframe(module_id=mid, since=cutoff, mode=_mid_mode)
         except Exception:
             continue
         if df is None or df.empty:

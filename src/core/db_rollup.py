@@ -33,6 +33,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from typing import Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
@@ -95,6 +96,73 @@ def _signed_pnl(action: str, side: str, qty: int, fill_price: Decimal, fee: Deci
     return sign * notional - fee
 
 
+def realised_by_day(
+    module_id: str,
+    *,
+    mode: Optional[str] = None,
+    since_iso: Optional[str] = None,
+) -> dict[str, dict]:
+    """Per-settlement-day realised P&L + win count for a module,
+    computed ON-THE-FLY from fills + market_resolutions, optionally
+    filtered by `mode`.
+
+    Audit-56: this is the MODE-AWARE source the kill-criteria use. The
+    `daily_pnl` rollup table has no mode column, so a module with both
+    paper and live history would otherwise blend modes into the
+    auto-disable decision (P6 violation). Computing here from `fills`
+    (which carries `mode`) with the SAME ``_realised_pnl`` the rollup
+    uses gives identical numbers for a single-mode module while keeping
+    paper and live cleanly separable. Also unbounded by the rollup's
+    materialize window, so the 8-week kill criterion sees the full 8
+    weeks (the rollup only materialised ~30 days).
+
+    Returns ``{day: {"pnl": float, "n": int, "wins": int}}`` where a
+    "win" is a settled fill with positive realised P&L (matches the
+    rollup's hit-rate definition).
+    """
+    where = ["f.module_id = ?"]
+    params: list = [module_id]
+    if mode:
+        where.append("f.mode = ?")
+        params.append(mode)
+    if since_iso:
+        where.append("date(COALESCE(r.settled_ts, f.ts)) >= ?")
+        params.append(since_iso)
+    sql = (
+        "SELECT COALESCE(r.settled_ts, f.ts) AS settle_ts, "
+        "       f.action, f.side, f.qty, f.fill_price, f.fee, "
+        "       r.settlement_value_cents, r.market_result "
+        "  FROM fills f "
+        "  LEFT JOIN market_resolutions r "
+        "         ON r.market_ticker = f.market_ticker "
+        " WHERE " + " AND ".join(where)
+    )
+    out: dict[str, dict] = {}
+    with cursor() as c:
+        c.execute(sql, params)
+        rows = c.fetchall()
+    for r in rows:
+        if r["settlement_value_cents"] is None or r["market_result"] is None:
+            continue
+        day = (r["settle_ts"] or "")[:10]
+        if not day:
+            continue
+        try:
+            pnl = _realised_pnl(
+                action=r["action"], side=r["side"], qty=int(r["qty"]),
+                fill_price=Decimal(r["fill_price"]), fee=Decimal(r["fee"]),
+                settlement_value_cents=int(r["settlement_value_cents"]),
+            )
+        except (TypeError, ValueError, ArithmeticError):
+            continue
+        e = out.setdefault(day, {"pnl": 0.0, "n": 0, "wins": 0})
+        e["pnl"] += float(pnl)
+        e["n"] += 1
+        if pnl > 0:
+            e["wins"] += 1
+    return out
+
+
 def materialize(*, since_days: int = 30) -> dict[str, int]:
     """Recompute daily_pnl rows for the last N days.
 
@@ -108,21 +176,19 @@ def materialize(*, since_days: int = 30) -> dict[str, int]:
     had a row but the new (settlement-aware) rollup does not still
     show the stale value.
 
-    KNOWN LIMITATION (audit-56, deferred): the daily_pnl table has NO
-    `mode` column (PK = (date, module_id)), so this rollup blends paper
-    and live realised P&L for a module that has BOTH in its history.
-    Readers that need mode separation (the dashboard equity/risk charts,
-    /strategies + report metric tables) instead compute on-the-fly from
-    `fills` with a mode filter (shared._daily_pnl_rows_filtered /
-    fills_dataframe(mode=...)). The kill-criteria weekly Sortino/hit-rate
-    helpers still read this table by module_id only — currently SAFE
-    because every module is single-mode today (FLB all-live, weather
-    all-paper, lip_mm all-live-but-disabled), so no kill decision is
-    contaminated. The correct fix (add `mode` to the PK + thread it
-    through db_rollup, kill_criteria, and these readers, handling
-    lip_mm's live-fills/paper-criterion mismatch) is a focused change
-    held out of the audit-56 wave to avoid rushing the live auto-disable
-    path. See CLAUDE.md changelog audit-56.
+    BY DESIGN (audit-56): the daily_pnl table is a MODE-BLIND diagnostic
+    rollup — it has no `mode` column (PK = (date, module_id)), so a
+    module with BOTH paper and live history sums both here. Every
+    correctness-critical or mode-scoped consumer reads MODE-AWARE data
+    elsewhere instead of this table:
+      - kill-criteria (auto-disable) → ``realised_by_day(mode=...)`` (on
+        the fly from fills, filtered by each module's effective mode);
+      - dashboard equity/risk charts → shared._daily_pnl_rows_filtered;
+      - /strategies + report metric tables → fills_dataframe(mode=...).
+    This table's remaining readers (the supervisor STATE snapshot, the
+    lip_mm legacy rebate proxy, the daily anomaly z-score) are diagnostic
+    and single-mode-safe. Keep it mode-blind; route any new mode-scoped
+    consumer through realised_by_day / _daily_pnl_rows_filtered.
     """
     get_conn()
     today = datetime.now(timezone.utc).date()

@@ -142,7 +142,7 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of audit-23.18 (2026-05-13):
 
 - **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq`. Polymarket added as second venue per revised P5.
-- **~57,300 LOC src + 20,500 LOC tests, 880 tests (all passing) as of audit-56.** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~55s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
+- **~57,300 LOC src + 20,500 LOC tests, 883 tests (all passing) as of audit-56b.** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~55s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
 - **Modules** (current optimized config — see `flb_config.py` + `lip_mm_config.py` for tuned constants):
   - **Module 0 lip_mm** — Kalshi-only market maker. Post-at-inside with AS-derived ceiling + skew floor (NOT canonical Avellaneda-Stoikov — see `lip_mm_canonical_form` memory). Cap=15 per market, hard ceiling 2×cap, aggregate 100. **Audit-23.15 EV gates**: two-sided rebate gate (single-sided fills back off to no-rebate score), cross-strike correlation guard (`event_position_fn`), annualized-return gate `MIN_LIP_ANNUALIZED_RETURN_PCT=2%`, realistic `LIP_QUALIFYING_FRACTION=0.65` discount on rebate accrual, hard horizon `MAX_HORIZON_DAYS=45`. Excluded series: sports player props (KXMLBHR/HIT/KS/etc), in-play (KXNHLFIRSTGOAL, KXNBASPREAD), intraday crypto/index, news-driven (KXLLM*, KXALBUMEQUIV), and all daily/weekly/monthly oil+gas (KXAAAGASD/M, KXWTID/M, KXBRENT*).
   - **Module 5 flb_residual** — favorite-longshot residual; **session-19 canonical form: always BUY the favorite side** (no SELL paths). Tuned: favorite band `[0.75, 0.97]`, longshot `[0.03, 0.25]` (audit-26 widened from [0.78, 0.97] / [0.01, 0.22]), max TTR 30d, Kelly 0.25, edge floor $0.003, min annualized EV 5%, min TTR 60min. Per-ticker cap 12, aggregate 200. **Audit-23.16**: per-Bürgi-band realised win rate tracking via `analytics.flb_band_breakdown` — surfaces band-specific underperformance before aggregate kill criterion trips.
@@ -450,6 +450,52 @@ MM earned $0 actual rebate at $100 bankroll" — not a test, but
 load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
+
+- **audit-56b (2026-05-30)** — Verification sweep of the audit-56 wave
+  (4-agent workflow, 17 verified findings) + resolved the deferred
+  daily_pnl mode item. 883 passing (+7 tests).
+
+  **HIGH regression fixed (introduced by audit-56):** the sticky/alive
+  kill-switch change left `_kill_switch_handled` a process-lifetime bool,
+  so a SECOND-day trip never re-fired cancel-all-orders or the CRITICAL
+  alert (new orders were still blocked by the sticky switch, but resting
+  GTC maker quotes could keep filling with no operator notification). Now
+  keyed on the local trip-date (`_kill_switch_handled_date`) → fires once
+  per trip-day.
+
+  **Deferred daily_pnl mode item — RESOLVED.** The kill-criteria
+  auto-disable no longer reads the mode-blind `daily_pnl` rollup;
+  `_weekly_sortinos` / `_weekly_hit_rates` / `_weekly_ann_return` now
+  compute per-day realised P&L on-the-fly from `fills` via the new
+  MODE-AWARE `db_rollup.realised_by_day(module_id, mode, since)`, filtered
+  by each module's EFFECTIVE mode (`_module_effective_mode`). Byte-
+  identical for single-mode modules (verified) and also fixes a latent
+  8-week-vs-30-day window mismatch. `daily_pnl` stays a documented
+  mode-blind diagnostic rollup (no longer on any correctness path). Also
+  fixed the pre-existing ann-return day-axis bug (capital was bucketed by
+  fill day vs P&L by settlement day → ROIC could collapse to the 1e-9
+  floor); capital is now settlement-day-keyed to share the numerator's
+  axis.
+
+  **Other regressions/sibling-leaks fixed:** no-fills drought watchdog
+  now gates the simulated filter on operating mode (audit-56's
+  `simulated=0` filter would false-fire every business-hours window under
+  KALSHI_MODE=paper); `state_writer` per-module STATE.md metrics now
+  mode-scoped (sibling of the report/dashboard fix); stale daily_pnl
+  comments corrected. Tests: kill-criteria seeders rewritten to seed real
+  settled fills (end-to-end through the new path); +rehydrate paper-
+  exclusion pin; +realised-PnL cross-impl agreement pin; +mode-scoped
+  realised_by_day pin.
+
+  **Latent PM-venue class — documented + guarded (not redesigned).** The
+  in-memory risk envelope (MTM kill switch, exposure caps, daily-PnL
+  accumulator) is keyed to the KALSHI global mode, so the P6-valid combo
+  KALSHI_MODE=paper + POLYMARKET_MODE=live would blend paper-Kalshi with
+  live-PM positions and drop live-PM on restart. A true per-venue risk
+  envelope is a deliberate architecture item held out of this wave (PM is
+  paper + hard-gated behind PMQ_PM_B1_READY). Added a CRITICAL startup
+  warning at the PM-live gate for the unsafe combo + OPERATIONS.md note on
+  the kill-criteria effective-mode promotion requirement.
 
 - **audit-56 (2026-05-30)** — Live incident root-caused + kill-switch
   hardening + full mode-discipline audit (7-agent workflow, 22 verified

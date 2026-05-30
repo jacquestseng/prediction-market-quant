@@ -339,18 +339,30 @@ async def _check_no_fills_drought() -> None:
     if not (BUSINESS_START_UTC <= hour <= BUSINESS_END_UTC):
         return  # outside business window, fewer markets are active anyway
     cutoff = now - timedelta(hours=DROUGHT_HOURS)
+    # Audit-56b: gate the simulated filter on the OPERATING mode. The
+    # watchdog detects a silent LIVE trading-path drought, so under a
+    # writable global mode (live/demo) it counts only NON-simulated fills
+    # (so paper-override modules like weather can't mask a real live-FLB
+    # drought — audit-56). But under KALSHI_MODE=paper the ONLY fills are
+    # simulated, so counting simulated=0 there would falsely fire every
+    # business-hours window on a perfectly healthy paper bot. In paper/
+    # backtest, count ALL fills (the paper sim IS the trading path).
+    _global_mode = (os.environ.get("KALSHI_MODE") or "paper").lower()
+    _live_path = _global_mode in ("live", "demo")
     try:
         from src.core import db
         with db.cursor() as c:
-            # Audit-56: count only NON-simulated fills. The watchdog
-            # detects a silent LIVE trading-path drought; paper-override
-            # modules (e.g. weather_ensemble) write simulated fills to the
-            # same table and would mask a genuine live-FLB drought.
-            c.execute(
-                "SELECT COUNT(*) AS n FROM fills "
-                "WHERE ts >= ? AND COALESCE(simulated, 0) = 0",
-                (cutoff.isoformat(),),
-            )
+            if _live_path:
+                c.execute(
+                    "SELECT COUNT(*) AS n FROM fills "
+                    "WHERE ts >= ? AND COALESCE(simulated, 0) = 0",
+                    (cutoff.isoformat(),),
+                )
+            else:
+                c.execute(
+                    "SELECT COUNT(*) AS n FROM fills WHERE ts >= ?",
+                    (cutoff.isoformat(),),
+                )
             row = c.fetchone()
             n_fills = int(row["n"]) if row else 0
     except Exception as exc:

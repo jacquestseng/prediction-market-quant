@@ -39,22 +39,36 @@ def test_killcheck_breach_returns_nonzero_exit():
     operator's scheduled check can see it."""
     from src.cli import cmd_killcheck
     from src.core import db
-    from datetime import date, timedelta
-    # Seed 3 weeks of negative-Sortino lip_mm pnl
-    with db.cursor() as c:
-        for w_idx in range(3):
-            base = date.today() - timedelta(days=(3 - w_idx - 1) * 7)
-            # Snap to Monday — see test_flb_kill_band_threshold for rationale.
-            base = base - timedelta(days=base.weekday())
-            for d_idx in range(5):
-                pnl = -10.0 + (5.0 if d_idx % 2 else -5.0)
-                d = base + timedelta(days=d_idx)
-                c.execute(
-                    """INSERT INTO daily_pnl (date, module_id, realized_pnl_dollars,
-                       n_fills, n_signals, hit_rate)
-                       VALUES (?, 'lip_mm', ?, 5, 5, 0.4)""",
-                    (d.isoformat(), pnl),
-                )
+    from src.core.domain import Fill
+    from datetime import date, datetime, timedelta, timezone
+    from decimal import Decimal
+    # Audit-56: kill_criteria reads per-day realised P&L from settled
+    # fills (mode-aware), so seed 3 weeks of negative-Sortino lip_mm
+    # fills (paper-mode = the test-env effective mode). Each day a BUY
+    # YES qty=100 that settles NO realises -100*price; alternating
+    # -$5/-$15 days give mean -$10 with downside variance → Sortino < 0.
+    idx = 0
+    for w_idx in range(3):
+        base = date.today() - timedelta(days=(3 - w_idx - 1) * 7)
+        # Snap to Monday — see test_flb_kill_band_threshold for rationale.
+        base = base - timedelta(days=base.weekday())
+        for d_idx in range(5):
+            pnl = -10.0 + (5.0 if d_idx % 2 else -5.0)  # -$5 or -$15
+            d = base + timedelta(days=d_idx)
+            price = round((-pnl) / 100.0, 4)  # -100*price = pnl
+            ts = datetime.combine(d, datetime.min.time(), tzinfo=timezone.utc)
+            tk = f"KXKILLCLI-lipmm-{d.isoformat()}-{idx}"
+            db.insert_fill(
+                fill=Fill(market_ticker=tk, side="yes", action="buy",
+                          quantity=100, fill_price=Decimal(str(price)),
+                          fee=Decimal("0"), fill_time=ts, simulated=True),
+                mode="paper", module_id="lip_mm", trade_id=f"killcli-{idx}",
+            )
+            db.upsert_market_resolution(
+                market_ticker=tk, market_result="no", settled_ts=ts.isoformat(),
+                source="rest_settlements", settlement_value_cents=0,
+            )
+            idx += 1
     try:
         rc = cmd_killcheck(args=type("A", (), {})())
         # killcheck returns 1 when any module breached
@@ -63,6 +77,8 @@ def test_killcheck_breach_returns_nonzero_exit():
         # Clean up — also clears the disabled_modules.json side effect
         with db.cursor() as c:
             c.execute("DELETE FROM daily_pnl WHERE module_id='lip_mm'")
+            c.execute("DELETE FROM fills WHERE module_id='lip_mm'")
+            c.execute("DELETE FROM market_resolutions WHERE market_ticker LIKE 'KXKILLCLI-%'")
         from src.core.kill_criteria import enable_module
         enable_module("lip_mm")
 

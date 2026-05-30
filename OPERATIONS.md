@@ -205,6 +205,15 @@ immediately without editing the profile.
 | **Set per-module mode override** (audit-24; paper-test new strategy) | `pmq set-module-mode <id> <paper\|live>` |
 | **Clear per-module mode override** | `pmq clear-module-mode <id>` |
 | **List per-module mode overrides** | `pmq module-modes` |
+
+> **Note (audit-56b):** the kill-criteria auto-disable judges each module
+> on the fills of its EFFECTIVE mode. A module with a `paper` override is
+> therefore evaluated on its PAPER fills only. Consequence: promoting a
+> module to live (e.g. lip_mm, which has historical *live* fills but a
+> paper override) requires `pmq clear-module-mode <id>` so its live fills
+> feed the Sortino/hit-rate kill checks — otherwise its live trading reads
+> "insufficient data" (paper) and is exempt from the auto-disable. The
+> P6.c promotion flow already implies clearing the override; this is why.
 | Start supervisor (detached, survives terminal close) | `pmq start` |
 | Stop supervisor + runner | `pmq stop` |
 | Process status (sup / runner / dashboard) | `pmq status` |

@@ -33,13 +33,21 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from src.core import db
+from src.core.domain import Fill
 from src.core.kill_criteria import check_flb_residual
+
+_FLB_BAND_PREFIX = "FLBBAND"
 
 
 def _wipe_flb() -> None:
     with db.cursor() as c:
         c.execute("DELETE FROM daily_pnl WHERE module_id = 'flb_residual'")
         c.execute("DELETE FROM fills WHERE module_id = 'flb_residual'")
+        c.execute(
+            "DELETE FROM market_resolutions WHERE market_ticker LIKE ?",
+            (f"{_FLB_BAND_PREFIX}-%",),
+        )
+        db.get_conn().commit()
 
 
 def _seed_week_with_band(
@@ -47,46 +55,51 @@ def _seed_week_with_band(
     hit_rate: float, n_fills_per_day: int, fill_price: str,
     daily_pnl: float = 1.0,
 ) -> None:
-    """Insert daily_pnl + per-band fills for a single ISO week.
+    """Seed real settled FLB fills for one ISO week at a given band price
+    and hit rate.
 
-    `daily_pnl` is the per-day realized P&L; pass a negative number
-    to drive the Sortino + ann_return parts of the kill criterion
-    below their thresholds.
-
-    Schema-minimal — kill_criteria.check_flb_residual reads
-    ts + fill_price + module_id from the fills table and
-    realized_pnl_dollars from daily_pnl."""
+    Audit-56: kill_criteria now derives both the weekly hit rate and the
+    realised-P&L (Sortino / ann-return) legs from settled fills via the
+    MODE-AWARE ``db_rollup.realised_by_day`` — NOT the mode-blind
+    ``daily_pnl`` rollup. So this seeds fills + resolutions directly. A
+    BUY YES @ ``fill_price`` that settles YES is a "win" (realised
+    +qty*(1-price)); settling NO is a loss (-qty*price). With 20 fills/day
+    we get hit-rate fidelity to ±0.05 and, at a low hit rate, the weekly
+    P&L is naturally negative (losers at high favourite prices outweigh
+    winners) so the Sortino<0 + ann<1% legs trip without a separate
+    P&L knob. ``daily_pnl`` is retained for signature compatibility but
+    no longer needed (the sign falls out of the win/loss split).
+    Seeded mode='paper' to match the test-env effective mode."""
+    del daily_pnl  # P&L sign now derives from the win/loss split
     base = date.today() - timedelta(days=(weeks_back - week_index - 1) * 7)
-    # Snap to Monday so the 5-day fill window stays within one ISO week
-    # regardless of today's day-of-week. Without this, Thu–Sun runs produce
-    # 4 ISO weeks of data instead of 3 and the triple-condition gate breaks
-    # (one partial week mismatches its weekly_target row).
+    # Snap to Monday so the 5-day fill window stays within one ISO week.
     base = base - timedelta(days=base.weekday())
-    with db.cursor() as c:
-        for day_offset in range(5):
-            d = base + timedelta(days=day_offset)
-            c.execute(
-                """INSERT INTO daily_pnl
-                   (date, module_id, realized_pnl_dollars,
-                    n_fills, n_signals, hit_rate)
-                   VALUES (?, 'flb_residual', ?, ?, ?, ?)""",
-                (d.isoformat(), daily_pnl, n_fills_per_day,
-                 n_fills_per_day, hit_rate),
+    fills_per_day = 20  # fidelity so hit_rate is representable to ±0.05
+    for day_offset in range(5):
+        d = base + timedelta(days=day_offset)
+        n_win = round(fills_per_day * hit_rate)
+        for k in range(fills_per_day):
+            win = k < n_win
+            ts = datetime.combine(d, datetime.min.time(), tzinfo=timezone.utc)
+            ts = ts.replace(hour=12 + (k % 6), minute=k % 60)
+            ticker = (f"{_FLB_BAND_PREFIX}-{weeks_back}-{week_index}-"
+                      f"{day_offset}-{k}")
+            f = Fill(
+                market_ticker=ticker, side="yes", action="buy", quantity=1,
+                fill_price=Decimal(fill_price), fee=Decimal("0"),
+                fill_time=ts, simulated=True,
             )
-            for k in range(n_fills_per_day):
-                ts = datetime.combine(d, datetime.min.time(), tzinfo=timezone.utc)
-                ts = ts.replace(hour=12 + (k % 6))
-                c.execute(
-                    """INSERT INTO fills
-                       (ts, mode, module_id, market_ticker,
-                        side, action, qty, fill_price, fee, simulated,
-                        client_order_id, fee_type)
-                       VALUES (?, 'paper', 'flb_residual', 'FLB-T',
-                               'yes', 'buy', 1, ?, '0', 1, ?, 'standard')""",
-                    (ts.isoformat(), fill_price,
-                     f"pmq-flb-{weeks_back}-{week_index}-{day_offset}-{k}"),
-                )
-        db.get_conn().commit()
+            db.insert_fill(
+                fill=f, mode="paper", module_id="flb_residual",
+                fee_type="standard",
+                trade_id=f"flbband-{weeks_back}-{week_index}-{day_offset}-{k}",
+            )
+            db.upsert_market_resolution(
+                market_ticker=ticker,
+                market_result=("yes" if win else "no"),
+                settled_ts=ts.isoformat(), source="rest_settlements",
+                settlement_value_cents=(100 if win else 0),
+            )
 
 
 def test_breach_when_three_weeks_below_band_target():

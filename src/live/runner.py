@@ -619,6 +619,42 @@ def assert_polymarket_live_gating(*, active_module_ids: list[str]) -> None:
         )
         raise SystemExit(86)
 
+    # Audit-56b: the in-memory risk ENVELOPE (the _open_position MTM book,
+    # the daily-loss kill switch, and the exposure caps) is hydrated and
+    # keyed by the KALSHI global mode (RiskManager._hydrate_exposure_from_db
+    # / dynamic_equity / _refresh_exposure_rollups all pass
+    # mode_filter=settings.mode), and the daily-PnL accumulator is persisted
+    # under the Kalshi mode tag. So running PM live while Kalshi is NOT live
+    # would BLEND paper-Kalshi positions with live-PM positions in one book
+    # and DROP live-PM positions on restart (hydration filters to the Kalshi
+    # mode). Per-venue risk envelopes are a deferred architecture item; for
+    # now warn LOUDLY so the operator can't enable an under-protected combo
+    # silently. (Promote both venues together, or accept the limitation.)
+    _k_mode = (os.environ.get("KALSHI_MODE") or "paper").lower()
+    if _k_mode not in ("live", "demo"):
+        sys.stderr.write(
+            "\033[1;31mWARNING: POLYMARKET_MODE=live with KALSHI_MODE="
+            f"{_k_mode}. The shared risk envelope (daily-loss kill switch, "
+            "MTM book, exposure caps) is keyed to the KALSHI mode, so live-PM "
+            "positions are NOT tracked in the live risk book and are lost on "
+            "restart. Promote Kalshi to live too, or accept that live-PM "
+            "exposure is unguarded by the daily-loss kill switch. "
+            "See CLAUDE.md audit-56b.\033[0m\n"
+        )
+        try:
+            from src.live import alerts as _alerts
+            _alerts.critical(
+                code="pm_live_kalshi_not_live",
+                message=(
+                    f"POLYMARKET_MODE=live but KALSHI_MODE={_k_mode}: the "
+                    "shared risk envelope is Kalshi-keyed, so live-PM "
+                    "positions are not protected by the daily-loss kill "
+                    "switch and are dropped on restart."
+                ),
+            )
+        except Exception:
+            pass
+
     # PM-relevant active modules: any cross_venue_* (uses PM execution)
     # plus FLB residual (venue-agnostic, runs on PM if mappings populated)
     # plus IFF (venue-agnostic). Module 0 lip_mm is Kalshi-only and is
@@ -4629,7 +4665,18 @@ class Runner:
                         "kill_switch_active": kill,
                     },
                 )
-                if kill and not getattr(self, "_kill_switch_handled", False):
+                # Audit-56b: key the one-shot handling on the TRIP DATE,
+                # not a process-lifetime bool. Audit-56 made the runner
+                # stay alive across day rollovers, so a process-lifetime
+                # `_kill_switch_handled` would permanently consume the
+                # flag on the FIRST trip — a genuine SECOND-day trip would
+                # then never re-fire cancel-all-open-orders or the CRITICAL
+                # alert (resting GTC maker quotes could keep filling into
+                # the new day's loss with no operator notification). Keying
+                # on the local trip-date fires these once PER trip-day,
+                # matching the sticky-per-day kill switch.
+                _today_iso = self.risk._local_today_iso()
+                if kill and getattr(self, "_kill_switch_handled_date", None) != _today_iso:
                     # Audit P0-1: pre-fix this was JUST a log line —
                     # `kill_switch_TRIPPED` showed up in stdout but
                     # nothing stopped trading. Resting maker quotes
@@ -4681,7 +4728,7 @@ class Runner:
                         )
                     except Exception:
                         logger.exception("kill_switch_alert_failed")
-                    self._kill_switch_handled = True
+                    self._kill_switch_handled_date = _today_iso
                     # Cancel all open orders on whichever venues are
                     # in a writable mode. Each call is best-effort and
                     # logged on failure — we still want to stop even

@@ -45,9 +45,36 @@ class KillCheck:
 # ---- Helpers --------------------------------------------------------------
 
 
-def _weekly_sortinos(module_id: str, *, weeks: int = 8) -> list[float]:
-    """Pull the most recent N weekly Sortino values from daily_pnl
-    rolled up by ISO week.
+def _module_effective_mode(module_id: str) -> Optional[str]:
+    """The mode a module actually trades in — its per-module override
+    (logs/module_modes.json) else the global Kalshi mode. The kill
+    checks evaluate each module against THIS mode's fills so a
+    paper-override module is judged on its paper activity and a live
+    module on its live activity (P6). Returns None (= all modes, the
+    legacy behaviour) if the mode can't be resolved.
+
+    NOTE: the venue default is the KALSHI global mode. Every module in
+    CHECKS is Kalshi-only today, so this is correct. When a Polymarket
+    module is ever added to CHECKS, resolve its default from
+    ``polymarket_mode`` (mirror RiskManager._is_off_mode_fill's venue
+    branch) so a PM-live module under KALSHI_MODE=paper isn't judged on
+    the wrong mode's (empty) fills.
+    """
+    try:
+        from src.core.module_modes import effective_mode_for_module
+        from src.core.config import get_settings
+        return effective_mode_for_module(
+            module_id=module_id,
+            venue_default_mode=str(get_settings().mode),
+        )
+    except Exception:
+        return None
+
+
+def _weekly_sortinos(
+    module_id: str, *, weeks: int = 8, mode: Optional[str] = None,
+) -> list[float]:
+    """Most recent N weekly Sortino values for a module.
 
     Per CLAUDE.md §I, the primary risk-adjusted metric is Sortino
     (downside-only deviation), not Sharpe — prediction-market returns
@@ -60,29 +87,23 @@ def _weekly_sortinos(module_id: str, *, weeks: int = 8) -> list[float]:
     has no losing days, downside_std is set to a tiny epsilon (the
     Sortino is then capped at a large positive value, not infinity).
 
-    NOTE (audit-56): daily_pnl has no `mode` column, so this reads a
-    module's blended paper+live P&L. SAFE today (every module is
-    single-mode); a mixed-mode module would contaminate this auto-disable
-    decision. See db_rollup.materialize() docstring for the deferred fix.
+    Audit-56: per-day realised P&L now comes from the MODE-AWARE
+    ``db_rollup.realised_by_day`` (on-the-fly from fills) rather than the
+    mode-blind ``daily_pnl`` rollup, so a module that has both paper and
+    live history doesn't blend modes into the auto-disable decision (P6).
+    Identical to the old result for a single-mode module; the check_*
+    callers pass each module's EFFECTIVE mode.
     """
+    from src.core.db_rollup import realised_by_day
     cutoff = (datetime.now(timezone.utc).date() - timedelta(weeks=weeks)).isoformat()
-    with cursor() as c:
-        c.execute(
-            """SELECT date, realized_pnl_dollars
-                  FROM daily_pnl
-                 WHERE module_id = ? AND date >= ?
-                 ORDER BY date""",
-            (module_id, cutoff),
-        )
-        rows = c.fetchall()
-    if not rows:
+    by_day = realised_by_day(module_id, mode=mode, since_iso=cutoff)
+    if not by_day:
         return []
     import math
     by_week: dict[tuple[int, int], list[float]] = {}
-    for r in rows:
-        d = date.fromisoformat(r["date"])
-        wk = d.isocalendar()[:2]  # (year, week)
-        by_week.setdefault(wk, []).append(float(r["realized_pnl_dollars"]))
+    for day, e in by_day.items():
+        wk = date.fromisoformat(day).isocalendar()[:2]  # (year, week)
+        by_week.setdefault(wk, []).append(float(e["pnl"]))
     weekly = sorted(by_week.items())
     sortinos: list[float] = []
     for _, vals in weekly:
@@ -110,7 +131,9 @@ def _weekly_sortinos(module_id: str, *, weeks: int = 8) -> list[float]:
 _weekly_sharpes = _weekly_sortinos
 
 
-def sortino_trend(module_id: str, *, weeks: int = 4) -> Optional[float]:
+def sortino_trend(
+    module_id: str, *, weeks: int = 4, mode: Optional[str] = None,
+) -> Optional[float]:
     """Audit-22 F4: return the weekly slope of the Sortino series for
     `module_id` over the most recent `weeks`. Positive = improving,
     negative = decaying. Returns None if not enough weeks of data.
@@ -126,7 +149,7 @@ def sortino_trend(module_id: str, *, weeks: int = 4) -> Optional[float]:
         slope = Σ((x_i - x̄)(y_i - ȳ)) / Σ((x_i - x̄)²)
     over (week_index, sortino) pairs. No SciPy dependency.
     """
-    sortinos = _weekly_sortinos(module_id, weeks=weeks)
+    sortinos = _weekly_sortinos(module_id, weeks=weeks, mode=mode)
     # Drop empty leading weeks (no fills); we want the trend across
     # observed performance only.
     sortinos = [s for s in sortinos if s != 0.0]
@@ -144,7 +167,7 @@ def sortino_trend(module_id: str, *, weeks: int = 4) -> Optional[float]:
 
 
 def _weekly_ann_return_on_locked_capital(
-    module_id: str, *, weeks: int = 8,
+    module_id: str, *, weeks: int = 8, mode: Optional[str] = None,
 ) -> list[float]:
     """Per-week annualised return on locked capital (%).
 
@@ -153,21 +176,35 @@ def _weekly_ann_return_on_locked_capital(
     on prediction markets and per-week ROIC is what kills
     deterministic-arb strategies.
 
-    The daily_pnl rollup writes realized_pnl_dollars per day. We
-    approximate locked capital from the same window's signal+fill
-    table by summing |fill_price × qty| per day (cost basis ≈ amount
-    locked). Annualised by × 52.
+    Realised P&L per day comes from the mode-aware ``realised_by_day``
+    (audit-56). We approximate locked capital from the same window's
+    fills table by summing per-fill capital-at-risk per day (cost basis
+    ≈ amount locked). Annualised by × 52.
     """
+    from src.core.db_rollup import realised_by_day
     cutoff = (datetime.now(timezone.utc).date() - timedelta(weeks=weeks)).isoformat()
+    # Audit-56: realised P&L from the mode-aware on-the-fly source (see
+    # _weekly_sortinos) and the capital-at-risk denominator filtered by
+    # the same mode, so a paper-override module's fills can't dilute a
+    # live module's ROIC (or vice versa).
+    by_day = realised_by_day(module_id, mode=mode, since_iso=cutoff)
+    # Audit-56b: bucket capital-at-risk by SETTLEMENT day (joining to
+    # market_resolutions), matching realised_by_day's settlement-day axis
+    # and settled-only set. Pre-fix the denominator grouped by FILL day,
+    # so for any market that settled on a different day than it filled the
+    # week's settlement P&L was divided by a DIFFERENT week's capital base
+    # — frequently 0 → ROIC collapsed to the 1e-9 floor and exploded. Now
+    # numerator and denominator share one day axis.
+    cap_where = [
+        "f.module_id = ?",
+        "r.settlement_value_cents IS NOT NULL",
+        "date(COALESCE(r.settled_ts, f.ts)) >= ?",
+    ]
+    cap_params: list = [module_id, cutoff]
+    if mode:
+        cap_where.append("f.mode = ?")
+        cap_params.append(mode)
     with cursor() as c:
-        c.execute(
-            """SELECT date, realized_pnl_dollars
-                  FROM daily_pnl
-                 WHERE module_id = ? AND date >= ?
-                 ORDER BY date""",
-            (module_id, cutoff),
-        )
-        pnl_rows = c.fetchall()
         # Audit P1-3: locked-capital denominator must be COLLATERAL,
         # not cash flow. For SELL @ 0.05 qty=100, cash flow is $5 but
         # capital locked at venue is $95. Pre-fix the denominator
@@ -177,23 +214,21 @@ def _weekly_ann_return_on_locked_capital(
         # Now: per-fill capital_at_risk = action='buy'  → fill_price × qty
         #                               = action='sell' → (1-fill_price) × qty
         c.execute(
-            """SELECT date(ts) AS day,
-                      SUM(
-                        CASE WHEN action = 'sell'
-                             THEN (1.0 - CAST(fill_price AS REAL)) * qty
-                             ELSE CAST(fill_price AS REAL) * qty
-                        END
-                      ) AS capital_at_risk
-                 FROM fills
-                WHERE module_id = ? AND date(ts) >= ?
-                GROUP BY day""",
-            (module_id, cutoff),
+            "SELECT date(COALESCE(r.settled_ts, f.ts)) AS day, "
+            "       SUM(CASE WHEN f.action = 'sell' "
+            "                THEN (1.0 - CAST(f.fill_price AS REAL)) * f.qty "
+            "                ELSE CAST(f.fill_price AS REAL) * f.qty END) "
+            "         AS capital_at_risk "
+            "  FROM fills f "
+            "  JOIN market_resolutions r ON r.market_ticker = f.market_ticker "
+            " WHERE " + " AND ".join(cap_where) + " "
+            " GROUP BY day",
+            cap_params,
         )
         notional_rows = c.fetchall()
-    if not pnl_rows or not notional_rows:
+    if not by_day or not notional_rows:
         return []
-    pnl_by_day = {r["date"]: float(r["realized_pnl_dollars"] or 0.0)
-                  for r in pnl_rows}
+    pnl_by_day = {day: float(e["pnl"]) for day, e in by_day.items()}
     cap_by_day = {r["day"]: float(r["capital_at_risk"] or 0.0)
                   for r in notional_rows}
     by_week_pnl: dict[tuple[int, int], float] = {}
@@ -215,27 +250,22 @@ def _weekly_ann_return_on_locked_capital(
     return out
 
 
-def _weekly_hit_rates(module_id: str, *, weeks: int = 8) -> list[float]:
+def _weekly_hit_rates(
+    module_id: str, *, weeks: int = 8, mode: Optional[str] = None,
+) -> list[float]:
+    # Audit-56: mode-aware per-day win/n from the on-the-fly source (see
+    # _weekly_sortinos), n-weighted into a per-ISO-week hit rate.
+    from src.core.db_rollup import realised_by_day
     cutoff = (datetime.now(timezone.utc).date() - timedelta(weeks=weeks)).isoformat()
-    with cursor() as c:
-        c.execute(
-            """SELECT date, hit_rate, n_fills
-                  FROM daily_pnl
-                 WHERE module_id = ? AND date >= ?
-                 ORDER BY date""",
-            (module_id, cutoff),
-        )
-        rows = c.fetchall()
-    if not rows:
+    by_day = realised_by_day(module_id, mode=mode, since_iso=cutoff)
+    if not by_day:
         return []
     by_week: dict[tuple[int, int], list[tuple[float, int]]] = {}
-    for r in rows:
-        d = date.fromisoformat(r["date"])
-        wk = d.isocalendar()[:2]
-        if r["hit_rate"] is not None and r["n_fills"]:
-            by_week.setdefault(wk, []).append(
-                (float(r["hit_rate"]), int(r["n_fills"]))
-            )
+    for day, e in by_day.items():
+        wk = date.fromisoformat(day).isocalendar()[:2]
+        n = int(e["n"])
+        if n:
+            by_week.setdefault(wk, []).append((e["wins"] / n, n))
     weekly = sorted(by_week.items())
     rates: list[float] = []
     for _, entries in weekly:
@@ -254,7 +284,7 @@ def check_lip_mm() -> KillCheck:
     """3 consecutive weeks of negative weekly Sortino in paper.
     Per CLAUDE.md §I — prior version used Sharpe which over-penalises
     upside variance."""
-    sortinos = _weekly_sortinos("lip_mm")
+    sortinos = _weekly_sortinos("lip_mm", mode=_module_effective_mode("lip_mm"))
     if len(sortinos) < 3:
         return KillCheck("lip_mm", False, 3, "insufficient data",
                          {"sortinos": sortinos})
@@ -289,7 +319,8 @@ def check_flb_residual() -> KillCheck:
     don't have per-band data (legacy fills pre-2026-05-06), we fall
     back to a uniform 85% conservative floor.
     """
-    rates = _weekly_hit_rates("flb_residual")
+    _flb_mode = _module_effective_mode("flb_residual")
+    rates = _weekly_hit_rates("flb_residual", mode=_flb_mode)
     if len(rates) < 3:
         return KillCheck("flb_residual", False, 3, "insufficient data", {"rates": rates})
 
@@ -343,11 +374,12 @@ def check_flb_residual() -> KillCheck:
 
     # Per CLAUDE.md §I, the FLB kill criterion requires ALL THREE
     # conditions to be true for 3 consecutive weeks — hit-rate alone
-    # is too sensitive to small-N weeks. Pull weekly Sortino and
-    # weekly ann-return-on-locked-capital from the same daily_pnl
-    # rollup; fall back to "insufficient" if either series is short.
-    sortinos = _weekly_sortinos("flb_residual")
-    ann_returns = _weekly_ann_return_on_locked_capital("flb_residual")
+    # is too sensitive to small-N weeks. Weekly Sortino and weekly
+    # ann-return-on-locked-capital are computed mode-aware from fills via
+    # realised_by_day (audit-56); fall back to "insufficient" if either
+    # series is short.
+    sortinos = _weekly_sortinos("flb_residual", mode=_flb_mode)
+    ann_returns = _weekly_ann_return_on_locked_capital("flb_residual", mode=_flb_mode)
     if len(sortinos) < 3 or len(ann_returns) < 3:
         return KillCheck(
             "flb_residual", False, 3,
@@ -428,9 +460,10 @@ def check_triangular_arb() -> KillCheck:
     multi-outcome events span weeks-to-months so the lockup
     cost is comparable.
     """
-    rates = _weekly_hit_rates("triangular_arb")
-    sortinos = _weekly_sortinos("triangular_arb")
-    ann_returns = _weekly_ann_return_on_locked_capital("triangular_arb")
+    _tri_mode = _module_effective_mode("triangular_arb")
+    rates = _weekly_hit_rates("triangular_arb", mode=_tri_mode)
+    sortinos = _weekly_sortinos("triangular_arb", mode=_tri_mode)
+    ann_returns = _weekly_ann_return_on_locked_capital("triangular_arb", mode=_tri_mode)
     if (
         len(rates) < 3 or len(sortinos) < 3 or len(ann_returns) < 3
     ):
@@ -479,7 +512,8 @@ def check_weather_ensemble() -> KillCheck:
     different threshold makes sense after we have ≥30 settled paper
     fills, the calibration moves here.
     """
-    sortinos = _weekly_sortinos("weather_ensemble")
+    sortinos = _weekly_sortinos(
+        "weather_ensemble", mode=_module_effective_mode("weather_ensemble"))
     if len(sortinos) < 3:
         return KillCheck(
             "weather_ensemble", False, 3, "insufficient data",
@@ -631,6 +665,16 @@ def evaluate_and_apply() -> list[KillCheck]:
 
     Wired from src/live/supervisor._daily_snapshot — runs once a day.
     Operators can also invoke via `pmq killcheck` if added.
+
+    POLICY (audit-56b): this auto-disables a breached module regardless of
+    mode — INCLUDING a paper-override module mid-forward-test. That is
+    intended: a strategy with 3 consecutive negative-Sortino weeks (or the
+    FLB triple-breach) is FAILING its forward test, so halting it is the
+    correct outcome rather than burning more paper cycles. It is also
+    recoverable and non-silent — the supervisor raises a CRITICAL alert on
+    breach and the operator re-enables with `pmq enable-module <id>` if the
+    dip was transient. Note (audit-56) the checks read each module's
+    EFFECTIVE-mode fills, so a paper module is judged on its paper activity.
     """
     checks = run_all_checks()
     for check in checks:

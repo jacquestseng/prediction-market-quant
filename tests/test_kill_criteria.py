@@ -33,29 +33,69 @@ from src.core.kill_criteria import (
 )
 
 
+_KILL_TEST_PREFIX = "KXKILLTEST"
+
+
+def _seed_settled_fill(module_id: str, d, pnl: float, idx: int, mode: str = "paper") -> None:
+    """Seed ONE settled fill that realises exactly `pnl` on settle-day `d`.
+
+    Audit-56: kill-criteria now read per-day realised P&L from the
+    MODE-AWARE ``db_rollup.realised_by_day`` (on-the-fly from fills),
+    not the mode-blind ``daily_pnl`` rollup. So these tests seed real
+    fills + resolutions. A BUY YES qty=100 that settles YES realises
+    qty*(1-p); settling NO realises -qty*p — so any target $ in
+    [-99, +99] is reproducible exactly with p chosen accordingly. Seeded
+    as mode='paper' to match the test-env effective mode (conftest sets
+    KALSHI_MODE=paper)."""
+    from src.core.domain import Fill
+    qty = 100
+    if pnl >= 0:
+        p = 1.0 - (pnl / qty)   # BUY YES, settles YES → qty*(1-p)
+        cents, result = 100, "yes"
+    else:
+        p = (-pnl) / qty        # BUY YES, settles NO → -qty*p
+        cents, result = 0, "no"
+    p = max(0.01, min(0.99, round(p, 4)))
+    ts = datetime.combine(d, datetime.min.time(), tzinfo=timezone.utc).isoformat()
+    ticker = f"{_KILL_TEST_PREFIX}-{module_id}-{d.isoformat()}-{idx}"
+    f = Fill(
+        market_ticker=ticker, side="yes", action="buy", quantity=qty,
+        fill_price=Decimal(str(p)), fee=Decimal("0"),
+        fill_time=datetime.fromisoformat(ts), simulated=(mode != "live"),
+    )
+    db.insert_fill(fill=f, mode=mode, module_id=module_id,
+                   trade_id=f"killtid-{module_id}-{d.isoformat()}-{idx}")
+    db.upsert_market_resolution(
+        market_ticker=ticker, market_result=result, settled_ts=ts,
+        source="rest_settlements", settlement_value_cents=cents,
+    )
+
+
 def _seed_daily_pnl(module_id: str, weeks_back: int, daily_pnl_per_week: list[float]) -> None:
-    """Insert daily_pnl rows for `weeks_back` weeks ending today, with
-    a constant pnl per week as given."""
-    with db.cursor() as c:
-        for w_idx, weekly_pnl in enumerate(daily_pnl_per_week):
-            base = date.today() - timedelta(days=(weeks_back - w_idx - 1) * 7)
-            # Snap to Monday so the 5-day window stays in one ISO week
-            # regardless of today's day-of-week (see test_flb_kill_band_threshold).
-            base = base - timedelta(days=base.weekday())
-            for day_offset in range(5):  # 5 trading days/week
-                d = base + timedelta(days=day_offset)
-                c.execute(
-                    """INSERT INTO daily_pnl (date, module_id, realized_pnl_dollars,
-                       n_fills, n_signals, hit_rate)
-                       VALUES (?, ?, ?, ?, ?, ?)""",
-                    (d.isoformat(), module_id, weekly_pnl / 5.0, 5, 5, 0.5),
-                )
-        db.get_conn().commit()
+    """Seed settled fills for `weeks_back` weeks ending today, with a
+    constant pnl per day (= weekly_pnl/5) as given."""
+    idx = 0
+    for w_idx, weekly_pnl in enumerate(daily_pnl_per_week):
+        base = date.today() - timedelta(days=(weeks_back - w_idx - 1) * 7)
+        # Snap to Monday so the 5-day window stays in one ISO week.
+        base = base - timedelta(days=base.weekday())
+        for day_offset in range(5):  # 5 trading days/week
+            d = base + timedelta(days=day_offset)
+            _seed_settled_fill(module_id, d, weekly_pnl / 5.0, idx)
+            idx += 1
 
 
 def _wipe_daily_pnl(module_id: str) -> None:
     with db.cursor() as c:
         c.execute("DELETE FROM daily_pnl WHERE module_id = ?", (module_id,))
+        c.execute(
+            "DELETE FROM fills WHERE module_id = ? AND market_ticker LIKE ?",
+            (module_id, f"{_KILL_TEST_PREFIX}-{module_id}-%"),
+        )
+        c.execute(
+            "DELETE FROM market_resolutions WHERE market_ticker LIKE ?",
+            (f"{_KILL_TEST_PREFIX}-{module_id}-%",),
+        )
         db.get_conn().commit()
 
 
@@ -116,23 +156,20 @@ def test_run_all_checks_returns_one_per_module():
 
 
 def _seed_lossy_pnl(module_id: str, weeks_back: int, *, mean: float = -10.0, spread: float = 5.0) -> None:
-    """Seed daily_pnl rows with NEGATIVE returns + variance, so Sortino is
-    well-defined and negative. mean=-10 dollars/day, spread=±5."""
-    with db.cursor() as c:
-        for w_idx in range(weeks_back):
-            base = date.today() - timedelta(days=(weeks_back - w_idx - 1) * 7)
-            # Snap to Monday — see test_flb_kill_band_threshold for rationale.
-            base = base - timedelta(days=base.weekday())
-            for d_idx in range(5):
-                # Vary day to give the std calculation room to compute
-                pnl = mean + (spread if d_idx % 2 else -spread)
-                d = base + timedelta(days=d_idx)
-                c.execute(
-                    """INSERT INTO daily_pnl (date, module_id, realized_pnl_dollars,
-                       n_fills, n_signals, hit_rate) VALUES (?, ?, ?, ?, ?, ?)""",
-                    (d.isoformat(), module_id, pnl, 5, 5, 0.4),
-                )
-        db.get_conn().commit()
+    """Seed settled fills with NEGATIVE returns + variance, so Sortino is
+    well-defined and negative. mean=-10 dollars/day, spread=±5.
+    Audit-56: now seeds fills (see _seed_settled_fill)."""
+    idx = 0
+    for w_idx in range(weeks_back):
+        base = date.today() - timedelta(days=(weeks_back - w_idx - 1) * 7)
+        # Snap to Monday — see test_flb_kill_band_threshold for rationale.
+        base = base - timedelta(days=base.weekday())
+        for d_idx in range(5):
+            # Vary day to give the std calculation room to compute
+            pnl = mean + (spread if d_idx % 2 else -spread)
+            d = base + timedelta(days=d_idx)
+            _seed_settled_fill(module_id, d, pnl, idx)
+            idx += 1
 
 
 def test_check_lip_mm_breaches_on_three_negative_sortino_weeks():
