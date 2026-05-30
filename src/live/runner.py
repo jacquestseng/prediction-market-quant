@@ -2728,9 +2728,30 @@ class Runner:
                 # Persist paper fill to DB so /fills, /positions, /funnel,
                 # and metrics see them. Was missing — heartbeat counter
                 # was incrementing but DB stayed empty (session-12 bug).
+                #
+                # AUDIT-55 CRITICAL: stamp the fill with the ORIGINATING
+                # MODULE's EFFECTIVE mode, NOT the global self.settings.mode.
+                # These are paper-simulator fills (on_public_trade), so for
+                # a paper-OVERRIDDEN module under KALSHI_MODE=live (e.g.
+                # weather_ensemble) the global mode is 'live' — stamping the
+                # fill 'live' made reconcile treat phantom paper positions
+                # as real Kalshi drift (startup_repair refused to start,
+                # rc=86) AND hid the fills from the forward-test gate (which
+                # counts mode='paper' fills). Resolve per module so paper
+                # stays paper.
+                try:
+                    from src.core.module_modes import (
+                        effective_mode_for_module as _eff_mode,
+                    )
+                    _fill_mode = _eff_mode(
+                        module_id=originating_module_id,
+                        venue_default_mode=str(self.settings.mode),
+                    )
+                except Exception:
+                    _fill_mode = str(self.settings.mode)
                 try:
                     db.insert_fill(
-                        fill=f, mode=self.settings.mode,
+                        fill=f, mode=_fill_mode,
                         module_id=originating_module_id,
                         fee_type=(m.fee_type if m is not None else "standard"),
                         event_ticker=getattr(m, "event_ticker", None) if m is not None else None,

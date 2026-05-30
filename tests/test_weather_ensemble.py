@@ -326,6 +326,36 @@ def test_strategy_skips_pathological_wide_spread(monkeypatch):
     assert list(asyncio.run(strat.on_orderbook(snap, m))) == []
 
 
+def test_paper_overridden_module_fill_mode_is_paper_under_live():
+    """Audit-55 regression: a paper-OVERRIDDEN module's simulated fill
+    MUST be stamped with the effective (paper) mode, not the global live
+    mode. The runner's on_public_trade paper-fill path used
+    self.settings.mode (global 'live'), so weather paper fills were
+    recorded mode='live' → reconcile saw phantom live positions (K=0
+    bot=-N) → startup_repair refused to start (rc=86) AND the forward-test
+    gate (counts mode='paper' fills) couldn't see them. The fix resolves
+    the per-module effective mode; this pins the invariant it relies on."""
+    import json as _json
+    from src.core import module_modes as mm
+    import pytest as _pytest
+    # Inject an override file so the test is independent of the live
+    # logs/module_modes.json.
+    with _pytest.MonkeyPatch.context() as mp:
+        import tempfile, pathlib
+        d = pathlib.Path(tempfile.mkdtemp())
+        f = d / "module_modes.json"
+        f.write_text(_json.dumps({"weather_ensemble": "paper"}), encoding="utf-8")
+        mp.setattr(mm, "MODULE_MODES_PATH", f)
+        # Paper-overridden module → paper even when the venue is live.
+        assert mm.effective_mode_for_module(
+            module_id="weather_ensemble", venue_default_mode="live",
+        ) == "paper"
+        # A non-overridden module stays at the venue default (live).
+        assert mm.effective_mode_for_module(
+            module_id="flb_residual", venue_default_mode="live",
+        ) == "live"
+
+
 def test_obs_cache_write_read_roundtrip(monkeypatch, tmp_path):
     """Audit-52: ObservedExtreme write→read roundtrip; stale/old-date
     obs return None."""
