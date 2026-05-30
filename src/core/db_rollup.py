@@ -107,6 +107,22 @@ def materialize(*, since_days: int = 30) -> dict[str, int]:
     formula) are dropped. Without this, days where the old rollup
     had a row but the new (settlement-aware) rollup does not still
     show the stale value.
+
+    KNOWN LIMITATION (audit-56, deferred): the daily_pnl table has NO
+    `mode` column (PK = (date, module_id)), so this rollup blends paper
+    and live realised P&L for a module that has BOTH in its history.
+    Readers that need mode separation (the dashboard equity/risk charts,
+    /strategies + report metric tables) instead compute on-the-fly from
+    `fills` with a mode filter (shared._daily_pnl_rows_filtered /
+    fills_dataframe(mode=...)). The kill-criteria weekly Sortino/hit-rate
+    helpers still read this table by module_id only — currently SAFE
+    because every module is single-mode today (FLB all-live, weather
+    all-paper, lip_mm all-live-but-disabled), so no kill decision is
+    contaminated. The correct fix (add `mode` to the PK + thread it
+    through db_rollup, kill_criteria, and these readers, handling
+    lip_mm's live-fills/paper-criterion mismatch) is a focused change
+    held out of the audit-56 wave to avoid rushing the live auto-disable
+    path. See CLAUDE.md changelog audit-56.
     """
     get_conn()
     today = datetime.now(timezone.utc).date()

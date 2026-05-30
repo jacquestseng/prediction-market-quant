@@ -342,8 +342,13 @@ async def _check_no_fills_drought() -> None:
     try:
         from src.core import db
         with db.cursor() as c:
+            # Audit-56: count only NON-simulated fills. The watchdog
+            # detects a silent LIVE trading-path drought; paper-override
+            # modules (e.g. weather_ensemble) write simulated fills to the
+            # same table and would mask a genuine live-FLB drought.
             c.execute(
-                "SELECT COUNT(*) AS n FROM fills WHERE ts >= ?",
+                "SELECT COUNT(*) AS n FROM fills "
+                "WHERE ts >= ? AND COALESCE(simulated, 0) = 0",
                 (cutoff.isoformat(),),
             )
             row = c.fetchone()

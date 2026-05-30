@@ -156,12 +156,28 @@ def _format(week_end: date) -> str:
     lines.append("| Module | Sortino | Sharpe | Hit rate | Ann return on capital | Max DD | Fills |")
     lines.append("|---|---:|---:|---:|---:|---:|---:|")
     week_start_dt = datetime.combine(week_start, datetime.min.time(), tzinfo=timezone.utc)
+    # Audit-56: per-module EFFECTIVE-mode scoping (see daily_report) so the
+    # promotion-eligibility table isn't a paper+live blend.
+    try:
+        from src.core.module_modes import effective_mode_for_module as _eff_mode_for
+        from src.core.config import get_settings as _get_settings
+        _venue_default = str(_get_settings().mode or "paper")
+    except Exception:
+        _eff_mode_for = None  # type: ignore[assignment]
+        _venue_default = "paper"
     for mid in (
         "lip_mm", "flb_residual", "cme_macro",
         "triangular_arb", "weather_ensemble",
     ):
         try:
-            df = fills_dataframe(module_id=mid, since=week_start_dt)
+            _mid_mode = (
+                _eff_mode_for(module_id=mid, venue_default_mode=_venue_default)
+                if _eff_mode_for is not None else None
+            )
+        except Exception:
+            _mid_mode = None
+        try:
+            df = fills_dataframe(module_id=mid, since=week_start_dt, mode=_mid_mode)
         except Exception:
             df = None
         if df is None or df.empty:

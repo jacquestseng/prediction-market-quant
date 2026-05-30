@@ -30,6 +30,16 @@ from src.core import db
 # ---- Helpers --------------------------------------------------------------
 
 
+def _as_float(val) -> Optional[float]:
+    """Best-effort float for DB cells that may be None, str, or Decimal."""
+    if val is None:
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
 def _yes_eq(fill_price: float, side: str, action: str) -> tuple[float, str]:
     """Convert a fill (side-axis price, side-axis action) into YES-equivalent.
 
@@ -767,23 +777,19 @@ def _lip_net_edge_provisional(
     cutoff_dt = datetime.now(timezone.utc) - timedelta(days=days)
     cutoff = cutoff_dt.isoformat()
 
-    # Pull LIP MM open positions + their unrealised
+    # Audit-56: removed a dead no-op loop here — it called
+    # `p.ts_filter_drop(cutoff)`, a method that does not exist on Position,
+    # inside `except (AttributeError, ImportError): pass`, so it raised and
+    # was swallowed on the first row (zero effect) while running a full
+    # fills replay via list_positions(). The provisional MTM is computed
+    # entirely by the fills query below.
     total_qty = 0
     total_unreal = 0.0
     total_fees = 0.0
     n_winners = 0
     n_pos = 0
-    try:
-        from src.core.positions import list_positions
-        for p in list_positions(include_closed=False, mode_filter=mode):
-            if p.module_id != "lip_mm":
-                continue
-            if p.ts_filter_drop(cutoff):  # ts_filter_drop may not exist
-                continue
-    except (AttributeError, ImportError):
-        pass
 
-    # Simpler: just query lip_mm fills in window and compute MTM
+    # Query lip_mm fills in window and compute MTM
     try:
         with db.cursor() as c:
             where = ["module_id='lip_mm'", "ts >= ?"]
@@ -1009,12 +1015,15 @@ def lip_net_edge_summary(
             # Zero out shadow rebate column — phantom now, not income
             result["rebate_dollars"] = 0.0
             result["rebate_per_contract"] = 0.0
-            # Recompute net edge from realised + MTM only
-            pnl_only = (
-                result.get("realised_pnl_dollars", 0.0)
-                or result.get("total_net_edge_dollars", 0.0)
-                - 0  # rebate was already zeroed
-            )
+            # Recompute net edge from realised + MTM only (rebate zeroed).
+            # Audit-56: the prior expression
+            #   realised_pnl_dollars or total_net_edge_dollars - 0
+            # parsed as `realised or (total_net_edge - 0)` because `or`
+            # binds looser than `-`, so when realised was 0.0 (falsy — the
+            # common provisional-MTM case) it fell back to
+            # total_net_edge_dollars, which STILL INCLUDES the rebate we
+            # just zeroed — re-surfacing the phantom rebate.
+            pnl_only = float(result.get("realised_pnl_dollars") or 0.0)
             tot_qty = max(1, result.get("total_qty") or 1)
             result["net_edge_per_contract"] = round(pnl_only / tot_qty, 4)
             result["total_net_edge_dollars"] = round(pnl_only, 4)
@@ -1299,9 +1308,19 @@ def weather_per_station_breakdown(
                       SUM(
                         CASE WHEN mr.settlement_value_cents IS NOT NULL
                                   AND f.action = 'buy'
-                             THEN ((mr.settlement_value_cents / 100.0) -
-                                   CAST(f.fill_price AS REAL)) *
-                                  CASE WHEN f.side = 'yes' THEN f.qty ELSE -f.qty END
+                             -- Audit-56: YES-equivalent realised PnL. For a
+                             -- BUY NO the stored fill_price is the NO price,
+                             -- so its YES-equivalent is a SHORT YES at
+                             -- (1 - no_price): PnL = ((1-no_price) - payout)*qty.
+                             -- The prior `payout - fill_price` * (-qty) mixed
+                             -- the YES payout with the NO price and mis-stated
+                             -- every NO-side weather PnL.
+                             THEN CASE WHEN f.side = 'yes'
+                                  THEN ((mr.settlement_value_cents / 100.0) -
+                                        CAST(f.fill_price AS REAL)) * f.qty
+                                  ELSE ((1.0 - CAST(f.fill_price AS REAL)) -
+                                        (mr.settlement_value_cents / 100.0)) * f.qty
+                                  END
                              ELSE 0.0
                         END
                       ) AS pnl_usd
@@ -1340,7 +1359,34 @@ def weather_per_station_breakdown(
 def weather_recent_emissions(
     *, mode: str = "paper", limit: int = 20,
 ) -> list[dict]:
-    """Most-recent emissions for the dashboard live feed."""
+    """Most-recent emissions for the dashboard live feed.
+
+    Each row is enriched with the trade economics the operator needs to
+    judge a weather quote without leaving the page (2026-05-30 operator
+    request — the feed previously showed only posterior/mid/edge):
+
+      - ``ev_per_contract``   expected $ profit per contract on the trade
+                              side = (win_prob − cost), win_prob =
+                              posterior for YES else 1−posterior, cost =
+                              quote_price. This is the strategy's OWN
+                              expected value (calibration-dependent).
+      - ``expected_ev_usd``   ev_per_contract × desired_size (intent).
+      - ``annualized_ev_pct`` return on locked capital annualized over
+                              the time-to-resolve: (ev_per_contract /
+                              quote_price) × (365 / max(ttr_days, 1.0)).
+                              The 1-day TTR floor mirrors
+                              ``Position.annualized_return_pct`` so the
+                              number is comparable to FLB's metric and
+                              sub-day trades don't render absurd
+                              multiples.
+      - ``live_mid``          latest market_mids YES mid for the ticker
+                              (None if unsubscribed / no snapshot).
+      - ``mtm_per_contract``  current unrealised $/contract vs entry,
+                              marked at live_mid (None if no live mid).
+      - ``mtm_usd``           mtm_per_contract × desired_size.
+      - ``ttr_days``          time-to-resolve (already stored) — surfaced
+                              so "to resolve" is visible per trade.
+    """
     with db.cursor() as c:
         c.execute(
             """SELECT ts, market_ticker, station, variable, valid_date,
@@ -1356,7 +1402,61 @@ def weather_recent_emissions(
                 LIMIT ?""",
             (mode, int(limit)),
         )
-        return [dict(r) for r in c.fetchall()]
+        rows = [dict(r) for r in c.fetchall()]
+        # Latest live YES mid per ticker (single query for the page).
+        tickers = sorted({r["market_ticker"] for r in rows})
+        live_mids: dict[str, float] = {}
+        if tickers:
+            placeholders = ",".join("?" for _ in tickers)
+            c.execute(
+                f"""SELECT market_ticker, mid FROM market_mids
+                     WHERE market_ticker IN ({placeholders})
+                       AND ts = (SELECT MAX(ts) FROM market_mids m2
+                                  WHERE m2.market_ticker =
+                                        market_mids.market_ticker)""",
+                tickers,
+            )
+            for mr in c.fetchall():
+                try:
+                    live_mids[mr["market_ticker"]] = float(mr["mid"])
+                except (TypeError, ValueError):
+                    pass
+
+    for r in rows:
+        post = _as_float(r.get("posterior"))
+        qp = _as_float(r.get("quote_price"))
+        side = r.get("side")
+        qty = r.get("desired_size")
+        ttr = _as_float(r.get("ttr_days"))
+        # Per-contract expected value on the trade side.
+        ev_pc = None
+        if post is not None and qp is not None and side in ("yes", "no"):
+            win_prob = post if side == "yes" else (1.0 - post)
+            ev_pc = win_prob - qp
+        r["ev_per_contract"] = round(ev_pc, 4) if ev_pc is not None else None
+        r["expected_ev_usd"] = (
+            round(ev_pc * qty, 2)
+            if ev_pc is not None and qty is not None else None
+        )
+        # Annualized return on locked capital (TTR floored at 1 day).
+        if ev_pc is not None and qp not in (None, 0.0):
+            days = max(ttr if ttr is not None else 1.0, 1.0)
+            r["annualized_ev_pct"] = round((ev_pc / qp) * (365.0 / days) * 100.0, 1)
+        else:
+            r["annualized_ev_pct"] = None
+        # Live MTM marked at the current YES mid.
+        lm = live_mids.get(r["market_ticker"])
+        r["live_mid"] = round(lm, 4) if lm is not None else None
+        mtm_pc = None
+        if lm is not None and qp is not None and side in ("yes", "no"):
+            cur_val = lm if side == "yes" else (1.0 - lm)
+            mtm_pc = cur_val - qp
+        r["mtm_per_contract"] = round(mtm_pc, 4) if mtm_pc is not None else None
+        r["mtm_usd"] = (
+            round(mtm_pc * qty, 2)
+            if mtm_pc is not None and qty is not None else None
+        )
+    return rows
 
 
 def weather_calibration_summary(
@@ -1370,16 +1470,26 @@ def weather_calibration_summary(
     a 1:1 diagonal (posterior 0.7 → 70% of those markets settle YES).
     """
     with db.cursor() as c:
+        # Audit-56: ONE posterior observation per settled ticker (the
+        # latest emission), NOT a fills cartesian join. The prior query
+        # JOINed fills on ticker, multiplying each posterior by the
+        # number of fills on that market — the same phantom-multiplication
+        # bug audit-55c fixed in weather_per_station_breakdown. Calibration
+        # is an ensemble property (posterior-vs-outcome per emitted
+        # market), independent of how many maker quotes filled.
         c.execute(
             """SELECT wf.posterior,
                       (mr.settlement_value_cents / 100.0) AS settlement_value
                  FROM weather_forecasts wf
-                 JOIN fills f ON f.market_ticker = wf.market_ticker
-                            AND f.module_id = 'weather_ensemble'
-                            AND f.mode = ?
                  JOIN market_resolutions mr
                    ON mr.market_ticker = wf.market_ticker
-                WHERE mr.settlement_value_cents IS NOT NULL""",
+                WHERE wf.mode = ?
+                  AND mr.settlement_value_cents IS NOT NULL
+                  AND wf.rowid = (
+                        SELECT MAX(w2.rowid) FROM weather_forecasts w2
+                         WHERE w2.market_ticker = wf.market_ticker
+                           AND w2.mode = wf.mode
+                  )""",
             (mode,),
         )
         rows = c.fetchall()

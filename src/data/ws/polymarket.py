@@ -449,8 +449,8 @@ class PolymarketWS:
         Audit-22 B1: PM ORDER messages carry the cumulative
         ``filledQuantity`` on each order. We track high-water marks
         per ``id`` and emit (current - previous) as a fill delta. A
-        partial-fill (filledQuantity 30 → 100) followed by another
-        partial (100 → 130) yields two delta callbacks: 30 and 70 and 30.
+        partial-fill (filledQuantity 0 → 30 → 100 → 130) yields three
+        delta callbacks: 30, 70, and 30.
 
         On the snapshot (initial dump), we ALSO update the high-water
         but don't emit fill callbacks for already-filled qty — those

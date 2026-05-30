@@ -1848,18 +1848,24 @@ def _page_performance_drill(
     body += '<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-5">' + cards + '</div>'
 
     # Equity curve (interactive)
-    series = _module_pnl_series(module_id, days=30)
+    # Audit-56: mode-filter the chart to match the page's mode selector
+    # (KPI cards + sparkline already do). Both the series AND the plotted
+    # cumulative line previously read the mode-blind daily_pnl table, so a
+    # live-FLB drilldown blended pre-promotion / paper P&L into the chart.
+    series = _module_pnl_series(module_id, days=30, mode=mode_filter or None)
     if series and len(series) >= 2:
-        # Reconstruct labels from the same query
         cutoff = (datetime.now(timezone.utc) - timedelta(days=30)).date().isoformat()
         try:
-            with db.cursor() as c:
-                c.execute(
-                    "SELECT date, SUM(realized_pnl_dollars) AS pnl FROM daily_pnl "
-                    "  WHERE module_id = ? AND date >= ? GROUP BY date ORDER BY date",
-                    (module_id, cutoff),
-                )
-                rows = list(c.fetchall())
+            _agg: dict[str, float] = {}
+            for _r in _daily_pnl_rows_filtered(mode=mode_filter or None):
+                if _r.get("module_id") != module_id:
+                    continue
+                _d = _r.get("date") or ""
+                if _d >= cutoff:
+                    _agg[_d] = _agg.get(_d, 0.0) + float(
+                        _r.get("realized_pnl_dollars") or 0.0
+                    )
+            rows = [{"date": _d, "pnl": _agg[_d]} for _d in sorted(_agg)]
         except Exception:
             rows = []
         if rows:
@@ -7217,11 +7223,34 @@ def _page_weather(query: dict | None = None) -> str:
         body += (
             '<thead><tr>'
             '<th>ts</th><th>ticker</th><th>station</th><th>strike</th>'
-            '<th>posterior</th><th>mid</th><th>edge</th><th>side</th>'
-            '<th>qty</th><th>conf</th><th>fc_n</th><th>fc_age</th>'
+            '<th title="ensemble posterior P(YES)">post</th>'
+            '<th title="market YES mid at emission">mid@entry</th>'
+            '<th title="latest market YES mid (market_mids)">live mid</th>'
+            '<th title="posterior − mid (YES axis)">edge</th>'
+            '<th>side</th><th>qty</th>'
+            '<th title="expected $ profit = (win_prob − cost) × desired qty '
+            '— strategy&#39;s own EV, calibration-dependent">exp EV</th>'
+            '<th title="annualized return on locked capital, TTR floored at '
+            '1 day (comparable to FLB ann return)">ann EV%</th>'
+            '<th title="unrealised $ marked at live mid vs entry cost × '
+            'desired qty">MTM</th>'
+            '<th title="time to resolution">to resolve</th>'
+            '<th>conf</th><th>fc_n</th><th>fc_age</th>'
             '<th>providers</th>'
             '</tr></thead><tbody>'
         )
+
+        def _money(v):
+            if v is None:
+                return '<td class="num text-xs">—</td>'
+            tone = "good" if v > 0 else "bad" if v < 0 else ""
+            return f'<td class="num text-xs"><span class="{tone}">{v:+.2f}</span></td>'
+
+        def _ttr(days):
+            if days is None:
+                return "—"
+            return f"{days*24:.1f}h" if days < 1.0 else f"{days:.1f}d"
+
         for r in recent:
             strike_disp = (
                 f"{r['strike_kind']} {r['strike_low']:.1f}"
@@ -7235,6 +7264,25 @@ def _page_weather(query: dict | None = None) -> str:
             qty_disp = (
                 "—" if r["desired_size"] is None else str(r["desired_size"])
             )
+            live_mid_disp = (
+                f'{r["live_mid"]:.3f}' if r.get("live_mid") is not None else "—"
+            )
+            ann_ev = r.get("annualized_ev_pct")
+            # Weather edges are often huge (sub-day TTR + a posterior that
+            # disagrees 4-7x with the market mid), so annualized return
+            # explodes into 6 figures. Clamp the DISPLAY (the dict value
+            # stays exact) so the column stays readable; a >9999% figure
+            # reads as "model claims an enormous edge — unvalidated until
+            # settled CLV" either way.
+            if ann_ev is None:
+                ann_disp = "—"
+            else:
+                tone = "good" if ann_ev > 0 else "bad"
+                if abs(ann_ev) >= 9999:
+                    txt = "9999%+" if ann_ev > 0 else "-9999%+"
+                else:
+                    txt = f"{ann_ev:+.0f}%"
+                ann_disp = f'<span class="{tone}">{txt}</span>'
             body += (
                 f'<tr>'
                 f'<td class="text-xs">{html.escape(_fmt_pt_short(r["ts"]))}</td>'
@@ -7245,10 +7293,15 @@ def _page_weather(query: dict | None = None) -> str:
                 f'<td class="mono text-xs">{html.escape(strike_disp)}</td>'
                 f'<td class="num">{r["posterior"]:.3f}</td>'
                 f'<td class="num">{r["market_mid"]:.3f}</td>'
+                f'<td class="num text-xs">{live_mid_disp}</td>'
                 f'<td class="num"><span class="{edge_tone}">'
                 f'{r["edge"]:+.3f}</span></td>'
                 f'<td class="mono">{html.escape(r["side"])}</td>'
                 f'<td class="num">{qty_disp}</td>'
+                f'{_money(r.get("expected_ev_usd"))}'
+                f'<td class="num text-xs">{ann_disp}</td>'
+                f'{_money(r.get("mtm_usd"))}'
+                f'<td class="num text-xs">{_ttr(r.get("ttr_days"))}</td>'
                 f'<td class="num">{r["confidence"]:.2f}</td>'
                 f'<td class="num">{r["ensemble_n_members"]}</td>'
                 f'<td class="num text-xs">{r["forecast_age_hours"]:.1f}h</td>'
@@ -7598,27 +7651,42 @@ def _page_strategies(_query: dict | None = None) -> str:
     cutoff = datetime.now(timezone.utc) - timedelta(days=14)
     from src.core.metrics import compute_metrics
     from src.core.metrics_io import fills_dataframe
-    # Module list expanded for session 6: Module 6 IFF + cross-venue
-    # Modules 7-9 (currently observe-only). Each module rendered with
-    # its venue-affinity badge.
+    from src.core.module_modes import effective_mode_for_module as _eff_mode_for
+    from src.core.config import get_settings as _get_settings
+    # Audit-56: resolve each module's EFFECTIVE mode so its metrics are
+    # mode-pure (a paper-override module's sims don't blend into a live
+    # module's track record, and vice versa). Also adds the active
+    # weather_ensemble module, which was silently absent from this panel.
+    try:
+        _venue_default = str(_get_settings().mode or "paper")
+    except Exception:
+        _venue_default = "paper"
     _module_venue_badges = {
         "lip_mm": "K only",
         "flb_residual": "K + PM",
         "cme_macro": "K only",
         "triangular_arb": "K only (multi-outcome events)",
+        "weather_ensemble": "K only (temp markets)",
         "cross_venue_lead_lag": "PM→K (read PM, trade K)",
         "cross_venue_retail_fade": "K + PM",
         "cross_venue_calibration_residual": "K ↔ PM (cheaper side)",
     }
     for mid in (
         "lip_mm", "flb_residual", "cme_macro",
-        "triangular_arb",
+        "triangular_arb", "weather_ensemble",
         "cross_venue_lead_lag", "cross_venue_retail_fade",
         "cross_venue_calibration_residual",
     ):
+        try:
+            _mid_mode = _eff_mode_for(
+                module_id=mid, venue_default_mode=_venue_default
+            )
+        except Exception:
+            _mid_mode = None
         venue_label = _module_venue_badges.get(mid, "")
+        _mode_label = f" · {_mid_mode}" if _mid_mode else ""
         venue_pill = (
-            f'<span class="pill muted ml-2">{html.escape(venue_label)}</span>'
+            f'<span class="pill muted ml-2">{html.escape(venue_label + _mode_label)}</span>'
             if venue_label else ""
         )
         body += (
@@ -7626,7 +7694,7 @@ def _page_strategies(_query: dict | None = None) -> str:
             f'<span class="mono">{html.escape(mid)}</span>{venue_pill}</div>'
         )
         try:
-            df = fills_dataframe(module_id=mid, since=cutoff)
+            df = fills_dataframe(module_id=mid, since=cutoff, mode=_mid_mode)
         except Exception:
             df = None
         if df is None or len(df) == 0:
@@ -8224,17 +8292,25 @@ def _page_risk(query: dict | None = None) -> str:
     pnl_pos: list[float] = []
     pnl_neg: list[float] = []
     try:
-        with db.cursor() as c:
-            c.execute(
-                "SELECT date, SUM(realized_pnl_dollars) AS pnl FROM daily_pnl "
-                "  WHERE date >= date('now', '-14 days') "
-                "  GROUP BY date ORDER BY date"
-            )
-            for r in c.fetchall():
-                pnl_labels.append(r["date"][5:])
-                v = float(r["pnl"] or 0.0)
-                pnl_pos.append(v if v >= 0 else 0.0)
-                pnl_neg.append(v if v < 0 else 0.0)
+        # Audit-56: source from the mode-aware on-the-fly P&L (fills +
+        # resolutions, filtered by the page's selected mode) instead of
+        # the raw daily_pnl table, which has NO mode column and blends
+        # paper-override module P&L (e.g. settled paper weather) into
+        # this LIVE risk-page bar.
+        from datetime import date as _date, timedelta as _td
+        _cut = (_date.today() - _td(days=14)).isoformat()
+        _by_date: dict[str, float] = {}
+        for _r in _daily_pnl_rows_filtered(mode=flt_mode or None):
+            _d = _r.get("date") or ""
+            if _d >= _cut:
+                _by_date[_d] = _by_date.get(_d, 0.0) + float(
+                    _r.get("realized_pnl_dollars") or 0.0
+                )
+        for _d in sorted(_by_date):
+            pnl_labels.append(_d[5:])
+            v = _by_date[_d]
+            pnl_pos.append(v if v >= 0 else 0.0)
+            pnl_neg.append(v if v < 0 else 0.0)
     except Exception:
         pass
     if pnl_labels:

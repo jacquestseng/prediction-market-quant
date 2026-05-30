@@ -816,8 +816,16 @@ class PolymarketClient(VenueClient):
         try:
             raw = await self._post(API_BASE, "/v1/orders/cancel-all", body={})
         except httpx.HTTPError as exc:
-            logger.warning("cancel_all_failed", extra={"error": str(exc)})
-            return 0
+            # Audit-56: do NOT swallow into a fake `return 0` — a failed
+            # cancel-all would be indistinguishable from "0 orders to
+            # cancel" success, and every caller (graceful shutdown,
+            # kill-switch, supervisor panic) logs "complete" off the count.
+            # PM has NO server-side circuit breaker (P5.d), so this is the
+            # ONLY defense for live PM orders — a silent failure leaves
+            # real-money orders resting. Re-raise so the callers' existing
+            # failure branches fire (they all wrap this in try/except).
+            logger.error("cancel_all_failed", extra={"error": str(exc)})
+            raise
         return int(raw.get("cancelled") or len(raw.get("orderIds") or []))
 
 

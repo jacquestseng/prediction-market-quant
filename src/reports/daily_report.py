@@ -210,9 +210,27 @@ def _format_report(day: date) -> str:
         "lip_mm", "flb_residual", "cme_macro",
         "triangular_arb", "weather_ensemble",
     ]
+    # Audit-56: scope each module's metric table to its EFFECTIVE mode so
+    # this promotion-decision surface shows the live track record for live
+    # modules and the paper track record for paper-override modules — not a
+    # paper+live blend.
+    try:
+        from src.core.module_modes import effective_mode_for_module as _eff_mode_for
+        from src.core.config import get_settings as _get_settings
+        _venue_default = str(_get_settings().mode or "paper")
+    except Exception:
+        _eff_mode_for = None  # type: ignore[assignment]
+        _venue_default = "paper"
     for mid in module_ids:
         try:
-            df = fills_dataframe(module_id=mid, since=cutoff)
+            _mid_mode = (
+                _eff_mode_for(module_id=mid, venue_default_mode=_venue_default)
+                if _eff_mode_for is not None else None
+            )
+        except Exception:
+            _mid_mode = None
+        try:
+            df = fills_dataframe(module_id=mid, since=cutoff, mode=_mid_mode)
         except Exception:
             df = None
         if df is None or df.empty:

@@ -540,6 +540,11 @@ class RiskManager:
         self._module_exposure_usd: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
         # Daily P&L accumulator: utc_date_str -> realized P&L in dollars
         self._daily_pnl_usd: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+        # Sticky kill-switch latch: the local trading date on which the
+        # daily-loss switch tripped. Keeps the switch tripped for the rest
+        # of that day even if the MTM drawdown recovers; auto-clears on
+        # the next date. See kill_switch_active().
+        self._kill_switch_tripped_date: Optional[str] = None
         # Persistent-retry tracking: (module_id, ticker) -> (streak, last_attempt_ts)
         self._zero_fill_streak: dict[tuple[str, str], tuple[int, float]] = {}
         # Cross-venue outcome positions per CLAUDE.md P5 (revised). Keyed
@@ -571,6 +576,12 @@ class RiskManager:
         self._open_position: dict[tuple[str, str], tuple[int, Decimal]] = defaultdict(
             lambda: (0, Decimal("0"))
         )
+        # Per-module mode overrides (logs/module_modes.json), loaded once
+        # lazily. Used by _is_off_mode_fill to keep a paper-override
+        # module's simulated fills out of the LIVE risk-control books
+        # (2026-05-30 incident — see record_fill). Module modes only
+        # change across runner restarts, so a per-instance cache is safe.
+        self._module_mode_overrides: Optional[dict[str, str]] = None
         # Latest mid for MTM, keyed by (venue, ticker). Audit P1-4:
         # previously keyed by ticker only, so the same ticker on K and
         # PM would collide; the second update wins and one venue's MTM
@@ -674,6 +685,38 @@ class RiskManager:
                     "total_exposure_usd": str(sum(self._exposure_usd.values())),
                 },
             )
+
+    def rehydrate_from_db(self) -> None:
+        """Rebuild the in-memory MTM/exposure books from the DB fills.
+
+        Called by the reconcile loop after REST backfill ingests
+        WS-missed fills. Backfill writes rows directly to the `fills`
+        table and does NOT route through record_fill, so without this the
+        ``_open_position`` MTM book — and therefore the MTM leg of the
+        kill switch (``unrealised_pnl()``) and the per-position stop-loss
+        (``positions_breaching_stop_loss()``) — stayed blind to a
+        backfilled (often losing) position until the next process restart
+        (2026-05-30 audit, HIGH). Since REST backfill is the PRIMARY live
+        fill path, this closed the very WS-gap class the kill switch
+        exists to cover.
+
+        ``_hydrate_exposure_from_db`` accumulates with ``+=``, so we clear
+        the rollups + MTM book first, then rebuild. The realised-PnL leg
+        (``_daily_pnl_usd``) is left untouched: it is persisted on every
+        record_fill and the MTM-leg rebuild is what closes the
+        backfilled-position blind spot.
+        """
+        self._open_position.clear()
+        self._exposure_usd.clear()
+        self._category_exposure_usd.clear()
+        self._module_exposure_usd.clear()
+        self._hydrate_exposure_from_db()
+        self._exposure_cache_ts = 0.0
+        self._bankroll_cache = None  # type: ignore[assignment]
+        logger.info(
+            "risk_rehydrated_from_db",
+            extra={"n_open_positions": len(self._open_position)},
+        )
 
     # ---- caps ---------------------------------------------------------
 
@@ -1192,11 +1235,23 @@ class RiskManager:
 
         Audit M1: comparison is ``<= -cap`` (no negation) to avoid
         floating-point comparison fragility near zero.
+
+        Sticky-per-day (2026-05-30): once the switch trips on a given
+        local trading date it STAYS tripped until the date rolls over —
+        a kill switch that un-trips when an MTM drawdown bounces back is
+        not a kill switch. Pre-fix, the unrealised leg recovered minutes
+        after a trip and ``evaluate()`` silently resumed placing orders.
+        The latch auto-clears at the next local-date boundary (when the
+        daily-loss budget refreshes), so normal trading resumes the next
+        day with no operator action. ``self._kill_switch_tripped_date``
+        holds the latched date.
         """
-        cap = -self.daily_loss_cap()
-        if self.unrealised_pnl() <= cap:
+        today = self._local_today_iso()
+        if getattr(self, "_kill_switch_tripped_date", None) == today:
             return True
-        if self.daily_pnl_today() <= cap:
+        cap = -self.daily_loss_cap()
+        if self.unrealised_pnl() <= cap or self.daily_pnl_today() <= cap:
+            self._kill_switch_tripped_date = today
             return True
         return False
 
@@ -1915,6 +1970,50 @@ class RiskManager:
             self.adverse.settle_realised(mid_lookup)
         return len(mid_lookup)
 
+    def _is_off_mode_fill(
+        self, *, fill: Fill, market: Market, module_id: str
+    ) -> bool:
+        """True when this fill's module trades in a DIFFERENT effective
+        mode than the runner operates in for the fill's venue — i.e. a
+        paper-override module's simulated fill under a live/demo runner.
+        Such fills must NOT touch the live risk-control books
+        (_open_position MTM/kill-switch/stop-loss, daily realised-PnL,
+        cross-venue notional).
+
+        Keys on the per-module override (logs/module_modes.json), NOT on
+        ``fill.simulated`` alone: a fully-paper runner's fills are all
+        simulated and MUST still populate its (paper) risk books, and a
+        test fill (simulated=True, no override) under the default mode is
+        tracked unchanged. FLB/weather etc. never share a ticker, so the
+        shared PositionBook's per-ticker net_yes() stays mode-pure; only
+        the aggregate live books need this guard.
+        """
+        venue = getattr(fill, "venue", getattr(market, "venue", "kalshi")) or "kalshi"
+        if venue == "polymarket":
+            venue_default = str(getattr(self.settings, "polymarket_mode", "paper"))
+        else:
+            venue_default = str(self.settings.mode)
+        try:
+            from src.core.module_modes import (
+                effective_mode_for_module,
+                load_module_modes,
+            )
+            if self._module_mode_overrides is None:
+                self._module_mode_overrides = load_module_modes()
+            eff = effective_mode_for_module(
+                module_id=module_id,
+                venue_default_mode=venue_default,
+                overrides=self._module_mode_overrides,
+            )
+            return eff != venue_default
+        except Exception:
+            # Fail-safe: if overrides can't be resolved, isolate any
+            # simulated fill under a writable (live/demo) runner.
+            return (
+                bool(getattr(fill, "simulated", False))
+                and venue_default in ("live", "demo")
+            )
+
     def record_fill(
         self,
         *,
@@ -1969,6 +2068,58 @@ class RiskManager:
         # module is re-enabled alongside a live module.
         if not getattr(fill, "simulated", False):
             self.adverse.record_fill(fill, mid_at_fill)
+
+        # ---- Mode isolation (CLAUDE.md P6; 2026-05-30 incident) --------
+        # Everything below maintains the LIVE risk-control state: the
+        # _open_position MTM book (per-position stop-loss + the MTM
+        # daily-loss kill switch via unrealised_pnl()), the daily
+        # realised-PnL accumulator (the kill switch's other leg), and the
+        # cross-venue notional tracker. These must reflect ONLY fills in
+        # the runner's operating mode. A paper-override module (e.g.
+        # weather_ensemble under KALSHI_MODE=live) emits SIMULATED fills;
+        # folding them in fabricated 20 phantom weather shorts that drove
+        # unrealised P&L to -$30.65 and tripped the LIVE daily-loss kill
+        # switch (realised was +$2.66), halted the runner's heartbeat
+        # loop, and fired 17 false CRITICAL reconciliation/stop-loss
+        # alerts. The DB `fills` rows are already mode-stamped
+        # (paper/simulated); this keeps the in-memory live books
+        # consistent. self.positions (PositionBook) is intentionally still
+        # updated above so paper modules keep net_yes() self-awareness —
+        # it is hydrated live-only at startup, FLB never shares a ticker
+        # with a paper module, and the only aggregate live consumer
+        # (reconcile) reads a live-only DB view.
+        if self._is_off_mode_fill(fill=fill, market=market, module_id=module_id):
+            # Audit-56 defense-in-depth: the per-ticker net_yes() the
+            # PositionBook still serves to paper modules is only mode-pure
+            # because no live module shares a ticker with a paper-override
+            # module (FLB excludes the weather series). If that invariant
+            # ever breaks (a future live module on a weather series, or a
+            # paper override on an FLB-eligible series), net_yes() would
+            # silently mix modes. Surface it loudly rather than assume.
+            _venue = getattr(fill, "venue", getattr(market, "venue", "kalshi")) or "kalshi"
+            _live_qty, _ = self._open_position.get((_venue, fill.market_ticker), (0, Decimal("0")))
+            if _live_qty != 0:
+                logger.warning(
+                    "off_mode_fill_on_live_held_ticker",
+                    extra={
+                        "module_id": module_id,
+                        "ticker": fill.market_ticker,
+                        "live_net_yes": _live_qty,
+                        "note": "paper-override fill on a ticker with a live "
+                                "position — per-ticker net_yes() mode-purity "
+                                "invariant violated; investigate",
+                    },
+                )
+            logger.debug(
+                "record_fill_live_risk_skipped_off_mode",
+                extra={
+                    "module_id": module_id,
+                    "ticker": fill.market_ticker,
+                    "simulated": bool(getattr(fill, "simulated", False)),
+                    "operating_mode": str(self.settings.mode),
+                },
+            )
+            return
 
         # MTM position book — keyed by (venue, ticker). Net signed YES
         # qty + average YES-EQUIVALENT cost basis.

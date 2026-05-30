@@ -59,6 +59,11 @@ def _weekly_sortinos(module_id: str, *, weeks: int = 8) -> list[float]:
     with positive P&L contribute zero to the downside term. If a week
     has no losing days, downside_std is set to a tiny epsilon (the
     Sortino is then capped at a large positive value, not infinity).
+
+    NOTE (audit-56): daily_pnl has no `mode` column, so this reads a
+    module's blended paper+live P&L. SAFE today (every module is
+    single-mode); a mixed-mode module would contaminate this auto-disable
+    decision. See db_rollup.materialize() docstring for the deferred fix.
     """
     cutoff = (datetime.now(timezone.utc).date() - timedelta(weeks=weeks)).isoformat()
     with cursor() as c:

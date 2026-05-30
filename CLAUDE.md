@@ -142,7 +142,7 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of audit-23.18 (2026-05-13):
 
 - **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq`. Polymarket added as second venue per revised P5.
-- **~57,300 LOC src + 20,500 LOC tests, 864 tests (all passing) as of audit-55.** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~55s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
+- **~57,300 LOC src + 20,500 LOC tests, 880 tests (all passing) as of audit-56.** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~55s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
 - **Modules** (current optimized config — see `flb_config.py` + `lip_mm_config.py` for tuned constants):
   - **Module 0 lip_mm** — Kalshi-only market maker. Post-at-inside with AS-derived ceiling + skew floor (NOT canonical Avellaneda-Stoikov — see `lip_mm_canonical_form` memory). Cap=15 per market, hard ceiling 2×cap, aggregate 100. **Audit-23.15 EV gates**: two-sided rebate gate (single-sided fills back off to no-rebate score), cross-strike correlation guard (`event_position_fn`), annualized-return gate `MIN_LIP_ANNUALIZED_RETURN_PCT=2%`, realistic `LIP_QUALIFYING_FRACTION=0.65` discount on rebate accrual, hard horizon `MAX_HORIZON_DAYS=45`. Excluded series: sports player props (KXMLBHR/HIT/KS/etc), in-play (KXNHLFIRSTGOAL, KXNBASPREAD), intraday crypto/index, news-driven (KXLLM*, KXALBUMEQUIV), and all daily/weekly/monthly oil+gas (KXAAAGASD/M, KXWTID/M, KXBRENT*).
   - **Module 5 flb_residual** — favorite-longshot residual; **session-19 canonical form: always BUY the favorite side** (no SELL paths). Tuned: favorite band `[0.75, 0.97]`, longshot `[0.03, 0.25]` (audit-26 widened from [0.78, 0.97] / [0.01, 0.22]), max TTR 30d, Kelly 0.25, edge floor $0.003, min annualized EV 5%, min TTR 60min. Per-ticker cap 12, aggregate 200. **Audit-23.16**: per-Bürgi-band realised win rate tracking via `analytics.flb_band_breakdown` — surfaces band-specific underperformance before aggregate kill criterion trips.
@@ -450,6 +450,79 @@ MM earned $0 actual rebate at $100 bankroll" — not a test, but
 load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
+
+- **audit-56 (2026-05-30)** — Live incident root-caused + kill-switch
+  hardening + full mode-discipline audit (7-agent workflow, 22 verified
+  findings). 880 passing (+16 tests).
+
+  **The incident** (operator: "supervisor down in dashboard but running
+  in pmq status"): the daily-loss kill switch tripped at 18:15 on
+  `unrealised_pnl=-$30.65` while realised was **+$2.66**. Root cause —
+  **paper weather (paper-override under KALSHI_MODE=live) fills leaked
+  into the LIVE in-memory risk books.** `RiskManager.record_fill` updated
+  `_open_position` (MTM kill-switch + stop-loss leg) for EVERY fill with
+  no mode guard, so 20 simulated weather shorts marked against live mids
+  fabricated a -$30 unrealised loss → false trip + 15 false CRITICAL
+  reconcile-drift alerts (K=0 bot=-30 on KXHIGHT* paper tickers) + a
+  stop-loss breach. The `_stop.set()` handler then killed the heartbeat
+  loop but NOT the event-driven WS order path → zombie runner (no
+  heartbeats → dashboard "supervisor down", but still trading). Same
+  family as audit-55b, one layer deeper (DB fills were correctly stamped;
+  the in-memory books were not).
+
+  **Fixes (incident):**
+  - `record_fill` now skips the live risk-control books (`_open_position`,
+    `_daily_pnl_usd`, cross-venue) for off-mode fills, keyed on the
+    module's EFFECTIVE mode (not `fill.simulated` alone, so a fully-paper
+    runner still tracks sims). `positions.apply_fill` still runs so paper
+    modules keep `net_yes()` self-awareness (FLB↔weather never share a
+    ticker; an invariant-violation WARNING fires if that ever breaks).
+  - reconcile `_position_book()` reads a live-only DB view
+    (`list_positions(mode_filter='live')`), not the mixed in-memory book.
+  - **Kill switch is now STICKY-per-day**: once tripped it stays tripped
+    until the local-date rollover (was non-sticky — it un-tripped when
+    the MTM bounced and silently resumed trading). The runner now stays
+    UP + heartbeating + sticky-blocking on a trip instead of the zombie
+    `_stop.set()`; trading auto-resumes next local day.
+  - Weather emission feed now shows MTM / live mid / expected EV / ann
+    EV% / time-to-resolve per trade (operator request).
+
+  **Audit findings fixed (22 verified, 0 CRITICAL / 1 HIGH / 12 MED /
+  9 LOW — high-value subset applied):**
+  - HIGH: REST-backfilled fills (the PRIMARY live fill path) bypassed
+    `record_fill`, leaving the MTM kill-switch/stop-loss blind until
+    restart. New `RiskManager.rehydrate_from_db()` is called from the
+    reconcile loop whenever backfill recovers fills.
+  - `reconcile_fills` count drift now venue-scoped (was mixing PM-live
+    fills → spurious persistent-drift CRITICAL once PM goes live).
+  - No-fills drought watchdog counts only non-simulated fills (paper
+    weather was masking a live-FLB drought).
+  - PM `cancel_all_open_orders` re-raises on failure instead of faking
+    `return 0` success (PM has no server-side breaker; this is the only
+    defense for live PM orders).
+  - PM live WS fills + shadow LIP rebate now stamped with the venue/
+    module EFFECTIVE mode, not the global Kalshi mode.
+  - Weather prefetcher gets the stop event (graceful shutdown).
+  - `weather_calibration_summary` counts one posterior per settled
+    ticker (was a fills-cartesian inflation); `weather_per_station_breakdown`
+    NO-side realised PnL fixed to YES-equivalent.
+  - Dashboard risk-page daily-P&L bar + performance drilldown chart +
+    /strategies per-module panel + daily/weekly report metric tables are
+    now mode-filtered (paper P&L no longer leaks into live views); the
+    /strategies panel also adds the previously-missing weather_ensemble.
+  - Dead no-op loop + an `or`/`-` operator-precedence bug removed in
+    `analytics._lip_net_edge_provisional`; weather nowcast bias DRY'd;
+    NameError in the weather universe-probe success log; a PM ws docstring.
+
+  **Deferred (documented, latent):** the `daily_pnl` table has no `mode`
+  column, so the kill-criteria weekly Sortino/hit-rate (auto-disable) and
+  the reports' daily_pnl readers blend modes for a mixed-mode module.
+  SAFE today — every module is single-mode (FLB all-live, weather
+  all-paper, lip_mm all-live-but-disabled). The correct fix (add `mode`
+  to the PK + thread through, handling lip_mm's live-fills/paper-criterion
+  mismatch) is held out of this wave to avoid rushing the live
+  auto-disable path. See `db_rollup.materialize()` + `kill_criteria`
+  docstrings.
 
 - **audit-55 (2026-05-30)** — Dashboard package split + polish, refactor
   cleanup, FLB-trades + weather-fills verification. 864 passing.

@@ -803,7 +803,11 @@ class WeatherEnsembleStrategy(Strategy):
             obs = self._observed_extreme(wt, now)
             if obs is not None:
                 nowcast_obs = obs.value_f
-                corrected = tuple(m + float(bias) for m in fc.members)
+                # Audit-56: reuse the dataclass's own bias-corrected
+                # members (fc.bias_correction was set to `bias` above)
+                # instead of re-deriving `m + bias` here, so the nowcast
+                # fold can never drift from EnsembleForecast._corrected().
+                corrected = fc._corrected()
                 if wt.variable == "high_f":
                     adj = tuple(max(m, obs.value_f) for m in corrected)
                 else:  # low_f

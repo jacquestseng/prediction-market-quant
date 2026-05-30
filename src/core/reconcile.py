@@ -337,7 +337,14 @@ async def reconcile_fills(client: KalshiClient) -> None:
     # Count internal fills in same 6h window (after backfill)
     with db.cursor() as c:
         c.execute(
-            "SELECT COUNT(*) AS n FROM fills WHERE ts >= ? AND mode IN ('live','demo')",
+            # Audit-56: scope to Kalshi-venue fills — n_kalshi is the count
+            # from Kalshi's /portfolio/fills (Kalshi-only). Without the
+            # venue filter, PM-live fills (same table, venue='polymarket')
+            # would inflate this count and fire a spurious persistent-drift
+            # CRITICAL once POLYMARKET_MODE=live. Matches reconcile_positions.
+            "SELECT COUNT(*) AS n FROM fills WHERE ts >= ? "
+            "  AND mode IN ('live','demo') "
+            "  AND COALESCE(venue, 'kalshi') = 'kalshi'",
             (cutoff_dt.isoformat(),),
         )
         n_internal = int(c.fetchone()["n"])
@@ -1151,7 +1158,8 @@ def _event_from_ticker(ticker: str) -> str:
 async def reconcile_loop(client: KalshiClient, stop_event: asyncio.Event,
                          *, position_book_fn=None,
                          balance_fn=None,
-                         snap_fn=None) -> None:
+                         snap_fn=None,
+                         rehydrate_fn=None) -> None:
     """`position_book_fn` is an optional zero-arg callable returning the
     bot's current position view (`{ticker: net_yes_contracts}`). When set,
     each cycle also reconciles positions and fires CRITICAL on drift.
@@ -1206,7 +1214,19 @@ async def reconcile_loop(client: KalshiClient, stop_event: asyncio.Event,
                 # reconcile positions (which uses the now-up-to-date
                 # position book).
                 try:
-                    await reconcile_fills_fast(client)
+                    n_backfilled = await reconcile_fills_fast(client)
+                    # Audit-56 (HIGH): backfill writes directly to the
+                    # fills table and bypasses RiskManager.record_fill, so
+                    # the in-memory MTM book (kill-switch + stop-loss leg)
+                    # would stay blind to a WS-missed position until the
+                    # next restart. Rebuild it from the DB whenever the
+                    # backfill actually recovered fills.
+                    if n_backfilled and rehydrate_fn is not None:
+                        try:
+                            rehydrate_fn()
+                        except Exception as exc:
+                            logger.warning("reconcile_rehydrate_error",
+                                           extra={"error": str(exc)})
                 except Exception as exc:
                     logger.warning("reconcile_fills_fast_error",
                                    extra={"error": str(exc)})

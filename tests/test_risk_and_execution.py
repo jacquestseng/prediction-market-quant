@@ -552,6 +552,41 @@ def test_daily_loss_kill_switch_boundary():
     assert rm.kill_switch_active()
 
 
+def test_kill_switch_is_sticky_within_day():
+    """2026-05-30: once tripped, the kill switch must STAY tripped for the
+    local trading day even if the loss metric recovers — a switch that
+    un-trips on an MTM bounce silently resumed live trading."""
+    reset_settings_cache()
+    rm = RiskManager()
+    today = rm._local_today_iso()
+    cap = rm.daily_loss_cap()
+    rm._daily_pnl_usd[today] = -(cap + Decimal("0.01"))
+    assert rm.kill_switch_active(), "must trip past cap"
+    # Full recovery on the metric — switch must remain latched for the day.
+    rm._daily_pnl_usd[today] = Decimal("0")
+    assert rm.kill_switch_active(), (
+        "kill switch must stay tripped for the rest of the day after the "
+        "loss metric recovers (sticky-per-day)"
+    )
+
+
+def test_kill_switch_auto_resets_next_day():
+    """The sticky latch clears at the local-date rollover so a fresh day
+    with no loss resumes trading without operator action."""
+    reset_settings_cache()
+    rm = RiskManager()
+    today = rm._local_today_iso()
+    cap = rm.daily_loss_cap()
+    rm._daily_pnl_usd[today] = -(cap + Decimal("0.01"))
+    assert rm.kill_switch_active()
+    # Simulate the latch belonging to a PRIOR day; today's metric is flat.
+    rm._kill_switch_tripped_date = "2000-01-01"
+    rm._daily_pnl_usd[today] = Decimal("0")
+    assert not rm.kill_switch_active(), (
+        "a new local day with no loss must clear the sticky latch"
+    )
+
+
 def test_daily_loss_kill_switch_persisted_across_restart():
     """Audit P0-21 / P1-11 persistence: a -4% mid-day loss followed by
     runner restart must NOT reset the accumulator. Without persistence

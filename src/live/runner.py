@@ -1286,8 +1286,14 @@ class Runner:
             if "weather_ensemble" not in self._disabled_modules:
                 try:
                     from src.live.weather_prefetcher import run_prefetcher_loop
+                    # Audit-56: pass the stop event so the 30-min loop
+                    # exits promptly on graceful shutdown. Without it the
+                    # loop only ended via task cancellation, so the
+                    # gather()-on-_stop join blocked until the supervisor
+                    # SIGKILLed — risking a SQLite write mid-shutdown.
                     tasks.append(_supervised_loop(
-                        "weather_prefetcher", run_prefetcher_loop(),
+                        "weather_prefetcher",
+                        run_prefetcher_loop(stop_event=self._stop),
                     ))
                 except Exception as exc:
                     logger.warning(
@@ -1957,7 +1963,8 @@ class Runner:
                 from src.strategies.weather_ensemble import (
                     parse_weather_ticker,
                 )
-                for series_prefix in weather_probe_series_tickers():
+                _probe_series = weather_probe_series_tickers()
+                for series_prefix in _probe_series:
                     try:
                         markets_w, _ = await self.client.get_markets(
                             status="open",
@@ -1992,7 +1999,12 @@ class Runner:
                     logger.info(
                         "weather_universe_probed",
                         extra={
-                            "n_series": len(WEATHER_SERIES_PREFIXES),
+                            # Audit-56: was len(WEATHER_SERIES_PREFIXES) — a
+                            # symbol never imported into runner.py, so this
+                            # success log raised NameError on every probe
+                            # that found a weather ticker, mislabelling it
+                            # as weather_universe_probe_failed.
+                            "n_series": len(_probe_series),
                             "n_tickers": len(weather_tickers),
                         },
                     )
@@ -2775,8 +2787,14 @@ class Runner:
                         from src.strategies.lip_market_maker import (
                             credit_maker_fill_lip_shadow,
                         )
+                        # Audit-56: stamp the shadow rebate with the
+                        # originating module's EFFECTIVE mode (_fill_mode),
+                        # not the global runner mode. Otherwise a
+                        # paper-override maker module under KALSHI_MODE=live
+                        # writes a lip_estimates row tagged 'live' and the
+                        # dashboard renders phantom live rebate income.
                         credit_maker_fill_lip_shadow(
-                            mode=str(self.settings.mode),
+                            mode=_fill_mode,
                             market_ticker=ticker,
                             fill_qty=int(f.quantity),
                             lip_incentive=self._lip_incentives.get(ticker),
@@ -4337,8 +4355,29 @@ class Runner:
                 or msg.get("fill_id")
             )
             try:
+                # Audit-56: a Polymarket.US fill must be stamped with the
+                # PM venue's mode, NOT the Kalshi mode. KALSHI_MODE and
+                # POLYMARKET_MODE are independent (P6); in the valid combo
+                # KALSHI_MODE=paper + POLYMARKET_MODE=live a real PM fill
+                # was being written as mode='paper', hiding it from live
+                # reconcile/forward-test/exposure. Resolve the originating
+                # module's effective mode against the PM venue default.
+                try:
+                    from src.core.module_modes import (
+                        effective_mode_for_module as _eff_mode_pm,
+                    )
+                    _pm_fill_mode = _eff_mode_pm(
+                        module_id=module_id,
+                        venue_default_mode=str(
+                            getattr(self.settings, "polymarket_mode", "paper")
+                        ),
+                    )
+                except Exception:
+                    _pm_fill_mode = str(
+                        getattr(self.settings, "polymarket_mode", "paper")
+                    )
                 db.insert_fill(
-                    fill=f, mode=self.settings.mode, module_id=module_id,
+                    fill=f, mode=_pm_fill_mode, module_id=module_id,
                     fee_type="pmus",
                     event_ticker=getattr(m, "event_ticker", None) if m is not None else None,
                     trade_id=str(pm_trade_id) if pm_trade_id else None,
@@ -4597,15 +4636,27 @@ class Runner:
                     # kept filling, dragging the bleed past the 5%
                     # cap. New behaviour:
                     #   1) Mark handled so we don't re-fire on every
-                    #      heartbeat tick (risk_manager still rejects
-                    #      new orders via evaluate()).
+                    #      heartbeat tick. The block itself is enforced by
+                    #      evaluate() via the now STICKY-per-day
+                    #      kill_switch_active() — every new order is
+                    #      rejected for the rest of the local day.
                     #   2) Critical alert to ntfy + ALERTS.md trail.
                     #   3) Cancel ALL open orders on BOTH venues so
                     #      resting quotes can't fill us into deeper
                     #      trouble.
-                    #   4) Set self._stop so the runner exits cleanly
-                    #      and the supervisor's restart loop kicks
-                    #      over the day's state.
+                    #   4) Keep the runner ALIVE + heartbeating in a
+                    #      halted state — do NOT set self._stop. The old
+                    #      _stop.set() killed the heartbeat loop but the
+                    #      event-driven WS order path kept running (it
+                    #      doesn't poll _stop), producing a zombie runner
+                    #      that still traded once the MTM bounced and
+                    #      un-tripped the (then non-sticky) switch
+                    #      (2026-05-30 incident). With the sticky switch +
+                    #      evaluate() block, staying up halted is both
+                    #      safe (no new orders) and observable (heartbeats
+                    #      continue, dashboard shows kill_switch_active),
+                    #      and trading auto-resumes at the next local-day
+                    #      rollover.
                     logger.error(
                         "kill_switch_TRIPPED",
                         extra={
@@ -4620,7 +4671,9 @@ class Runner:
                             message=(
                                 f"Daily-loss kill switch tripped: "
                                 f"${real + unreal} <= -${self.risk.daily_loss_cap()}. "
-                                f"Cancelling all open orders and stopping runner."
+                                f"Cancelled all open orders; runner stays UP but "
+                                f"HALTED (all new orders blocked) until the local-day "
+                                f"rollover or a manual restart."
                             ),
                             mode=str(self.settings.mode),
                             daily_pnl=str(real + unreal),
@@ -4644,7 +4697,16 @@ class Runner:
                             await self.pm_client.cancel_all_open_orders()
                     except Exception:
                         logger.exception("kill_switch_cancel_polymarket_failed")
-                    self._stop.set()
+                    logger.error(
+                        "kill_switch_halted_runner_alive",
+                        extra={
+                            "note": (
+                                "runner remains UP and heartbeating; all new "
+                                "orders blocked by sticky kill_switch_active() "
+                                "until local-day rollover or manual restart"
+                            ),
+                        },
+                    )
 
                 # Audit-21 P5 / live-deployment H6: per-position stop-
                 # loss alert. If any open position is more than 3% of
@@ -5439,11 +5501,27 @@ class Runner:
             return self._venue_internal_balance("kalshi")
 
         def _position_book() -> dict[str, int]:
+            # Live-only bot view for reconciliation against the LIVE
+            # Kalshi account. Built from the DB filtered to live mode,
+            # NOT the in-memory PositionBook — the latter also accumulates
+            # paper-override modules' simulated fills (weather_ensemble),
+            # which would otherwise fire false CRITICAL position-drift
+            # alerts (K=0 bot=-30 on paper weather tickers — 2026-05-30
+            # incident). Fills hit the DB before record_fill, so this is
+            # as fresh as the in-memory book.
             try:
-                snap = self.risk.positions.all_positions()
+                from src.core.positions import list_positions
+                book: dict[str, int] = {}
+                for p in list_positions(include_closed=False, mode_filter="live"):
+                    if (p.venue or "kalshi") != "kalshi":
+                        continue
+                    if p.net_yes:
+                        book[p.market_ticker] = (
+                            book.get(p.market_ticker, 0) + p.net_yes
+                        )
+                return book
             except Exception:
                 return {}
-            return {ticker: pos.yes_contracts for ticker, pos in snap.items()}
 
         # Audit-45: snap_fn lets the stale-quote sweep prefer the
         # runner's WS-fresh book snapshot over a per-ticker REST
@@ -5460,6 +5538,7 @@ class Runner:
                 position_book_fn=_position_book,
                 balance_fn=_balance_fn,
                 snap_fn=_snap_fn,
+                rehydrate_fn=self.risk.rehydrate_from_db,
             )
         except asyncio.CancelledError:
             raise
