@@ -142,7 +142,7 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of audit-23.18 (2026-05-13):
 
 - **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq`. Polymarket added as second venue per revised P5.
-- **~57,300 LOC src + 20,500 LOC tests, 839 tests (all passing) as of audit-54b.** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~45s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
+- **~57,300 LOC src + 20,500 LOC tests, 864 tests (all passing) as of audit-55.** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~55s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
 - **Modules** (current optimized config — see `flb_config.py` + `lip_mm_config.py` for tuned constants):
   - **Module 0 lip_mm** — Kalshi-only market maker. Post-at-inside with AS-derived ceiling + skew floor (NOT canonical Avellaneda-Stoikov — see `lip_mm_canonical_form` memory). Cap=15 per market, hard ceiling 2×cap, aggregate 100. **Audit-23.15 EV gates**: two-sided rebate gate (single-sided fills back off to no-rebate score), cross-strike correlation guard (`event_position_fn`), annualized-return gate `MIN_LIP_ANNUALIZED_RETURN_PCT=2%`, realistic `LIP_QUALIFYING_FRACTION=0.65` discount on rebate accrual, hard horizon `MAX_HORIZON_DAYS=45`. Excluded series: sports player props (KXMLBHR/HIT/KS/etc), in-play (KXNHLFIRSTGOAL, KXNBASPREAD), intraday crypto/index, news-driven (KXLLM*, KXALBUMEQUIV), and all daily/weekly/monthly oil+gas (KXAAAGASD/M, KXWTID/M, KXBRENT*).
   - **Module 5 flb_residual** — favorite-longshot residual; **session-19 canonical form: always BUY the favorite side** (no SELL paths). Tuned: favorite band `[0.75, 0.97]`, longshot `[0.03, 0.25]` (audit-26 widened from [0.78, 0.97] / [0.01, 0.22]), max TTR 30d, Kelly 0.25, edge floor $0.003, min annualized EV 5%, min TTR 60min. Per-ticker cap 12, aggregate 200. **Audit-23.16**: per-Bürgi-band realised win rate tracking via `analytics.flb_band_breakdown` — surfaces band-specific underperformance before aggregate kill criterion trips.
@@ -160,7 +160,7 @@ The project is a working multi-module Kalshi + Polymarket.US quant trading syste
 - **Backtests**: `src/backtest/run_flb.py` (with `--queue-priority` for realistic θ=0.60 fill rates per Bürgi 2026 p.36), `run_lip_mm.py`, `run_cme_macro.py`. FLB output reports `ann_return_on_locked_capital_pct` (the actual kill-criterion metric per Section I).
 - **Bayesian calibrator** at `src/core/bayesian_calibration.py` — Bürgi/Deng/Whelan 2026 prior + Le 2026 domain α intercepts. Powers FLB sizing via CI-lower edge. **Audit-23.16**: `compute_empirical_alphas_from_fills` + `apply_empirical_alphas` helpers compute per-Le-domain empirical α from settled fills (N≥30) and bound to ±0.20 from Le's prior. **NOT auto-applied** — operator decides, since current dataset is biased toward FLB's narrow favorite-band entry.
 - **Strategy configs**: `flb_config.py` (tier-aware filters, per-tier age/volume/spread/TTC, expanded excluded-series list), `lip_mm_config.py` (centralized LIP MM constants with research citations — qualifying fraction, annualized gate, hard ceiling, expanded exclusions). **Analytics**: `src/core/analytics.py` (audit-23.16, NEW) — settled-fill breakdowns powering the /analyze dashboard tab: `clv_summary`, `flb_band_breakdown`, `category_breakdown`, `fee_type_breakdown`, `ttc_bucket_breakdown`, `universe_scan_summary`.
-- **Dashboard** at `src/live/project_dashboard.py` — dark institutional theme, Tailwind + Chart.js via CDN. 4-bucket nav (Trade / Diagnose / Configure / Ops). CLV chart on /performance, LIP shadow rebate section, ticker/event/sort/fee_tier filters on /positions, PT-formatted timestamps everywhere, MTM display with per-contract $ alongside %. **Landing tab: URL `/overview` (canonical, audit-23.18 F17), display label "Overview"**. `/now` and `/` are legacy aliases preserved for old bookmarks; new docs + nav use `/overview`. **Audit-23.16 NEW**: `/analyze` tab (US spelling) — strategy breakdowns from settled fills + per-module Sortino/Sharpe/Calmar table (F17).
+- **Dashboard** — **audit-55: now a package.** Shared infrastructure (theme/CSS, layout shell, KPI/table components, formatting + analytics helpers) lives in `src/live/dashboard/shared.py`; the page renderers + HTTP server stay in `src/live/project_dashboard.py` (unchanged `python -m src.live.project_dashboard` entrypoint) and pull shared names via a transitional bridge import. A **render-all-routes smoke test** (`tests/test_dashboard_smoke.py`) guards every route. Per-tab page atomization is the documented next step. Dark institutional theme, Tailwind + Chart.js via CDN. 4-bucket nav (Trade / Diagnose / Configure / Ops). CLV chart on /performance, LIP shadow rebate section, ticker/event/sort/fee_tier filters on /positions, PT-formatted timestamps everywhere, MTM display with per-contract $ alongside %. **Landing tab: URL `/overview` (canonical, audit-23.18 F17), display label "Overview"**. `/now` and `/` are legacy aliases preserved for old bookmarks; new docs + nav use `/overview`. **Audit-23.16 NEW**: `/analyze` tab (US spelling) — strategy breakdowns from settled fills + per-module Sortino/Sharpe/Calmar table (F17).
 - **CLI** at `src/cli.py` (33 commands as of audit-26): operational (`morning`, `doctor`, `readiness`, `predeploy`, `status`, `start`, `stop`, `runner`, `watch`); diagnostics (`violations`, `trace`, `why`, `universe`, `metrics`, `report`, `strategies`); strategy lifecycle (`enable-module`, `disable-module`, `disabled-modules`, `set-module-mode`, `clear-module-mode`, `module-modes`); incident response (`panic-stop`, `flatten`, `cancel-orders`, `killcheck`, `alert-test`); DB / reconciliation (`backtest`, `db-compact`, `prune-logs`, `ingest-settlements`, `resolutions`, `reconcile`).
 - **Fees** at `src/core/fees.py` — Session-19 rewrite: Kalshi `fee_type` (one of 'quadratic'|'quadratic_with_maker_fees'|'flat') lives on the SERIES not the market; `quadratic` (most series) has ZERO maker fee. Polymarket.US uses uniform Θ×C×p×(1−p) banker's-rounded to $0.01 (Θ=+0.05 taker, −0.0125 maker rebate).
 - **Reconcile** at `src/core/reconcile.py` — Audit-23.16 critical fix: reads `position_fp` (V2 fixed-point string) from `/portfolio/positions`, NOT the deprecated `position` integer. Audit-23.18 additions: (a) `_backfill_missing_fills` ingests REST fills missing from local DB on every cycle (closes WS-gap class), (b) `bot_known_tickers` unions fills+orders tables so an orders-only ticker drift fires CRITICAL (KXWTI blind-spot), (c) `reconcile_orders` distinguishes filled-vs-cancelled via local fill lookup (no more zombie orders silently marked cancelled when they actually filled), (d) REST `/portfolio/fills` `action+side` convention is normalised to user-intent (REST `sell no` → bot stores `side=yes action=sell fill_price=yes_price_dollars`).
@@ -450,6 +450,46 @@ MM earned $0 actual rebate at $100 bankroll" — not a test, but
 load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
+
+- **audit-55 (2026-05-30)** — Dashboard package split + polish, refactor
+  cleanup, FLB-trades + weather-fills verification. 864 passing.
+
+  **Dashboard is now a package** (`src/live/dashboard/`). The shared
+  infrastructure layer (theme/CSS, layout shell, KPI/table components,
+  formatting + analytics helpers — the 3,511 lines before the first page
+  renderer) was extracted to `dashboard/shared.py`; the page renderers +
+  HTTP server stay in `project_dashboard.py` (unchanged
+  `python -m src.live.project_dashboard` entrypoint) and pull shared names
+  via a transitional bridge import. **Safety net first**: a render-all-
+  routes smoke test (`tests/test_dashboard_smoke.py`, 25 routes) was
+  written + greened BEFORE the split, so the move is provably sound. The
+  one real split-bug class (a moved file is one dir deeper →
+  `Path(__file__).parents[2]` → wrong PROJECT_ROOT) was caught by the
+  smoke test and fixed (`parents[3]`). Theme polish: lifted muted-text
+  contrast + accent bar on section headings (additive, low-risk; deeper
+  visual polish is best iterated live). Per-tab page atomization is the
+  documented next step now that the smoke-test guard exists.
+
+  **Refactor cleanup**: removed the vestigial `scanner_yes_bid` param
+  from `execution.place` (dead since the audit-54 C1 fix); trimmed the
+  CLAUDE.md changelog (≤audit-40 → `notes/sessions/CHANGELOG_ARCHIVE.md`).
+  (Runner per-strategy cache-helper extraction stays deferred — runner.py
+  is heavily guarded and the helpers are low-churn.)
+
+  **Verified (operator questions):**
+  - **FLB "lots of small trades" = CORRECT** maker partial-fills. 181
+    live fills / 698 contracts / 69 markets, avg 2.6 fills/market;
+    positions accumulate to the ~$22 per-event cap then `rejected_cap`;
+    $0.51 total fees; 0 duplicate trade_ids; recent cancel:fill ≈ 2:1
+    (the scary lifetime ratio is pre-audit-38 churn history). No bug.
+  - **Weather "no fills" is RESOLVED** — after the audit-54 fixes it now
+    has **31 paper fills + 180 orders** (117 cancelled, 22 post-only
+    rejects, 31 filled). The band-market posteriors are correct math
+    (SFO mean 62.8°F → P(65-66°F)=3.5% is right); the large band edges
+    are either the thesis (retail over-prices the deterministic-point
+    band) or coastal-station bias — the forward-test CLV will decide. The
+    audit-54b mid-band guard already removed the worst extreme-priced
+    cases. No code change; let it accumulate.
 
 - **audit-54b (2026-05-29)** — Post-fix verification sweep (3 parallel
   audit agents) + forward-test-validity fixes + doc reorg. 839 passing.
@@ -1286,261 +1326,7 @@ load-bearing for any LIP-related work).
   audit-43 found the logger KeyError did the same thing at order-
   placement time.
 
-- **audit-40 (2026-05-24)** — 3 fixes: (1) backtest FLB band drift —
-  `run_flb.py` hardcoded `[0.85, 0.15]` while live trades `[0.75, 0.97]`
-  / `[0.03, 0.25]` since audit-26 (kill-criterion gate ran on fictional
-  strategy code), (2) `_run_pm_ws` silent death — `gather(...,
-  return_exceptions=True)` captured exceptions into the result list so
-  the outer except never fired (defeats audit-33 P10 alert design),
-  (3) conftest caps drift — test fixture mirrored stale defaults.
-
-- **audit-39 (2026-05-24)** — Final deep-audit wave; CRITICAL PM fee
-  bug + audit-38 edge-case fix + 3 MEDIUM cleanup. 6 regression tests
-  added; 751/751 passing.
-
-  **CRITICAL fix — PM fill fee silently $0** (`src/live/runner.py`
-  `_on_pm_fill`). Pre-fix called `polymarket_us_fee_for_fill(qty=delta,
-  is_maker=False, ...)` against actual signature `(*, price, quantity,
-  role)` — raised TypeError, caught by bare except → fee=Decimal("0")
-  for every PM fill. Latent because PM is paper-mode (no real fills
-  ingested via this path), but activates instantly on
-  PMQ_PM_B1_READY=1 → P&L over-stated by ~$0.0125/contract at p=0.5,
-  and the maker REBATE path (negative fee) would NEVER be credited
-  even on post_only fills. Fix: corrected kwargs (`quantity=delta`,
-  `role="taker"`), log failure path instead of swallowing. Maker
-  rebate detection deferred to a future audit (needs PM order-update
-  schema to surface the role; or look up post_only via orders.raw_json).
-  New regression test `test_pm_fee_fn_signature_unchanged` pins the
-  function signature so a rename trips the test before silently
-  re-introducing the bug.
-
-  **HIGH fix (audit-38 follow-up) — multi-resting-order leak**
-  (`src/live/runner.py`). Audit-38 shipped smart cancel-replace but
-  used a `kept_at_close_price → return` short-circuit that skipped the
-  stale-order cancel loop entirely. If a market had two resting
-  maker orders (one close-price OK, one stale at a different price),
-  the stale one stayed on the book — the F22 disaster pattern. Fix:
-  reorder so stale_ids cancel ALWAYS runs first, then `return` if a
-  close-price was kept. Defensive test pins the new ordering.
-
-  **MEDIUM — triangular_arb deadline alignment**
-  (`src/strategies/triangular_arb.py:174`). `_event_ttr_days` was
-  using `s.close_time or s.expiration_time` — same audit-30 P12 bug
-  class FLB had pre-fix. For multi-outcome events where some legs
-  close early via expected_expiration_time (e.g., a tournament
-  championship market in a bracket), TTR was over-estimated. Fix:
-  use the shared `effective_deadline()` helper. Latent because
-  triangular_arb is paper-mode override; activates on promotion.
-
-  **MEDIUM — positions._signed_qty defensive logging**
-  (`src/core/positions.py:131`). Pre-fix any malformed action
-  (action=None, action="transfer", side="other") silently treated as
-  BUY YES. Now: WARN-log `positions_unknown_action` /
-  `positions_unknown_side` so data-integrity holes are visible to the
-  operator. Behavior preserved (treat unknown as buy) so positions
-  calls don't crash mid-page-render.
-
-  **LOW — dashboard dead-code cleanup** (`src/live/project_dashboard.py
-  :4913`). Removed unused `clv = _clv_summary(mode=flt_mode or None,
-  days=30)` — bound but never read, executed a full-table DB scan per
-  /performance page load. Would also have needed audit-33 P5's
-  `exclude_lip_mm=True` port to avoid blending LIP MM round-trip noise
-  into the headline number; deleting eliminates both concerns.
-
-  **Findings considered but NOT fixed** (verified clean or out-of-scope):
-  - WS user_fills NO-side convention (runner.py:2589): audit agent
-    flagged divergence from REST translation, but careful re-read
-    confirmed both paths converge to the same `side='yes' fill_price=
-    yes_px` representation for the same trade. No fix needed.
-  - `BayesianCalibrator.kelly_size_dollars` doesn't pass `venue=`:
-    no PM caller exists; latent class.
-  - `triangular_arb` per-leg Kelly ignores correlation: per-event cap
-    bounds it (5% × K legs ≤ per_event cap), and the strategy is
-    paper-mode. Defer until promotion.
-  - `cmd_cancel_orders` uses per-order cancel instead of batch: works,
-    just burns ~5× more rate-limit budget than batch. Optimization,
-    not correctness.
-  - `cmd_panic_stop` truncates at 200 resting orders: latent (we
-    rarely have >200 resting); operator-action fix not bot-safety.
-  - Missing `idx_orders_market_ticker` index: perf only, all hot
-    queries bounded by other predicates.
-
-- **audit-38 (2026-05-24)** — Smart cancel-replace fix — the REAL
-  drought root cause.
-
-  Operator pushed back on the audit-36 "market conditions" verdict:
-  "31.9h means something is probably wrong." Right. Deeper investigation
-  via live DB reconstruction found the actual bottleneck.
-
-  Drought timeline reconstruction on KXVOTEHUBTRUMPUPDOWN-26MAY28
-  (fresh non-saturated FLB candidate, 2026-05-24 14:46 UTC):
-  - 8 signals fired over 25 min as bid wobbled $0.74↔$0.76
-  - 2 orders placed at $0.74, BOTH cancelled within 90s (cancel-
-    replace on every 1¢ bid tick)
-  - 1 more attempt at $0.75 → `rejected_post_only_cross` (bid had
-    moved making $0.75 the ask)
-  - Net: **ZERO fills** on a fresh market the bot signaled 8 times.
-
-  Root cause: the audit-23.18 F22 cancel-before-replace fix (correct
-  for the KXKLAR $0.18→$0.01 crash that left stacked stale orders at
-  $0.14/$0.04/$0.01) was too aggressive — it cancelled the resting
-  order on EVERY price-different signal, regardless of how small the
-  delta. 1¢ bid wobble triggered cancel-replace; orders churned
-  without ever resting long enough to be hit by a taker.
-
-  Fix (`src/live/runner.py`): SMART cancel-replace. Keep the resting
-  order when BOTH:
-   (a) its limit_price is within SMART_CANCEL_TOLERANCE (1¢+eps)
-       of the new quote price, AND
-   (b) its qty >= new desired qty (no upsize needed).
-  Either condition unmet → cancel-replace as before. Preserves the
-  F22 stale-defense (≥2¢ moves still cancel) while eliminating the
-  1¢ wobble churn.
-
-  **Audit-38b (same day) — pre-flight post_only_cross uses live snap.**
-  Same staleness bug class as audit-26 spread filter + audit-37
-  sibling-edge. Pre-flight check used REST-cached `market.{yes,no}
-  _bid`. When REST was minutes stale (verified live on 2026-05-24
-  15:11:48 KXVOTEHUB attempt: REST yes_bid=0.74 yes_ask=0.76 → bot
-  tried buy @ 0.75 → pre-flight passed → Kalshi 400 because LIVE bid
-  had moved to 0.75 making 0.75 the ask). Fix: prefer
-  `execution.latest_snap(ticker)`, fall back to REST when no snap
-  available. Logs include `src` field (snap|rest) for forensics.
-
-  Tests: 4 audit-38 + audit-38b verification through audit-39
-  follow-up. Activates on next `pmq restart`.
-
-- **audit-37 (2026-05-24)** — 7 deep-audit fixes: V2 batch_cancel
-  endpoint migration (CRITICAL — DELETE `/portfolio/events/orders/batched`
-  not POST `/portfolio/orders/batch_cancel`), paramsearch SELL YES
-  bug, PM `_assert_writable` ack-gate defense-in-depth, news_killswitch
-  pause-state persistence (`logs/news_paused.json`), cross-strike
-  sibling-edge live-snap, per_category outstanding overhang.
-- **audit-36 (2026-05-24)** — 6 fixes: cap_reject_streak resets only
-  when cap NOT binding (15-streak → cooldown engages), db_rollup
-  no-longer zeros historical n_signals (`COALESCE`), startup_repair
-  doesn't cancel filled-mid-race orders, weekly_report `_paper_session_days`
-  glob fix, state_writer module list sources from `ALL_MANIFESTS`,
-  registry import-time module_id uniqueness check.
-- **audit-35 (2026-05-23)** — Per-thread DB connection pool
-  (`threading.local()`) — the audit-31 silent supervisor deaths were
-  shared-singleton cursor races. Plus: news_killswitch `is_paused()`
-  wired into runner, CRITICAL severity on real-cancel events (bypass
-  alert throttle), triangular_arb factory stale getattr, FLB
-  per_module_cap_pct stale `__init__` default, `pmq violations` reads
-  dynamic_equity, backtest fee defaults charge `quadratic_with_maker_fees`
-  pessimistically.
-- **audit-34 (2026-05-23)** — Sports `CATEGORY_MIN_TTR_MINUTES` raised
-  6h → 12h; universe-stage `_is_flb_eligible` also enforces MIN_TTR
-  (was MAX-only). Tennis lineup/scratch info-arrival window now
-  blocked at admission instead of just at quote time.
-- **audit-33 (2026-05-23)** — Full-system audit + DB-bloat fix. 12
-  issues. CRITICAL: `load_settings()` env-var fallbacks were 5/15/25
-  (audit-24 P9.1 values) not the documented 5/20/35 (audit-32) → bot
-  ran with stale caps for the entire audit-32 era. CRITICAL: WS
-  user_fills NO-side fills stored as YES-axis without conversion
-  (latent because REST backfill won every race; would corrupt the
-  moment WS arrived first on a NO fill). HIGH: cross-strike sibling
-  edge compared gross-vs-net-of-fee; runner `gather` silent-death
-  wrapped via `_supervised_loop`; `db_rollup` order-vs-prune fix;
-  cme_macro maker-fee in taker-urgency mode; clv_summary default
-  excludes LIP MM; FLB outstanding-orders cache busted on fill/cancel;
-  sizer rooms include outstanding overhang; WS exception re-raise.
-  Plus FLB `desired_size` (Signal carries it; runner respects vs Kelly-
-  sizing — 3-5× larger maker fills) and signals retention 30d → 7d
-  (stabilizes DB at ~5-10k rows).
-- **audit-32 (2026-05-23)** — FLB-only cap raise 5/15/25/10 →
-  5/20/35/10. Per-module 35% = 7 concurrent slots at full per-event
-  cap (0.7 × full Kelly aggregate, 91% of long-run growth vs 75% at
-  25%). Revert when 2nd live module activates. Plus
-  `CAP_REJECT_STREAK_LIMIT` 30 → 15.
-- **audit-31 (2026-05-22)** — Two-tier dashboard staleness model
-  (fresh <180s / refreshing 180-600s / dead >600s) so runner restarts
-  don't flap the UI to red. Supervisor `_emit_health` diagnostic shim
-  caught a `nonlocal` completeness bug (`last_hourly_settlement` /
-  `last_paper_autoclose` missing from the nonlocal declaration — was
-  silently killing `_emit_health` after tick #1 on every restart since
-  audit-22c). Regression test walks the AST of nested coroutines.
-- **audit-30 (2026-05-20 → 2026-05-21)** — Operator-driven hardening
-  wave (P1-P18). Key fixes: `asyncio.run`-from-running-loop bug in
-  settlement ingest (P1); supervisor uptime vs runner uptime (P2);
-  daily housekeeping in background task with per-call timeouts (P7);
-  KXTRUMPPHOTO structural exclusion (multi-day conjunction = negative
-  theta vs binary FLB assumption, P10); Kalshi maintenance gate fires
-  on EITHER `trading_active=False` OR `exchange_active=False` (P11);
-  FLB TTR uses `min(close_time, expected_expiration_time)` for
-  early-close markets — tennis-match case (P12); 5-agent + 5-agent
-  parallel audits surfaced 6 cross-module fixes (P13/P14); Sports
-  6h MIN_TTR floor + Mentions 4h floor (P15/P16); P18 considered + REJECTED
-  a 24h-delta news-revaluation filter (overfit to n=1, rejects
-  legitimate Bürgi tennis entries).
-- **audit-29 (2026-05-19)** — STATE.md clarity pass; lip_mm shows
-  "disabled" not "active"; triangular_arb added to module table;
-  open-positions counter switches on KALSHI_MODE.
-- **audit-26 (2026-05-18)** — Post-device-switch hardening: 35 new
-  EXCLUDED_SERIES_PREFIXES (spot ladders, in-play, player props, etc.),
-  news_killswitch raised to MIN_KEYWORD_MATCHES=3, OneDrive remote-stop
-  folder, dashboard "supervisor down" beacon, per-ticker concentration
-  cap counts outstanding qty (KStowers/SVI/ANSKUB class), live-snap
-  spread filter (stale-REST bug), cross-strike preference, tier-
-  differentiated spread cap (2¢ short / 3¢ med / 4¢ long), volume
-  band relaxed to [0.75, 0.97], supervisor stdout fd-level dup2.
-- **audit-25 (2026-05-15)** — Dashboard polish + Della Vedova lifecycle
-  multiplier (variance reduction) + TTR-aware edge floor (return
-  increase, $0.003 → $0.0015 at 5d+ TTR). Multi-entry position display.
-  Empirical α inspected (not auto-applied — dataset biased). New
-  module 11 `triangular_arb` (Kalshi multi-outcome simplex residual,
-  paper-mode override). `/lab` dashboard tab.
-- **audit-24 P10–P14 (2026-05-15)** — FLB filter audit (no changes
-  after deep-dive), per-ticker quote-refresh floor 30s,
-  forward-test gate live-bypass when n>=30 settled live fills,
-  reconcile skips settled markets, `close_time` as primary horizon
-  (not `expiration_time`).
-- **audit-24 P9–P9.1 (2026-05-14)** — FLB-optimized risk caps:
-  per_event 5%, per_category 15%, per_module 25%, daily_loss 10%
-  (natural ordering per_event < per_category < per_module). Tuned
-  for FLB-only sit-and-compound; re-tune when adding a 2nd live
-  module.
-- **audit-24 P7+P8 (2026-05-14)** — Equity math fix
-  (`dynamic_equity = cash + positions_MTM`), stale-submitted order
-  pre-flight gate (catch crossing/insufficient-funds before send),
-  reject classification on orders rows.
-- **audit-24 P5 (2026-05-14)** — Uncapped bankroll (UNSET
-  `KALSHI_BANKROLL_USD_LIVE` ⇒ size against full venue cash), FLB
-  caps bankroll-relative, forward-test gate prefers live evidence
-  (n>=30 settled live + positive avg CLV), operator-disable vs
-  kill-disable distinction in readiness check.
-- **audit-24 P1–P3 (2026-05-14)** — Strategy separation:
-  `pmq disable-module` / `pmq set-module-mode` / `pmq strategies`
-  CLI; per-module mode override (`logs/module_modes.json`);
-  StrategyManifest + `src/strategies/registry.py` so adding a new
-  strategy is one-line. lip_mm disabled (0 real rebate earned).
-- **audit-23.18 + follow-up (2026-05-13)** — Fill-ingestion
-  data-integrity: `fills.trade_id` + partial unique index,
-  REST `_backfill_missing_fills` on every 5-min reconcile cycle,
-  `bot_known_tickers` unions fills+orders (KXWTI blind-spot fix),
-  startup pre-flight (`src/core/startup_repair.py`) cancels stale
-  resting + ingests missing + refuses on drift (rc=86), 5-min
-  fast cadence + 6h full cycle. Dashboard 1:1 with Kalshi via
-  `consolidated_view`. /overview canonical URL. Per-module
-  Sortino/Sharpe/Calmar on /overview + /analyze.
-- **audit-23.17 (2026-05-13)** — Mode env-pollution defense
-  (`KALSHI_MODE`/`POLYMARKET_MODE` popped from env before `.env`
-  reload so shell session can't override `.env`), LIP net-edge
-  metric on /analyze (not CLV — CLV penalises healthy MM round-
-  trips), Windows resilience: clock-drift w32tm auto-resync,
-  supervisor stdout teed to `logs/supervisor.out.log`.
-- **audit-23.15+23.16 (2026-05-13)** — LIP MM EV correctness
-  (two-sided rebate gate, cross-strike correlation guard,
-  annualized return floor, realistic qualifying fraction 0.65),
-  Kalshi V2 `position_fp` read fix (was firing false CRITICAL
-  drift alerts), news killswitch tuning (MIN_KEYWORD_MATCHES=2 +
-  300s cooldown), /analyze dashboard tab, per-band realised win
-  rate tracking, settlement-based CLV.
-- **audit-23.13 (2026-05-11)** — Pre-live full audit: calibrator
-  bucket ceiling, FLB price band 0.99→0.97, Kelly axis fix,
-  count_fp ROUND_HALF_UP, `PMQ_FORWARD_TEST_GATE_OVERRIDE`,
-  collateral-aware caps, dashboard /now → Overview rename.
+- **audit-40 and older (≤ 2026-05-24)** — moved to `notes/sessions/CHANGELOG_ARCHIVE.md` (audit-55 trim). The most recent ~12 audits stay inline; everything ≤ audit-40 is in the archive.
 
 See `notes/sessions/CHANGELOG_ARCHIVE.md` for the full prose of
 each entry.

@@ -46,7 +46,7 @@ def _fake_hb(age_seconds: float, *, raw: dict | None = None) -> dict:
 
 def test_pipeline_counters_fresh_returns_real_values(monkeypatch):
     """30s-old heartbeat: counters reflect real values, no stale/down flags."""
-    from src.live import project_dashboard as pd
+    from src.live.dashboard import shared as pd  # audit-55: these helpers moved to shared
     monkeypatch.setattr(pd, "_last_heartbeat", lambda **_: _fake_hb(30))
     c = pd._pipeline_counters()
     assert c.get("supervisor_down") is False
@@ -61,7 +61,7 @@ def test_pipeline_counters_stale_keeps_counters_with_flag(monkeypatch):
     """300s-old heartbeat (between STALE=180 and DEAD=600):
     counters preserved, supervisor_stale=True, supervisor_down=False.
     This is the key fix — runner restart shouldn't blank the page."""
-    from src.live import project_dashboard as pd
+    from src.live.dashboard import shared as pd  # audit-55: these helpers moved to shared
     monkeypatch.setattr(pd, "_last_heartbeat", lambda **_: _fake_hb(300))
     c = pd._pipeline_counters()
     assert c.get("supervisor_down") is False
@@ -75,7 +75,7 @@ def test_pipeline_counters_stale_keeps_counters_with_flag(monkeypatch):
 
 def test_pipeline_counters_dead_zeroes_counters(monkeypatch):
     """700s-old heartbeat (past DEAD=600): zero counters, supervisor_down=True."""
-    from src.live import project_dashboard as pd
+    from src.live.dashboard import shared as pd  # audit-55: these helpers moved to shared
     monkeypatch.setattr(pd, "_last_heartbeat", lambda **_: _fake_hb(700))
     c = pd._pipeline_counters()
     assert c.get("supervisor_down") is True
@@ -89,7 +89,7 @@ def test_pipeline_counters_dead_zeroes_counters(monkeypatch):
 
 def test_pipeline_counters_no_heartbeat_at_all(monkeypatch):
     """Empty DB / cold start: supervisor_down=True, no crash."""
-    from src.live import project_dashboard as pd
+    from src.live.dashboard import shared as pd  # audit-55: these helpers moved to shared
     monkeypatch.setattr(pd, "_last_heartbeat", lambda **_: None)
     c = pd._pipeline_counters()
     assert c.get("supervisor_down") is True
@@ -97,7 +97,7 @@ def test_pipeline_counters_no_heartbeat_at_all(monkeypatch):
 
 def test_health_beacon_fresh_is_green(monkeypatch):
     """Fresh heartbeat with book activity renders green 'healthy' beacon."""
-    from src.live import project_dashboard as pd
+    from src.live.dashboard import shared as pd  # audit-55: these helpers moved to shared
     monkeypatch.setattr(pd, "_last_heartbeat", lambda **_: _fake_hb(30))
     # avoid hitting the DB for fill counts / alerts
     monkeypatch.setattr(pd.db, "cursor", lambda: _FakeCursor(0))
@@ -109,7 +109,7 @@ def test_health_beacon_fresh_is_green(monkeypatch):
 
 def test_health_beacon_stale_is_yellow_refreshing(monkeypatch):
     """Stale heartbeat (180-600s) renders YELLOW 'refreshing', NOT red 'down'."""
-    from src.live import project_dashboard as pd
+    from src.live.dashboard import shared as pd  # audit-55: these helpers moved to shared
     monkeypatch.setattr(pd, "_last_heartbeat", lambda **_: _fake_hb(300))
     monkeypatch.setattr(pd.db, "cursor", lambda: _FakeCursor(0))
     html = pd._health_beacon()
@@ -122,7 +122,7 @@ def test_health_beacon_stale_is_yellow_refreshing(monkeypatch):
 
 def test_health_beacon_dead_is_red_down(monkeypatch):
     """Dead heartbeat (>600s) renders RED 'supervisor down'."""
-    from src.live import project_dashboard as pd
+    from src.live.dashboard import shared as pd  # audit-55: these helpers moved to shared
     monkeypatch.setattr(pd, "_last_heartbeat", lambda **_: _fake_hb(700))
     monkeypatch.setattr(pd.db, "cursor", lambda: _FakeCursor(0))
     html = pd._health_beacon()
@@ -138,7 +138,7 @@ def test_stale_threshold_covers_observed_restart_window(monkeypatch):
     Pin both thresholds explicitly so a future tightening trips this
     test and the author has to think about the restart window.
     """
-    from src.live import project_dashboard as pd
+    from src.live.dashboard import shared as pd  # audit-55: these helpers moved to shared
     assert pd._HEARTBEAT_STALE_AFTER_SECONDS == 180  # one missed cycle
     assert pd._HEARTBEAT_DEAD_AFTER_SECONDS >= 600   # covers restart
 

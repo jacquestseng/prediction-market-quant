@@ -474,17 +474,15 @@ class ExecutionLayer:
         market: Market,
         module_id: str,
         mid_at_fill: Optional[Decimal] = None,
-        scanner_yes_bid: Optional[Decimal] = None,
     ) -> Optional[Fill]:
         """Submit an order. Returns a Fill if the order filled
         immediately (taker, paper-fill, demo/live IOC), otherwise None
         (resting maker).
 
-        ``scanner_yes_bid`` — the YES bid the strategy saw when
-        deciding to quote. We compare against the live order book at
-        placement time and raise PrePlacementPriceMoved if the drift
-        exceeds PRE_PLACEMENT_MAX_BID_DRIFT_DOLLARS in live/demo modes.
-        Per notes/kalshi_flb_deep_audit.md row 3.
+        Audit-55: the dead ``scanner_yes_bid`` param was removed. The
+        pre-placement guard now compares the cached ``market.yes_bid``
+        against the live WS snap (``latest_snap``) with a 5¢ stale-book
+        threshold (see PRE_PLACEMENT_STALE_BOOK_DRIFT_DOLLARS below).
         """
         # Defensive price quantization: Kalshi's wire format requires
         # prices in 1¢ ticks within (0.00, 1.00) exclusive. Strategies

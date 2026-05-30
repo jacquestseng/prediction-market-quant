@@ -3643,16 +3643,12 @@ class Runner:
             outcome_id=getattr(market, "outcome_id", None),
         )
         try:
-            # Pass the latest scanner-side yes_bid so the execution
-            # layer's pre-placement drift check actually fires (audit
-            # P2-8). On Kalshi/PM the runner sees current book via
-            # market.yes_bid (updated by WS); we feed that as the
-            # 'scanner saw' baseline so a stale-by-many-ticks book at
-            # place-time is caught.
+            # Audit-55: the execution layer's pre-placement stale-book
+            # guard compares the cached market book against the live WS
+            # snap internally (the old scanner_yes_bid param was dead).
             fill = await self.execution.place(
                 order=order, market=market,
                 module_id=primary_module,
-                scanner_yes_bid=market.yes_bid,
             )
         except Exception:
             logger.exception("execution_place_failed", extra={"ticker": qr.market_ticker})
