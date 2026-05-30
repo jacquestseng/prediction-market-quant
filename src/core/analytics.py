@@ -1223,6 +1223,20 @@ def weather_forward_test_progress(
         n_settled = int(row["n_settled"] or 0)
         avg_clv = float(row["avg_clv"] or 0.0)
 
+        # Audit-55c: total fills (settled + still-open). The gate counts
+        # SETTLED fills (you need the outcome for CLV), but the operator
+        # also wants to SEE that paper fills are accumulating — otherwise
+        # a panel showing only "0/30 settled" reads as "no fills" while 62
+        # open paper positions sit waiting for tomorrow's NWS settlement.
+        c.execute(
+            """SELECT COUNT(*) AS n_total
+                 FROM fills
+                WHERE module_id = 'weather_ensemble' AND mode = ?""",
+            (mode,),
+        )
+        n_total_fills = int(c.fetchone()["n_total"] or 0)
+
+    n_open_fills = max(0, n_total_fills - n_settled)
     fill_rate = (
         (100.0 * n_settled / n_emissions) if n_emissions > 0 else 0.0
     )
@@ -1234,6 +1248,8 @@ def weather_forward_test_progress(
     )
     return {
         "n_settled_fills": n_settled,
+        "n_total_fills": n_total_fills,
+        "n_open_fills": n_open_fills,
         "n_emissions": n_emissions,
         "avg_clv_per_contract": round(avg_clv, 4),
         "fill_rate_pct": round(fill_rate, 1),
@@ -1268,25 +1284,35 @@ def weather_per_station_breakdown(
             (mode,),
         )
         rows = [dict(r) for r in c.fetchall()]
-        # Per-station fills (joining fills + weather_forecasts on ticker).
+        # Per-station fills + REALIZED PnL.
+        # Audit-55c FIX: join fills to a DEDUPED ticker→station map, NOT
+        # to weather_forecasts directly — the old query joined every fill
+        # to EVERY emission on that ticker (dozens), so the PnL SUM was
+        # multiplied by the emission count (the phantom $1414 on 6 fills).
+        # Also: realized PnL only on SETTLED markets (settlement_value_cents
+        # NOT NULL); open positions contribute 0 (no realized P&L yet) —
+        # the old COALESCE(...,0) treated an unsettled market as settling
+        # at $0, manufacturing fake losses.
         c.execute(
-            """SELECT wf.station,
+            """SELECT s.station,
                       COUNT(DISTINCT f.id) AS n_fills,
                       SUM(
-                        CASE WHEN f.action = 'buy'
-                             THEN (COALESCE((mr.settlement_value_cents / 100.0), 0) -
+                        CASE WHEN mr.settlement_value_cents IS NOT NULL
+                                  AND f.action = 'buy'
+                             THEN ((mr.settlement_value_cents / 100.0) -
                                    CAST(f.fill_price AS REAL)) *
                                   CASE WHEN f.side = 'yes' THEN f.qty ELSE -f.qty END
                              ELSE 0.0
                         END
                       ) AS pnl_usd
-                 FROM weather_forecasts wf
-                 JOIN fills f ON f.market_ticker = wf.market_ticker
-                            AND f.module_id = 'weather_ensemble'
-                            AND f.mode = ?
+                 FROM fills f
+                 JOIN (SELECT market_ticker, MIN(station) AS station
+                         FROM weather_forecasts GROUP BY market_ticker) s
+                   ON s.market_ticker = f.market_ticker
                  LEFT JOIN market_resolutions mr
                         ON mr.market_ticker = f.market_ticker
-                GROUP BY wf.station""",
+                WHERE f.module_id = 'weather_ensemble' AND f.mode = ?
+                GROUP BY s.station""",
             (mode,),
         )
         fills_by_station = {

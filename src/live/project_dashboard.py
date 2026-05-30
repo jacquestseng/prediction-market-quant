@@ -6989,12 +6989,25 @@ def _page_weather(query: dict | None = None) -> str:
     # ---- Forward-test progress ----
     progress = _A.weather_forward_test_progress(mode=mode)
     cards = ""
+    # Audit-55c: show TOTAL paper fills first so accumulating fills are
+    # visible. The gate counts SETTLED fills (needs the outcome for CLV);
+    # open paper positions settle on the next-morning NWS climate report,
+    # so "0 settled" early-on does NOT mean "no fills".
+    _n_total = progress.get("n_total_fills", progress["n_settled_fills"])
+    _n_open = progress.get("n_open_fills", 0)
+    cards += _kpi_card(
+        "Paper fills (total)",
+        f'{_n_total}',
+        tone="good" if _n_total > 0 else "warn",
+        sub=(f'{progress["n_settled_fills"]} settled · {_n_open} open '
+             f'(settle on the NWS climate report)'),
+    )
     cards += _kpi_card(
         "Settled paper fills",
         f'{progress["n_settled_fills"]} / {progress["min_fills_for_promotion"]}',
         tone="good" if progress["gate_passes"] else "warn",
         sub=(f'{progress["gate_pct"]}% to promotion · '
-             f'{progress["remaining_fills"]} more needed'),
+             f'{progress["remaining_fills"]} more settled needed'),
     )
     cards += _kpi_card(
         "Avg CLV per contract",
