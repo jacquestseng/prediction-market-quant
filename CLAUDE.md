@@ -456,14 +456,16 @@ load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
 
-- **audit-57 (2026-05-31)** — Test-isolation fix (pytest-randomly) +
-  FLB/weather settled-data review. **892 passing, deterministic AND under
-  random seed 1** (`pytest tests/` defaults to sorted order via
-  `pytest.ini`; `-p randomly` opts in). The Settings-cache leak below was
-  the real bug. A `test_log_lint` failure (3 pre-existing mixed-mode
-  `logs/paper/session_*.jsonl` files, a one-off — a full `pytest tests/`
-  run creates NO new corrupt files, so the suite does NOT pollute logs)
-  was cleared by deleting those 3 files; no conftest log-redirect needed.
+- **audit-57 (2026-05-31)** — Test-isolation fix + weather YES-leg
+  conservatism + settlement-day forward-test gate + read-only dashboard
+  correctness audit. **897 passing, deterministic AND under random seed 1**
+  (`pytest tests/` defaults to sorted order via `pytest.ini`; `-p randomly`
+  opts in). Shipped on branch `audit-57-test-isolation` (test-isolation →
+  weather conservatism → settlement-day gate → docs); `main` untouched.
+  A one-off `test_log_lint` failure (3 pre-existing mixed-mode
+  `logs/paper/session_*.jsonl` files) was cleared by deleting those 3
+  files; a full `pytest tests/` run creates NO new corrupt files, so the
+  suite does NOT pollute logs (no conftest log-redirect needed).
 
   **Test isolation — real pre-existing bug fixed.** Added
   `pytest-randomly` (pinned in requirements.txt); it shuffles test order
