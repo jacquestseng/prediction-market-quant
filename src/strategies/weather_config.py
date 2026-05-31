@@ -237,6 +237,32 @@ weather forecasting doesn't exist as far as we know. Thorp's 1/4 Kelly
 heuristic at 0.20 is conservative; raise to 0.25 after promotion."""
 
 
+# ---- Audit-57: directional (YES-leg) conservatism ------------------------
+#
+# The first settled batch (2026-05-30 city highs, 24 markets) showed a
+# directional asymmetry: the NO leg (fading an over-priced temperature
+# band / threshold) was net POSITIVE — the Le-2026 thesis working — while
+# the YES leg (BUYING a specific narrow band the ensemble likes) was net
+# NEGATIVE. Intuition: the grand ensemble captures the distribution's
+# WIDTH well (so it fades extremes correctly) but does NOT capture the
+# tail skew retail prices into a narrow band, so YES "we nailed this band"
+# bets are systematically lower-confidence.
+#
+# Caveat: all 24 markets settled on ONE weather day ≈ 1 independent
+# sample, so this is conservative risk-shaping, NOT a validated
+# calibration. Until per-station bias is fitted (≥60 settled days), hold
+# YES trades (edge > 0) to a higher edge floor AND a smaller Kelly; the
+# NO/fade leg is unchanged. Revisit once the forward test has multiple
+# distinct settlement days (see ROADMAP weather status).
+WEATHER_YES_EDGE_FLOOR_MULT: float = 1.5
+"""YES (narrow-band BUY) trades must clear 1.5× the TTR edge floor; NO
+(fade) trades stay at the base floor (multiplier 1.0)."""
+
+WEATHER_YES_KELLY_MULT: float = 0.5
+"""Half-Kelly on the YES band-buy leg (the empirically-losing direction);
+NO fades keep full Kelly."""
+
+
 MAX_HORIZON_DAYS: float = 5.0
 """Same as MAX_TIME_TO_RESOLUTION_DAYS but the name mirrors lip_mm_config
 for cross-strategy readability. Don't tune separately."""

@@ -640,6 +640,49 @@ def test_strategy_emits_buy_no_when_ensemble_says_unlikely(monkeypatch):
     assert s.action == "buy"
 
 
+# ---- Audit-57: YES-leg directional conservatism ---------------------------
+
+
+def test_yes_leg_sizing_path_executes_and_sizes(monkeypatch):
+    """Regression: a YES emission with a bankroll_fn must run the Kelly
+    sizing block to a positive desired_size. This EXERCISES the sizing
+    path where WEATHER_YES_KELLY_MULT is referenced — if that import is
+    ever dropped (the audit-57 near-miss where 2/3 edits silently failed),
+    this raises NameError instead of passing with a silently-wrong size."""
+    from src.data import nws_station_bias as nb
+    nb.reset_cache_for_tests()
+    monkeypatch.setattr(nb, "BIAS_FILE_PATH",
+                        nb.BIAS_FILE_PATH.parent / "missing.json")
+    # mean 85, strike 75, mid 0.50 → posterior≈clamp, edge strongly + → BUY YES
+    prov = MockEnsembleProvider(mean=85.0, stdev=2.0, n_members=82, issued_at=NOW)
+    strat = WeatherEnsembleStrategy(
+        provider=prov, now_fn=_now_fn, bankroll_fn=lambda: Decimal("1000"),
+    )
+    m = _make_market()
+    snap = _make_snap()
+    sigs = list(asyncio.run(strat.on_orderbook(snap, m)))
+    assert len(sigs) == 1
+    assert sigs[0].side == "yes"
+    assert sigs[0].desired_size is not None and sigs[0].desired_size > 0
+
+
+def test_yes_edge_floor_strictly_higher_than_no_floor():
+    """YES (narrow-band buy) must clear a strictly higher edge floor than
+    NO (fade) at every horizon — the audit-57 directional asymmetry.
+    Pure config invariant (no strategy instance)."""
+    from src.strategies.weather_config import (
+        edge_floor_for_horizon,
+        WEATHER_YES_EDGE_FLOOR_MULT,
+        WEATHER_YES_KELLY_MULT,
+    )
+    assert WEATHER_YES_EDGE_FLOOR_MULT > 1.0
+    assert 0.0 < WEATHER_YES_KELLY_MULT < 1.0
+    for ttr in (0.0, 1.0, 2.0, 4.0):
+        base = edge_floor_for_horizon(ttr)
+        yes_floor = base * Decimal(str(WEATHER_YES_EDGE_FLOOR_MULT))
+        assert yes_floor > base, f"ttr={ttr}: yes_floor {yes_floor} !> base {base}"
+
+
 def test_strategy_skips_when_edge_below_floor(monkeypatch):
     from src.data import nws_station_bias as nb
     nb.reset_cache_for_tests()

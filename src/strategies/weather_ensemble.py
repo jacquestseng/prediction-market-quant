@@ -236,6 +236,8 @@ from src.strategies.weather_config import (
     POSTERIOR_MIN_ENSEMBLE_SPREAD_F,
     POSTERIOR_TAIL_FLOOR,
     QUOTE_REFRESH_SECONDS,
+    WEATHER_YES_EDGE_FLOOR_MULT,
+    WEATHER_YES_KELLY_MULT,
     WEATHER_MIN_MARKET_MID,
     WEATHER_MAX_MARKET_MID,
     CITY_STATION_MAP,
@@ -834,7 +836,14 @@ class WeatherEnsembleStrategy(Strategy):
         # up, looser on day-0 markets where forecast skill is high
         # and small edges are high-quality.
         edge_floor = edge_floor_for_horizon(ttr_days)
-        if abs(edge) < edge_floor:
+        # Audit-57: YES (narrow-band BUY, edge > 0) is the empirically-
+        # losing leg, so hold it to a higher floor; NO (fade-the-extreme,
+        # edge < 0) is the winning leg and stays at the base floor.
+        # `edge > 0` here is exactly the `side == "yes"` branch chosen below.
+        effective_floor = edge_floor * (
+            Decimal(str(WEATHER_YES_EDGE_FLOOR_MULT)) if edge > 0 else Decimal("1")
+        )
+        if abs(edge) < effective_floor:
             return ()
 
         # Audit-54b: extreme-market guard. Skip markets priced at the
@@ -964,7 +973,12 @@ class WeatherEnsembleStrategy(Strategy):
             edge_f = float(edge_net)
             if bankroll > 0 and 0 < price_f < 1.0 and edge_f > 0:
                 f_star = edge_f / (1.0 - price_f)
-                sized_fraction = f_star * float(self.kelly_fraction)
+                # Audit-57: half-Kelly on the YES band-buy leg (the
+                # empirically-losing direction); NO fades keep full Kelly.
+                yes_kelly_mult = WEATHER_YES_KELLY_MULT if side == "yes" else 1.0
+                sized_fraction = (
+                    f_star * float(self.kelly_fraction) * yes_kelly_mult
+                )
                 n = max(1, int(bankroll * sized_fraction / price_f))
                 ticker_cap = self._per_ticker_cap_contracts()
                 already = 0
