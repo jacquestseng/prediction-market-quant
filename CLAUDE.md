@@ -382,8 +382,13 @@ signal, the SignalAggregator's zero-capital filter drops it
 - **cross_venue_***: disabled (awaiting outcome_mappings.yaml).
 - **triangular_arb**: idle + module_modes override to `paper`
   (audit-25 NEW; needs 30 paper fills + positive CLV to promote).
+- **weather_ensemble**: ACTIVE in paper (module_modes override).
+  Forward-testing — 318 paper fills, 0 settled, gate 0/30 as of
+  audit-56c; first settled CLV due ≈2026-05-31. Promote on ≥30
+  settled paper fills + positive CLV.
 - **POLYMARKET_MODE=paper.** PM-live gated on `PMQ_PM_B1_READY=1`
-  ack + same per-venue forward-test (P6.c).
+  ack + same per-venue forward-test (P6.c). Risk envelope is now
+  per-venue (audit-56c) so PM-live no longer blends with Kalshi.
 
 ### Risk-cap re-tune rules
 

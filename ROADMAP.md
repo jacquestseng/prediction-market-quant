@@ -1,9 +1,44 @@
 # ROADMAP — prediction-market-quant
 
-**Last updated**: 2026-05-29 (audit-54)
+**Last updated**: 2026-05-31 (audit-56c)
 **Owner**: jacquestseng
-**Status of FLB**: LIVE on Kalshi. Net −$22.91 over 53 settled (87% hit) — losses concentrated on continuous-quantity strike ladders, not a broken thesis. Audit-51/54 closed live exclusion gaps (KXINXU/KXNBATEAMTOTAL/KXNBAOVERTIME/**KXAPRPOTUS**). The edge is real on the valid binary-favorite universe; small-N tail (one favorite-upset = full-collateral loss, cap-bounded) needs more samples.
-**Status of weather_ensemble**: PAPER on Kalshi. **Audit-54 found it had NEVER traded a real market** — two bugs (wrong ticker convention `KXHIGHT<CITY>` not `KXHIGH<CITY>`; Signal `fair_value=posterior` crossed the ask) — both now FIXED, so it should finally quote real markets. Built: 4-model grand ensemble (143 members), integer-settlement discretization, posterior clamp [0.02,0.98], station-bias OFF, book-quality gate, T+0 NWS nowcasting, two-vendor data. Awaiting first real maker fills → 30 settled paper fills + positive CLV to promote. **Next: validate real maker flow → nowcast-certain TAKER escalation (top cash-flow lever) → EMOS/NGR calibration.**
+**Status of FLB**: LIVE on Kalshi. **140 settled fills, 82.9% hit, net CLV −$23.56 / −4.5¢/contract.** Win-often/lose-big favorite-longshot profile; loss concentrated in now-excluded structural series. Edge NOT yet proven on this sample — needs more settled data or a verdict (see §6 / §4 decision below). Execution path is clean (no dup trade_ids, caps binding, normal maker partials).
+**Status of weather_ensemble**: PAPER on Kalshi. Real maker path validated (audit-54 fixed the two bugs that meant it had never traded). **318 paper fills, 0 settled, forward-test gate 0/30.** The 26MAY30 city markets resolve overnight into May 31 = **the first real CLV data point.** ⚠️ Posteriors imply 4–7× edges the market disagrees with (SFO/LAX/SEA/SATX band shorts) — either retail mispricing (the alpha) or ensemble over-confidence/coastal bias; **the first settled CLV decides.** Don't promote until settled CLV is positive.
+
+---
+
+## 0. Resume here (next session — start with this)
+
+> Read newest-first: **CLAUDE.md changelog (top = audit-56c)** → **STATE.md**
+> (live bot state, auto-refreshed) → this ROADMAP. Git is clean at the
+> audit-56c follow-up commit; 890 tests pass; KALSHI_MODE=live (FLB),
+> POLYMARKET_MODE=paper.
+
+**What just shipped (audits 55–56c, 2026-05-30/31):**
+- Live incident root-caused + fixed: paper weather fills had leaked into
+  the LIVE risk books → false kill-switch trip. Mode-segregation fixed.
+- **Kill switch hardened**: sticky-per-day, no-zombie, and now **per-venue**
+  (Kalshi & PM independent — the prerequisite for running PM live).
+- **Realised-P&L consolidated** to one source (`src/core/pnl.py`).
+- Two multi-agent audits + verification sweeps; all confirmed correctness
+  findings fixed. No open CRITICAL/HIGH.
+
+**Immediate next actions (in priority order):**
+1. **Watch the first weather settlements (≈May 31 AM).** Check `/weather`
+   calibration + per-station CLV once the 26MAY30 markets settle. This is
+   the single highest-signal pending event — it tells us if the weather
+   edge is real or over-confident.
+2. **FLB verdict.** A batch of past-date markets just settled; re-pull
+   `clv_summary(module_id='flb_residual')` + per-series PnL and decide:
+   keep accumulating, tighten, or rethink. It's the only live edge and
+   it's net-negative on small N.
+3. **Engineering backlog** (none blocking): dashboard per-tab atomization
+   (DEFERRED — purely cosmetic, 9.4k LOC; pattern documented in CLAUDE.md
+   audit-56c). Per-venue CAPS are done; only per-venue CASH-based equity
+   sizing remains if PM ever goes live independently.
+4. **Strategy queue** (below) once Tier-1 paper modules settle: weather
+   promote → LIP-concentrate → Yang PM-US longshot → cross-venue unblock
+   → VPS.
 
 ---
 
@@ -40,7 +75,14 @@ strategies × more venues), not chasing larger per-trade edges.
 
 ---
 
-## 2. Current state (2026-05-28)
+## 2. Current state (2026-05-31, audit-56c)
+
+> Risk plumbing milestone (audit-56/56b/56c): the daily-loss kill switch is
+> now sticky-per-day, doesn't zombie the runner on trip, and is **per-venue**
+> (Kalshi & PM modes independent — P6). Realised-P&L has one source of truth
+> (`src/core/pnl.py`). Paper-override modules (weather) can no longer
+> contaminate the live risk books. These were the load-bearing fixes of the
+> last wave; the strategy queue below is unchanged.
 
 ### What's live
 
@@ -49,28 +91,29 @@ strategies × more venues), not chasing larger per-trade edges.
   Le 2026 domain α + audit-25 Della Vedova lifecycle multiplier
   (audit-49: citation cleanup — the curve shape is ours, DV's contribution
   is the mechanism not the specific curve).
-- **FLB performance as of 2026-05-28**: 49 settled fills, 87.8% hit rate,
-  net **−$12.02** realized. Forensic analysis shows the −$12 is
-  dominated by 5 structural mispricings (Trump-tweet spot ladder,
-  multi-game series-score conjunction, stock-price strike ladders,
-  WNBA spread, tennis upset) — 4 of the 5 series have been excluded
-  in audits 25/30/48. Counterfactual with current exclusions applied
-  to history: 89.7% hit rate, **+$8.62** realized, **+9.0% ROC**.
-  The remaining loss (KXWTAMATCH-SVI tennis upset) is within Bürgi's
-  expected variance for the 70–80¢ band (his prior = 22% loss rate).
-- Sample size N=49 is too small to statistically distinguish edge
-  from luck at Bürgi's predicted +2.6% maker-return with σ=33%.
-  Need ~N=200-500 to be confident.
+- **FLB performance as of 2026-05-31 (audit-56c)**: **140 settled fills,
+  82.9% hit rate (78.3% per-contract), net CLV −$23.56 / −4.5¢/contract.**
+  Same win-often/lose-big profile; loss still concentrated in structural
+  mispricings on now-excluded series (KXAPRPOTUS/KXTRUEV spot ladders,
+  KXINXU/KXNBATEAMTOTAL/KXNBAOVERTIME, etc.). The edge is NOT yet proven
+  on this sample — net-negative, though within Bürgi's predicted variance
+  for the band. Mechanics verified clean (0 dup trade_ids, caps binding).
+- Sample N=140 still too small to distinguish edge from luck at Bürgi's
+  +2.6% maker-return with σ=33% (need ~N=200–500). **Open decision (§6):
+  keep accumulating vs tighten vs rethink — it's the only live edge.**
 
 ### What's paper
 
 - **`triangular_arb`** — Kalshi multi-outcome simplex residual. Paper
   mode override pre-installed (`logs/module_modes.json`). Promote after
   ≥30 settled paper fills + positive CLV.
-- **`weather_ensemble`** (audit-50.2, 2026-05-28) — Module 12.
-  Trades Kalshi `KXHIGH` / `KXLOW` / `KXRAIN` city markets against
-  a live 82-member ensemble forecast (31 GFS-GEFS + 51 ECMWF ENS
-  via the Open-Meteo Ensemble API, free JSON, no auth) when
+- **`weather_ensemble`** (shipped audit-50, hardened 51, fixed 54;
+  audit-56c) — Module 12. **Forward test: 318 paper fills, 0 settled,
+  gate 0/30 — first settled CLV due ≈May 31** (26MAY30 markets resolve
+  overnight). Real tickers are `KXHIGHT<CITY>` / `KXLOWT<CITY>` (audit-54).
+  Trades Kalshi city high/low markets against a live **143-member
+  4-model grand ensemble** (GEFS 31 + ECMWF 51 + ICON 40 + GEM 21)
+  via the Open-Meteo Ensemble API (free JSON, no auth) when
   `|raw_posterior - market_mid| > TTR_scaled_floor` (5¢ at T+0
   scaling to 12¢ at T+4+). Le 2026 §3 weather slope used as a
   directional confidence boost/penalty, not an edge shrinker.
@@ -107,12 +150,17 @@ strategies × more venues), not chasing larger per-trade edges.
 
 ### Infrastructure that works
 
-- 763 tests pass on the laptop in ~50s
+- 890 tests pass on the laptop in ~60s
 - Strategy onboarding is one file + one registry line (audit-24 P3
   manifest workflow — see `docs/ADD_STRATEGY.md`)
-- Dashboard at `http://localhost:8000` (`pmq dashboard`) is dark
-  institutional theme, manifest-driven for most surfaces, full
-  /analyze tab with per-band/category/fee/TTC settled-fill breakdowns
+- Dashboard at `http://127.0.0.1:8765` (`pmq dashboard`) is dark
+  institutional theme, now a package (`src/live/dashboard/` shared +
+  page renderers, render-all-routes smoke test), full /analyze tab with
+  per-band/category/fee/TTC settled-fill breakdowns; `/weather` shows
+  per-trade EV/MTM/ann-EV/TTR economics (audit-56)
+- Risk envelope is PER-VENUE (audit-56c): kill switch / daily-PnL /
+  exposure caps independent per Kalshi vs PM — PM-live no longer blocked
+  on the shared-envelope blend
 - Forward-test gate (CLAUDE.md §P6.c) enforced at runner startup +
   `pmq readiness`
 - VPS migration prepped — `scripts/pmq` (bash dispatcher) and
@@ -159,12 +207,16 @@ edge).
 
 ### Tier 1 — Build next
 
-#### 4.1 Weather-ensemble module ⭐ TOP PICK — **SHIPPED audit-50, HARDENED audit-51 (paper)**
+#### 4.1 Weather-ensemble module ⭐ TOP PICK — **SHIPPED audit-50, HARDENED 51, FIXED 54, FORWARD-TESTING (paper)**
 
-- **Status**: shipped 2026-05-28, hardened 2026-05-29. LIVE Open-Meteo
-  data flowing (4-model grand ensemble, 143 members). Paper-mode
-  override installed; accumulating 30 settled paper fills + positive
-  CLV → promote.
+- **Status (audit-56c)**: real maker path validated; **318 paper fills,
+  0 settled, gate 0/30**. First settled CLV due ≈May 31 (26MAY30 markets).
+  ⚠️ Posteriors imply 4–7× edges vs market — first settlements decide
+  alpha-vs-over-confidence. LIVE Open-Meteo data flowing (4-model grand
+  ensemble, 143 members). Paper-mode override installed; promote only on
+  ≥30 settled paper fills + POSITIVE CLV. **Next after validation:
+  nowcast-certain TAKER escalation (top cash-flow lever) → EMOS/NGR
+  calibration once ≥60 settled days.**
 - **Audit-51 hardening** (all live now):
   - **Multi-model grand ensemble** — GEFS 31 + ECMWF 51 + ICON 40 +
     GEM 21 = 143 members via Open-Meteo (`ENSEMBLE_MODELS`). Lower CRPS
@@ -270,6 +322,11 @@ edge).
   professional attention.
 - **Prerequisite**: Polymarket.US forward-test gate passes (PM paper-mode
   needs ≥30 settled fills + positive CLV before live promotion per P6.c).
+  **Architectural prerequisite now DONE (audit-56c)**: the risk envelope
+  (kill switch / daily-PnL / caps / hydration) is per-venue, so PM can run
+  live independently of Kalshi without blending risk state. The only
+  remaining refinement is per-venue CASH-based equity sizing (today caps
+  derive from Kalshi equity; documented + startup-noted).
 
 ### Tier 2 — Build after Tier 1 produces fills
 
