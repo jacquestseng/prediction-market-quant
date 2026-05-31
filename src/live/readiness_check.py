@@ -173,8 +173,17 @@ def _check_forward_test(*, venue: str, modules: list[str], want_live: bool) -> C
                     f"(real-only ${s.get('avg_realised_only_per_ct', 0):+.4f})"
                 )
             else:
+                # Audit-57: surface the distinct-settlement-day count for
+                # day-gated (correlated-universe) modules so the operator
+                # sees WHY a weather module with many fills still isn't
+                # promotable (fills alone aren't independent samples).
+                from src.live.runner import DAY_GATED_MODULES
+                days_note = (
+                    f" days={s.get('n_settlement_days', 0)}"
+                    if m in DAY_GATED_MODULES else ""
+                )
                 per_mod.append(
-                    f"{m}[{src_label}] n={s['n_fills_settled']} "
+                    f"{m}[{src_label}] n={s['n_fills_settled']}{days_note} "
                     f"avg_clv=${s['avg_clv_per_contract']:+.4f}/ct"
                 )
         return CheckResult(

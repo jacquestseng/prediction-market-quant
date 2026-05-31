@@ -98,6 +98,17 @@ logger = get_logger(__name__)
 MIN_FORWARD_FILLS_PER_MODULE = 30
 MIN_FORWARD_CLV_USD_PER_CONTRACT = 0.0
 
+# Audit-57: settlement-DAY floor for spatially+temporally CORRELATED
+# universes. Weather city markets all settle off the same synoptic pattern
+# on the same calendar day, so 281 fills across 12 cities on ONE weather
+# day is ≈ 1 independent sample, not 281 — the n>=30 fills gate alone would
+# green-light live trading on a single lucky day. For modules in
+# DAY_GATED_MODULES the gate ALSO requires >= MIN_FORWARD_SETTLEMENT_DAYS
+# distinct settlement days. Uncorrelated modules (FLB, etc.) are
+# unaffected (each market is its own event; fills ≈ independent samples).
+MIN_FORWARD_SETTLEMENT_DAYS = 10
+DAY_GATED_MODULES = frozenset({"weather_ensemble"})
+
 # Audit-23.9: makers don't have CLV — they have round-trip P&L plus LIP
 # rebate. CLV measures "did your fill price beat the eventual settlement"
 # which for a maker who fills both sides is roughly noise-around-zero
@@ -299,7 +310,7 @@ def _forward_test_summary(
             c.execute(
                 "SELECT f.fill_price, f.qty, f.action, f.side, "
                 "       f.client_order_id, "
-                "       r.settlement_value_cents "
+                "       r.settlement_value_cents, r.settled_ts "
                 "  FROM fills f "
                 "  JOIN market_resolutions r "
                 "    ON r.market_ticker = f.market_ticker "
@@ -318,6 +329,7 @@ def _forward_test_summary(
             "avg_clv_per_contract": 0.0, "meets_threshold": False,
         }
     distinct_orders: set = set()
+    settlement_days: set = set()
     n_fill_rows = 0
     total_qty = 0
     cum_clv = 0.0
@@ -329,6 +341,11 @@ def _forward_test_summary(
             side = r["side"]
             action = r["action"]
             coid = r["client_order_id"]
+            # Audit-57: distinct settlement-DAY count (calendar date of
+            # settled_ts) for the correlated-universe day gate below.
+            sts = r["settled_ts"]
+            if sts:
+                settlement_days.add(str(sts)[:10])
             yes_eq_fill = fill_px if side == "yes" else (1.0 - fill_px)
             yes_eq_action = (
                 action if side == "yes"
@@ -348,6 +365,7 @@ def _forward_test_summary(
         except (TypeError, ValueError):
             continue
     n = len(distinct_orders)
+    n_days = len(settlement_days)
     if total_qty == 0:
         avg = 0.0
     else:
@@ -356,8 +374,14 @@ def _forward_test_summary(
         n >= MIN_FORWARD_FILLS_PER_MODULE
         and avg > MIN_FORWARD_CLV_USD_PER_CONTRACT
     )
+    # Audit-57: correlated-universe modules ALSO need enough distinct
+    # settlement DAYS — fills on one weather day are ≈ 1 sample, so the
+    # fills gate alone is not sufficient evidence of execution edge.
+    if module_id in DAY_GATED_MODULES:
+        meets = meets and (n_days >= MIN_FORWARD_SETTLEMENT_DAYS)
     return {
         "n_fills_settled": n,
+        "n_settlement_days": n_days,
         "total_clv_dollars": cum_clv,
         "avg_clv_per_contract": avg,
         "meets_threshold": meets,
