@@ -67,6 +67,33 @@ def _live_rm() -> RiskManager:
     return rm
 
 
+def test_per_venue_kill_switch_independence():
+    """Audit-56c: a Kalshi kill-switch trip must NOT trip Polymarket's
+    (and vice versa) — P6 per-venue independence. The any-venue aggregate
+    is still True so the runner's global cancel/alert handler fires."""
+    rm = _live_rm()
+    today = rm._local_today_iso()
+    cap = rm.daily_loss_cap()
+    rm._daily_pnl_usd[("kalshi", today)] = -(cap + Decimal("1"))
+    assert rm.kill_switch_active(venue="kalshi") is True
+    assert rm.kill_switch_active(venue="polymarket") is False
+    assert rm.kill_switch_active() is True  # any-venue aggregate
+    assert rm._kill_switch_tripped_date.get("kalshi") == today
+    assert "polymarket" not in rm._kill_switch_tripped_date
+
+
+def test_per_venue_daily_pnl_does_not_blend():
+    """Audit-56c: each venue's daily realised-PnL accumulator is separate;
+    the no-venue aggregate sums them (back-compat)."""
+    rm = _live_rm()
+    today = rm._local_today_iso()
+    rm._daily_pnl_usd[("kalshi", today)] = Decimal("-10")
+    rm._daily_pnl_usd[("polymarket", today)] = Decimal("-7")
+    assert rm.daily_pnl_today(venue="kalshi") == Decimal("-10")
+    assert rm.daily_pnl_today(venue="polymarket") == Decimal("-7")
+    assert rm.daily_pnl_today() == Decimal("-17")
+
+
 def test_paper_override_fill_skips_live_open_position():
     """A simulated weather (paper-override) fill under a LIVE runner must
     not enter the _open_position MTM book — the structure the kill switch

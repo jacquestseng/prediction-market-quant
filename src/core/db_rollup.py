@@ -42,42 +42,11 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.core.db import cursor, get_conn, upsert_daily_pnl
 
 
-def _realised_pnl(
-    *,
-    action: str,
-    side: str,
-    qty: int,
-    fill_price: Decimal,
-    fee: Decimal,
-    settlement_value_cents: int,
-) -> Decimal:
-    """Settlement-aware realised P&L per fill, in dollars.
-
-    Mirror of metrics._per_fill_pnl (Decimal-clean duplicate so the
-    rollup doesn't pull pandas into the supervisor process). The
-    metrics layer flips NO-side settlement to YES-equivalent before
-    feeding the formula; here we do the per-leg flip inline:
-
-      leg_payout_$ = settlement_value_cents / 100   (YES side)
-                     1 - settlement_value_cents / 100  (NO side)
-      sign         = -1 if buy, +1 if sell
-      cost         = sign × qty × fill_price       (cash at fill, signed)
-      payout       = -sign × qty × leg_payout_$    (terminal cash, signed)
-      pnl          = cost + payout - fee
-
-    Verified equivalence against metrics._per_fill_pnl:
-      buy YES @ 0.50 × 10, settles YES → +$5 - fee
-      buy NO  @ 0.40 × 10, settles NO  → +$6 - fee
-      sell YES @ 0.60 × 10, settles YES → -$4 - fee
-      buy@0.50 + sell@0.60, settles YES → +$5 + (-$4) = +$1 ✓
-    """
-    settle_yes = Decimal(settlement_value_cents) / Decimal(100)
-    leg_payout = settle_yes if side == "yes" else (Decimal(1) - settle_yes)
-    sign = Decimal(-1) if action == "buy" else Decimal(1)
-    qty_d = Decimal(qty)
-    cost = sign * qty_d * fill_price
-    payout = -sign * qty_d * leg_payout
-    return (cost + payout - Decimal(fee)).quantize(Decimal("0.01"))
+# Audit-56c: the canonical settlement-aware per-fill realised P&L now
+# lives in src/core/pnl.py (single source of truth shared with the
+# dashboard). Kept importable here as `_realised_pnl` for the existing
+# rollup code + tests.
+from src.core.pnl import realised_pnl_per_fill as _realised_pnl  # noqa: E402
 
 
 # Legacy export kept for backwards compatibility — old call sites that

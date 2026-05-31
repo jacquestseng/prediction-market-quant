@@ -538,13 +538,20 @@ class RiskManager:
         self._category_exposure_usd: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
         # Per-module $-exposure
         self._module_exposure_usd: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
-        # Daily P&L accumulator: utc_date_str -> realized P&L in dollars
-        self._daily_pnl_usd: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
-        # Sticky kill-switch latch: the local trading date on which the
-        # daily-loss switch tripped. Keeps the switch tripped for the rest
-        # of that day even if the MTM drawdown recovers; auto-clears on
-        # the next date. See kill_switch_active().
-        self._kill_switch_tripped_date: Optional[str] = None
+        # Daily P&L accumulator, keyed (venue, local_date) -> realized
+        # P&L in dollars. Audit-56c: per-VENUE so the daily-loss kill
+        # switch protects each venue's real money independently —
+        # KALSHI_MODE and POLYMARKET_MODE are independent (P6), so a
+        # paper-Kalshi day must not blend with a live-PM day. In the
+        # single-live-venue config (Kalshi live, PM paper) this is
+        # byte-identical to the old single accumulator.
+        self._daily_pnl_usd: dict[tuple[str, str], Decimal] = defaultdict(
+            lambda: Decimal("0")
+        )
+        # Sticky kill-switch latch PER VENUE: venue -> local trip date.
+        # Keeps that venue's switch tripped for the rest of the day even
+        # if its MTM drawdown recovers; auto-clears at the next date.
+        self._kill_switch_tripped_date: dict[str, str] = {}
         # Persistent-retry tracking: (module_id, ticker) -> (streak, last_attempt_ts)
         self._zero_fill_streak: dict[tuple[str, str], tuple[int, float]] = {}
         # Cross-venue outcome positions per CLAUDE.md P5 (revised). Keyed
@@ -636,13 +643,26 @@ class RiskManager:
           • _category_exposure_usd[category]  (per-category cap)
           • _module_exposure_usd[module_id]  (per-module cap)
           • _open_position[(venue, ticker)]  (MTM book)
-        Mode-filtered to settings.mode so a paper runner doesn't
-        load live exposure (and vice versa)."""
+
+        Audit-56c: hydrate EACH venue at ITS OWN operating mode (Kalshi
+        @ settings.mode, Polymarket @ settings.polymarket_mode) so a
+        live-PM position isn't lost on restart when Kalshi is in paper
+        (and vice versa). In the single-live-venue config (Kalshi live,
+        PM paper) this loads exactly the same Kalshi-live set as before
+        (PM-paper has no fills), so it's byte-identical there."""
         from src.core.positions import list_positions
         n_loaded = 0
-        for p in list_positions(
-            include_closed=False, mode_filter=str(self.settings.mode),
-        ):
+        seen_positions = []
+        for _venue in self._RISK_VENUES:
+            try:
+                for _p in list_positions(
+                    include_closed=False, mode_filter=self._venue_mode(_venue),
+                ):
+                    if (_p.venue or "kalshi") == _venue:
+                        seen_positions.append(_p)
+            except Exception:
+                continue
+        for p in seen_positions:
             # Audit-22b P0: cap rollup MUST use capital-at-risk (cash
             # spent for buy / collateral committed for sell), NOT the
             # YES-equivalent notional from p.notional_usd. Pre-fix the
@@ -1122,77 +1142,107 @@ class RiskManager:
             from datetime import timezone as _tz
             return _dt.now(_tz.utc).date().isoformat()
 
-    def daily_pnl_today(self) -> Decimal:
+    # Venues whose real-money exposure the risk envelope tracks
+    # independently (audit-56c). Kalshi and Polymarket.US have
+    # independent operating modes (P6), so the daily-loss kill switch +
+    # daily-PnL accumulator are keyed per-venue.
+    _RISK_VENUES: tuple[str, ...] = ("kalshi", "polymarket")
+
+    def _venue_mode(self, venue: str) -> str:
+        """Operating mode for a venue (P6: independent per venue)."""
+        if venue == "polymarket":
+            return str(getattr(self.settings, "polymarket_mode", "paper"))
+        return str(self.settings.mode)
+
+    def daily_pnl_today(self, venue: Optional[str] = None) -> Decimal:
         # Lazy-hydrate from DB on first call after restart so a mid-day
         # crash + restart doesn't reset the accumulator. Audit P1-11:
         # pre-fix _daily_pnl_usd was in-memory only; a supervisor
         # restart at 12:01 PT after a -4.9% morning would reset to 0
         # and another -5% could slip through before trip.
+        #
+        # Audit-56c: per-venue. ``venue=None`` aggregates across venues
+        # (back-compat for callers that don't split by venue).
         today = self._local_today_iso()
         if not getattr(self, "_daily_pnl_hydrated", False):
             self._hydrate_daily_pnl_today()
             self._daily_pnl_hydrated = True
-        return self._daily_pnl_usd[today]
+        if venue is not None:
+            return self._daily_pnl_usd[(venue, today)]
+        return sum(
+            (val for (vn, d), val in self._daily_pnl_usd.items() if d == today),
+            Decimal("0"),
+        )
 
     def _hydrate_daily_pnl_today(self) -> None:
-        """Restore today's _daily_pnl_usd accumulator from the
-        ``daily_pnl_kill_switch`` table. Idempotent — overwrites the
-        in-memory value with the persisted one (which is canonical).
+        """Restore today's per-venue _daily_pnl_usd accumulators from the
+        ``daily_pnl_kill_switch`` table. Idempotent. Only hydrates a
+        venue's row when its persisted mode matches that venue's current
+        operating mode (a stale-mode accumulator is meaningless).
         """
         from src.core import db
         today = self._local_today_iso()
         try:
             with db.cursor() as c:
                 c.execute(
-                    "SELECT total_usd FROM daily_pnl_kill_switch "
-                    " WHERE date = ? AND mode = ?",
-                    (today, str(self.settings.mode)),
+                    "SELECT venue, mode, total_usd FROM daily_pnl_kill_switch "
+                    " WHERE date = ?",
+                    (today,),
                 )
-                row = c.fetchone()
+                rows = c.fetchall()
         except Exception:
             return
-        if row and row["total_usd"] is not None:
+        for row in rows:
             try:
-                self._daily_pnl_usd[today] = Decimal(str(row["total_usd"]))
-            except (ArithmeticError, ValueError):
-                pass
+                venue = (row["venue"] or "kalshi")
+                if str(row["mode"]) != self._venue_mode(venue):
+                    continue
+                if row["total_usd"] is not None:
+                    self._daily_pnl_usd[(venue, today)] = Decimal(str(row["total_usd"]))
+            except (ArithmeticError, ValueError, KeyError):
+                continue
 
-    def _persist_daily_pnl_today(self) -> None:
-        """Write today's accumulator to DB. Called from record_fill
-        after every update so a restart can reload."""
+    def _persist_daily_pnl_today(self, venue: str = "kalshi") -> None:
+        """Write a venue's today-accumulator to DB. Called from
+        record_fill after every update so a restart can reload."""
         from src.core import db
         today = self._local_today_iso()
-        total = self._daily_pnl_usd.get(today, Decimal("0"))
+        total = self._daily_pnl_usd.get((venue, today), Decimal("0"))
         try:
             with db.cursor() as c:
                 c.execute(
-                    "INSERT INTO daily_pnl_kill_switch (date, mode, total_usd, updated_ts) "
-                    " VALUES (?, ?, ?, ?) "
-                    "ON CONFLICT(date, mode) DO UPDATE SET "
+                    "INSERT INTO daily_pnl_kill_switch (date, venue, mode, total_usd, updated_ts) "
+                    " VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT(date, venue, mode) DO UPDATE SET "
                     "  total_usd=excluded.total_usd, updated_ts=excluded.updated_ts",
-                    (today, str(self.settings.mode), str(total),
+                    (today, venue, self._venue_mode(venue), str(total),
                      datetime.now(timezone.utc).isoformat()),
                 )
         except Exception:
             pass  # best-effort; the in-memory copy is the operating one
 
-    def unrealised_pnl(self) -> Decimal:
+    def unrealised_pnl(self, venue: Optional[str] = None) -> Decimal:
         """Mark every open position to its latest mid. Critical because
         record_fill()'s realised P&L only books fees and immediate
         slippage — an open short collapsing 80¢ would otherwise sit
         invisible until settlement, hours past when the daily-loss kill
         switch should have fired. Audit (2026-05-08): we held 15 long at
         $0.78 cost on a market trading $0.05 mid, $11 unrealised loss
-        completely missed by the kill switch."""
+        completely missed by the kill switch.
+
+        Audit-56c: ``venue`` filter sums only that venue's open positions
+        (the per-venue kill switch). ``None`` sums all (back-compat)."""
         total = Decimal("0")
-        for (venue, ticker), (qty, avg_cost) in self._open_position.items():
+        for (v, ticker), (qty, avg_cost) in self._open_position.items():
             if qty == 0:
+                continue
+            if venue is not None and v != venue:
                 continue
             # Look up latest mid by (venue, ticker) — same key shape as
             # _open_position. Audit P1-4: pre-fix keyed by ticker only
             # so a PM market with same ticker as Kalshi would mask one
             # venue's mid.
-            mid = self._latest_mid.get((venue, ticker))
+            mid = self._latest_mid.get((v, ticker))
             if mid is None:
                 # Backward-compat fallback: try plain ticker (legacy
                 # caller paths that haven't been updated yet).
@@ -1203,7 +1253,7 @@ class RiskManager:
             total += (mid - avg_cost) * Decimal(qty)
         return total.quantize(Decimal("0.01"))
 
-    def kill_switch_active(self) -> bool:
+    def kill_switch_active(self, venue: Optional[str] = None) -> bool:
         """Returns True if either the open-MTM book or today's per-fill
         proxy is below -daily_loss_cap (independently — NOT summed).
 
@@ -1244,14 +1294,27 @@ class RiskManager:
         The latch auto-clears at the next local-date boundary (when the
         daily-loss budget refreshes), so normal trading resumes the next
         day with no operator action. ``self._kill_switch_tripped_date``
-        holds the latched date.
+        holds the latched date (now per-venue, see below).
+
+        Audit-56c: per-VENUE. ``kill_switch_active(venue)`` checks that
+        venue's own unrealised + daily-PnL legs and latches per-venue, so
+        a paper-Kalshi drawdown can't halt live-PM trading or vice versa
+        (P6 independence). ``venue=None`` returns True if ANY venue's
+        switch is active — the "are we halted at all?" question used by
+        the runner's global cancel-all/alert handler. ``evaluate()`` passes
+        the ORDER's venue so each order is gated by its own venue only. In
+        the single-live-venue config this is identical to the old global
+        switch.
         """
+        if venue is None:
+            return any(self.kill_switch_active(venue=v) for v in self._RISK_VENUES)
         today = self._local_today_iso()
-        if getattr(self, "_kill_switch_tripped_date", None) == today:
+        if self._kill_switch_tripped_date.get(venue) == today:
             return True
         cap = -self.daily_loss_cap()
-        if self.unrealised_pnl() <= cap or self.daily_pnl_today() <= cap:
-            self._kill_switch_tripped_date = today
+        if (self.unrealised_pnl(venue=venue) <= cap
+                or self.daily_pnl_today(venue=venue) <= cap):
+            self._kill_switch_tripped_date[venue] = today
             return True
         return False
 
@@ -1711,10 +1774,13 @@ class RiskManager:
         )
         reasons: list[str] = []
 
-        if self.kill_switch_active():
+        # Audit-56c: gate on the ORDER's venue kill switch (per-venue), so
+        # a paper-Kalshi trip can't block a live-PM order and vice versa.
+        if self.kill_switch_active(venue=order_venue):
             reasons.append(
-                f"daily_loss_kill_switch: today loss "
-                f"${-self.daily_pnl_today():.2f} >= cap ${self.daily_loss_cap():.2f}"
+                f"daily_loss_kill_switch[{order_venue}]: today loss "
+                f"${-self.daily_pnl_today(venue=order_venue):.2f} >= cap "
+                f"${self.daily_loss_cap():.2f}"
             )
 
         # Effective exposure = filled |notional| + outstanding-order
@@ -2243,10 +2309,12 @@ class RiskManager:
             day = fill.fill_time.astimezone(ZoneInfo("America/Los_Angeles")).date().isoformat()
         except Exception:
             day = fill.fill_time.date().isoformat()
-        self._daily_pnl_usd[day] += mtm
+        # Audit-56c: per-venue daily-PnL accumulator (the kill switch is
+        # per-venue). `venue` was resolved above from the fill/market.
+        self._daily_pnl_usd[(venue, day)] += mtm
         # Audit P1-11: persist so a supervisor restart preserves the
         # day's accumulated loss for the kill switch.
-        self._persist_daily_pnl_today()
+        self._persist_daily_pnl_today(venue)
 
         # Reset the zero-fill streak — a fill happened
         self._zero_fill_streak.pop((module_id, fill.market_ticker), None)
@@ -2263,6 +2331,6 @@ class RiskManager:
                 "fee": str(fill.fee),
                 "simulated": fill.simulated,
                 "net_yes": self.positions.net_yes(fill.market_ticker),
-                "daily_pnl_usd_today": str(self._daily_pnl_usd[day]),
+                "daily_pnl_usd_today": str(self._daily_pnl_usd[(venue, day)]),
             },
         )

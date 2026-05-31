@@ -1894,17 +1894,16 @@ def _daily_pnl_rows_filtered(mode: Optional[str] = None) -> list[dict]:
             settle_day = (f["settle_ts"] or "")[:10]
             if not settle_day:
                 continue
-            qty = int(f["qty"])
-            px = float(f["fill_price"])
-            fee = float(f["fee"] or 0)
-            settle_yes = float(f["settlement_value_cents"]) / 100.0
-            leg_payout = (
-                settle_yes if f["side"] == "yes" else (1.0 - settle_yes)
-            )
-            sign = -1.0 if f["action"] == "buy" else 1.0
-            cost = sign * qty * px
-            payout = -sign * qty * leg_payout
-            pnl = cost + payout - fee
+            # Audit-56c: single source of truth — same settlement-aware
+            # per-fill formula the kill-criteria auto-disable uses, so the
+            # operator's dashboard can't silently disagree with it.
+            from src.core.pnl import realised_pnl_per_fill
+            pnl = float(realised_pnl_per_fill(
+                action=f["action"], side=f["side"], qty=int(f["qty"]),
+                fill_price=Decimal(str(f["fill_price"])),
+                fee=Decimal(str(f["fee"] or 0)),
+                settlement_value_cents=int(f["settlement_value_cents"]),
+            ))
         except (TypeError, ValueError):
             continue
         key = (settle_day, f["module_id"] or "unknown")

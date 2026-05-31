@@ -272,7 +272,7 @@ def test_risk_daily_pnl_axis_correct_for_buy_no():
         today = f.fill_time.astimezone(ZoneInfo("America/Los_Angeles")).date().isoformat()
     except Exception:
         today = f.fill_time.date().isoformat()
-    pnl = rm._daily_pnl_usd[today]
+    pnl = rm._daily_pnl_usd[("kalshi", today)]
     assert pnl == Decimal("-1.50"), (
         f"BUY NO @ 0.85 with NO mid 0.70 should show -$1.50 daily P&L, got {pnl}"
     )
@@ -538,17 +538,17 @@ def test_daily_loss_kill_switch_boundary():
     cap = rm.daily_loss_cap()
     today = rm._local_today_iso()
     # Just shy of cap → not active
-    rm._daily_pnl_usd[today] = -(cap - Decimal("0.01"))
+    rm._daily_pnl_usd[("kalshi", today)] = -(cap - Decimal("0.01"))
     assert not rm.kill_switch_active(), (
         f"loss=$-{cap-Decimal('0.01')} (just under) should NOT trip kill switch"
     )
     # Exactly at cap → active (the <= boundary)
-    rm._daily_pnl_usd[today] = -cap
+    rm._daily_pnl_usd[("kalshi", today)] = -cap
     assert rm.kill_switch_active(), (
         f"loss=$-{cap} (at cap) MUST trip kill switch"
     )
     # Past cap → active
-    rm._daily_pnl_usd[today] = -(cap + Decimal("0.01"))
+    rm._daily_pnl_usd[("kalshi", today)] = -(cap + Decimal("0.01"))
     assert rm.kill_switch_active()
 
 
@@ -560,10 +560,10 @@ def test_kill_switch_is_sticky_within_day():
     rm = RiskManager()
     today = rm._local_today_iso()
     cap = rm.daily_loss_cap()
-    rm._daily_pnl_usd[today] = -(cap + Decimal("0.01"))
+    rm._daily_pnl_usd[("kalshi", today)] = -(cap + Decimal("0.01"))
     assert rm.kill_switch_active(), "must trip past cap"
     # Full recovery on the metric — switch must remain latched for the day.
-    rm._daily_pnl_usd[today] = Decimal("0")
+    rm._daily_pnl_usd[("kalshi", today)] = Decimal("0")
     assert rm.kill_switch_active(), (
         "kill switch must stay tripped for the rest of the day after the "
         "loss metric recovers (sticky-per-day)"
@@ -577,11 +577,11 @@ def test_kill_switch_auto_resets_next_day():
     rm = RiskManager()
     today = rm._local_today_iso()
     cap = rm.daily_loss_cap()
-    rm._daily_pnl_usd[today] = -(cap + Decimal("0.01"))
+    rm._daily_pnl_usd[("kalshi", today)] = -(cap + Decimal("0.01"))
     assert rm.kill_switch_active()
     # Simulate the latch belonging to a PRIOR day; today's metric is flat.
-    rm._kill_switch_tripped_date = "2000-01-01"
-    rm._daily_pnl_usd[today] = Decimal("0")
+    rm._kill_switch_tripped_date = {"kalshi": "2000-01-01"}
+    rm._daily_pnl_usd[("kalshi", today)] = Decimal("0")
     assert not rm.kill_switch_active(), (
         "a new local day with no loss must clear the sticky latch"
     )
@@ -599,7 +599,7 @@ def test_daily_loss_kill_switch_persisted_across_restart():
     try:
         rm1 = RiskManager()
         today = rm1._local_today_iso()
-        rm1._daily_pnl_usd[today] = Decimal("-40.00")
+        rm1._daily_pnl_usd[("kalshi", today)] = Decimal("-40.00")
         rm1._persist_daily_pnl_today()
 
         # Simulate restart with a fresh RiskManager instance reading the
@@ -683,7 +683,7 @@ def test_no_side_fill_with_missing_mid_does_not_phantom_loss():
     reset_settings_cache()
     rm = RiskManager()
     today = rm._local_today_iso()
-    rm._daily_pnl_usd[today] = Decimal("0")
+    rm._daily_pnl_usd[("kalshi", today)] = Decimal("0")
     # Simulate the runner's fallback path: NO fill at $0.85, no mid in cache
     f = _mk_fill(side="no", action="buy", price="0.85", qty=10)
     # Yes-axis mid_at_fill (correct fallback): 1 - 0.85 = 0.15
@@ -692,7 +692,7 @@ def test_no_side_fill_with_missing_mid_does_not_phantom_loss():
                    mid_at_fill=correct_mid)
     # With the correct yes-axis mid, the per-fill proxy should be just
     # the fee (≈ 0). Pre-fix it would be (0.85 − 0.15) × −10 = −$7.00.
-    proxy = rm._daily_pnl_usd[today]
+    proxy = rm._daily_pnl_usd[("kalshi", today)]
     assert proxy >= Decimal("-0.50"), (
         f"NO fill at-mid must NOT produce a phantom loss; got "
         f"daily_pnl proxy={proxy}. If this is < -$0.50, the runner is "
@@ -715,7 +715,7 @@ def test_risk_kill_switch_does_not_double_count_slippage():
     today = rm._local_today_iso()
     cap = rm.daily_loss_cap()
     # Half the cap of slippage proxy alone
-    rm._daily_pnl_usd[today] = -(cap / 2)
+    rm._daily_pnl_usd[("kalshi", today)] = -(cap / 2)
     # Profitable unrealised — open positions doing well
     rm._open_position[("kalshi", "X")] = (10, Decimal("0.40"))
     rm.update_mid(ticker="X", ts=datetime.now(timezone.utc),

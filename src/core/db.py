@@ -340,10 +340,11 @@ CREATE TABLE IF NOT EXISTS daily_pnl_kill_switch (
     -- trip. Bucket key is PT-local date (operator-aligned), not UTC,
     -- so the day boundary doesn't shift mid-trading-session.
     date TEXT NOT NULL,            -- YYYY-MM-DD America/Los_Angeles
+    venue TEXT NOT NULL DEFAULT 'kalshi',  -- audit-56c: per-venue kill switch
     mode TEXT NOT NULL,            -- 'paper' | 'live' | 'demo'
     total_usd TEXT NOT NULL,       -- Decimal as string; signed (loss is negative)
     updated_ts TEXT NOT NULL,      -- ISO UTC of last write
-    PRIMARY KEY (date, mode)
+    PRIMARY KEY (date, venue, mode)
 );
 
 CREATE TABLE IF NOT EXISTS weather_forecasts (
@@ -737,6 +738,32 @@ def _ensure_schema_columns(conn: sqlite3.Connection) -> None:
         )
     except sqlite3.OperationalError:
         pass
+    # Audit-56c: per-venue kill switch needs daily_pnl_kill_switch keyed
+    # by (date, VENUE, mode). A plain ADD COLUMN can't change the PK, so
+    # rebuild the (tiny) table when the venue column is absent. Existing
+    # rows are tagged venue='kalshi' (the only venue that wrote them).
+    # Idempotent: skipped once the column exists.
+    try:
+        cols = {r[1] for r in conn.execute(
+            "PRAGMA table_info(daily_pnl_kill_switch)"
+        ).fetchall()}
+        if cols and "venue" not in cols:
+            conn.executescript(
+                "CREATE TABLE daily_pnl_kill_switch_v2 ("
+                "  date TEXT NOT NULL, venue TEXT NOT NULL DEFAULT 'kalshi',"
+                "  mode TEXT NOT NULL, total_usd TEXT NOT NULL,"
+                "  updated_ts TEXT NOT NULL, PRIMARY KEY (date, venue, mode));"
+                "INSERT INTO daily_pnl_kill_switch_v2 (date, venue, mode, total_usd, updated_ts)"
+                "  SELECT date, 'kalshi', mode, total_usd, updated_ts FROM daily_pnl_kill_switch;"
+                "DROP TABLE daily_pnl_kill_switch;"
+                "ALTER TABLE daily_pnl_kill_switch_v2 RENAME TO daily_pnl_kill_switch;"
+            )
+            _migration_logger.info("daily_pnl_kill_switch_venue_migrated")
+    except sqlite3.OperationalError as exc:
+        _migration_logger.warning(
+            "daily_pnl_kill_switch_venue_migration_failed",
+            extra={"error": str(exc)},
+        )
     # Audit-23.18: partial UNIQUE index on fills(venue, trade_id) where
     # trade_id is non-null. Kalshi WS user_fills + REST /portfolio/fills
     # both expose a unique per-execution trade_id (see

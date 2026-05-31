@@ -619,37 +619,36 @@ def assert_polymarket_live_gating(*, active_module_ids: list[str]) -> None:
         )
         raise SystemExit(86)
 
-    # Audit-56b: the in-memory risk ENVELOPE (the _open_position MTM book,
-    # the daily-loss kill switch, and the exposure caps) is hydrated and
-    # keyed by the KALSHI global mode (RiskManager._hydrate_exposure_from_db
-    # / dynamic_equity / _refresh_exposure_rollups all pass
-    # mode_filter=settings.mode), and the daily-PnL accumulator is persisted
-    # under the Kalshi mode tag. So running PM live while Kalshi is NOT live
-    # would BLEND paper-Kalshi positions with live-PM positions in one book
-    # and DROP live-PM positions on restart (hydration filters to the Kalshi
-    # mode). Per-venue risk envelopes are a deferred architecture item; for
-    # now warn LOUDLY so the operator can't enable an under-protected combo
-    # silently. (Promote both venues together, or accept the limitation.)
+    # Audit-56c: the daily-loss KILL SWITCH, the daily-PnL accumulator and
+    # position hydration are now PER-VENUE (RiskManager: kill_switch_active
+    # (venue), _daily_pnl_usd keyed by (venue, day), _hydrate_exposure_from_db
+    # loads each venue at its own mode), so a live-PM position IS tracked +
+    # protected + restart-survivable independently of the Kalshi mode. The
+    # remaining cross-venue coupling is the EXPOSURE CAPS / equity, which
+    # still derive from the Kalshi mode (dynamic_equity / the cap rollups
+    # use settings.mode). So under KALSHI_MODE=paper + POLYMARKET_MODE=live
+    # the kill switch protects PM correctly, but the per-event/category/
+    # module CAPS are sized off Kalshi equity rather than PM's own. Warn so
+    # the operator knows the caps aren't yet PM-equity-aware. (Promote both
+    # venues together for fully-symmetric caps, or accept Kalshi-based caps.)
     _k_mode = (os.environ.get("KALSHI_MODE") or "paper").lower()
     if _k_mode not in ("live", "demo"):
         sys.stderr.write(
-            "\033[1;31mWARNING: POLYMARKET_MODE=live with KALSHI_MODE="
-            f"{_k_mode}. The shared risk envelope (daily-loss kill switch, "
-            "MTM book, exposure caps) is keyed to the KALSHI mode, so live-PM "
-            "positions are NOT tracked in the live risk book and are lost on "
-            "restart. Promote Kalshi to live too, or accept that live-PM "
-            "exposure is unguarded by the daily-loss kill switch. "
-            "See CLAUDE.md audit-56b.\033[0m\n"
+            "\033[1;33mNOTE: POLYMARKET_MODE=live with KALSHI_MODE="
+            f"{_k_mode}. The daily-loss kill switch + daily-PnL + position "
+            "hydration are per-venue (PM is protected independently), but the "
+            "EXPOSURE CAPS still derive from Kalshi equity, not PM's own. "
+            "Promote Kalshi to live too for symmetric caps, or accept "
+            "Kalshi-based cap sizing for PM. See CLAUDE.md audit-56c.\033[0m\n"
         )
         try:
             from src.live import alerts as _alerts
-            _alerts.critical(
-                code="pm_live_kalshi_not_live",
+            _alerts.info(
+                code="pm_live_caps_kalshi_keyed",
                 message=(
-                    f"POLYMARKET_MODE=live but KALSHI_MODE={_k_mode}: the "
-                    "shared risk envelope is Kalshi-keyed, so live-PM "
-                    "positions are not protected by the daily-loss kill "
-                    "switch and are dropped on restart."
+                    f"POLYMARKET_MODE=live with KALSHI_MODE={_k_mode}: kill "
+                    "switch is per-venue (PM protected), but exposure caps "
+                    "are still Kalshi-equity-keyed."
                 ),
             )
         except Exception:
