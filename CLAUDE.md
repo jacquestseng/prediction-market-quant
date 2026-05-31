@@ -500,13 +500,42 @@ load-bearing for any LIP-related work).
   markets, **net +$76.69**, avg CLV +$0.1028/ct, BUT all on **ONE
   settlement day** (26MAY30 highs). The realised edge is entirely the
   NO/fade-the-extreme leg (Le 2026 thesis); narrow-band YES buys are net
-  negative. So 281 fills ≈ 1 independent sample — the forward-test gate
-  counts FILLS not distinct settlement-DAYS and would green-light weather
-  on one lucky day. **Stay paper.** Audit findings to implement next
-  (deferred this session — tool-layer instability made the 1.3k-LOC
-  strategy edit unsafe): (1) YES-side conservatism (higher edge floor /
-  half-Kelly on `side=='yes'`); (2) settlement-day-aware forward-test
-  gate; (3) band-posterior unit test. FLB untouched.
+  negative. So 281 fills ≈ 1 independent sample. **Stay paper.** Two
+  fixes SHIPPED in response (weather stays paper; FLB untouched):
+
+  - **Weather YES-leg conservatism** (`weather_config` +
+    `weather_ensemble`). `WEATHER_YES_EDGE_FLOOR_MULT=1.5` (YES trades
+    must clear 1.5× the TTR edge floor; NO unchanged) +
+    `WEATHER_YES_KELLY_MULT=0.5` (half-Kelly on YES band-buys; NO keeps
+    full Kelly). +2 regression tests (the sizing-path test exercises the
+    `WEATHER_YES_KELLY_MULT` reference so a dropped import can't pass
+    silently — it did break that way once mid-session and was reverted).
+    AST-verified imported+used.
+
+  - **Settlement-day forward-test gate** (`runner` +
+    `readiness_check`). The P6.c gate counted FILLS not distinct
+    settlement-DAYS, so weather's 281 fills on one day would falsely pass
+    `n>=30` and unlock live. Added `MIN_FORWARD_SETTLEMENT_DAYS=10` +
+    `DAY_GATED_MODULES={weather_ensemble}`; `_forward_test_summary` now
+    returns `n_settlement_days` and for day-gated modules
+    `meets_threshold` also requires `n_days>=10`. Verified against the
+    live DB: weather (281 fills, +0.10 CLV, 1 day) is now correctly
+    `meets=False` (was True pre-fix). FLB unaffected (not day-gated).
+    +3 regression tests.
+
+  Still deferred (lower priority): weather nowcast raw-obs check,
+  directional Le confidence, cache mtime backstop, KPHX coords.
+
+  **Dashboard correctness audit (read-only, no code change):** a full
+  read of `project_dashboard.py` (9.4k LOC) + `dashboard/shared.py`
+  (3.5k) found **ZERO correctness bugs** — P&L via the single source
+  `realised_pnl_per_fill`, mode-filtering parameterized + honors
+  `?mode=`, divisions guarded, a route-level exception wrapper, no SQL
+  injection. The per-tab MONOLITH SPLIT remains deferred (the project's
+  own standing decision per audit-56c: organizational only, no
+  correctness/safety value, risks the live monitoring surface; a
+  one-tab-at-a-time recipe is saved in the `dashboard_refactor_status`
+  memory). The 25-route render smoke test stays green.
 
 - **audit-56c (2026-05-30)** — Per-venue risk envelope + realised-P&L
   consolidation, then a 4-agent verification sweep (11 findings, 0

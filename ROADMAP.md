@@ -1,9 +1,9 @@
 # ROADMAP — prediction-market-quant
 
-**Last updated**: 2026-05-31 (audit-56c)
+**Last updated**: 2026-05-31 (audit-57)
 **Owner**: jacquestseng
 **Status of FLB**: LIVE on Kalshi. **140 settled fills, 82.9% hit, net CLV −$23.56 / −4.5¢/contract.** Win-often/lose-big favorite-longshot profile; loss concentrated in now-excluded structural series. Edge NOT yet proven on this sample — needs more settled data or a verdict (see §6 / §4 decision below). Execution path is clean (no dup trade_ids, caps binding, normal maker partials).
-**Status of weather_ensemble**: PAPER on Kalshi. Real maker path validated (audit-54 fixed the two bugs that meant it had never traded). **318 paper fills, 0 settled, forward-test gate 0/30.** The 26MAY30 city markets resolve overnight into May 31 = **the first real CLV data point.** ⚠️ Posteriors imply 4–7× edges the market disagrees with (SFO/LAX/SEA/SATX band shorts) — either retail mispricing (the alpha) or ensemble over-confidence/coastal bias; **the first settled CLV decides.** Don't promote until settled CLV is positive.
+**Status of weather_ensemble**: PAPER on Kalshi. **First settlements landed (audit-57): 24 markets / 281 fills / net +$76.69 / avg CLV +0.1028/ct — BUT all on ONE settlement day (26MAY30 highs) ≈ 1 independent sample.** The realised edge is entirely the NO/fade-the-extreme leg (Le 2026 thesis); narrow-band YES buys are net negative. Two fixes SHIPPED in response: (1) **YES-leg conservatism** — YES trades need 1.5× the edge floor + half-Kelly (NO unchanged); (2) **settlement-day forward-test gate** — promotion now also requires ≥10 distinct settlement days for weather, so it can't unlock live on one lucky day (weather is correctly `meets=False` today despite 281 fills). **Do NOT promote until ≥10 settlement days of positive CLV** — likely weeks away. Deferred weather work: nowcast raw-obs taker escalation, directional Le confidence, EMOS/bias fit (~60 days).
 
 ---
 
