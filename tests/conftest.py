@@ -30,6 +30,19 @@ def _isolate_db(tmp_path_factory):
 
     tmp = tmp_path_factory.mktemp("pmq-tests") / "test.sqlite"
     _db.DB_PATH = tmp
+    # Audit-57: stash the canonical test DB path so the per-test
+    # `_clean_volatile_tables` fixture can FORCE every test back onto this
+    # connection. Some tests (test_runner_smoke, test_reconcile) redirect
+    # `db.DB_PATH`/`db._conn` to their own tmp DB via monkeypatch; on
+    # teardown monkeypatch restores DB_PATH but leaves the cached `_conn`
+    # global pointing at the now-deleted per-test DB (test_runner_smoke
+    # never resets `_conn` at all). Subsequent tests then read/write a
+    # STALE connection → empty/stale results. That surfaced as
+    # order-dependent failures under pytest-randomly (kill_criteria
+    # "insufficient data", dashboard bankroll 500≠1000) while sorted order
+    # stayed green. Pinning the connection per-test makes isolation
+    # independent of execution order.
+    _db._TEST_CANONICAL_DB_PATH = tmp
     # Reset the cached connection — must happen before any test imports
     # that call get_conn(). Audit P2-5: the actual module global is
     # `_conn` (lowercase); pre-fix this used `_CONN` (uppercase) which
@@ -116,6 +129,22 @@ def _reset_env(monkeypatch):
     import tempfile, pathlib as _pl
     _tmp_alerts = _pl.Path(tempfile.gettempdir()) / "pmq_test_alerts.md"
     monkeypatch.setattr("src.live.alerts.ALERTS_FILE", _tmp_alerts)
+    # Audit-57: redirect the adverse-selection-window sidecar to a tmp
+    # path. It's a REAL production file (logs/adverse_selection_window.json,
+    # NOT redirected pre-audit-57). A test that runs RiskManager in live
+    # mode persists it stamped mode='live'; a later paper-mode test then
+    # logs "adverse_tracker_mode_mismatch_refused" and (worse) pollutes
+    # the operator's real sidecar with test fixture data. Per-test tmp +
+    # unlink so each test starts clean.
+    _tmp_adverse = _pl.Path(tempfile.gettempdir()) / "pmq_test_adverse_window.json"
+    if _tmp_adverse.exists():
+        try:
+            _tmp_adverse.unlink()
+        except OSError:
+            pass
+    monkeypatch.setattr(
+        "src.core.risk_manager.ADVERSE_TRACKER_PATH", _tmp_adverse,
+    )
     # Audit-24: redirect logs/disabled_modules.json AND
     # logs/module_modes.json to tmp paths during tests so that
     # operator-set overrides (e.g. lip_mm disabled, lip_mm→paper
@@ -135,6 +164,20 @@ def _reset_env(monkeypatch):
     monkeypatch.setattr(
         "src.core.module_modes.MODULE_MODES_PATH", _tmp_module_modes,
     )
+    # Audit-57: clear the global Settings cache (`_loaded_settings`) each
+    # test. THIS is the real fix for the order-dependent failures that
+    # pytest-randomly exposed. `RiskManager()` → `get_settings()` returns
+    # the cached Settings, and a sibling test that calls `get_settings()`
+    # after `setenv("KALSHI_BANKROLL_USD_PAPER", "500")` (e.g.
+    # test_dashboard_bankroll_static_per_mode) poisons that singleton for
+    # every later test → dynamic_bankroll=500≠1000, kill-criteria reading
+    # a stale-mode bankroll, etc. Sorted order hid it (the poisoner runs
+    # last); a shuffled run surfaced it. Reset before AND after so a test
+    # both starts clean and can't leak its own env into the cache.
+    from src.core import config as _config
+    _config.reset_settings_cache()
+    yield
+    _config.reset_settings_cache()
 
 
 @pytest.fixture(autouse=True)
@@ -151,25 +194,72 @@ def _clean_volatile_tables():
     are also state-bearing (cap rollups read them).
     """
     from src.core import db as _db
-    # Audit-23.15: include heartbeats + reconciliation in the cleanup.
-    # A test that calls db.insert_heartbeat (e.g., to exercise the
-    # live-bankroll path) was leaking rows into subsequent tests, where
-    # _bankroll_static_usd(mode='live') would then clamp to the leaked
-    # balance instead of the env-configured cap.
-    tables = ("daily_pnl_kill_switch", "orders", "fills",
-              "market_resolutions", "signals", "alerts",
-              "heartbeats", "reconciliation")
-    for tbl in tables:
+
+    # Audit-57: force every test onto the canonical session DB BEFORE
+    # truncating/reading. test_metrics.py and test_settlements.py
+    # monkeypatch db.DB_PATH (and db._conn) to their own per-test tmp DB;
+    # monkeypatch restores DB_PATH on teardown but leaves the cached
+    # `_conn` global pointing at the now-deleted per-test connection.
+    # Subsequent tests then truncate/read a STALE connection → empty or
+    # stale data (observed: dynamic_bankroll=500≠1000, kill-criteria
+    # "insufficient data / sortinos: []"). This was invisible in sorted
+    # order and only surfaced under pytest-randomly. Re-pin here so the
+    # truncate below AND the test body both hit the canonical
+    # schema-initialised DB, regardless of execution order.
+    # NOTE: reset UNCONDITIONALLY. monkeypatch restores DB_PATH to the
+    # canonical value on teardown, so a `DB_PATH != canonical` guard would
+    # skip exactly the broken case (DB_PATH looks right but `_conn` still
+    # points at the deleted per-test DB). Closing + nulling `_conn` forces
+    # get_conn() to reopen against the canonical path.
+    _canonical = getattr(_db, "_TEST_CANONICAL_DB_PATH", None)
+    if _canonical is not None:
+        if getattr(_db, "_conn", None) is not None:
+            try:
+                _db._conn.close()
+            except Exception:
+                pass
+        _db._conn = None
+        _db.DB_PATH = _canonical
         try:
-            with _db.cursor() as c:
-                c.execute(f"DELETE FROM {tbl}")
+            _db.get_conn()
         except Exception:
             pass
+
+    # Audit-57: truncate EVERY data table between tests, discovered
+    # dynamically from sqlite_master, rather than a hand-maintained
+    # allow-list. The old explicit tuple (daily_pnl_kill_switch, orders,
+    # fills, market_resolutions, signals, alerts, heartbeats,
+    # reconciliation) silently omitted state-bearing rollup/market tables
+    # — daily_pnl, market_mids, backtest_fills, lip_estimates,
+    # lip_predicted_vs_realized, pm_trades, weather_forecasts, risk_blocks,
+    # config_snapshots — so a test that wrote one of those polluted the
+    # next test's bankroll/MTM/kill-criteria math. This surfaced as
+    # ORDER-DEPENDENT failures under pytest-randomly (test_kill_criteria +
+    # test_dashboard_consistency green alone / in sorted order, red in a
+    # shuffled run). Truncating all tables guarantees isolation regardless
+    # of which table leaks. Schema is created once by the session-scoped
+    # `_isolate_db` fixture; DELETE FROM keeps schema, removes only rows,
+    # so this is safe. sqlite internal tables (sqlite_*) are skipped.
+    def _all_data_tables() -> tuple[str, ...]:
+        try:
+            with _db.cursor() as c:
+                c.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' "
+                    "AND name NOT LIKE 'sqlite_%'"
+                )
+                return tuple(r[0] for r in c.fetchall())
+        except Exception:
+            return ()
+
+    def _truncate_all() -> None:
+        for tbl in _all_data_tables():
+            try:
+                with _db.cursor() as c:
+                    c.execute(f"DELETE FROM {tbl}")
+            except Exception:
+                pass
+
+    _truncate_all()
     yield
-    # Post-cleanup runs even if test fails
-    for tbl in tables:
-        try:
-            with _db.cursor() as c:
-                c.execute(f"DELETE FROM {tbl}")
-        except Exception:
-            pass
+    # Post-cleanup runs even if test fails.
+    _truncate_all()

@@ -456,6 +456,58 @@ load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
 
+- **audit-57 (2026-05-31)** — Test-isolation fix (pytest-randomly) +
+  FLB/weather settled-data review. **892 passing, deterministic AND under
+  random seed 1** (`pytest tests/` defaults to sorted order via
+  `pytest.ini`; `-p randomly` opts in). The Settings-cache leak below was
+  the real bug. A `test_log_lint` failure (3 pre-existing mixed-mode
+  `logs/paper/session_*.jsonl` files, a one-off — a full `pytest tests/`
+  run creates NO new corrupt files, so the suite does NOT pollute logs)
+  was cleared by deleting those 3 files; no conftest log-redirect needed.
+
+  **Test isolation — real pre-existing bug fixed.** Added
+  `pytest-randomly` (pinned in requirements.txt); it shuffles test order
+  every run and immediately exposed order-dependent failures that sorted
+  order had always masked (`test_dashboard_consistency`,
+  `test_kill_criteria` — e.g. `dynamic_bankroll=500≠1000`,
+  kill-criteria `sortinos: []`). **Root cause:** the global
+  `_loaded_settings` cache in `src/core/config.py` (`get_settings()`) was
+  never reset between tests, so a sibling test that called
+  `get_settings()` after `setenv("KALSHI_BANKROLL_USD_PAPER","500")`
+  (e.g. `test_dashboard_bankroll_static_per_mode`) poisoned the singleton
+  for every later test. `RiskManager()` reads that cache → wrong bankroll.
+  **Fix:** `tests/conftest._reset_env` now calls
+  `config.reset_settings_cache()` before+after each test. Also hardened
+  conftest defensively (these were genuine gaps, not the root cause):
+  redirect `risk_manager.ADVERSE_TRACKER_PATH`
+  (`logs/adverse_selection_window.json` — a real un-redirected prod file)
+  to tmp; truncate ALL tables (from `sqlite_master`) not a hand-list;
+  force-reset `db._conn`/`DB_PATH` to the canonical session DB each test.
+  Added 2 regression tests in `test_pnl_consolidation.py` pinning the P&L
+  path as state-free. **Note:** a prior session's claim of "metrics
+  lru_cache poisoning in the P&L path" was a hallucination from a
+  degraded tool layer — there is NO cache/global in `metrics._per_fill_pnl`
+  or `metrics_io._settlement_price_for`; don't chase it.
+
+  **FLB settled review (live, no code change):** 140 settled fills / 59
+  markets, 84% market hit rate, **net −$23.94**, avg CLV −$0.0195/ct over
+  521 contracts across 17 distinct settlement-days. Tracks the documented
+  win-often/lose-big profile; loss owned by a few favorite-upset tails
+  (KXWTAMATCH −$25.78 is the biggest still-live drag — exclusion
+  candidate). Edge still not proven on this n; FLB stays live, unchanged.
+
+  **Weather settled review (paper):** first settlements landed — 24
+  markets, **net +$76.69**, avg CLV +$0.1028/ct, BUT all on **ONE
+  settlement day** (26MAY30 highs). The realised edge is entirely the
+  NO/fade-the-extreme leg (Le 2026 thesis); narrow-band YES buys are net
+  negative. So 281 fills ≈ 1 independent sample — the forward-test gate
+  counts FILLS not distinct settlement-DAYS and would green-light weather
+  on one lucky day. **Stay paper.** Audit findings to implement next
+  (deferred this session — tool-layer instability made the 1.3k-LOC
+  strategy edit unsafe): (1) YES-side conservatism (higher edge floor /
+  half-Kelly on `side=='yes'`); (2) settlement-day-aware forward-test
+  gate; (3) band-posterior unit test. FLB untouched.
+
 - **audit-56c (2026-05-30)** — Per-venue risk envelope + realised-P&L
   consolidation, then a 4-agent verification sweep (11 findings, 0
   CRITICAL/0 HIGH) of those changes. 890 passing.
