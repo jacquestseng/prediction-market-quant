@@ -142,7 +142,7 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of audit-23.18 (2026-05-13):
 
 - **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq`. Polymarket added as second venue per revised P5.
-- **~57,300 LOC src + 20,500 LOC tests, 883 tests (all passing) as of audit-56b.** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~55s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
+- **~57,500 LOC src + 20,700 LOC tests, 890 tests (all passing) as of audit-56c.** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~60s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
 - **Modules** (current optimized config — see `flb_config.py` + `lip_mm_config.py` for tuned constants):
   - **Module 0 lip_mm** — Kalshi-only market maker. Post-at-inside with AS-derived ceiling + skew floor (NOT canonical Avellaneda-Stoikov — see `lip_mm_canonical_form` memory). Cap=15 per market, hard ceiling 2×cap, aggregate 100. **Audit-23.15 EV gates**: two-sided rebate gate (single-sided fills back off to no-rebate score), cross-strike correlation guard (`event_position_fn`), annualized-return gate `MIN_LIP_ANNUALIZED_RETURN_PCT=2%`, realistic `LIP_QUALIFYING_FRACTION=0.65` discount on rebate accrual, hard horizon `MAX_HORIZON_DAYS=45`. Excluded series: sports player props (KXMLBHR/HIT/KS/etc), in-play (KXNHLFIRSTGOAL, KXNBASPREAD), intraday crypto/index, news-driven (KXLLM*, KXALBUMEQUIV), and all daily/weekly/monthly oil+gas (KXAAAGASD/M, KXWTID/M, KXBRENT*).
   - **Module 5 flb_residual** — favorite-longshot residual; **session-19 canonical form: always BUY the favorite side** (no SELL paths). Tuned: favorite band `[0.75, 0.97]`, longshot `[0.03, 0.25]` (audit-26 widened from [0.78, 0.97] / [0.01, 0.22]), max TTR 30d, Kelly 0.25, edge floor $0.003, min annualized EV 5%, min TTR 60min. Per-ticker cap 12, aggregate 200. **Audit-23.16**: per-Bürgi-band realised win rate tracking via `analytics.flb_band_breakdown` — surfaces band-specific underperformance before aggregate kill criterion trips.
@@ -155,7 +155,7 @@ The project is a working multi-module Kalshi + Polymarket.US quant trading syste
 - **Venues** at `src/core/venues/` — common `VenueClient` ABC; concrete `kalshi.py` (RSA-PSS REST + WS at `api.elections.kalshi.com`); `polymarket.py` targets **Polymarket.US** specifically (CFTC DCM #49571, QCX LLC) — Ed25519 signed REST + WS at `api.polymarket.us`, USD fiat, no crypto/wallet. **Not polymarket.com.** Session-19 PM watchlist raised 15 → 50 (PM has ~277 liquid markets out of 500 open). KalshiClient hydrates per-event category and per-series fee_type from the parent endpoints (Kalshi's market.category and market.fee_type are always None).
 - **Runner** at `src/live/runner.py` wires WS + REST + strategies + RiskManager + ExecutionLayer + heartbeats. Cap-aware sizing (clamps Kelly contracts to remaining per-event/module/category headroom). Universe selector diversifies by `event_ticker`. Startup guard fails fast on impossibly tight caps. **Audit-23.16**: LIP universe probe sorted by `period_reward` descending (highest-pool first), same 200-probe budget but ~3-10× more EV-dense coverage. Position-held tickers stay subscribed across watchlist refreshes; FLB ranker tiebreak prefers low-fee tiers. Paper + live maker fills on LIP-eligible markets credit shadow rebate via `credit_maker_fill_lip_shadow` (no longer LIP-MM-only).
 - **Supervisor** at `src/live/supervisor.py` runs the runner with restart-on-failure and refreshes `STATE.md` every 5 minutes.
-- **Persistence**: SQLite at `db/pmq.sqlite` with 16 tables (fills [audit-23.18 adds `trade_id` column + `uq_fills_trade_id(venue, trade_id) WHERE trade_id IS NOT NULL` partial unique index], signals, orders, heartbeats, market_mids, risk_blocks, reconciliation, config_snapshots, alerts, daily_pnl, market_resolutions [audit-23.16 adds `closing_mid` column], backtest_fills, pm_trades, **lip_estimates** [session-19 shadow rebate], lip_predicted_vs_realized, daily_pnl_kill_switch). WAL mode + `synchronous=NORMAL` + 10s busy_timeout.
+- **Persistence**: SQLite at `db/pmq.sqlite` with 16 tables (fills [audit-23.18 adds `trade_id` column + `uq_fills_trade_id(venue, trade_id) WHERE trade_id IS NOT NULL` partial unique index], signals, orders, heartbeats, market_mids, risk_blocks, reconciliation, config_snapshots, alerts, daily_pnl, market_resolutions [audit-23.16 adds `closing_mid` column], backtest_fills, pm_trades, **lip_estimates** [session-19 shadow rebate], lip_predicted_vs_realized, daily_pnl_kill_switch [audit-56c adds a `venue` column; PK is now (date, venue, mode) for the per-venue kill switch; guarded atomic rebuild-migration for existing DBs]). WAL mode + `synchronous=NORMAL` + 10s busy_timeout. **Realised P&L is computed in ONE place — `src/core/pnl.py:realised_pnl_per_fill` (audit-56c)** — consumed by db_rollup, the dashboard, and the kill-criteria so the operator's dashboard can't disagree with the auto-disable.
 - **Settlements pipeline**: REST `/portfolio/settlements` daily ingest + WS `market_lifecycle_v2` real-time. REST is canonical. Audit-23.16: settlement-upsert captures `closing_mid` from the latest `market_mids` row (kept for future CLV-with-recency-filter enhancement; current `/analyze` CLV is settlement-based since the stored mid is stale for markets unsubscribed before settlement — see [[clv_tracking]]).
 - **Backtests**: `src/backtest/run_flb.py` (with `--queue-priority` for realistic θ=0.60 fill rates per Bürgi 2026 p.36), `run_lip_mm.py`, `run_cme_macro.py`. FLB output reports `ann_return_on_locked_capital_pct` (the actual kill-criterion metric per Section I).
 - **Bayesian calibrator** at `src/core/bayesian_calibration.py` — Bürgi/Deng/Whelan 2026 prior + Le 2026 domain α intercepts. Powers FLB sizing via CI-lower edge. **Audit-23.16**: `compute_empirical_alphas_from_fills` + `apply_empirical_alphas` helpers compute per-Le-domain empirical α from settled fills (N≥30) and bound to ±0.20 from Le's prior. **NOT auto-applied** — operator decides, since current dataset is biased toward FLB's narrow favorite-band entry.
@@ -450,6 +450,54 @@ MM earned $0 actual rebate at $100 bankroll" — not a test, but
 load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
+
+- **audit-56c (2026-05-30)** — Per-venue risk envelope + realised-P&L
+  consolidation, then a 4-agent verification sweep (11 findings, 0
+  CRITICAL/0 HIGH) of those changes. 890 passing.
+
+  **Realised-P&L single source of truth.** New `src/core/pnl.py:
+  realised_pnl_per_fill` is THE settlement-aware per-fill P&L formula.
+  `db_rollup._realised_pnl` is now an alias; `shared._daily_pnl_rows_filtered`
+  and `RiskManager._cumulative_realised_pnl` call it; `metrics._per_fill_pnl`
+  stays vectorised (pandas) but is pinned by `tests/test_pnl_consolidation.py`.
+  Removes the audit-46 "dashboard decided against wrong data" class.
+
+  **Per-venue risk envelope** (the prerequisite for running PM live
+  independently of Kalshi — P6 says the venue modes are independent).
+  The kill switch, daily-PnL accumulator, and position hydration are now
+  PER-VENUE: `kill_switch_active(venue)` (per-venue sticky latch dict);
+  `evaluate()` gates each order on ITS venue's switch; `venue=None`
+  aggregates (runner global cancel/alert handler + back-compat);
+  `_daily_pnl_usd` keyed `(venue, day)`; `unrealised_pnl(venue)`;
+  `_hydrate_exposure_from_db` AND `_refresh_exposure_rollups` load each
+  venue at its own operating mode (so live-PM positions are tracked,
+  cap-bounded, and survive restart independently of the Kalshi mode);
+  `daily_pnl_kill_switch` gains a `venue` column (PK (date, venue, mode))
+  via a guarded **atomic** rebuild-migration. **Byte-identical for the
+  current Kalshi-live / PM-paper config** — verified by the unchanged
+  risk-test values + a 4-agent equivalence proof (the only behavioural
+  difference is the intended P6 one: a PM-paper fill no longer influences
+  the Kalshi-order kill switch, latent until a PM module is enabled).
+
+  **Verification follow-up fixes** (from the 11 findings): the migration
+  is now a single atomic transaction (BEGIN IMMEDIATE … COMMIT + drop any
+  leftover `_v2`) so a force-kill mid-migration can't strand today's
+  kill-switch accumulator + reset it; `_persist_daily_pnl_today` persists
+  the exact `(venue, day)` bucket the fill mutated (was re-deriving today
+  — a pre-existing PT-midnight skew); `shared` widened its P&L except to
+  include `ArithmeticError` (match db_rollup); `pnl.py` documents its
+  non-void assumption. Tests: +migration safety/idempotency pins,
+  +per-venue kill-switch independence + daily-PnL non-blend pins, +P&L
+  cross-impl agreement pins.
+
+  **Dashboard per-tab atomization (item 3) deliberately NOT done** — it
+  needs restructuring ~43 entangled cross-page helpers + 21 page
+  renderers across 9.4k LOC of `project_dashboard.py`; purely
+  organizational (no correctness/safety value); held as its own focused
+  pass to avoid risking the live monitoring surface. Pattern documented:
+  cross-page helpers → `dashboard/shared.py`, page helpers →
+  `dashboard/pages/<tab>.py`, router+server stay; the render-all-routes
+  smoke test guards every route.
 
 - **audit-56b (2026-05-30)** — Verification sweep of the audit-56 wave
   (4-agent workflow, 17 verified findings) + resolved the deferred

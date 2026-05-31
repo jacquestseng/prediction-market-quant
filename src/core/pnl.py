@@ -46,6 +46,16 @@ def realised_pnl_per_fill(
       buy YES  @ 0.50 × 10, settles YES → +$5 - fee
       buy NO   @ 0.40 × 10, settles NO  → +$6 - fee
       sell YES @ 0.60 × 10, settles YES → -$4 - fee
+
+    ASSUMES a real (non-void) binary resolution: ``settlement_value_cents``
+    is the YES leg's terminal payout in cents (0 or 100 for a settled
+    binary). VOID handling lives in metrics_io._settlement_price_for
+    (which refunds at fill_price → P&L = -fee); db_rollup and the dashboard
+    only call this for rows with a non-NULL settlement_value_cents and a
+    non-NULL market_result. A genuine void that posts cents=0 would be
+    priced here as a loss, not a refund — acceptable because Kalshi voids
+    are rare on FLB favourites and this errs conservative for risk. If void
+    volume ever matters, thread market_result through and branch here.
     """
     leg_payout = leg_payout_dollars(
         side=side, settlement_value_cents=settlement_value_cents

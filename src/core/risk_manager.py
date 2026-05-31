@@ -861,23 +861,22 @@ class RiskManager:
         if venue is not None:
             sql += "   AND (f.venue = ? OR f.venue IS NULL) "
             params.append(venue)
+        # Audit-56c: use the canonical realised-P&L (single source of
+        # truth) so this — which feeds dynamic_bankroll/equity → Kelly
+        # sizing + caps — can't drift from the dashboard/auto-disable.
+        from src.core.pnl import realised_pnl_per_fill
         with db.cursor() as c:
             c.execute(sql, params)
             for row in c.fetchall():
                 try:
-                    settle_yes = Decimal(row["settlement_value_cents"]) / Decimal(100)
-                    leg_payout = (
-                        settle_yes if row["side"] == "yes"
-                        else (Decimal(1) - settle_yes)
+                    total += realised_pnl_per_fill(
+                        action=row["action"], side=row["side"],
+                        qty=int(row["qty"]),
+                        fill_price=Decimal(str(row["fill_price"])),
+                        fee=Decimal(str(row["fee"])),
+                        settlement_value_cents=int(row["settlement_value_cents"]),
                     )
-                    sign = Decimal(-1) if row["action"] == "buy" else Decimal(1)
-                    qty = Decimal(row["qty"])
-                    fill_price = Decimal(row["fill_price"])
-                    fee = Decimal(row["fee"])
-                    cost = sign * qty * fill_price
-                    payout = -sign * qty * leg_payout
-                    total += cost + payout - fee
-                except (TypeError, ArithmeticError):
+                except (TypeError, ValueError, ArithmeticError):
                     continue
         return total.quantize(Decimal("0.01"))
 
@@ -1202,11 +1201,17 @@ class RiskManager:
             except (ArithmeticError, ValueError, KeyError):
                 continue
 
-    def _persist_daily_pnl_today(self, venue: str = "kalshi") -> None:
-        """Write a venue's today-accumulator to DB. Called from
-        record_fill after every update so a restart can reload."""
+    def _persist_daily_pnl_today(
+        self, venue: str = "kalshi", day: Optional[str] = None,
+    ) -> None:
+        """Write a venue's accumulator for ``day`` (PT-local, defaults to
+        today) to DB. Called from record_fill after every update so a
+        restart can reload. Audit-56c: ``day`` is threaded from the FILL's
+        PT date so a fill processed just after the PT-midnight rollover (or
+        a backfilled older fill) persists the bucket it actually mutated,
+        not the current-wall-clock bucket."""
         from src.core import db
-        today = self._local_today_iso()
+        today = day or self._local_today_iso()
         total = self._daily_pnl_usd.get((venue, today), Decimal("0"))
         try:
             with db.cursor() as c:
@@ -1450,11 +1455,22 @@ class RiskManager:
         new_event: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
         new_cat: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
         new_mod: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+        # Audit-56c follow-up: load EACH venue at ITS OWN operating mode
+        # (mirrors _hydrate_exposure_from_db). Pre-fix this did a single
+        # mode_filter=settings.mode pass, so under KALSHI_MODE=paper +
+        # POLYMARKET_MODE=live it wiped live-PM filled exposure from the
+        # caps within _EXPOSURE_REFRESH_TTL (5s) of every fill/evaluate,
+        # leaving PM-live position growth unbounded by per-event/category/
+        # module caps. Byte-identical for the current Kalshi-live/PM-paper
+        # config (Kalshi@live + PM@paper-with-no-fills == the old set).
         try:
-            positions = list_positions(
-                include_closed=False,
-                mode_filter=str(self.settings.mode),
-            )
+            positions = []
+            for _venue in self._RISK_VENUES:
+                for _p in list_positions(
+                    include_closed=False, mode_filter=self._venue_mode(_venue),
+                ):
+                    if (_p.venue or "kalshi") == _venue:
+                        positions.append(_p)
         except Exception:
             # Don't block evaluate() on a transient DB error — fall back
             # to the existing rollups (may be stale but non-zero).
@@ -2313,8 +2329,9 @@ class RiskManager:
         # per-venue). `venue` was resolved above from the fill/market.
         self._daily_pnl_usd[(venue, day)] += mtm
         # Audit P1-11: persist so a supervisor restart preserves the
-        # day's accumulated loss for the kill switch.
-        self._persist_daily_pnl_today(venue)
+        # day's accumulated loss for the kill switch. Audit-56c: persist
+        # the EXACT (venue, day) bucket just mutated, not re-derived today.
+        self._persist_daily_pnl_today(venue, day=day)
 
         # Reset the zero-fill streak — a fill happened
         self._zero_fill_streak.pop((module_id, fill.market_ticker), None)

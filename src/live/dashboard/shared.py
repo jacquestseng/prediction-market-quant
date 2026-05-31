@@ -1904,7 +1904,10 @@ def _daily_pnl_rows_filtered(mode: Optional[str] = None) -> list[dict]:
                 fee=Decimal(str(f["fee"] or 0)),
                 settlement_value_cents=int(f["settlement_value_cents"]),
             ))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, ArithmeticError):
+            # Audit-56c: include ArithmeticError (decimal.InvalidOperation
+            # from the canonical's .quantize) to match db_rollup's guard —
+            # a malformed row is skipped, not allowed to abort the render.
             continue
         key = (settle_day, f["module_id"] or "unknown")
         bucket = by_date_module.setdefault(

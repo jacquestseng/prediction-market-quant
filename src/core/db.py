@@ -748,16 +748,44 @@ def _ensure_schema_columns(conn: sqlite3.Connection) -> None:
             "PRAGMA table_info(daily_pnl_kill_switch)"
         ).fetchall()}
         if cols and "venue" not in cols:
-            conn.executescript(
-                "CREATE TABLE daily_pnl_kill_switch_v2 ("
-                "  date TEXT NOT NULL, venue TEXT NOT NULL DEFAULT 'kalshi',"
-                "  mode TEXT NOT NULL, total_usd TEXT NOT NULL,"
-                "  updated_ts TEXT NOT NULL, PRIMARY KEY (date, venue, mode));"
-                "INSERT INTO daily_pnl_kill_switch_v2 (date, venue, mode, total_usd, updated_ts)"
-                "  SELECT date, 'kalshi', mode, total_usd, updated_ts FROM daily_pnl_kill_switch;"
-                "DROP TABLE daily_pnl_kill_switch;"
-                "ALTER TABLE daily_pnl_kill_switch_v2 RENAME TO daily_pnl_kill_switch;"
-            )
+            # Audit-56c follow-up: run the rebuild as a SINGLE atomic
+            # transaction (BEGIN IMMEDIATE … COMMIT). The connection is
+            # autocommit (isolation_level=None) and sqlite3.executescript
+            # does NOT wrap its statements in one transaction, so a
+            # force-kill (pmq stop uses taskkill /F /T) between DROP and
+            # RENAME would strand today's accumulated kill-switch P&L in
+            # the orphan _v2 table and leave the canonical table missing —
+            # then the next startup's CREATE TABLE IF NOT EXISTS makes a
+            # fresh EMPTY table and the migration self-skips, silently
+            # resetting the daily-loss accumulator. SQLite DDL is
+            # transactional, so wrapping makes the rebuild all-or-nothing;
+            # a crash rolls back to the intact old table and the migration
+            # retries on next start. Also defensively drop any leftover
+            # _v2 from a prior interrupted (pre-fix) attempt.
+            conn.execute("DROP TABLE IF EXISTS daily_pnl_kill_switch_v2")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "CREATE TABLE daily_pnl_kill_switch_v2 ("
+                    "  date TEXT NOT NULL, venue TEXT NOT NULL DEFAULT 'kalshi',"
+                    "  mode TEXT NOT NULL, total_usd TEXT NOT NULL,"
+                    "  updated_ts TEXT NOT NULL, PRIMARY KEY (date, venue, mode))"
+                )
+                conn.execute(
+                    "INSERT INTO daily_pnl_kill_switch_v2 "
+                    "  (date, venue, mode, total_usd, updated_ts) "
+                    "  SELECT date, 'kalshi', mode, total_usd, updated_ts "
+                    "    FROM daily_pnl_kill_switch"
+                )
+                conn.execute("DROP TABLE daily_pnl_kill_switch")
+                conn.execute(
+                    "ALTER TABLE daily_pnl_kill_switch_v2 "
+                    "RENAME TO daily_pnl_kill_switch"
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
             _migration_logger.info("daily_pnl_kill_switch_venue_migrated")
     except sqlite3.OperationalError as exc:
         _migration_logger.warning(
