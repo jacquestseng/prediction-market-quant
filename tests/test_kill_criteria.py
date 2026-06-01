@@ -6,7 +6,6 @@ logic could disable a healthy module silently. These tests cover:
 
 - check_lip_mm: 3 consecutive negative-Sharpe weeks
 - check_flb_residual: per-band weighted hit-rate target (Bürgi)
-- check_cme_macro: 5 consecutive misses
 - check_triangular_arb: dual-condition (hit_rate < 80% AND Sortino < 0)
 - run_all_checks: returns one entry per module
 """
@@ -28,7 +27,6 @@ from src.core.kill_criteria import (
     KillCheck,
     check_lip_mm,
     check_flb_residual,
-    check_cme_macro,
     run_all_checks,
 )
 
@@ -130,24 +128,16 @@ def test_check_flb_residual_no_data():
     assert result.distance >= 1
 
 
-def test_check_cme_macro_no_data():
-    result = check_cme_macro()
-    assert isinstance(result, KillCheck)
-    assert not result.breached
-    assert "insufficient" in result.reason
-
-
 def test_run_all_checks_returns_one_per_module():
-    """Audit-50: 5 strategies have kill criteria (lip_mm, flb_residual,
-    cme_macro, triangular_arb, weather_ensemble). cross_venue_* are
-    observe-only so they don't have kill criteria yet.
-    informed_flow_fader removed audit-49 (thesis empirically inverted
-    on Kalshi 2024 corpus). weather_ensemble added audit-50."""
+    """Audit-59: 4 strategies have kill criteria (lip_mm, flb_residual,
+    triangular_arb, weather_ensemble). cross_venue_* are observe-only so
+    they don't have kill criteria yet. informed_flow_fader removed
+    audit-49; cme_macro removed audit-59."""
     results = run_all_checks()
-    assert len(results) == 5
+    assert len(results) == 4
     module_ids = {r.module_id for r in results}
     assert module_ids == {
-        "lip_mm", "flb_residual", "cme_macro",
+        "lip_mm", "flb_residual",
         "triangular_arb", "weather_ensemble",
     }
 
@@ -206,18 +196,6 @@ def test_check_flb_residual_breaches_on_AND_of_three():
     # If fills + hit_rate are both 0 and three weeks lossy, breach=True.
     # If insufficient data, distance < 3. Either way we should NOT
     # crash and the result must be deterministic.
-
-
-def test_check_cme_macro_breaches_after_5_misses():
-    """CME-macro: 5 consecutive misses on FOMC outcome after CME-Kalshi
-    gap > 5¢. Discrete events; tests the 'distance to breach' counter."""
-    # CME macro check works off cme_macro_predictions table; if
-    # absent it returns insufficient. We just verify the behaviour
-    # contract: not breached, distance>=1, reason mentions misses.
-    result = check_cme_macro()
-    assert isinstance(result, KillCheck)
-    if result.breached:
-        assert "5 consecutive" in result.reason or "miss" in result.reason.lower()
 
 
 def test_evaluate_and_apply_disables_breached_module(tmp_path, monkeypatch):

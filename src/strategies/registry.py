@@ -32,7 +32,6 @@ from typing import Optional
 from src.core.strategy_manifest import StrategyManifest
 from src.strategies.lip_market_maker import MANIFEST as LIP_MM_MANIFEST
 from src.strategies.flb_residual import MANIFEST as FLB_RESIDUAL_MANIFEST
-from src.strategies.cme_macro import MANIFEST as CME_MACRO_MANIFEST
 from src.strategies.triangular_arb import MANIFEST as TRIANGULAR_ARB_MANIFEST
 from src.strategies.weather_ensemble import MANIFEST as WEATHER_ENSEMBLE_MANIFEST
 from src.strategies.cross_venue import (
@@ -59,10 +58,15 @@ from src.strategies.cross_venue import (
 # Audit-51 shipped the LIVE 4-model grand ensemble via Open-Meteo
 # (open_meteo_ensemble.py); audit-54 fixed the ticker convention so it
 # actually trades real markets. Tests use MockEnsembleProvider.
+#
+# Audit-59 (2026-06-01): cme_macro (Module 3) removed — it was a live,
+# forward-test-ungated autonomous order path (dormant only because FOMC
+# events are sparse), paper-gated in audit-58 and deleted here per the
+# operator's instruction to drop the FOMC-arbitrage strategy. No shared
+# primitives; FLB untouched.
 ALL_MANIFESTS: tuple[StrategyManifest, ...] = (
     LIP_MM_MANIFEST,
     FLB_RESIDUAL_MANIFEST,
-    CME_MACRO_MANIFEST,
     TRIANGULAR_ARB_MANIFEST,
     WEATHER_ENSEMBLE_MANIFEST,
     MANIFEST_LEAD_LAG,

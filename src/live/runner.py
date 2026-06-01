@@ -67,7 +67,6 @@ from src.strategies.cross_venue import (
 )
 from src.strategies.flb_residual import FLBResidualStrategy
 from src.strategies.lip_market_maker import LIPMarketMaker
-from src.strategies.cme_macro import CMEMacroStrategy
 from src.core.outcome_mappings import get_outcome_mappings, reload as reload_mappings
 from src.core.venues.polymarket import PolymarketClient
 from src.data.ws.polymarket import PolymarketWS
@@ -529,15 +528,12 @@ def assert_kalshi_live_gating(*, active_module_ids: list[str]) -> None:
     # readiness_check.py). Pre-fix the runner hardcoded
     # `frozenset({"lip_mm", "flb_residual"})` here while readiness
     # rebuilt the same list from ALL_MANIFESTS (audit-35), and the two
-    # drifted: readiness gated `cme_macro` (0 fills, always FAIL) while
-    # the runner did not, so `pmq readiness` spuriously failed every
-    # call. With this flag both call sites agree by construction;
-    # test_forward_test_gate_parity pins it.
-    #
-    # Modules excluded by the manifest flag:
-    #   - cme_macro (forward_test_gated=False): FOMC-event-driven,
-    #     can't accumulate 30 paper fills under normal operation. Has
-    #     its own 5-FOMC-miss criterion in CLAUDE.md §I.
+    # drifted: readiness gated an event-driven module (0 fills, always
+    # FAIL) while the runner did not, so `pmq readiness` spuriously
+    # failed every call. With this flag both call sites agree by
+    # construction; test_forward_test_gate_parity pins it. (audit-59:
+    # cme_macro, the former forward_test_gated=False module, was removed;
+    # all remaining gateable modules are forward_test_gated=True.)
     from src.strategies.registry import ALL_MANIFESTS
     _GATED_KALSHI_MODULES = frozenset(
         m.module_id for m in ALL_MANIFESTS
@@ -679,9 +675,8 @@ def assert_polymarket_live_gating(*, active_module_ids: list[str]) -> None:
             pass
 
     # PM-relevant active modules: any cross_venue_* (uses PM execution)
-    # plus FLB residual (venue-agnostic, runs on PM if mappings populated)
-    # plus IFF (venue-agnostic). Module 0 lip_mm is Kalshi-only and is
-    # not relevant here. Module 3 cme_macro is Kalshi-only.
+    # plus FLB residual (venue-agnostic, runs on PM if mappings populated).
+    # Module 0 lip_mm is Kalshi-only and is not relevant here.
     pm_relevant = [
         m for m in active_module_ids
         if m.startswith("cross_venue_") or m in ("flb_residual",)
@@ -1327,9 +1322,6 @@ class Runner:
                 _supervised_loop("heartbeat", self._heartbeat_loop()),
                 _supervised_loop("lip_refresh", self._lip_refresh_loop()),
                 _supervised_loop("flb_refresh", self._flb_refresh_loop()),
-                _supervised_loop(
-                    "fedwatch_refresh", self._fedwatch_refresh_loop(),
-                ),
                 _supervised_loop(
                     "market_mids_persist",
                     self._market_mids_persist_loop(),
@@ -2882,8 +2874,8 @@ class Runner:
 
         # Dispatch the public-trade event to strategies that react to
         # them (cross_venue_retail_fade builds its retail-pressure window
-        # from these events via retail_flow.py helpers). lip_mm / flb /
-        # cme_macro currently no-op in on_trade. We don't gate by ticker
+        # from these events via retail_flow.py helpers). lip_mm / flb
+        # currently no-op in on_trade. We don't gate by ticker
         # subscription here — a strategy may want to track a market it
         # doesn't actively quote (universe-wide retail-flow analysis is
         # a future use case).
@@ -5426,62 +5418,6 @@ class Runner:
             except Exception as exc:
                 logger.warning(
                     "pm_watchlist_refresh_failed",
-                    extra={"error": f"{type(exc).__name__}: {exc}"},
-                )
-
-    # CME FedWatch refresh cadence — Fed-funds futures move slowly so
-    # hourly polling is more than enough. Per audit C5 (PR-5): replaces
-    # the broken CmeWS endpoint with Yahoo Finance ZQ futures + the
-    # two-bucket interpolation model in cme_fedwatch_yahoo.py.
-    FEDWATCH_REFRESH_SECONDS = 60 * 60
-
-    async def _fedwatch_refresh_loop(self) -> None:
-        """Pull FedWatch implied probabilities every hour and feed them
-        into the CMEMacroStrategy. Free / no-key path via Yahoo Finance.
-
-        If yfinance returns nothing (transient outage, rate-limit,
-        delisted contract), the strategy just keeps the previous map
-        and emits no new signals — no crash, no fallback to wrong data.
-        """
-        from src.data.cme_fedwatch import (
-            fetch_implied_probs_yahoo, FOMC_2026_MEETINGS,
-        )
-        cme_strat = next(
-            (s for s in self.strategies if s.module_id == "cme_macro"),
-            None,
-        )
-        if cme_strat is None:
-            return
-        # Run once at startup, then on the cadence.
-        first = True
-        while not self._stop.is_set():
-            if not first:
-                await asyncio.sleep(self.FEDWATCH_REFRESH_SECONDS)
-            first = False
-            try:
-                # yfinance is synchronous — run in a thread to avoid
-                # blocking the event loop.
-                probs = await asyncio.to_thread(
-                    fetch_implied_probs_yahoo,
-                    fomc_meeting_dates=FOMC_2026_MEETINGS,
-                )
-                if probs:
-                    cme_strat.update_fedwatch(probs)
-                    logger.info(
-                        "fedwatch_refresh",
-                        extra={
-                            "n_buckets": len(probs),
-                            "source": "yfinance_zq_two_bucket",
-                        },
-                    )
-                else:
-                    logger.warning(
-                        "fedwatch_refresh_empty",
-                        extra={"source": "yfinance"},
-                    )
-            except Exception as exc:
-                logger.warning(
-                    "fedwatch_refresh_failed",
                     extra={"error": f"{type(exc).__name__}: {exc}"},
                 )
 

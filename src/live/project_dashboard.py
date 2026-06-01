@@ -891,7 +891,7 @@ def _page_now(query: dict | None = None) -> str:
     # Inactive modules collapse into a one-line footer below the grid.
     _ALL_MODULES = (
         "lip_mm", "flb_residual",
-        "cme_macro", "triangular_arb", "cross_venue_retail_fade",
+        "triangular_arb", "cross_venue_retail_fade",
     )
     try:
         from src.core import kill_criteria as _kc
@@ -1245,14 +1245,12 @@ def _page_promotion(_query: dict | None = None) -> str:
         "cross_venue_calibration_residual",
     }
     # Audit-23.14: dedupe + hide empty rows.
-    #   * cme_macro is blocked (no CME FedWatch ingestion) — hide it
-    #     until the dossier flips to ENABLED. The row would just sit
-    #     at n=0 indefinitely.
     #   * For multi-venue modules (FLB, IFF), hide the secondary venue
     #     row when (a) it has zero history AND (b) the venue's mode
     #     env-var is not set — i.e. the operator hasn't started running
     #     that venue yet, so the row is informational noise.
-    blocked_modules = {"cme_macro"}
+    # Audit-59: cme_macro removed — no longer a blocked module.
+    blocked_modules: set[str] = set()
     hidden_rows: list[tuple[str, str]] = []  # (module, venue) of skipped
     for mid, venues in _MODULE_VENUES.items():
         if mid in inert_modules:
@@ -1591,7 +1589,7 @@ def _page_performance(query: dict | None = None) -> str:
         from src.strategies.registry import all_module_ids as _amids
         _mod_list = _amids()
     except Exception:
-        _mod_list = ("flb_residual", "lip_mm", "cme_macro",
+        _mod_list = ("flb_residual", "lip_mm",
                      "cross_venue_retail_fade")
     sort_labels = []
     sort_live = []
@@ -1633,7 +1631,7 @@ def _page_performance(query: dict | None = None) -> str:
     cards: list[str] = []
     _perf_all = (
         "lip_mm", "flb_residual",
-        "cme_macro", "triangular_arb", "cross_venue_retail_fade",
+        "triangular_arb", "cross_venue_retail_fade",
     )
     try:
         from src.core import kill_criteria as _kc
@@ -6836,15 +6834,6 @@ _STRATEGY_DOSSIER = {
         "risk": "capital lockup until settlement; Le politics 60-85¢ band noisier",
         "p6c_metric": "hit_rate ≥ 85% AND Sortino > 0 AND ann. return on locked cap ≥ 1%",
     },
-    "cme_macro": {
-        "thesis": "Trade Kalshi macro markets (FOMC, CPI) against CME Fed Funds futures implied probability when divergence > 5¢.",
-        "papers": ["research/papers/diercks_katz_wright_2026_kalshi_macro_markets.pdf"],
-        "income": "discrete event payoff; few-shot but high-conviction",
-        "edge_size": "blocked: needs CME FedWatch CSV (D7-7: deferred 90d, re-eval 2026-08-06)",
-        "venues": "Kalshi only",
-        "risk": "small sample size; statistical metrics noise-dominated at small N",
-        "p6c_metric": "5 consecutive FOMC misses → kill",
-    },
     "cross_venue_retail_fade": {
         "thesis": "Module 6 idea applied across both venues — when retail pressure aligns on K and PM for the same outcome, the fade is higher-conviction.",
         "papers": [
@@ -7664,7 +7653,6 @@ def _page_strategies(_query: dict | None = None) -> str:
     _module_venue_badges = {
         "lip_mm": "K only",
         "flb_residual": "K + PM",
-        "cme_macro": "K only",
         "triangular_arb": "K only (multi-outcome events)",
         "weather_ensemble": "K only (temp markets)",
         "cross_venue_lead_lag": "PM→K (read PM, trade K)",
@@ -7672,7 +7660,7 @@ def _page_strategies(_query: dict | None = None) -> str:
         "cross_venue_calibration_residual": "K ↔ PM (cheaper side)",
     }
     for mid in (
-        "lip_mm", "flb_residual", "cme_macro",
+        "lip_mm", "flb_residual",
         "triangular_arb", "weather_ensemble",
         "cross_venue_lead_lag", "cross_venue_retail_fade",
         "cross_venue_calibration_residual",
@@ -7775,14 +7763,12 @@ def _kill_criteria_table_html() -> str:
             '</div>'
         )
     # Audit-23.13: per-module distance unit. lip_mm + flb_residual
-    # check weekly Sortino (3 weeks to breach); cme_macro counts
-    # consecutive FOMC misses (5 to breach). The number alone is
-    # ambiguous — show "X weeks" or "X misses" so the operator
+    # check weekly Sortino (3 weeks to breach). The number alone is
+    # ambiguous — show "X weeks" so the operator
     # doesn't need to grep CLAUDE.md.
     distance_units = {
         "lip_mm": "weeks of -Sortino",
         "flb_residual": "weeks failing all 3 sub-criteria",
-        "cme_macro": "consecutive FOMC misses",
     }
     rows: list[list[str]] = []
     for c in checks:
@@ -7823,8 +7809,8 @@ def _kill_criteria_table_html() -> str:
         'Thresholds defined in <code>CLAUDE.md §I</code> · '
         'metric definitions in <code>notes/metrics_decision.md</code>. '
         '<strong>Distance to breach</strong> = how many more consecutive '
-        'periods (weeks for makers / directional, FOMC misses for '
-        'cme_macro) of failing the criterion would auto-disable the '
+        'periods (weeks for makers / directional) of failing the '
+        'criterion would auto-disable the '
         'module. ∞ = no current period of breach. Auto-disable triggers '
         'a CRITICAL alert + skips the module on next runner restart.'
         '</div>'
@@ -8911,9 +8897,6 @@ def _page_research(_query: dict | None = None) -> str:
         {"file": "papers/burgi_deng_whelan_2025_makers_takers_kalshi.pdf", "principle": "F3",
          "modules": "flb_residual", "claim": "Favorite-longshot bias on Kalshi (Bürgi prior).",
          "code": "src/core/bayesian_calibration.py (BURGI_*)"},
-        {"file": "papers/diercks_katz_wright_2026_kalshi_macro_markets.pdf", "principle": "—",
-         "modules": "cme_macro", "claim": "Kalshi macro markets vs CME implieds.",
-         "code": "src/strategies/cme_macro.py"},
         {"file": "papers/akey_gregoire_harvie_martineau_2026_who_wins.pdf", "principle": "P2 supporting",
          "modules": "cross_venue_retail_fade (deferred)",
          "claim": "Identifying informed flow on prediction markets.",

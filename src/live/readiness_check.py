@@ -383,12 +383,10 @@ async def run_readiness_checks(*, target_mode: str = "live") -> list[CheckResult
     # Pre-fix the readiness check included observe-only modules + the
     # cross-venue scaffolds (enabled=False), all returning "0 fills"
     # and FAILing promotion forever even when the live-money-trading
-    # modules passed. The two real Kalshi modules right now are
-    # lip_mm (maker, gated on round-trips + net edge) and flb_residual
-    # (directional, gated on settled fills + CLV). cme_macro has
-    # capital_allocation=0.15 but the Yahoo FedWatch path produces
-    # FOMC-event-dependent signals; it is gated by the standalone
-    # 5-FOMC-miss criterion in CLAUDE.md §I, not the forward-test gate.
+    # modules passed. The real Kalshi live-money module right now is
+    # flb_residual (directional, gated on settled fills + CLV); lip_mm
+    # (maker) is operator-disabled. (audit-59 removed cme_macro, the
+    # former event-driven exception.)
     # Audit-35 (2026-05-23): load active modules from the manifest
     # registry instead of the hardcoded list. Pre-fix the static
     # `["lip_mm", "flb_residual"]` (a) hard-included `lip_mm` even
@@ -406,9 +404,9 @@ async def run_readiness_checks(*, target_mode: str = "live") -> list[CheckResult
     # readiness CLI and the runner's gate stay aligned (single source of
     # truth in StrategyManifest). Pre-fix audit-35's manifest-driven
     # filter excluded only cross_venue_* and operator-disabled, so it
-    # accidentally included cme_macro (FOMC-event-driven, 0 fills,
-    # always FAIL) while the runner's hardcoded list excluded it.
-    # Operator saw `pmq readiness` FAIL on cme_macro every call while
+    # accidentally included the then-present cme_macro (event-driven,
+    # 0 fills, always FAIL) while the runner's hardcoded list excluded it.
+    # Operator saw `pmq readiness` FAIL on it every call while
     # the runner cheerfully started in live mode — undermining the
     # pre-flight signal. See test_forward_test_gate_parity.
     _gateable_ids = {m.module_id for m in ALL_MANIFESTS if m.forward_test_gated}

@@ -2965,7 +2965,6 @@ def _backtest_status(module_id: str) -> Optional[dict]:
 _MODULE_VENUES: dict[str, tuple[str, ...]] = {
     "lip_mm": ("kalshi",),
     "flb_residual": ("kalshi", "polymarket"),
-    "cme_macro": ("kalshi",),
     "cross_venue_lead_lag": ("kalshi",),  # reads PM, trades K
     "cross_venue_retail_fade": ("kalshi", "polymarket"),
     "cross_venue_calibration_residual": ("kalshi", "polymarket"),

@@ -260,7 +260,7 @@ def test_aggregator_takes_min_kelly_multiplier_across_contributors():
 
 def test_aggregator_default_kelly_multiplier_is_one_for_unaware_signals():
     """A single Signal that doesn't set kelly_multiplier => QR=1.0.
-    Locks in: pre-audit-25 strategies (e.g. cme_macro) keep behavior."""
+    Locks in: pre-audit-25 strategies keep behavior."""
     from decimal import Decimal
     from src.core.domain import Signal
     from src.core.signal_aggregator import SignalAggregator

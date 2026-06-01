@@ -13,9 +13,7 @@ Criteria (post-2026-05-06 session 3 metric refresh):
     (a) hit_rate < 85%
     (b) weekly Sortino < 0
     (c) ann_return_on_locked_capital_pct < 1%  (matches the entry gate)
-- cme_macro: 5 consecutive misses on FOMC outcome after CME-Kalshi
-  gap > 5¢. (Discrete events; statistical metrics are noise-
-  dominated at small N — keep as-is.)
+  (audit-59: cme_macro removed — Module 3 deleted.)
 
 Hit-rate floor of 85% is per-band weighted, refined from the brief's
 flat 90% — Bürgi paper expects 78% at the 70-80¢ band so a uniform
@@ -415,30 +413,6 @@ def check_flb_residual() -> KillCheck:
     )
 
 
-def check_cme_macro() -> KillCheck:
-    """5 consecutive FOMC misses with gap > 5¢."""
-    # Simplified for v1: pull recent reconciliation rows. A full impl
-    # would join FOMC outcomes against /portfolio/fills.
-    with cursor() as c:
-        c.execute(
-            """SELECT * FROM reconciliation
-                  WHERE source = 'cme_fomc_outcome'
-                  ORDER BY id DESC LIMIT 5"""
-        )
-        rows = c.fetchall()
-    if len(rows) < 5:
-        return KillCheck("cme_macro", False, 5, "insufficient FOMC outcomes", {"rows": len(rows)})
-    n_miss = sum(1 for r in rows if (r["note"] or "").startswith("miss"))
-    breached = n_miss == 5
-    return KillCheck(
-        "cme_macro",
-        breached=breached,
-        distance=5 - n_miss,
-        reason=(f"5 consecutive FOMC misses" if breached else f"{n_miss}/5 misses"),
-        snapshot={"recent_rows": [dict(r) for r in rows]},
-    )
-
-
 def check_triangular_arb() -> KillCheck:
     """Module 11 (triangular_arb). Audit-25.
 
@@ -535,7 +509,6 @@ def check_weather_ensemble() -> KillCheck:
 CHECKS = {
     "lip_mm": check_lip_mm,
     "flb_residual": check_flb_residual,
-    "cme_macro": check_cme_macro,
     "triangular_arb": check_triangular_arb,
     "weather_ensemble": check_weather_ensemble,
 }
@@ -705,7 +678,6 @@ __all__ = [
     "KillCheck",
     "check_lip_mm",
     "check_flb_residual",
-    "check_cme_macro",
     "check_triangular_arb",
     "check_weather_ensemble",
     "run_all_checks",

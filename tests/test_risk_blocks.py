@@ -92,7 +92,7 @@ def test_insert_risk_block_handles_missing_optionals():
     """Optional fields (side, action, qty, limit_price) accept None."""
     _wipe_risk_blocks()
     db.insert_risk_block(
-        mode="paper", module_id="cme_macro",
+        mode="paper", module_id="triangular_arb",
         market_ticker="TEST-MIN",
         reasons=("persistent_retry_suppressed: 3 consecutive zero-fill attempts",),
     )

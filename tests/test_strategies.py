@@ -16,8 +16,6 @@ import pytest
 from src.core.domain import Market, OrderBookSnapshot
 from src.strategies.flb_residual import FLBResidualStrategy, mz_implied_win_rate
 from src.strategies.lip_market_maker import LIPMarketMaker
-from src.strategies.cme_macro import CMEMacroStrategy
-from src.data.cme_fedwatch import FedWatchProb
 
 
 # Audit-59: default ticker is an allowlisted series (KXTRUMPMENTION,
@@ -104,48 +102,7 @@ async def test_lip_mm_only_emits_for_lip_markets():
     assert len(sigs_on) >= 1
 
 
-@pytest.mark.asyncio
-async def test_cme_macro_emits_signal_when_gap_exceeds_threshold():
-    s = CMEMacroStrategy()
-    # KXFED ticker; pretend CME thinks it's 0.7
-    market = _market(ticker="KXFED-26JAN-T425.450")
-    snap = _snap("KXFED-26JAN-T425.450", yes_bid="0.40", no_bid="0.55")  # mid ~0.425
-    s._fedwatch[market.ticker] = Decimal("0.70")
-    sigs = list(await s.on_orderbook(snap, market))
-    assert len(sigs) == 1
-    assert sigs[0].fair_value == Decimal("0.7000")
-    assert "CME-Kalshi gap" in sigs[0].rationale
-
-
-@pytest.mark.asyncio
-async def test_cme_macro_action_is_buy_when_cme_higher():
-    """gap > 0 (CME higher than Kalshi) → action='buy' (BUY YES).
-    Pre-session-19 fix this defaulted to action='buy' which happened
-    to be correct for this branch."""
-    s = CMEMacroStrategy()
-    market = _market(ticker="KXFED-26JAN-T425.450")
-    snap = _snap("KXFED-26JAN-T425.450", yes_bid="0.40", no_bid="0.55")  # mid ~0.425
-    s._fedwatch[market.ticker] = Decimal("0.70")  # CME > Kalshi
-    sigs = list(await s.on_orderbook(snap, market))
-    assert len(sigs) == 1
-    assert sigs[0].action == "buy"
-    assert "BUY YES" in sigs[0].rationale
-
-
-@pytest.mark.asyncio
-async def test_cme_macro_action_is_sell_when_cme_lower():
-    """gap < 0 (CME lower than Kalshi) → action='sell' (SELL YES).
-    THIS is the bug class fixed: pre-fix, a bearish CME signal
-    silently went LONG. Default-to-buy is now caught."""
-    s = CMEMacroStrategy()
-    market = _market(ticker="KXFED-26JAN-T400.425")
-    # Kalshi is high (0.65), CME is low (0.10) — gap is strongly negative
-    snap = _snap("KXFED-26JAN-T400.425", yes_bid="0.65", no_bid="0.30")  # mid ~0.675
-    s._fedwatch[market.ticker] = Decimal("0.10")
-    sigs = list(await s.on_orderbook(snap, market))
-    assert len(sigs) == 1
-    assert sigs[0].action == "sell"
-    assert "SELL YES" in sigs[0].rationale
+# (audit-59: cme_macro tests removed — Module 3 deleted.)
 
 
 def test_mz_regression():

@@ -28,14 +28,13 @@ def test_registry_lists_all_seven_strategies():
     Audit-25 added triangular_arb (Module 11). Audit-49 removed
     informed_flow_fader (Module 6) — thesis empirically inverted on
     Kalshi 2024 corpus. Audit-50 added weather_ensemble (Module 12)
-    — Tier 1 pick per ROADMAP.md §4.1. The test name is preserved
-    for git-blame continuity even though the set is now 8."""
+    — Tier 1 pick per ROADMAP.md §4.1. Audit-59 removed cme_macro
+    (Module 3); the set is now 7."""
     from src.strategies.registry import ALL_MANIFESTS
     ids = [m.module_id for m in ALL_MANIFESTS]
     assert set(ids) == {
         "lip_mm",
         "flb_residual",
-        "cme_macro",
         "triangular_arb",      # Audit-25
         "weather_ensemble",    # Audit-50
         "cross_venue_lead_lag",
@@ -67,7 +66,7 @@ def test_kalshi_modules_filter():
     # Kalshi-only modules per current registry
     assert "lip_mm" in ids
     assert "flb_residual" in ids
-    assert "cme_macro" in ids
+    assert "triangular_arb" in ids
     # cross-venue ones must be filtered out
     assert "cross_venue_lead_lag" not in ids
 
@@ -80,7 +79,6 @@ def test_backtest_supported_filter():
     ids = {m.module_id for m in backtest_supported_modules()}
     assert "lip_mm" in ids
     assert "flb_residual" in ids
-    assert "cme_macro" in ids
     assert "cross_venue_lead_lag" not in ids  # not backtest-supported
 
 
@@ -114,13 +112,6 @@ def test_make_flb_residual_factory_produces_wired_strategy():
     assert isinstance(strat, FLBResidualStrategy)
     assert strat.module_id == "flb_residual"
     assert strat.capital_allocation == 0.20
-
-
-def test_make_cme_macro_factory():
-    from src.strategies.cme_macro import _make_cme_macro, CMEMacroStrategy
-    strat = _make_cme_macro(MagicMock())
-    assert isinstance(strat, CMEMacroStrategy)
-    assert strat.module_id == "cme_macro"
 
 
 def test_make_cross_venue_factories_use_book_cache():
@@ -181,7 +172,7 @@ def test_runner_init_uses_registry():
     # Match `<ClassName>(\n  module_id=...` style.
     import re
     bad = re.search(
-        r"^\s+(LIPMarketMaker|FLBResidualStrategy|CMEMacroStrategy|"
+        r"^\s+(LIPMarketMaker|FLBResidualStrategy|"
         r"CrossVenueLeadLagStrategy|"
         r"CrossVenueRetailFadeStrategy|"
         r"CrossVenueCalibrationResidualStrategy)\(\s*\n\s*module_id=",

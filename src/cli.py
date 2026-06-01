@@ -602,7 +602,6 @@ def cmd_backtest(args) -> int:
             sys.executable, "-m", "src.backtest.run_flb",
             "--after", "2024-06-01", "--max-total-trades", "200000", "--queue-priority",
         ],
-        "cme_macro": [sys.executable, "-m", "src.backtest.run_cme_macro"],
     }
     if mid not in cmd_map:
         print(f"unknown module: {mid}")

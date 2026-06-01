@@ -166,7 +166,7 @@ def _format(week_end: date) -> str:
         _eff_mode_for = None  # type: ignore[assignment]
         _venue_default = "paper"
     for mid in (
-        "lip_mm", "flb_residual", "cme_macro",
+        "lip_mm", "flb_residual",
         "triangular_arb", "weather_ensemble",
     ):
         try:

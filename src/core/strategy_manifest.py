@@ -77,8 +77,7 @@ Per-manifest fields:
       If set, the name of the kill_criteria.check_* function that
       evaluates this module's weekly performance. Drives
       ``run_all_checks`` in kill_criteria.py. Set None for modules
-      that have their own ad-hoc gating (cme_macro's 5-FOMC-miss
-      rule) or no gate.
+      that have their own ad-hoc gating or no gate.
 
   forward_test_gated : bool
       True (default) = subject to the P6.c forward-test gate
@@ -86,9 +85,10 @@ Per-manifest fields:
       before live promotion). False = excluded from the gate; the
       module has its own ad-hoc P6.c criterion or is event-driven
       with sparse fills that cannot satisfy n>=30 under normal
-      operation. cme_macro is the canonical False (FOMC-event-driven,
-      gated by the standalone 5-FOMC-miss criterion in CLAUDE.md
-      §I instead). NOTE: this flag is the SINGLE SOURCE OF TRUTH for
+      operation. (cme_macro was the canonical False until its audit-59
+      removal; no current module sets False — the flag is retained for
+      future event-driven strategies.) NOTE: this flag is the SINGLE
+      SOURCE OF TRUTH for
       both ``runner.assert_kalshi_live_gating()`` and
       ``readiness_check.run_readiness_checks()``. They must read from
       here so they cannot drift (see test_forward_test_gate_parity).
@@ -127,9 +127,10 @@ class StrategyManifest:
     # from src/strategies/ which would import this module).
     make: Callable[[Any], Any]
     # Audit-47: True (default) = subject to the P6.c forward-test gate.
-    # False = module has ad-hoc P6.c criterion (cme_macro: 5-FOMC-miss
-    # rule in §I). Both runner gate + readiness CLI read this flag so
-    # they cannot drift; see test_forward_test_gate_parity.
+    # False = module has an ad-hoc P6.c criterion or is event-driven
+    # (cme_macro used False until its audit-59 removal). Both runner gate
+    # + readiness CLI read this flag so they cannot drift; see
+    # test_forward_test_gate_parity.
     forward_test_gated: bool = True
 
 

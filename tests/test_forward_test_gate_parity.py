@@ -4,11 +4,10 @@ Before audit-47, `src/live/runner.py` hardcoded
 `_GATED_KALSHI_MODULES = frozenset({"lip_mm", "flb_residual"})` while
 `src/live/readiness_check.py` (audit-35) rebuilt the same list from
 `ALL_MANIFESTS` minus disabled minus cross_venue_*. They drifted on
-cme_macro: the runner excluded it (gated by the §I 5-FOMC-miss
-criterion instead), readiness included it (0 fills → always FAIL).
-The operator saw `pmq readiness` FAIL on cme_macro every call while
-the runner cheerfully started in live mode — undermining the
-pre-flight signal.
+the then-present cme_macro (forward_test_gated=False): the runner
+excluded it, readiness included it (0 fills → always FAIL), so
+`pmq readiness` FAILed every call while the runner started fine —
+undermining the pre-flight signal. (audit-59 removed cme_macro.)
 
 This test pins the contract: the manifest's `forward_test_gated`
 flag is the SINGLE SOURCE OF TRUTH for both call sites. If anyone
@@ -104,18 +103,19 @@ def test_runner_and_readiness_kalshi_gateset_match():
     assert runner_set == expected == readiness_set
 
 
-def test_cme_macro_excluded_from_forward_test_gate():
-    """Regression on the original bug: cme_macro is FOMC-event-driven,
-    gated by §I 5-FOMC-miss, not the forward-test gate. Pre-audit-47
-    the readiness check included it and always FAILed."""
-    from src.strategies.registry import get_manifest
-    m = get_manifest("cme_macro")
-    assert m is not None
-    assert m.forward_test_gated is False, (
-        "cme_macro must NOT be in the forward-test gate — FOMC-event-"
-        "driven, can't accumulate 30 paper fills under normal operation. "
-        "Gated by the 5-FOMC-miss criterion in CLAUDE.md §I instead."
-    )
+def test_forward_test_gated_flag_drives_the_gate():
+    """Regression on the audit-47 bug: the runner gate + readiness CLI
+    must both derive the gated set from the manifest `forward_test_gated`
+    flag (not a hardcoded list), so they cannot drift. (audit-59 removed
+    cme_macro, the former forward_test_gated=False example; this asserts
+    the flag still partitions the manifests correctly.)"""
+    from src.strategies.registry import ALL_MANIFESTS
+    gated = {m.module_id for m in ALL_MANIFESTS if m.forward_test_gated}
+    ungated = {m.module_id for m in ALL_MANIFESTS if not m.forward_test_gated}
+    # flb_residual is the live-money gated module; it must be in the set.
+    assert "flb_residual" in gated
+    # No module should be silently both gated and ungated.
+    assert gated.isdisjoint(ungated)
 
 
 def test_trading_modules_are_forward_test_gated():
