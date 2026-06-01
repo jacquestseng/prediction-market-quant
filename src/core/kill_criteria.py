@@ -612,26 +612,41 @@ def load_disabled_modules() -> dict[str, dict]:
             out[str(mid)] = {
                 "reason": entry.get("reason", ""),
                 "since_iso": entry.get("since_iso", ""),
+                # Audit-59 B4: explicit provenance. "operator" = manual
+                # `pmq disable-module`; "kill_criterion" = auto-disable on
+                # a breach. Legacy records (pre-B4) have no field → "" and
+                # readiness falls back to its reason-keyword heuristic.
+                "source": entry.get("source", ""),
             }
     return out
 
 
-def disable_module(module_id: str, *, reason: str) -> None:
+def disable_module(
+    module_id: str, *, reason: str, source: str = "operator",
+) -> None:
     """Mark a module disabled. Idempotent — re-disabling preserves
     the original since_iso so the operator can see how long it's been
     out. Atomic-write via temp+rename so a half-write can't corrupt
     the file.
+
+    Audit-59 B4: ``source`` records provenance explicitly —
+    "operator" (manual `pmq disable-module`, the default) vs
+    "kill_criterion" (auto-disable on a breach). Readiness uses this to
+    decide whether a disabled module BLOCKS live promotion (kill-criterion
+    disables are a warning sign; operator disables are normal workflow),
+    replacing the brittle reason-keyword heuristic.
     """
     current = load_disabled_modules()
     if module_id not in current:
         current[module_id] = {
             "reason": reason,
             "since_iso": datetime.now(timezone.utc).isoformat(),
+            "source": source,
         }
         _write_disabled(current)
         logger.warning(
             "module_disabled",
-            extra={"module_id": module_id, "reason": reason},
+            extra={"module_id": module_id, "reason": reason, "source": source},
         )
 
 
@@ -679,7 +694,10 @@ def evaluate_and_apply() -> list[KillCheck]:
     checks = run_all_checks()
     for check in checks:
         if check.breached:
-            disable_module(check.module_id, reason=check.reason)
+            disable_module(
+                check.module_id, reason=check.reason,
+                source="kill_criterion",
+            )
     return checks
 
 

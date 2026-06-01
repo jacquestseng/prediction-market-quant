@@ -216,11 +216,21 @@ def _check_disabled_modules() -> CheckResult:
     operator_disabled = []
     kc_disabled = []
     for mid, info in disabled.items():
+        # Audit-59 B4: prefer the explicit `source` field. Legacy records
+        # (disabled before B4) have no source → fall back to the
+        # reason-keyword heuristic below.
+        source = (info.get("source") or "").lower()
+        if source == "kill_criterion":
+            kc_disabled.append(mid)
+            continue
+        if source == "operator":
+            operator_disabled.append(mid)
+            continue
         reason = (info.get("reason") or "").lower()
-        # Heuristic: operator-disable rationales mention 'audit',
-        # 'operator', a date stamp, or a user note. Kill-criteria
-        # auto-disable rationales come from check_*.reason (canonical
-        # phrasing like "3 consecutive weeks ...").
+        # Heuristic fallback (legacy records): operator-disable rationales
+        # mention 'audit', 'operator', a date stamp, or a user note.
+        # Kill-criteria auto-disable rationales come from check_*.reason
+        # (canonical phrasing like "3 consecutive weeks ...").
         if any(t in reason for t in (
             "audit", "operator", "manual",
             "structural", "retire", "deprecat",
