@@ -95,8 +95,10 @@ TUNED_MAX_TTR_DAYS = 30
 # growth on a small bankroll. (Half Kelly is the next jump up; we
 # stop at 1/4 because per-event cap already rate-limits exposure.)
 TUNED_KELLY_FRACTION = 0.25
-TUNED_NOMINAL_QUOTE_SIZE = 30
-TUNED_LONGSHOT_GUARD_MIN_PRICE = Decimal("0.50")  # unchanged from kalshi-flb
+# (audit-59: removed TUNED_NOMINAL_QUOTE_SIZE + TUNED_LONGSHOT_GUARD_MIN_PRICE
+# — both were ported from kalshi-flb but never read by pmq. Sizing is Kelly
+# via src/core/sizing.py; there is no nominal-quote-size or longshot-guard
+# code path.)
 # Audit-23.10: tried scaling edge floor by 1.5% of cost; reverted in
 # audit-23.10b because the Bayesian calibrator's CI-lower edge is
 # already a conservative estimate (95% confidence). Layering a 1.5%
@@ -613,11 +615,10 @@ TIER_MIN_LIFETIME_VOLUME_DOLLARS = {
 #
 # Source: kalshi-flb/config/strategy.yaml:241-248 — explicitly NOT
 # paper-grounded; pure operator heuristic iterated over Phase 2/3.
-TIER_MIN_TRADES_24H = {
-    "short_term": 5,
-    "medium_term": 3,
-    "long_term": 3,
-}
+# (audit-59: removed the unused TIER_MIN_TRADES_24H dict — pmq does NOT gate
+# on trade-count; it uses the CONTRACT-count proxy TIER_MIN_VOLUME_24H_CONTRACTS
+# below, since volume_24h_fp is exposed natively without a per-candidate
+# /trades fetch.)
 
 # Per-tier minimum 24h contract count. pmq uses CONTRACT count from
 # Kalshi's volume_24h_fp as a proxy for trade-count, since
@@ -699,20 +700,10 @@ TIER_MIN_TTC_MINUTES = {
     "long_term": 120,
 }
 
-# Per-tier maker-quote TTL (minutes the order sits before being
-# cancelled). Short-term: 5 min — the bot wants fast cancel-replace as
-# the book moves rapidly near close. Long-term: 60 min — slow markets
-# tolerate longer-resting quotes.
-#
-# Source: kalshi-flb/config/strategy.yaml:87-97. Note: pmq's runtime
-# uses lip_mm_config.OUTSTANDING_ORDER_TTL_SECONDS (90s, used by the
-# risk manager to age stale orders out of cap counting). The per-tier
-# values here document INTENT for a future order-TTL refactor.
-TIER_ORDER_TTL_MINUTES = {
-    "short_term": 5,
-    "medium_term": 20,
-    "long_term": 60,
-}
+# (audit-59: removed the unused per-tier TIER_ORDER_TTL_MINUTES dict — it was
+# never read. pmq's runtime ages stale orders out of cap-counting via
+# lip_mm_config.OUTSTANDING_ORDER_TTL_SECONDS (90s) in the risk manager; a
+# per-tier order-TTL refactor was never built. Re-introduce here if it is.)
 
 # Excluded series prefixes — markets where Bürgi explicitly excluded
 # the data class (per BDW paper) AND where pmq's calibrator can't
