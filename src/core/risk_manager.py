@@ -1793,10 +1793,22 @@ class RiskManager:
         # Audit-56c: gate on the ORDER's venue kill switch (per-venue), so
         # a paper-Kalshi trip can't block a live-PM order and vice versa.
         if self.kill_switch_active(venue=order_venue):
+            # Audit-58 B6: the switch trips on EITHER leg (realised daily P&L
+            # OR open-position MTM); show both + the cap so the operator knows
+            # which one fired instead of always seeing only the realised leg.
+            _cap = self.daily_loss_cap()
+            _daily = -self.daily_pnl_today(venue=order_venue)
+            try:
+                _unreal = -self.unrealised_pnl(venue=order_venue)
+            except Exception:
+                _unreal = None
+            _legs = f"realised_loss=${_daily:.2f}"
+            if _unreal is not None:
+                _legs += f", unrealised_loss=${_unreal:.2f}"
+            _tripped = "realised" if _daily >= float(_cap) else "unrealised"
             reasons.append(
-                f"daily_loss_kill_switch[{order_venue}]: today loss "
-                f"${-self.daily_pnl_today(venue=order_venue):.2f} >= cap "
-                f"${self.daily_loss_cap():.2f}"
+                f"daily_loss_kill_switch[{order_venue}]: {_legs} (cap "
+                f"${float(_cap):.2f}; tripped on {_tripped} leg)"
             )
 
         # Effective exposure = filled |notional| + outstanding-order
@@ -2089,12 +2101,18 @@ class RiskManager:
             )
             return eff != venue_default
         except Exception:
-            # Fail-safe: if overrides can't be resolved, isolate any
-            # simulated fill under a writable (live/demo) runner.
-            return (
-                bool(getattr(fill, "simulated", False))
-                and venue_default in ("live", "demo")
-            )
+            # Audit-58 A10: fail-CLOSED. If we cannot resolve the module's
+            # effective mode under a writable (live/demo) runner, treat the
+            # fill as off-mode (isolate from the live risk books) UNLESS it is
+            # an explicitly real (non-simulated) fill — that's the runner's
+            # own live module and belongs in the books. A simulated fill, or
+            # one we can't classify, is isolated. This matches module_modes'
+            # fail-closed posture and prevents a replay of the audit-56
+            # paper-leaks-into-live incident if resolution throws mid-run.
+            if venue_default in ("live", "demo"):
+                is_real = not bool(getattr(fill, "simulated", False))
+                return not is_real  # isolate unless proven a real live fill
+            return False
 
     def record_fill(
         self,
