@@ -15,6 +15,15 @@ function pmq {
     $py           = "$proj\venv\Scripts\python.exe"
     $vbsSupervisor = "$proj\scripts\start_supervisor.vbs"
     $vbsDashboard  = "$proj\scripts\start_dashboard.vbs"
+    # Audit-59: PRECISE process matching. Match only python processes
+    # running the actual MODULE (`-m src.live.<x>`), never a shell, the
+    # `pmq` CLI, or a diagnostic that merely MENTIONS the module name as
+    # command-line text. The loose `*src.live.supervisor*` substring match
+    # (same bug fixed in src/cli.py) could see a stray process as "already
+    # running" and refuse to start, or force-kill the wrong process on stop.
+    $matchSup    = { $_.Name -like 'python*' -and $_.CommandLine -like '*-m src.live.supervisor*' }
+    $matchSupRun = { $_.Name -like 'python*' -and ($_.CommandLine -like '*-m src.live.supervisor*' -or $_.CommandLine -like '*-m src.live.runner*') }
+    $matchDash   = { $_.Name -like 'python*' -and $_.CommandLine -like '*-m src.live.project_dashboard*' }
     switch ($cmd) {
         "start" {
             # Get-CimInstance: pwsh-7-compatible replacement for Get-WmiObject
@@ -42,7 +51,7 @@ function pmq {
                     if ($proc) { $existingPid = $stored }
                 }
             }
-            $sv = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.supervisor*" }
+            $sv = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object $matchSup
             if ($sv -or $existingPid) {
                 $reportPid = if ($sv) { $sv.ProcessId } else { $existingPid }
                 Write-Host "Supervisor already running (PID $reportPid)" -ForegroundColor Yellow
@@ -76,11 +85,11 @@ function pmq {
             & $MyInvocation.MyCommand.Name "stop"
             $drainDeadline = (Get-Date).AddSeconds(15)
             while ((Get-Date) -lt $drainDeadline) {
-                $remaining = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.supervisor*" -or $_.CommandLine -like "*src.live.runner*" }
+                $remaining = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object $matchSupRun
                 if (-not $remaining) { break }
                 Start-Sleep -Milliseconds 500
             }
-            $remaining = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.supervisor*" -or $_.CommandLine -like "*src.live.runner*" }
+            $remaining = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object $matchSupRun
             if ($remaining) {
                 Write-Host "WARNING: stale supervisor/runner processes still present after 15s drain — start may fail." -ForegroundColor Yellow
                 $remaining | ForEach-Object { Write-Host "  PID $($_.ProcessId)  $($_.CommandLine.Substring(0, [Math]::Min(60, $_.CommandLine.Length)))" }
@@ -113,7 +122,7 @@ function pmq {
             # separate process tree; use `pmq stop-all` to take down
             # everything (e.g. before backup or system shutdown).
             $sentinel = Join-Path $proj "logs\_shutdown_requested.tmp"
-            $sv = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.supervisor*" -or $_.CommandLine -like "*src.live.runner*" }
+            $sv = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object $matchSupRun
             if (-not $sv) {
                 Write-Host "Supervisor was not running."
                 # Clean up any stale sentinel from a prior crash.
@@ -127,7 +136,7 @@ function pmq {
             $cleanExit = $false
             while ((Get-Date) -lt $deadline) {
                 Start-Sleep -Milliseconds 500
-                $still = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.supervisor*" -or $_.CommandLine -like "*src.live.runner*" }
+                $still = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object $matchSupRun
                 if (-not $still) { $cleanExit = $true; break }
             }
             if ($cleanExit) {
@@ -139,10 +148,10 @@ function pmq {
                 # "restart doesn't update" bug — an orphaned runner kept
                 # trading old code). Kill SUPERVISORS first so they stop
                 # respawning the runner, then runners.
-                $supKill = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.supervisor*" }
+                $supKill = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object $matchSup
                 $supKill | ForEach-Object { & taskkill /F /T /PID $_.ProcessId 2>$null | Out-Null }
                 Start-Sleep -Milliseconds 500
-                $stragglers = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.supervisor*" -or $_.CommandLine -like "*src.live.runner*" }
+                $stragglers = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object $matchSupRun
                 if ($stragglers) {
                     $stragglers | ForEach-Object { & taskkill /F /T /PID $_.ProcessId 2>$null | Out-Null }
                     # Audit-46: wait for the force-killed PIDs to
@@ -152,7 +161,7 @@ function pmq {
                     # `pmq start` would refuse spawning a new one.
                     $killDeadline = (Get-Date).AddSeconds(10)
                     while ((Get-Date) -lt $killDeadline) {
-                        $still2 = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.supervisor*" -or $_.CommandLine -like "*src.live.runner*" }
+                        $still2 = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object $matchSupRun
                         if (-not $still2) { break }
                         Start-Sleep -Milliseconds 500
                     }
@@ -172,7 +181,7 @@ function pmq {
             # because it has no sentinel-based shutdown path; safe since
             # it holds no trading state — only reads from db + serves UI.
             & $MyInvocation.MyCommand.Name "stop"
-            $dh = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.project_dashboard*" }
+            $dh = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object $matchDash
             if ($dh) {
                 $procIds = ($dh | ForEach-Object { $_.ProcessId }) -join ', '
                 $dh | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
@@ -198,7 +207,7 @@ function pmq {
             else {
                 # Fallback: if no venv-stub match, fall back to any match
                 # (in case a different launcher path is used).
-                $sv = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.supervisor*" }
+                $sv = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object $matchSup
                 if ($sv) {
                     $first = ($sv | Sort-Object CreationDate | Select-Object -First 1)
                     Write-Host "pmq-supervisor   Running (PID $($first.ProcessId))"
@@ -216,7 +225,7 @@ function pmq {
             $dh = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.project_dashboard*" -and $_.CommandLine -like $venvLike }
             if ($dh) { Write-Host "pmq-dashboard    Running (PID $($dh.ProcessId))" }
             else {
-                $dh = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.project_dashboard*" }
+                $dh = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object $matchDash
                 if ($dh) {
                     $first = ($dh | Sort-Object CreationDate | Select-Object -First 1)
                     Write-Host "pmq-dashboard    Running (PID $($first.ProcessId))"
@@ -232,7 +241,7 @@ function pmq {
             # because the OLD dashboard kept serving while the new one
             # failed to bind port 8765. Use Get-CimInstance to match
             # `pmq start` which already handled this correctly.
-            $existing = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*src.live.project_dashboard*" }
+            $existing = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object $matchDash
             if ($existing) {
                 $procIds = ($existing | ForEach-Object { $_.ProcessId }) -join ', '
                 $existing | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
