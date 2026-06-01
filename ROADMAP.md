@@ -3,19 +3,20 @@
 **Last updated**: 2026-06-01 (audit-58)
 **Owner**: jacquestseng
 **RUNTIME: the bot is STOPPED** (operator did `pmq stop` 2026-06-01; runner+supervisor processes dead, only the read-only dashboard runs). The FLB universe fix has LANDED (audit-59, branch `audit-59`); restart is now gated only on the human start/stop validation (`notes/start_stop_validation_2026-06-01.md`). Live Kalshi cash ≈ $314.63; equity ≈ $320–425 incl. locked short collateral.
-**Status of FLB**: LIVE-mode in config but currently STOPPED. **160 settled fills, ~83% market hit, net realised −$40.64** — entirely 6 out-of-scope outlier markets; ex-outliers +$63.85. **FIXED (audit-59): the FLB universe is now a STRUCTURE-based ALLOWLIST** (`ALLOWED_SERIES_PREFIXES` in flb_config.py — binary politics + binary sports MATCH; denylist still wins) gated at `_is_flb_eligible` + `on_orderbook`. Caps reverted 5/20/35 → 5/15/25. Plan: `notes/flb_universe_decision_2026-06-01.md`; forensics: `notes/flb_forensic_2026-06-01.md`.
+**Status of FLB**: LIVE-mode in config but currently STOPPED. **160 settled fills, ~83% market hit, net realised −$40.64** — entirely 6 out-of-scope outlier markets; ex-outliers +$63.85. **FIXED (audit-59): the FLB universe is now a STRUCTURE-based ALLOWLIST** (`ALLOWED_SERIES_PREFIXES` in flb_config.py — binary politics + binary sports MATCH; denylist still wins) gated at `_is_flb_eligible` + `on_orderbook`. Caps reverted 5/20/35 → 5/15/25. Plan: `notes/flb_universe_decision_2026-06-01.md`; forensics: `notes/archive/flb_forensic_2026-06-01.md`.
 **Status of weather_ensemble**: PAPER on Kalshi. **First settlements landed (audit-57): 24 markets / 281 fills / net +$76.69 / avg CLV +0.1028/ct — BUT all on ONE settlement day (26MAY30 highs) ≈ 1 independent sample.** The realised edge is entirely the NO/fade-the-extreme leg (Le 2026 thesis); narrow-band YES buys are net negative. Two fixes SHIPPED in response: (1) **YES-leg conservatism** — YES trades need 1.5× the edge floor + half-Kelly (NO unchanged); (2) **settlement-day forward-test gate** — promotion now also requires ≥10 distinct settlement days for weather, so it can't unlock live on one lucky day (weather is correctly `meets=False` today despite 281 fills). **Do NOT promote until ≥10 settlement days of positive CLV** — likely weeks away. Deferred weather work: nowcast raw-obs taker escalation, directional Le confidence, EMOS/bias fit (~60 days).
 
 ---
 
 ## 0. Resume here (next session — start with this)
 
-> Read in order: **`notes/OPERATOR_STATE_2026-06-01.md`** (single source of
-> truth: what's live, what's stopped, capital) → **CLAUDE.md changelog (top =
-> audit-58)** → this ROADMAP. Bot is STOPPED. ~915 tests pass. KALSHI_MODE=live
-> (FLB only), POLYMARKET_MODE=paper. **Only `flb_residual` is wired to trade
-> real money** (everything else paper/disabled — cme_macro got a paper override
-> audit-58).
+> Read in order: **`pmq status` + `pmq strategies`** (live truth: what's
+> running, what's live/paper/disabled) → **CLAUDE.md Section J "what's
+> currently in production" + changelog (top = audit-59)** → this ROADMAP.
+> Bot is STOPPED. ~915 tests pass. KALSHI_MODE=live (FLB only),
+> POLYMARKET_MODE=paper. **Only `flb_residual` is wired to trade real money**
+> (everything else paper/disabled; cme_macro was REMOVED audit-59).
+> (Historical 2026-06-01 forensics/handoffs are in `notes/archive/`.)
 
 **What just shipped (audits 57–58, 2026-05-31/06-01):**
 - **audit-57**: test-order isolation fix + pytest-randomly; weather YES-leg
@@ -148,8 +149,8 @@ strategies × more venues), not chasing larger per-trade edges.
   pay $10-$1,000/day pro-rata to depth share; at $90 spread across 20
   markets you never own enough depth on any one pool to qualify.
   Refactor to concentrate, not diffuse — see Section 4.
-- **`cme_macro`** — Kalshi-only FOMC event-driven. Idle until next
-  meeting. Working.
+- **`cme_macro`** — REMOVED audit-59 (was a live, forward-test-ungated
+  FOMC-arb path; paper-gated audit-58, deleted per operator instruction).
 - **`cross_venue_*`** (lead-lag, retail-fade, calibration-residual) —
   built but inert until `config/outcome_mappings.yaml` is populated.
   Ng 2025 documents PM-leads-Kalshi 30-min effect; unblock when ready.
@@ -206,9 +207,10 @@ review. Listed so future sessions don't waste cycles re-evaluating:
 - **Polymarket whale-following (copy-trader)** — needs on-chain
   Polygon trace data + Arkham API, decays in 6-18 months as whales
   rotate addresses. Worth doing if cross-venue lead-lag underperforms.
-- **Kalshi macro CPI/NFP vs Bloomberg consensus** — Diercks et al.
-  documents *parity* not outperformance (except headline CPI).
-  cme_macro already covers the FOMC case. Don't expand.
+- **Kalshi macro / FOMC arbitrage (CME FedWatch, CPI/NFP)** — Diercks et al.
+  documents *parity* not outperformance (except headline CPI). The cme_macro
+  module that pursued this was REMOVED audit-59 (live, ungated, dormant); do
+  not rebuild FOMC arb unless a clear edge is shown.
 
 ---
 

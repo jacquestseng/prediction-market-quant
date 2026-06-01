@@ -9,7 +9,6 @@ The current roster (`pmq strategies`):
 - `lip_mm` — Kalshi maker (currently disabled by operator pending
   bankroll-gated re-enable with concentration refactor)
 - `flb_residual` — Kalshi favorite-longshot residual (the alpha — LIVE)
-- `cme_macro` — Kalshi FOMC vs CME ZQ futures gap (event-driven idle)
 - `triangular_arb` — Kalshi multi-outcome simplex residual (paper)
 - `cross_venue_lead_lag` / `cross_venue_retail_fade` /
   `cross_venue_calibration_residual` — gated on

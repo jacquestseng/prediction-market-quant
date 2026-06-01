@@ -10,11 +10,12 @@ the live state. This file tells you *what to do*; STATE tells you
 
 ---
 
-## Current state (updated 2026-06-01, audit-58)
+## Current state (updated 2026-06-01, audit-59)
 
-**RUNTIME: the bot is STOPPED** (operator `pmq stop`). Leave stopped until
-the FLB universe allowlist lands. `notes/OPERATOR_STATE_2026-06-01.md` is the
-single source of truth for what's live.
+**RUNTIME: the bot is STOPPED** (operator `pmq stop`). The FLB universe
+allowlist has LANDED (audit-59); restart is gated only on the human
+start/stop validation (`notes/start_stop_validation_2026-06-01.md`). Live
+truth is always `pmq status` + `pmq strategies` (not a static doc).
 
 **The ONLY module that trades real money: `flb_residual`** (live on Kalshi).
 Verify any time with `pmq strategies`.
@@ -22,7 +23,6 @@ Verify any time with `pmq strategies`.
 | Module | State |
 |---|---|
 | `flb_residual` | **LIVE** (only real-money module) |
-| `cme_macro` | paper override (audit-58 — was live+ungated) |
 | `triangular_arb` | paper override |
 | `weather_ensemble` | paper override (needs ≥10 settlement days to promote) |
 | `lip_mm` | DISABLED + paper |
@@ -128,31 +128,11 @@ keep the per-station calibration current.
 
 ## External data — what to provide and where
 
-**1. CME FedWatch** (unblocks Module 1 `cme_macro` — currently deferred)
+> (audit-59: the former "CME FedWatch" data item was removed along with the
+> `cme_macro` module. FOMC arbitrage is not pursued — see DESIGN_DECISIONS
+> D7-7 SUPERSEDED.)
 
-CME's official API costs $25/month. Three free alternatives, in order
-of effort:
-
-| Path | Effort | Output |
-|---|---|---|
-| Manual snapshot | ~5 min/week | Copy probabilities table from cmegroup.com/markets/interest-rates/cme-fedwatch-tool.html into `data/cme_fedwatch_history.csv` (schema below) |
-| pyfedwatch + Yahoo Finance | ~1 hour dev | Reimplement methodology from raw Fed Funds futures (`ZQ=F` etc); fragile across data layout changes |
-| Paid CME API | $25/mo | Plug into `src/data/cme_fedwatch.py` `_CME_VOLUME_URL` (currently 404s on the free public endpoint) |
-
-CSV schema:
-```csv
-meeting_date,bucket_low_bps,bucket_high_bps,probability
-2026-06-18,425,450,0.42
-2026-06-18,450,475,0.48
-```
-
-`meeting_date` ISO; bps in basis points (425 = 4.25%); probability fraction in [0,1].
-
-Per `DESIGN_DECISIONS.md` D7-7, CME macro is **deferred to 2026-08-06**.
-Re-evaluate then; capital better spent forward-validating FLB until the
-2 alpha modules pass live-promotion gates.
-
-**2. Cross-venue outcome mappings** (unblocks Modules 7/8/9)
+**Cross-venue outcome mappings** (unblocks Modules 7/8/9)
 
 ```powershell
 # Refresh + auto-promote high-confidence (no manual review needed)
@@ -695,8 +675,7 @@ forward-test-gated module on that venue:
 
 (Audit-23.8 REMOVED the old "30 calendar days of session logs + positive
 backtest" gate — neither measured execution edge. The gate now reads the
-SQLite `fills` table directly. cme_macro is exempt — `forward_test_gated=
-False`, gated by the 5-FOMC-miss kill criterion instead. Run
+SQLite `fills` table directly. Run
 `pmq readiness --mode=live` to check; the runner re-checks at startup.
 Escape hatch: `PMQ_FORWARD_TEST_GATE_OVERRIDE=<module>` fires a CRITICAL
 alert + banner.)

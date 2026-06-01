@@ -328,3 +328,41 @@ field (operator vs kill_criterion) replaces the brittle readiness heuristic.
 **Deferred (documented):** B1/B2/B5 (live-money sizing/aggregator refactors,
 clarity-only), B3/A4 (start/stop CLI — validate audit-58 fixes first), C
 verify-first dead-code, B12 dashboard atomization.
+
+---
+
+## 2026-06-01 — audit-59 cleanup pass (cme removal + streamlining)
+
+After the FLB allowlist + Phase-2 safety, a 13-agent read-only assessment
+drove a thorough cleanup. **No correctness bugs found** (FLB allowlist sound,
+strategies sound, start/stop code correct, suite healthy).
+
+**cme_macro (Module 3) DELETED** (operator instruction). It was a live,
+forward-test-ungated FOMC-arb order path (dormant only by sparse FOMC),
+paper-gated audit-58. Clean removal: 5 files + data csv + orphan .pyc;
+unwired from registry/runner/kill_criteria/readiness/state_writer/dashboard/
+reports/cli/module_modes; test refs updated across 6 files. DESIGN_DECISIONS
+D7-7 marked SUPERSEDED. No shared primitives; FLB untouched. ROADMAP §3:
+do not rebuild FOMC arb without a demonstrated edge.
+
+**news_killswitch KEPT** (operator listed "news" for deletion, but the
+assessment found it is a LOAD-BEARING live safety net — Mitts-Ofir insider-
+flow defense, fail-open, on FLB's critical order path, defending exactly
+FLB's politics-mention + sports-match universe). Deleting it would raise FLB
+live risk; surfaced to operator rather than silently removed. Reversible if
+the operator confirms.
+
+**KEPT (assessment: research-backed + sound, not stale):** lip_mm (disabled),
+triangular_arb (paper diversifier), weather_ensemble (paper Tier-1),
+cross_venue 7/8/9 scaffolds, retail_flow/iff_config (Module 8 primitives),
+risk_manager/signal_aggregator.
+
+**Streamlining:** removed orphan .pyc + stale pytest cache + dead log
+artifacts + empty logs/{backtest,demo}; archived superseded 2026-06-01
+forensic/handoff notes → notes/archive/; doc references updated; live state
+truth is now `pmq status`/`pmq strategies` + CLAUDE.md §J (not stale snapshot
+docs). Suite 915 passing.
+
+**DEFERRED (documented, not bugs):** B1/B2/B5 live-money refactors, B3/A4
+start/stop CLI consolidation (validate audit-58 fixes first), C verify-first
+dead-code, B12 dashboard atomization.

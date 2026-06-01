@@ -136,9 +136,17 @@ SSRN URL and a 30-second manual-fetch instruction.
 the gap. The operator can complete the acquisition in under a
 minute when convenient.
 
-### D7-7 — CME macro: defer 90 days, not shelve
+### D7-7 — CME macro: defer 90 days, not shelve — SUPERSEDED (audit-59: REMOVED)
 
-**Choice:** Keep the `cme_macro` module wired and tested but
+> **SUPERSEDED 2026-06-01 (audit-59):** `cme_macro` was DELETED, not
+> deferred. The audit-58 review found it was a live, forward-test-ungated
+> autonomous order path (dormant only because FOMC events are sparse).
+> The operator chose to drop FOMC arbitrage entirely rather than keep an
+> ungated module wired. The original 2026-08-06 re-eval is moot. Do not
+> rebuild FOMC arb without a clear demonstrated edge. The historical
+> reasoning below is kept for the record.
+
+**Choice (historical):** Keep the `cme_macro` module wired and tested but
 unblock-deferred. Document a re-evaluation date of 2026-08-06 (90
 days from session 7). Don't reallocate its 15% capital allocation
 yet.

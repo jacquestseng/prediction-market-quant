@@ -146,7 +146,7 @@ The project is a working multi-module Kalshi + Polymarket.US quant trading syste
 - **Modules** (current optimized config — see `flb_config.py` + `lip_mm_config.py` for tuned constants):
   - **Module 0 lip_mm** — Kalshi-only market maker. Post-at-inside with AS-derived ceiling + skew floor (NOT canonical Avellaneda-Stoikov — see `lip_mm_canonical_form` memory). Cap=15 per market, hard ceiling 2×cap, aggregate 100. **Audit-23.15 EV gates**: two-sided rebate gate (single-sided fills back off to no-rebate score), cross-strike correlation guard (`event_position_fn`), annualized-return gate `MIN_LIP_ANNUALIZED_RETURN_PCT=2%`, realistic `LIP_QUALIFYING_FRACTION=0.65` discount on rebate accrual, hard horizon `MAX_HORIZON_DAYS=45`. Excluded series: sports player props (KXMLBHR/HIT/KS/etc), in-play (KXNHLFIRSTGOAL, KXNBASPREAD), intraday crypto/index, news-driven (KXLLM*, KXALBUMEQUIV), and all daily/weekly/monthly oil+gas (KXAAAGASD/M, KXWTID/M, KXBRENT*).
   - **Module 5 flb_residual** — favorite-longshot residual; **session-19 canonical form: always BUY the favorite side** (no SELL paths). Tuned: favorite band `[0.75, 0.97]`, longshot `[0.03, 0.25]` (audit-26 widened from [0.78, 0.97] / [0.01, 0.22]), max TTR 30d, Kelly 0.25, edge floor $0.003, min annualized EV 5%, min TTR 60min. Per-ticker cap 12, aggregate 200. **Audit-23.16**: per-Bürgi-band realised win rate tracking via `analytics.flb_band_breakdown` — surfaces band-specific underperformance before aggregate kill criterion trips. **Audit-59: STRUCTURE-based universe ALLOWLIST** (`ALLOWED_SERIES_PREFIXES`) — FLB trades a Kalshi series only if research-backed (binary politics + binary sports MATCH) AND not denylisted; the fix for the audit-58 −$40.64 out-of-scope-universe leak. See Section J + `notes/flb_universe_decision_2026-06-01.md`.
-  - Module 3 cme_macro — Kalshi-only. UNBLOCKED in session 8 via Yahoo-Finance ZQ futures + two-bucket interpolation. No paid CME, no manual CSV.
+  - **Module 3 cme_macro REMOVED audit-59** (2026-06-01) — CME-FedWatch-vs-Kalshi FOMC arb. It was a live, forward-test-ungated autonomous order path (dormant only because FOMC is sparse), paper-gated audit-58 and deleted per operator instruction. No shared primitives; FLB untouched.
   - **Module 6 informed_flow_fader REMOVED audit-49** (2026-05-28) — thesis empirically inverted on Kalshi 2024 corpus per session-12; disabled at capital=0 since audit-25; deleted to clear project clutter. The shared retail-flow + sybil primitives (`src/strategies/retail_flow.py` + `src/strategies/iff_config.py`) are preserved for the cross-venue retail-fade module (Module 8) which reuses them.
   - Modules 7/8/9 — cross-venue lead-lag / retail-fade / calibration-residual; enabled=False pending outcome_mappings.yaml population (Stage 2 deferred). **DISABLED audit-25**.
   - **Module 11 triangular_arb** (audit-25 NEW) — Kalshi multi-outcome simplex residual. Detects Σ yes_ask < 1 − 3¢ on event-grouped markets (≥3 outcomes) and baskets the cheapest legs as maker buys. Diversifies from FLB (binary). Series allowlist: KXSENATESEATS, KXHOUSESEATS, KXPRIMARYWINNER, KX{ROY,MVP}{NBA/NFL/MLB/NHL}, KX{OSCAR,EMMY,GRAMMY}WINNER. TTR window 6h–30d. PAPER MODE override pre-installed in `logs/module_modes.json` — clear after forward-test gate (≥30 settled paper fills + positive CLV).
@@ -157,7 +157,7 @@ The project is a working multi-module Kalshi + Polymarket.US quant trading syste
 - **Supervisor** at `src/live/supervisor.py` runs the runner with restart-on-failure and refreshes `STATE.md` every 5 minutes.
 - **Persistence**: SQLite at `db/pmq.sqlite` with 16 tables (fills [audit-23.18 adds `trade_id` column + `uq_fills_trade_id(venue, trade_id) WHERE trade_id IS NOT NULL` partial unique index], signals, orders, heartbeats, market_mids, risk_blocks, reconciliation, config_snapshots, alerts, daily_pnl, market_resolutions [audit-23.16 adds `closing_mid` column], backtest_fills, pm_trades, **lip_estimates** [session-19 shadow rebate], lip_predicted_vs_realized, daily_pnl_kill_switch [audit-56c adds a `venue` column; PK is now (date, venue, mode) for the per-venue kill switch; guarded atomic rebuild-migration for existing DBs]). WAL mode + `synchronous=NORMAL` + 10s busy_timeout. **Realised P&L is computed in ONE place — `src/core/pnl.py:realised_pnl_per_fill` (audit-56c)** — consumed by db_rollup, the dashboard, and the kill-criteria so the operator's dashboard can't disagree with the auto-disable.
 - **Settlements pipeline**: REST `/portfolio/settlements` daily ingest + WS `market_lifecycle_v2` real-time. REST is canonical. Audit-23.16: settlement-upsert captures `closing_mid` from the latest `market_mids` row (kept for future CLV-with-recency-filter enhancement; current `/analyze` CLV is settlement-based since the stored mid is stale for markets unsubscribed before settlement — see [[clv_tracking]]).
-- **Backtests**: `src/backtest/run_flb.py` (with `--queue-priority` for realistic θ=0.60 fill rates per Bürgi 2026 p.36), `run_lip_mm.py`, `run_cme_macro.py`. FLB output reports `ann_return_on_locked_capital_pct` (the actual kill-criterion metric per Section I).
+- **Backtests**: `src/backtest/run_flb.py` (with `--queue-priority` for realistic θ=0.60 fill rates per Bürgi 2026 p.36), `run_lip_mm.py`, `run_weather_ensemble.py`. FLB output reports `ann_return_on_locked_capital_pct` (the actual kill-criterion metric per Section I).
 - **Bayesian calibrator** at `src/core/bayesian_calibration.py` — Bürgi/Deng/Whelan 2026 prior + Le 2026 domain α intercepts. Powers FLB sizing via CI-lower edge. **Audit-23.16**: `compute_empirical_alphas_from_fills` + `apply_empirical_alphas` helpers compute per-Le-domain empirical α from settled fills (N≥30) and bound to ±0.20 from Le's prior. **NOT auto-applied** — operator decides, since current dataset is biased toward FLB's narrow favorite-band entry.
 - **Strategy configs**: `flb_config.py` (tier-aware filters, per-tier age/volume/spread/TTC, expanded excluded-series list), `lip_mm_config.py` (centralized LIP MM constants with research citations — qualifying fraction, annualized gate, hard ceiling, expanded exclusions). **Analytics**: `src/core/analytics.py` (audit-23.16, NEW) — settled-fill breakdowns powering the /analyze dashboard tab: `clv_summary`, `flb_band_breakdown`, `category_breakdown`, `fee_type_breakdown`, `ttc_bucket_breakdown`, `universe_scan_summary`.
 - **Dashboard** — **audit-55: now a package.** Shared infrastructure (theme/CSS, layout shell, KPI/table components, formatting + analytics helpers) lives in `src/live/dashboard/shared.py`; the page renderers + HTTP server stay in `src/live/project_dashboard.py` (unchanged `python -m src.live.project_dashboard` entrypoint) and pull shared names via a transitional bridge import. A **render-all-routes smoke test** (`tests/test_dashboard_smoke.py`) guards every route. Per-tab page atomization is the documented next step. Dark institutional theme, Tailwind + Chart.js via CDN. 4-bucket nav (Trade / Diagnose / Configure / Ops). CLV chart on /performance, LIP shadow rebate section, ticker/event/sort/fee_tier filters on /positions, PT-formatted timestamps everywhere, MTM display with per-contract $ alongside %. **Landing tab: URL `/overview` (canonical, audit-23.18 F17), display label "Overview"**. `/now` and `/` are legacy aliases preserved for old bookmarks; new docs + nav use `/overview`. **Audit-23.16 NEW**: `/analyze` tab (US spelling) — strategy breakdowns from settled fills + per-module Sortino/Sharpe/Calmar table (F17).
@@ -384,10 +384,8 @@ signal, the SignalAggregator's zero-capital filter drops it
   `PMQ_FORWARD_TEST_GATE_OVERRIDE` unset.
 - **lip_mm**: DISABLED + module_modes override to `paper` (audit-24
   P3 staging pattern preserves paper routing if re-enabled).
-- **cme_macro**: PAPER (audit-58 override in `logs/module_modes.json`).
-  FOMC-event-driven + sparse; was a live forward-test-ungated path until
-  audit-58 paper-gated it. Promote with `pmq clear-module-mode cme_macro`
-  once it has a FOMC track record.
+- **cme_macro**: REMOVED audit-59 (was a live forward-test-ungated FOMC-arb
+  path; paper-gated audit-58, deleted per operator instruction).
 - **cross_venue_***: disabled (awaiting outcome_mappings.yaml).
 - **triangular_arb**: idle + module_modes override to `paper`
   (audit-25 NEW; needs 30 paper fills + positive CLV to promote).
@@ -435,9 +433,7 @@ choice.
     (b) weekly Sortino < 0
     (c) `ann_return_on_locked_capital_pct < 1%` (matches the entry gate
         — capital lockup is the dominant cost on prediction markets)
-- **cme_macro**: 5 consecutive misses on FOMC outcome after CME-Kalshi
-  gap > 5¢. Discrete events; statistical metrics noise-dominated at
-  small N. Keep as-is.
+  (audit-59: cme_macro removed — its 5-FOMC-miss criterion is gone too.)
 
 The hit-rate floor of 85% is refined from the brief's 90% — Bürgi
 paper's 70-80¢ band only expects 78%, so a uniform 90% would
@@ -466,7 +462,8 @@ load-bearing for any LIP-related work).
 ### Recent audits (most recent first)
 
 - **audit-59 (2026-06-01)** — Implemented the audit-58 FLB universe fix +
-  Phase-2 safety + backlog. Branch `audit-59`. **927 passing, 1 skipped.**
+  Phase-2 safety + a thorough cleanup/streamlining pass (13-agent read-only
+  assessment → execution). Branch `audit-59`. **915 passing, 1 skipped.**
   Bot remains STOPPED (restart gated on the human start/stop validation —
   `notes/start_stop_validation_2026-06-01.md`).
 
@@ -499,6 +496,31 @@ load-bearing for any LIP-related work).
   - **B4: explicit `source` on disabled-module records** (operator vs
     kill_criterion) — replaces a brittle readiness reason-keyword heuristic;
     falls back to the heuristic for legacy records.
+  - **cme_macro (Module 3) REMOVED** (operator instruction). It was a live,
+    forward-test-ungated FOMC-arb order path (dormant only by sparse FOMC),
+    paper-gated audit-58. Clean removal — 5 files + data csv + orphan .pyc
+    deleted; unwired from registry/runner/kill_criteria/readiness/state_writer/
+    dashboard/reports/cli/module_modes; test refs updated across 6 files.
+    No shared primitives; FLB untouched (−1096 lines).
+  - **Cleanup/streamlining (13-agent assessment, all findings verified):**
+    NO correctness bugs found (FLB allowlist sound, strategies sound,
+    start/stop code correct, test suite healthy). Removed orphan .pyc
+    (informed_flow_fader, gfs_ensemble), stale pytest cache, dead log
+    artifacts (STOP_FOR_USER.previous.md, _NO_FILLS_ALERT_FIRED.tmp), empty
+    logs/{backtest,demo} dirs. Archived superseded 2026-06-01 forensic/handoff
+    notes → `notes/archive/`. Moved `notes/polymarket_setup.md` →
+    `docs/POLYMARKET_SETUP.md`.
+  - **news_killswitch KEPT (deliberately, overriding the "delete news"
+    request):** the assessment found it is a LOAD-BEARING live safety net
+    (Mitts-Ofir insider-flow defense, fail-open, on FLB's critical order
+    path, defending exactly FLB's politics-mention + sports-match universe
+    where news/upsets are the dominant risk). Deleting it would raise FLB
+    live risk — surfaced to the operator rather than silently removed.
+  - **Kept (assessment confirmed research-backed + sound, NOT stale):**
+    lip_mm (disabled — honest empirical signal), triangular_arb (paper,
+    FLB diversifier), weather_ensemble (paper, Tier-1, forward-testing),
+    cross_venue 7/8/9 (disabled scaffolds), retail_flow/iff_config (Module 8
+    primitives), risk_manager/signal_aggregator (sound).
   - **DEFERRED (documented):** B1 (kelly_contracts helper), B2 (Kelly
     short-circuit), B5 (aggregator) — live-money sizing/aggregator refactors
     with clarity-only benefit and real regression risk. B3/A4 (canonical
