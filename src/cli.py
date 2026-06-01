@@ -2940,6 +2940,9 @@ def cmd_stop(args) -> int:
                 SHUTDOWN_SENTINEL_PATH.unlink()
             except OSError:
                 pass
+            # Audit-58 A2: sweep orphaned runner/supervisor lockfiles so the
+            # next `pmq start` isn't wedged by a stale PID.
+            _clean_stale_lockfiles()
             print("[pmq stop] supervisor exited gracefully.")
             return 0
 
@@ -3012,31 +3015,56 @@ def _supervisor_running() -> bool:
     return bool(_list_supervisor_pids())
 
 
+def _clean_stale_lockfiles() -> None:
+    """Audit-58 A2: remove the runner/supervisor singleton lockfiles when no
+    live holder remains. A force-kill (or the Windows hard-stop) skips the
+    runner's own `finally` release, so `logs/_runner.pid` is orphaned — and
+    until the create_time hardening, a reused OS PID could wedge the next
+    `pmq start` (rc=87). We only delete a lockfile whose recorded holder is
+    NOT alive, so we never yank the lock out from under a live process."""
+    from src.core import singleton_lock
+    from src.core.config import LOGS_DIR
+    for name in ("_runner.pid", "_supervisor.pid"):
+        lp = LOGS_DIR / name
+        if not lp.exists():
+            continue
+        try:
+            holder, _ct = singleton_lock._read_holder(lp)
+            if holder <= 0 or not singleton_lock.pid_alive(holder):
+                lp.unlink()
+        except OSError:
+            pass
+
+
 def _force_kill_supervisor_runner() -> int:
     """Force-kill any remaining supervisor/runner processes. Returns
-    count killed (best-effort)."""
+    count killed (best-effort). Audit-58 A5: Windows path is a TREE kill
+    (`/T`) so the venv stub's base-python child can't be orphaned and keep
+    trading old code; then clean stale lockfiles."""
     import subprocess
     pids = _list_supervisor_pids()
-    if not pids:
-        return 0
     killed = 0
-    if sys.platform == "win32":
-        for pid in pids:
-            try:
-                subprocess.run(
-                    ["taskkill", "/F", "/PID", str(pid)],
-                    capture_output=True, timeout=5,
-                )
-                killed += 1
-            except (subprocess.TimeoutExpired, OSError):
-                pass
-        return killed
-    for pid in pids:
-        try:
-            os.kill(pid, signal.SIGKILL)
-            killed += 1
-        except (ProcessLookupError, OSError):
-            pass
+    if pids:
+        if sys.platform == "win32":
+            for pid in pids:
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(pid)],
+                        capture_output=True, timeout=5,
+                    )
+                    killed += 1
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+        else:
+            for pid in pids:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                    killed += 1
+                except (ProcessLookupError, OSError):
+                    pass
+    # Always sweep stale lockfiles, even if no processes were found (the
+    # common case: bot already dead, lockfile orphaned).
+    _clean_stale_lockfiles()
     return killed
 
 

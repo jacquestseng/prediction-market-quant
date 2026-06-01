@@ -10,7 +10,9 @@ def test_acquire_then_second_refuses(tmp_path):
     lock = tmp_path / "_x.pid"
     ok, holder = singleton_lock.acquire(lock)
     assert ok and holder is None
-    assert lock.read_text().strip() == str(os.getpid())
+    # Audit-58 A2: lockfile is now "pid:create_time" (was a bare PID).
+    pid, ct = singleton_lock._read_holder(lock)
+    assert pid == os.getpid()
     # Same process re-acquiring is idempotent (holder == me).
     ok2, _ = singleton_lock.acquire(lock)
     assert ok2
@@ -27,11 +29,41 @@ def test_live_holder_blocks(tmp_path, monkeypatch):
 
 def test_stale_lock_reclaimed(tmp_path, monkeypatch):
     lock = tmp_path / "_x.pid"
-    lock.write_text("999999")  # dead holder
+    lock.write_text("999999")  # dead holder (legacy bare-PID format)
     monkeypatch.setattr(singleton_lock, "pid_alive", lambda pid: False)
     ok, holder = singleton_lock.acquire(lock)
     assert ok and holder is None
-    assert lock.read_text().strip() == str(os.getpid())
+    pid, ct = singleton_lock._read_holder(lock)
+    assert pid == os.getpid()
+
+
+def test_reused_pid_with_different_create_time_is_reclaimed(tmp_path, monkeypatch):
+    """Audit-58 A2: an orphaned lockfile whose PID was REUSED by a different
+    process (same PID, different create_time) must be treated as stale and
+    reclaimed — not mistaken for the original live holder. This is the
+    'wedged restart after a crash' failure the operator hit."""
+    lock = tmp_path / "_x.pid"
+    # Old holder recorded pid 4242 with create_time 100.0.
+    lock.write_text("4242:100.0")
+    # PID 4242 is now ALIVE (reused) but belongs to a DIFFERENT process whose
+    # create_time is 999.0 (not 100.0).
+    monkeypatch.setattr(singleton_lock, "pid_alive", lambda pid: pid == 4242)
+    monkeypatch.setattr(
+        singleton_lock, "_proc_create_time",
+        lambda pid: 999.0 if pid == 4242 else 555.0,
+    )
+    ok, holder = singleton_lock.acquire(lock)
+    assert ok and holder is None, "reused PID must be reclaimed, not block startup"
+
+
+def test_legacy_bare_pid_live_holder_still_blocks(tmp_path, monkeypatch):
+    """Back-compat: a legacy bare-PID lockfile (no create_time) with a live
+    holder still blocks (PID-only liveness, the prior behaviour)."""
+    lock = tmp_path / "_x.pid"
+    lock.write_text("424242")  # legacy format, no create_time
+    monkeypatch.setattr(singleton_lock, "pid_alive", lambda pid: pid == 424242)
+    ok, holder = singleton_lock.acquire(lock)
+    assert not ok and holder == 424242
 
 
 def test_empty_lock_refuses_for_safety(tmp_path):
