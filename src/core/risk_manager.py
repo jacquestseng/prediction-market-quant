@@ -972,6 +972,53 @@ class RiskManager:
             Decimal("0.01")
         )
 
+    # ---- Audit-59 (A9): per-venue kill-switch cap basis --------------
+    # audit-56c made the daily-loss kill switch PER-VENUE (latch + daily
+    # PnL accumulator + position legs), but the CAP it compared against
+    # still derived from Kalshi balance only — so a future PM-live
+    # drawdown would have tripped against a Kalshi-sized cap. These
+    # helpers thread venue into the cap basis. `venue=='kalshi'` delegates
+    # to the UNCHANGED public dynamic_bankroll()/daily_loss_cap() so the
+    # only live venue today is byte-identical (every FLB-sizing caller of
+    # the public methods is untouched). The PM branch is latent until
+    # PM-live promotion — HUMAN: review the PM bankroll semantics below
+    # before flipping POLYMARKET_MODE=live (PM has no self-imposed
+    # bankroll cap config, so it sizes off venue cash uncapped).
+    def _dynamic_bankroll_for(self, venue: str) -> Decimal:
+        if venue == "kalshi":
+            return self.dynamic_bankroll()
+        from src.core import db
+        mode = (self._venue_mode(venue) or "").lower()
+        try:
+            cum_realised = self._cumulative_realised_pnl(venue=venue)
+        except Exception:
+            cum_realised = Decimal("0")
+        if mode in ("live", "demo"):
+            live_bal = db.latest_live_balance_usd(venue=venue)
+            if live_bal is not None and live_bal > Decimal("0"):
+                v = live_bal.quantize(Decimal("0.01"))
+            else:
+                # Cold-start fallback before the venue's first balance
+                # heartbeat lands — avoid caps degenerating to 0.
+                v = self.settings.bankroll_usd.quantize(Decimal("0.01"))
+        else:
+            v = (self.settings.bankroll_for("paper") + cum_realised).quantize(
+                Decimal("0.01")
+            )
+        if v < Decimal("1"):
+            v = Decimal("1")
+        return v
+
+    def _daily_loss_cap_for(self, venue: str) -> Decimal:
+        if venue == "kalshi":
+            return self.daily_loss_cap()
+        pct = float(os.environ.get(
+            "KALSHI_DAILY_LOSS_PCT", str(self.MAX_DAILY_LOSS_PCT),
+        ))
+        return (self._dynamic_bankroll_for(venue) * Decimal(str(pct))).quantize(
+            Decimal("0.01")
+        )
+
     # Audit-21 P5 / live-deployment H6: per-position stop-loss bound.
     # Without this, a single position can ride from $0.40 → $0.05
     # without auto-flatten — the LIP MM near-expiry path triggers on
@@ -1316,7 +1363,9 @@ class RiskManager:
         today = self._local_today_iso()
         if self._kill_switch_tripped_date.get(venue) == today:
             return True
-        cap = -self.daily_loss_cap()
+        # Audit-59 (A9): cap basis is now per-venue (kalshi delegates to
+        # the unchanged daily_loss_cap() → byte-identical live path).
+        cap = -self._daily_loss_cap_for(venue)
         if (self.unrealised_pnl(venue=venue) <= cap
                 or self.daily_pnl_today(venue=venue) <= cap):
             self._kill_switch_tripped_date[venue] = today
@@ -1796,7 +1845,8 @@ class RiskManager:
             # Audit-58 B6: the switch trips on EITHER leg (realised daily P&L
             # OR open-position MTM); show both + the cap so the operator knows
             # which one fired instead of always seeing only the realised leg.
-            _cap = self.daily_loss_cap()
+            # Audit-59 (A9): per-venue cap (kalshi → unchanged daily_loss_cap()).
+            _cap = self._daily_loss_cap_for(order_venue)
             _daily = -self.daily_pnl_today(venue=order_venue)
             try:
                 _unreal = -self.unrealised_pnl(venue=order_venue)
