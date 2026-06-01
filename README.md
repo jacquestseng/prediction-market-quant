@@ -5,9 +5,10 @@ Multi-strategy quant trading bot for Kalshi + Polymarket.US. CLI is `pmq`.
 ## If you're walking in cold
 
 1. **`STATE.md`** — current bot state (auto-refreshed every 5 min by supervisor)
-2. **`CLAUDE.md`** — codebase rules: six principles, project state, future-session protocol
-3. **`OPERATIONS.md`** — runbook ("how do I do X")
-4. **`docs/ADD_STRATEGY.md`** — adding a new strategy module
+2. **`docs/ARCHITECTURE.md`** — the system map: what exists, what relies on what, current build
+3. **`CLAUDE.md`** — codebase rules: six principles, project state, future-session protocol
+4. **`OPERATIONS.md`** — runbook ("how do I do X")
+5. **`docs/ADD_STRATEGY.md`** — adding a new strategy module
 
 ## Quickstart
 
@@ -41,9 +42,10 @@ pmq stop && pmq db-compact && pmq start        # weekly DB cleanup
 
 ## Strategy modules
 
-See `CLAUDE.md` Section B for the current roster, gates, and risk caps.
-Adding a new strategy: `docs/ADD_STRATEGY.md` (manifest workflow — no
-runner.py edits, paper-mode override protects FLB).
+`docs/ARCHITECTURE.md` is the system map (layers, modules, what-relies-on-what,
+current live/paper/disabled state). `CLAUDE.md` Section B has the detailed
+roster, gates, and risk caps. Adding a new strategy: `docs/ADD_STRATEGY.md`
+(manifest workflow — no runner.py edits, paper-mode override protects FLB).
 
 ## License / use
 

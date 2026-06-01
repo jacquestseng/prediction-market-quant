@@ -28,12 +28,14 @@ Verify any time with `pmq strategies`.
 | `lip_mm` | DISABLED + paper |
 | `cross_venue_*` (3) | DISABLED (blocked on empty outcome_mappings.yaml) |
 
-- **Removed audit-49**: `informed_flow_fader` (thesis empirically inverted).
-- **FLB universe fix pending** (audit-58): denylist → structure-based allowlist
-  (binary politics + binary sports MATCH). See
-  `notes/flb_universe_decision_2026-06-01.md`. Until it lands, FLB is still
-  EFFECTIVE=live in config — the bot being stopped is what's keeping it idle.
-- See `ROADMAP.md` §0 for next actions, `docs/VPS_MIGRATION.md` for VPS.
+- **Removed**: `informed_flow_fader` (audit-49, thesis inverted); `cme_macro`
+  (audit-59, live+ungated FOMC arb — dropped).
+- **FLB universe fix LANDED** (audit-59): structure-based allowlist (binary
+  politics + binary sports MATCH) in `flb_config.ALLOWED_SERIES_PREFIXES`,
+  gated at `_is_flb_eligible` + `on_orderbook`. Caps reverted to 5/15/25.
+  FLB is EFFECTIVE=live in config; the bot being STOPPED is what keeps it idle.
+- New here? Read `docs/ARCHITECTURE.md` (the system map). See `ROADMAP.md` §0
+  for next actions, `docs/VPS_MIGRATION.md` for VPS.
 
 ### Earlier change-log notes (audit-26, 2026-05-18) — kept for reference
 
@@ -319,7 +321,7 @@ If at any point during the first 60 min something looks wrong:
 Polymarket.US has its own gate independent of Kalshi (CLAUDE.md P6
 revised). Promotion sequence:
 
-1. Mint a PM API key per `notes/polymarket_setup.md`. Save Ed25519
+1. Mint a PM API key per `docs/POLYMARKET_SETUP.md`. Save Ed25519
    secret to `C:\dev\keys\polymarket_us_pmq_secret.txt`. Add path
    to `.env` as `POLYMARKET_API_SECRET_PATH`. Add Key ID as
    `POLYMARKET_API_KEY_ID`.
