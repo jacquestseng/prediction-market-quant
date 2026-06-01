@@ -81,14 +81,14 @@ def test_flb_picks_favorite_band_at_threshold():
     picked; below the threshold (0.70) is now skipped."""
     from src.strategies.flb_residual import FLBResidualStrategy
     flb = FLBResidualStrategy(module_id="flb_residual")
-    m_85 = _mk_market(ticker="K-FAV-85", yes_ask=Decimal("0.85"), yes_bid=Decimal("0.84"))
+    m_85 = _mk_market(ticker="KXTRUMPMENTION-FAV85", yes_ask=Decimal("0.85"), yes_bid=Decimal("0.84"))
     picked = flb.preferred_markets_kalshi(
         all_markets=[m_85], lip_tickers=set(),
     )
     assert picked is not None
     assert m_85 in picked
     # Below new floor: skipped
-    m_70 = _mk_market(ticker="K-FAV-70", yes_ask=Decimal("0.70"), yes_bid=Decimal("0.69"))
+    m_70 = _mk_market(ticker="KXTRUMPMENTION-FAV70", yes_ask=Decimal("0.70"), yes_bid=Decimal("0.69"))
     picked2 = flb.preferred_markets_kalshi(
         all_markets=[m_70], lip_tickers=set(),
     )
@@ -101,14 +101,14 @@ def test_flb_picks_longshot_band_at_threshold():
     0.30 is now skipped."""
     from src.strategies.flb_residual import FLBResidualStrategy
     flb = FLBResidualStrategy(module_id="flb_residual")
-    m_15 = _mk_market(ticker="K-LNG-15", yes_bid=Decimal("0.15"), yes_ask=Decimal("0.16"))
+    m_15 = _mk_market(ticker="KXTRUMPMENTION-LNG15", yes_bid=Decimal("0.15"), yes_ask=Decimal("0.16"))
     picked = flb.preferred_markets_kalshi(
         all_markets=[m_15], lip_tickers=set(),
     )
     assert picked is not None
     assert m_15 in picked
     # Above new ceiling: skipped
-    m_30 = _mk_market(ticker="K-LNG-30", yes_bid=Decimal("0.30"), yes_ask=Decimal("0.31"))
+    m_30 = _mk_market(ticker="KXTRUMPMENTION-LNG30", yes_bid=Decimal("0.30"), yes_ask=Decimal("0.31"))
     picked2 = flb.preferred_markets_kalshi(
         all_markets=[m_30], lip_tickers=set(),
     )
@@ -119,7 +119,7 @@ def test_flb_skips_middle_band():
     """yes_ask=0.50 (no edge per Bürgi) not picked."""
     from src.strategies.flb_residual import FLBResidualStrategy
     flb = FLBResidualStrategy(module_id="flb_residual")
-    m_mid = _mk_market(ticker="K-MID", yes_ask=Decimal("0.50"), yes_bid=Decimal("0.49"))
+    m_mid = _mk_market(ticker="KXTRUMPMENTION-MID", yes_ask=Decimal("0.50"), yes_bid=Decimal("0.49"))
     picked = flb.preferred_markets_kalshi(
         all_markets=[m_mid], lip_tickers=set(),
     )
@@ -132,7 +132,7 @@ def test_flb_skips_weather():
     from src.strategies.flb_residual import FLBResidualStrategy
     flb = FLBResidualStrategy(module_id="flb_residual")
     m_weather = _mk_market(
-        ticker="K-WX", yes_ask=Decimal("0.85"), yes_bid=Decimal("0.84"),
+        ticker="KXTRUMPMENTION-WX", yes_ask=Decimal("0.85"), yes_bid=Decimal("0.84"),
         category="weather",
     )
     picked = flb.preferred_markets_kalshi(
@@ -148,7 +148,7 @@ def test_flb_skips_far_future():
     flb = FLBResidualStrategy(module_id="flb_residual")
     far = datetime.now(timezone.utc) + timedelta(days=365)
     m_far = _mk_market(
-        ticker="K-FAR", yes_ask=Decimal("0.85"), yes_bid=Decimal("0.84"),
+        ticker="KXTRUMPMENTION-FAR", yes_ask=Decimal("0.85"), yes_bid=Decimal("0.84"),
         close_time=far,
     )
     picked = flb.preferred_markets_kalshi(

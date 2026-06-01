@@ -33,9 +33,12 @@ def _mk_market(*, close_time, expected_expiration_time, status="active"):
     if expected_expiration_time is not None:
         raw["expected_expiration_time"] = expected_expiration_time
     return Market(
-        ticker="KXTEST-EARLYCLOSE",
-        event_ticker="KXTEST-EVENT",
-        series_ticker="KXTEST",
+        # Audit-59: allowlisted series so _is_flb_eligible clears the new
+        # structural allowlist gate; these tests exercise deadline/TTR
+        # logic (category is overridden per-test), not universe membership.
+        ticker="KXTRUMPMENTION-EARLYCLOSE",
+        event_ticker="KXTRUMPMENTION-EVENT",
+        series_ticker="KXTRUMPMENTION",
         status=status,
         yes_bid=Decimal("0.80"), yes_ask=Decimal("0.82"),
         no_bid=Decimal("0.18"), no_ask=Decimal("0.20"),

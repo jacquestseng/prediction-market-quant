@@ -57,6 +57,7 @@ from src.strategies.flb_config import (
     TUNED_MIN_TTR_MINUTES,
     CATEGORY_MIN_TTR_MINUTES,
     edge_floor_for,
+    is_allowed_series,
     is_excluded_series,
     lifecycle_multiplier,
     tier_from_ttc_hours,
@@ -325,6 +326,13 @@ class FLBResidualStrategy(Strategy):
     def _is_flb_eligible(self, m: Market) -> bool:
         if not self.domain_filter(m):
             return False
+        # Audit-59: structural allowlist (Kalshi only) — keep non-research-
+        # backed series off the FLB watchlist entirely so they never
+        # occupy a slot. Mirrors the on_orderbook money gate (which is the
+        # authoritative belt, since the runner routes all subscribed books
+        # to all strategies). PM unaffected (allowlist is Kalshi-specific).
+        if m.venue == "kalshi" and not is_allowed_series(m.ticker):
+            return False
         if m.status not in ("active", "open"):
             return False
         # Audit-30 P13: use effective deadline (early-close aware) so a
@@ -439,6 +447,18 @@ class FLBResidualStrategy(Strategy):
         # Excluded series guard (BDW-paper exclusions: hourly intraday
         # crypto/index that are news-driven, not mean-reverting).
         if is_excluded_series(market.ticker):
+            return ()
+        # Audit-59: STRUCTURAL ALLOWLIST money gate (Kalshi only). FLB
+        # trades a Kalshi series ONLY if it's research-backed (binary
+        # politics / binary sports MATCH per ALLOWED_SERIES_PREFIXES).
+        # This is THE fix for the live -$40.64 universe-leak: the runner
+        # dispatches EVERY subscribed book to EVERY strategy (runner.py
+        # ~L2722), so the watchlist filter alone is not a money gate —
+        # weather tickers, held positions, and event-siblings all reach
+        # here. Scoped to venue=='kalshi' because the allowlist is Kalshi
+        # series prefixes; FLB-on-PM keeps its own band-only universe.
+        # See notes/flb_universe_decision_2026-06-01.md.
+        if market.venue == "kalshi" and not is_allowed_series(market.ticker):
             return ()
         # Tier-aware filter chain (session-19 port from kalshi-flb's
         # scanner.py:316-449). Reject early on:

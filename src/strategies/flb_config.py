@@ -1117,6 +1117,106 @@ def is_excluded_series(market_ticker: str) -> bool:
     longest-prefix-match semantics (kalshi-flb's `is_excluded`)."""
     return any(market_ticker.startswith(p) for p in EXCLUDED_SERIES_PREFIXES)
 
+
+# ----------------------------------------------------------------------
+# Audit-59 (2026-06-01): STRUCTURE-BASED ALLOWLIST — the structural fix
+# for FLB's live loss. Plan + research basis:
+#   notes/flb_universe_decision_2026-06-01.md
+#   notes/flb_forensic_2026-06-01.md
+#
+# WHY: FLB realised -$40.64 live; 100%+ of it was 6 out-of-scope markets
+# on series the Bürgi/Le research NEVER covered (golf outrights, exact-
+# score conjunctions, spot-price strike ladders, word-mention markets).
+# Ex-outliers FLB is +$63.85 / 83% hit — the EDGE holds; the leak was the
+# UNIVERSE. EXCLUDED_SERIES_PREFIXES (a denylist) is a FORWARD filter that
+# has lost the whack-a-mole war across audits 25/26/30/48/49/51/54: each
+# bad series is only added AFTER it loses money. The structural fix is the
+# inverse — an ALLOWLIST of research-backed series families. FLB trades a
+# Kalshi series ONLY if its prefix is on this list.
+#
+# RESEARCH BASIS:
+#   - Bürgi 2025: favorite-longshot is a BINARY-market phenomenon (horse-
+#     race origin: one favorite vs a field of longshots). A multi-outcome
+#     field/ladder priced 0.84 for ONE entrant is the longshot-overpriced
+#     side, NOT a binary favorite — the residual is undefined there.
+#   - Le 2026: politics = persistent UNDERconfidence → BUY favorites
+#     (strongest FLB domain); sports binary MATCH = calibrated/under-
+#     confident (thin but present edge); weather/entertainment REVERSE
+#     (already blocked via is_le_opposite_direction_bias_category).
+#
+# WHY SERIES-FAMILY (not category): the discriminator is market STRUCTURE
+# (binary head-to-head vs multi-outcome field/ladder/conjunction), which
+# Kalshi's `category` does NOT encode — KXWTAMATCH (loser -$24) and
+# KXATPMATCH (winner +net) are BOTH "Sports" with opposite outcomes.
+#
+# CONSERVATIVE BY DESIGN: a NEW unvetted series does NOT trade real money
+# until reviewed + added here — this is what eliminates the -$104 tail.
+# startswith semantics mirror is_excluded_series; a prefix covers its
+# sub-variants (KXTRUMPMENTION also matches KXTRUMPMENTIONB-...).
+#
+# DENYLIST STILL WINS (defense in depth): a series is traded ONLY if
+# is_allowed_series(t) AND NOT is_excluded_series(t). So an allowlisted
+# prefix that later sprouts a bad sub-series can still be denylisted.
+#
+# !! THREE entries from the original decision-doc SEED were DELIBERATELY
+# !! OMITTED because flb_config already denylists them as empirical money-
+# !! losers whose STRUCTURE is NOT a clean binary (the seed mis-classified
+# !! them; verified against the live denylist this session):
+# !!   - KXTRUTHSOCIAL  : DJT stock-price STRIKE LADDER, -$8.94 (audit-48)
+# !!                      (the forensic doc's "+$5.83 winner" was an error)
+# !!   - KXTRUMPPHOTO    : multi-day CONJUNCTION, negative theta (audit-30 P10)
+# !!   - KXNBA1HWINNER   : IN-PLAY first-half state (single-play variance)
+# !! The denylist is authoritative on these; do NOT re-admit them.
+#
+# Entries are tagged [proven] (empirical live winner in the forensic
+# review) vs [binary] (research-backed binary structure, not yet proven
+# per-series — admitted on structure, bounded by the per-event cap).
+# ----------------------------------------------------------------------
+ALLOWED_SERIES_PREFIXES: tuple[str, ...] = (
+    # --- Politics / binary "mention"-style markets (Le: politics is the
+    #     strongest FLB domain; each resolves on a single binary event) ---
+    "KXTRUMPMENTION",       # [proven] Trump says word X (+$3.50; covers ...MENTIONB)
+    "KXLASTWORDMENTION",    # [binary] mention market
+    "KXHEARINGMENTION",     # [binary] mention market
+    "KXTRUMPTIME",          # [binary] single Trump-event market
+    "KXVOTEHUBTRUMPUPDOWN",  # [binary] approval up/down event
+    "KXNBAAPOLOGY",         # [binary] mention-style single event
+    # --- Sports: BINARY head-to-head MATCH / GAME winner ONLY (Bürgi
+    #     favorite-longshot is binary). NOT outrights/fields/props/
+    #     spreads/totals/in-play (those stay denied). ---
+    "KXATPMATCH",           # [proven] ATP tennis match winner (+net)
+    "KXATPCHALLENGERMATCH",  # [binary] ATP challenger match winner
+    "KXITFMATCH",           # [proven] ITF men's match winner (+net)
+    "KXITFWMATCH",          # [binary] ITF women's match winner
+    "KXWTACHALLENGERMATCH",  # [binary] WTA challenger match winner.
+                            # NOTE: main-tour KXWTAMATCH is deliberately
+                            # NOT allowlisted — worst upset magnet
+                            # (-$24/4 markets); revisit with more data.
+    "KXIPLFINALS",          # [binary] IPL cricket final
+    "KXIPLPLAYOFF",         # [binary] IPL cricket playoff
+    "KXCONMEBOLLIBGAME",    # [binary] Copa Libertadores match winner
+    "KXINTLFRIENDLYGAME",   # [binary] international friendly match winner
+    "KXWNBAGAME",           # [binary] WNBA game winner (NOT KXWNBASPREAD)
+)
+
+
+def is_allowed_series(market_ticker: str) -> bool:
+    """Audit-59: True if the market's series is on the structural
+    allowlist (research-backed binary politics + binary sports MATCH).
+
+    Mirrors is_excluded_series's longest-prefix-match semantics. FLB
+    trades a Kalshi series ONLY if this returns True AND
+    is_excluded_series returns False (denylist wins — defense in depth).
+
+    Kalshi-only: the allowlist is built from Kalshi `KX...` series
+    prefixes. Callers scope this to venue=='kalshi' so FLB-on-Polymarket
+    (which has its own ticker namespace) is unaffected.
+
+    See notes/flb_universe_decision_2026-06-01.md.
+    """
+    return any(market_ticker.startswith(p) for p in ALLOWED_SERIES_PREFIXES)
+
+
 # ---- Per-band Bürgi targets (kill criterion thresholds) ----
 # Used by src/core/kill_criteria.check_flb_residual to decide whether the
 # realized weekly hit rate has fallen below the band-specific target. The
