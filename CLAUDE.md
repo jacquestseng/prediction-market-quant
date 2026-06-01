@@ -145,7 +145,7 @@ The project is a working multi-module Kalshi + Polymarket.US quant trading syste
 - **~57,500 LOC src + 20,700 LOC tests, 890 tests (all passing) as of audit-56c.** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~60s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
 - **Modules** (current optimized config — see `flb_config.py` + `lip_mm_config.py` for tuned constants):
   - **Module 0 lip_mm** — Kalshi-only market maker. Post-at-inside with AS-derived ceiling + skew floor (NOT canonical Avellaneda-Stoikov — see `lip_mm_canonical_form` memory). Cap=15 per market, hard ceiling 2×cap, aggregate 100. **Audit-23.15 EV gates**: two-sided rebate gate (single-sided fills back off to no-rebate score), cross-strike correlation guard (`event_position_fn`), annualized-return gate `MIN_LIP_ANNUALIZED_RETURN_PCT=2%`, realistic `LIP_QUALIFYING_FRACTION=0.65` discount on rebate accrual, hard horizon `MAX_HORIZON_DAYS=45`. Excluded series: sports player props (KXMLBHR/HIT/KS/etc), in-play (KXNHLFIRSTGOAL, KXNBASPREAD), intraday crypto/index, news-driven (KXLLM*, KXALBUMEQUIV), and all daily/weekly/monthly oil+gas (KXAAAGASD/M, KXWTID/M, KXBRENT*).
-  - **Module 5 flb_residual** — favorite-longshot residual; **session-19 canonical form: always BUY the favorite side** (no SELL paths). Tuned: favorite band `[0.75, 0.97]`, longshot `[0.03, 0.25]` (audit-26 widened from [0.78, 0.97] / [0.01, 0.22]), max TTR 30d, Kelly 0.25, edge floor $0.003, min annualized EV 5%, min TTR 60min. Per-ticker cap 12, aggregate 200. **Audit-23.16**: per-Bürgi-band realised win rate tracking via `analytics.flb_band_breakdown` — surfaces band-specific underperformance before aggregate kill criterion trips.
+  - **Module 5 flb_residual** — favorite-longshot residual; **session-19 canonical form: always BUY the favorite side** (no SELL paths). Tuned: favorite band `[0.75, 0.97]`, longshot `[0.03, 0.25]` (audit-26 widened from [0.78, 0.97] / [0.01, 0.22]), max TTR 30d, Kelly 0.25, edge floor $0.003, min annualized EV 5%, min TTR 60min. Per-ticker cap 12, aggregate 200. **Audit-23.16**: per-Bürgi-band realised win rate tracking via `analytics.flb_band_breakdown` — surfaces band-specific underperformance before aggregate kill criterion trips. **Audit-59: STRUCTURE-based universe ALLOWLIST** (`ALLOWED_SERIES_PREFIXES`) — FLB trades a Kalshi series only if research-backed (binary politics + binary sports MATCH) AND not denylisted; the fix for the audit-58 −$40.64 out-of-scope-universe leak. See Section J + `notes/flb_universe_decision_2026-06-01.md`.
   - Module 3 cme_macro — Kalshi-only. UNBLOCKED in session 8 via Yahoo-Finance ZQ futures + two-bucket interpolation. No paid CME, no manual CSV.
   - **Module 6 informed_flow_fader REMOVED audit-49** (2026-05-28) — thesis empirically inverted on Kalshi 2024 corpus per session-12; disabled at capital=0 since audit-25; deleted to clear project clutter. The shared retail-flow + sybil primitives (`src/strategies/retail_flow.py` + `src/strategies/iff_config.py`) are preserved for the cross-venue retail-fade module (Module 8) which reuses them.
   - Modules 7/8/9 — cross-venue lead-lag / retail-fade / calibration-residual; enabled=False pending outcome_mappings.yaml population (Stage 2 deferred). **DISABLED audit-25**.
@@ -206,13 +206,13 @@ the bug class to avoid is "strategy works in backtest but diverges live."
 
 These caps are checked by `src/core/risk_manager.py` before any Order leaves a strategy. Production defaults are in `src/core/config.py` and overridable via `KALSHI_CAP_{EVENT,CATEGORY,MODULE}_PCT` env vars.
 
-**Current values** (audit-32, FLB-only mode):
+**Current values** (audit-59, reverted to audit-24 P9.1):
 - Per-event exposure cap: **5%** of dynamic equity (1/10 single-trade Kelly).
-- Per-category cap: **20%** of dynamic equity (4 concurrent same-category slots).
-- Per-module cap: **35%** of dynamic equity (7 concurrent slots × 5% = 0.7 × full Kelly aggregate).
+- Per-category cap: **15%** of dynamic equity (3 concurrent same-category slots).
+- Per-module cap: **25%** of dynamic equity (5 concurrent slots × 5%).
 - Daily-loss kill switch: **10%** of dynamic equity (trips on a 2-loss day; bounds tail risk regardless of per_module).
 
-Natural ordering: per_event (5%) < per_category (20%) < per_module (35%) so each cap actually binds in some scenario. **Revert to audit-24 P9.1 values (5/15/25/10) when a 2nd live module activates** to keep cross-module concentration bounded. See audit-32 changelog for the Kelly math derivation and revert criteria.
+Natural ordering: per_event (5%) < per_category (15%) < per_module (25%) so each cap actually binds in some scenario. **Audit-59 (2026-06-01)** reverted audit-32's widening (5/20/35): the widening assumed FLB was a proven edge, but FLB is net-negative live + the audit-59 structural allowlist now constrains its universe, so aggregate concentration is tightened back to the conservative level. per_event 5% is UNCHANGED (it bounded every audit-58 outlier loser). Re-widen to 5/20/35 only with a proven net-positive FLB edge over n≥100 settled live.
 
 Other primitives:
 - Inventory skew: Avellaneda-Stoikov with gamma=0.1, sigma estimated from a
@@ -367,13 +367,19 @@ signal, the SignalAggregator's zero-capital filter drops it
 
 ### What's currently in production
 
-- **KALSHI_MODE=live**, FLB-only. Caps audit-32: 5% per_event /
-  20% per_category / 35% per_module / 10% daily_loss (revert to
-  5/15/25/10 when a 2nd live module activates — see
-  [[audit_32_caps]]). Sizing against full venue cash (no
-  `KALSHI_BANKROLL_USD_LIVE`); caps derive from `dynamic_equity =
-  cash + positions_MTM` (audit-24 P7).
-- **flb_residual**: LIVE. Forward-test gate uses live evidence
+- **KALSHI_MODE=live**, FLB-only. Caps audit-59 (reverted to P9.1):
+  5% per_event / 15% per_category / 25% per_module / 10% daily_loss
+  (re-widen to 5/20/35 only with a proven net-positive FLB edge over
+  n≥100 settled live — see [[audit_32_caps]]). Sizing against full
+  venue cash (no `KALSHI_BANKROLL_USD_LIVE`); caps derive from
+  `dynamic_equity = cash + positions_MTM` (audit-24 P7).
+- **flb_residual**: LIVE. **Audit-59: universe is now a STRUCTURE-based
+  ALLOWLIST** (`ALLOWED_SERIES_PREFIXES` in `flb_config.py` — research-
+  backed binary politics + binary sports MATCH only) gated at both
+  `_is_flb_eligible` and `on_orderbook` (Kalshi-scoped); the denylist
+  stays as defense-in-depth (denylist wins). This is the fix for the
+  audit-58 −$40.64 universe leak (6 out-of-scope outlier markets).
+  Forward-test gate uses live evidence
   (n ≥ 30 settled with positive avg CLV per active module).
   `PMQ_FORWARD_TEST_GATE_OVERRIDE` unset.
 - **lip_mm**: DISABLED + module_modes override to `paper` (audit-24
@@ -458,6 +464,48 @@ MM earned $0 actual rebate at $100 bankroll" — not a test, but
 load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
+
+- **audit-59 (2026-06-01)** — Implemented the audit-58 FLB universe fix +
+  Phase-2 safety + backlog. Branch `audit-59`. **927 passing, 1 skipped.**
+  Bot remains STOPPED (restart gated on the human start/stop validation —
+  `notes/start_stop_validation_2026-06-01.md`).
+
+  - **FLB structural allowlist (THE fix for the −$40.64 leak).** New
+    `ALLOWED_SERIES_PREFIXES` + `is_allowed_series()` in `flb_config.py`
+    (research-backed binary politics + binary sports MATCH). FLB trades a
+    Kalshi series ONLY if `is_allowed_series(t) AND NOT is_excluded_series(t)`
+    (denylist still wins). Gated at BOTH `_is_flb_eligible` (watchlist) and
+    `on_orderbook` (money gate — the runner routes every book to every
+    strategy, so the watchlist filter alone is not a money gate). Scoped to
+    `venue=="kalshi"` so FLB-on-PM is unaffected. **Caught + omitted 3
+    decision-doc seed entries that are actually denylisted money-losers with
+    non-binary structure** (KXTRUTHSOCIAL stock ladder, KXTRUMPPHOTO
+    conjunction, KXNBA1HWINNER in-play — the forensic doc's KXTRUTHSOCIAL
+    "+$5.83 winner" was an error vs the −$8.94 reality). Backtest baseline
+    byte-identical (allowlist is a live-universe gate; band-edge replay
+    untouched). +14 regression tests. Plan:
+    `notes/flb_universe_decision_2026-06-01.md`.
+  - **Risk caps reverted 5/20/35 → 5/15/25** (operator decision). audit-32's
+    widening assumed FLB was a proven edge; it's net-negative live + now
+    allowlist-constrained → revert to the conservative P9.1 aggregates.
+    per_event 5% unchanged. Changed dataclass defaults + env fallbacks +
+    conftest in lockstep (audit-33 drift guard); test pins updated.
+  - **A9: per-venue kill-switch cap basis.** audit-56c made the kill switch
+    per-venue but the CAP still derived from Kalshi balance. Added
+    `_dynamic_bankroll_for(venue)`/`_daily_loss_cap_for(venue)`;
+    `venue=="kalshi"` delegates to the UNCHANGED public methods (byte-
+    identical live path, proven by a pin). PM branch latent until PM-live
+    (HUMAN review before flipping POLYMARKET_MODE=live).
+  - **B4: explicit `source` on disabled-module records** (operator vs
+    kill_criterion) — replaces a brittle readiness reason-keyword heuristic;
+    falls back to the heuristic for legacy records.
+  - **DEFERRED (documented):** B1 (kelly_contracts helper), B2 (Kelly
+    short-circuit), B5 (aggregator) — live-money sizing/aggregator refactors
+    with clarity-only benefit and real regression risk. B3/A4 (canonical
+    is_bot_running) — would churn the start/stop CLI the operator must
+    live-validate first. C verify-first dead-code (flb_config constants) —
+    touches the live FLB file for zero behavior benefit. B12 (dashboard
+    atomization) — the project's standing deferral.
 
 - **audit-58 (2026-06-01)** — FLB loss root-cause + 13-agent deep audit →
   operational/clarity/dead-weight fixes. **~915 passing.** Bot is STOPPED

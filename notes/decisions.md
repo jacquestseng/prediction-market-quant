@@ -297,3 +297,34 @@ days (audit-57). YES-leg conservatism shipped (1.5x edge floor + half-Kelly).
 **Operational hardening (audit-58):** Windows graceful stop (CTRL_BREAK),
 lockfile PID-reuse + stale-sweep, STATE.md STOPPED detection, ALERTS.md
 rotation, tree-kill. HUMAN to validate a live start/stop cycle.
+
+---
+
+## 2026-06-01 — audit-59 (implementation of the audit-58 FLB fix + Phase 2)
+
+Branch `audit-59` (off `main`). Bot remains STOPPED; restart gated on the
+human start/stop validation (`notes/start_stop_validation_2026-06-01.md`).
+Suite 927 passing.
+
+**FLB universe allowlist — IMPLEMENTED (was "decision, not yet implemented").**
+`ALLOWED_SERIES_PREFIXES` + `is_allowed_series()` in flb_config.py; gated at
+`_is_flb_eligible` + `on_orderbook` (Kalshi-scoped); denylist still wins.
+Omitted 3 seed entries that are denylisted money-losers with non-binary
+structure (KXTRUTHSOCIAL stock ladder, KXTRUMPPHOTO conjunction, KXNBA1HWINNER
+in-play) — the forensic doc's KXTRUTHSOCIAL "+$5.83 winner" was an error vs
+the −$8.94 reality in the live denylist. Backtest baseline byte-identical;
++14 regression tests.
+
+**Risk caps reverted 5/20/35 → 5/15/25 (operator decision, 2026-06-01).**
+audit-32's widening assumed FLB was a proven edge; it's net-negative live and
+now allowlist-constrained, so revert to the conservative P9.1 aggregates.
+per_event 5% unchanged. Re-widen only with proven net-positive FLB edge over
+n≥100 settled live.
+
+**A9 per-venue kill-switch cap (latent).** Kalshi path byte-identical; PM
+branch needs human review before PM-live. **B4** explicit disable `source`
+field (operator vs kill_criterion) replaces the brittle readiness heuristic.
+
+**Deferred (documented):** B1/B2/B5 (live-money sizing/aggregator refactors,
+clarity-only), B3/A4 (start/stop CLI — validate audit-58 fixes first), C
+verify-first dead-code, B12 dashboard atomization.

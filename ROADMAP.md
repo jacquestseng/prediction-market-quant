@@ -2,8 +2,8 @@
 
 **Last updated**: 2026-06-01 (audit-58)
 **Owner**: jacquestseng
-**RUNTIME: the bot is STOPPED** (operator did `pmq stop` 2026-06-01; runner+supervisor processes dead, only the read-only dashboard runs). Leave stopped until the FLB universe fix lands. Live Kalshi cash ≈ $314.63; equity ≈ $320–425 incl. locked short collateral.
-**Status of FLB**: LIVE-mode in config (would trade on restart) but currently STOPPED. **160 settled fills, ~83% market hit, net realised −$40.64.** The entire loss is **6 out-of-scope outlier markets** the Bürgi/Le research never covered (golf outright, exact-score conjunction, spot ladders, Fed word-mention, WTA upset); **ex-outliers FLB is +$63.85**. The research HOLDS — this is a UNIVERSE-control bug, not an edge bug. **DECISION (audit-58): switch the FLB denylist → a structure-based ALLOWLIST** (binary politics + binary sports MATCH only). Full plan: `notes/flb_universe_decision_2026-06-01.md`; forensics: `notes/flb_forensic_2026-06-01.md`.
+**RUNTIME: the bot is STOPPED** (operator did `pmq stop` 2026-06-01; runner+supervisor processes dead, only the read-only dashboard runs). The FLB universe fix has LANDED (audit-59, branch `audit-59`); restart is now gated only on the human start/stop validation (`notes/start_stop_validation_2026-06-01.md`). Live Kalshi cash ≈ $314.63; equity ≈ $320–425 incl. locked short collateral.
+**Status of FLB**: LIVE-mode in config but currently STOPPED. **160 settled fills, ~83% market hit, net realised −$40.64** — entirely 6 out-of-scope outlier markets; ex-outliers +$63.85. **FIXED (audit-59): the FLB universe is now a STRUCTURE-based ALLOWLIST** (`ALLOWED_SERIES_PREFIXES` in flb_config.py — binary politics + binary sports MATCH; denylist still wins) gated at `_is_flb_eligible` + `on_orderbook`. Caps reverted 5/20/35 → 5/15/25. Plan: `notes/flb_universe_decision_2026-06-01.md`; forensics: `notes/flb_forensic_2026-06-01.md`.
 **Status of weather_ensemble**: PAPER on Kalshi. **First settlements landed (audit-57): 24 markets / 281 fills / net +$76.69 / avg CLV +0.1028/ct — BUT all on ONE settlement day (26MAY30 highs) ≈ 1 independent sample.** The realised edge is entirely the NO/fade-the-extreme leg (Le 2026 thesis); narrow-band YES buys are net negative. Two fixes SHIPPED in response: (1) **YES-leg conservatism** — YES trades need 1.5× the edge floor + half-Kelly (NO unchanged); (2) **settlement-day forward-test gate** — promotion now also requires ≥10 distinct settlement days for weather, so it can't unlock live on one lucky day (weather is correctly `meets=False` today despite 281 fills). **Do NOT promote until ≥10 settlement days of positive CLV** — likely weeks away. Deferred weather work: nowcast raw-obs taker escalation, directional Le confidence, EMOS/bias fit (~60 days).
 
 ---
@@ -32,22 +32,24 @@
     removal, `cme_macro` paper-gated (was a live forward-test-ungated path).
 
 **Immediate next actions (in priority order):**
-1. **Implement the FLB allowlist** — the real fix for the −$40 loss. Plan +
-   research basis in `notes/flb_universe_decision_2026-06-01.md`. Follow
-   CLAUDE.md §J (backtest baseline → edit flb_config + flb_residual → tests →
-   re-backtest). The golden-sizing test (`tests/test_kelly_sizing_golden.py`)
-   already pins FLB sizing.
-2. **HUMAN: validate the start/stop fixes live** — do a real `pmq start` /
-   `pmq stop` / `pmq restart` cycle on the Windows box and confirm resting
-   orders cancel on stop + no orphaned PIDs (A1/A2 can't be proven in tests).
-3. **Decide FLB during the gap**: it's still EFFECTIVE=live in config. Until
-   the allowlist lands, leave stopped (safest) OR add the 3 stopgap exclusions
-   (KXWTAMATCH, KXPGATOUR, KXFEDGOVMENTION) OR `pmq disable-module flb_residual`.
+1. ✅ **DONE (audit-59): FLB allowlist** — implemented + caps reverted +
+   A9 + B4. Branch `audit-59`, 927 passing. Merge to `main` after the
+   start/stop validation (below).
+2. **HUMAN: validate the start/stop fixes live** — THE remaining gate before
+   restart. Do a real `pmq start` / `pmq stop` / `pmq restart` cycle on the
+   Windows box and confirm resting orders cancel on stop + no orphaned PIDs
+   (A1/A2 can't be proven in tests). Checklist:
+   `notes/start_stop_validation_2026-06-01.md`.
+3. **Restart FLB-only live** with the clean universe; monitor `/analyze` band
+   hit-rates + the kill-criteria distance for a week to confirm the leak is
+   closed and edge shows on a clean sample.
 4. **Off-machine backup** — this is a local-only git repo (no remote); a disk
    failure loses everything incl. live trading history.
-5. **Audit-58 backlog** (optional, in `notes/audit58_punchlist.md`): A9
-   per-venue kill-switch cap (gate on PM-live), B1 kelly-helper unification,
-   B12 dashboard atomization.
+5. **Audit-58/59 deferred backlog** (`notes/audit58_punchlist.md`): B1
+   kelly-helper unification, B2 Kelly short-circuit, B3/A4 canonical
+   is_bot_running (after start/stop validation), B5 aggregator, B12 dashboard
+   atomization, C verify-first dead-code. All clarity/streamlining; none
+   affect soundness.
 6. **Strategy queue** (below) once Tier-1 paper modules settle: weather
    promote (needs ≥10 settlement days) → LIP-concentrate → Yang PM-US longshot
    → VPS.
@@ -443,9 +445,9 @@ These rules predate this roadmap and should survive every refactor:
 - **`PMQ_FORWARD_TEST_GATE_OVERRIDE`** env var is the documented
   escape hatch — fires CRITICAL alert + red banner on every startup
   so it can't be deployed silently.
-- **Caps** (audit-32, FLB-only mode): 5% per_event, 20% per_category,
-  35% per_module, 10% daily_loss. Revert to 5/15/25/10 when a 2nd
-  live module activates (see [[audit_32_caps]] in memory).
+- **Caps** (audit-59, reverted to P9.1): 5% per_event, 15% per_category,
+  25% per_module, 10% daily_loss. Re-widen to 5/20/35 only with a proven
+  net-positive FLB edge over n≥100 settled live (see [[audit_32_caps]]).
 - **Kalshi `mode` field appears in every structured log line** —
   operator can never be unsure which mode is on.
 
