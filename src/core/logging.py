@@ -54,7 +54,22 @@ class _JsonFormatter(logging.Formatter):
                 "processName", "process", "taskName",
             }:
                 continue
-            payload[k] = _jsonable(v)
+            # Audit-57: NEVER let an `extra={...}` value overwrite the
+            # authoritative session fields we set above — `mode` in
+            # particular is the P6.d audit anchor (every line in a paper
+            # session MUST read mode='paper'). A caller that legitimately
+            # wants to report a DIFFERENT mode (e.g. kalshi's
+            # mode_violation_blocked reporting the attempted-call mode)
+            # must use a distinct key; if it collides with a reserved
+            # session field we prefix it rather than corrupt the field.
+            # This is the same LogRecord-reserved-key hazard as audit-43's
+            # `extra={"module": ...}` / `extra={"msg": ...}` fixes, one
+            # layer deeper (it corrupted the on-disk audit trail and tripped
+            # the test_session_log_modes_match_directory P6.d lint).
+            if k in payload:
+                payload[f"extra_{k}"] = _jsonable(v)
+            else:
+                payload[k] = _jsonable(v)
         if record.exc_info:
             payload["exc"] = self.formatException(record.exc_info)
         return json.dumps(payload, default=str)

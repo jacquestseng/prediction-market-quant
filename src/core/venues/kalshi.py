@@ -454,15 +454,20 @@ class KalshiClient:
         in this file; src/core/execution.py wraps strategies and goes
         through here too."""
         if self.settings.mode not in ("live", "demo"):
+            # Audit-57: report the attempted-call mode under a NON-reserved
+            # key. `mode` is the session-anchor field the JSON formatter
+            # sets to the runner's actual mode (P6.d); passing it via
+            # `extra` would corrupt the on-disk audit trail (the formatter
+            # now also guards this defensively).
             logger.warning(
                 "mode_violation_blocked",
-                extra={"op": op, "mode": self.settings.mode},
+                extra={"op": op, "attempted_mode": self.settings.mode},
             )
             raise ModeViolation(
                 f"Kalshi write '{op}' refused: mode={self.settings.mode!r} "
                 f"(only 'live' and 'demo' may place real orders)"
             )
-        logger.info("kalshi_write", extra={"op": op, "mode": self.settings.mode})
+        logger.info("kalshi_write", extra={"op": op, "attempted_mode": self.settings.mode})
         return await fn()
 
     # ---- read endpoints -------------------------------------------------

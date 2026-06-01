@@ -1207,8 +1207,7 @@ class Runner:
             if n_kalshi:
                 logger.info(
                     "position_book_hydrated",
-                    extra={"venue": "kalshi", "n_tickers": n_kalshi,
-                           "mode": self.settings.mode},
+                    extra={"venue": "kalshi", "n_tickers": n_kalshi},
                 )
         except Exception as exc:
             logger.warning(
@@ -1218,10 +1217,12 @@ class Runner:
 
         # Print bold-red banner for live/demo
         print(self.settings.summary())
+        # Audit-57: the session-anchor mode field is stamped by the JSON
+        # formatter on every line; reporting it again here would collide
+        # with that reserved field. `env` + `modules` are the useful extras.
         logger.info(
             "runner_start",
             extra={
-                "mode": self.settings.mode,
                 "env": self.settings.kalshi_env,
                 "modules": active_ids,
             },
@@ -5763,7 +5764,10 @@ class Runner:
             close_conn()
         except Exception:
             pass
-        logger.info("runner_shutdown_complete", extra={"mode": self.settings.mode})
+        # Audit-57: do not report the runner mode via the extra dict here —
+        # the JSON formatter already stamps the session mode on every line
+        # (P6.d), and a colliding extra key would shadow that reserved field.
+        logger.info("runner_shutdown_complete")
 
     async def _cancel_all_open_orders(self) -> None:
         """Cancel all our open orders. Used on graceful shutdown."""
