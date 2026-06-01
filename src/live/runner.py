@@ -3339,41 +3339,46 @@ class Runner:
             kelly_cash_per_contract = limit_price
         else:  # sell — collateral side
             kelly_cash_per_contract = Decimal("1") - limit_price
-        kelly_n = self.risk.kelly_size(
-            edge=kelly_edge, price=kelly_cash_per_contract,
-        )
-        # Audit-25: Della Vedova lifecycle multiplier. Strategies set
-        # qr.kelly_multiplier ∈ (0, 1] to encode out-of-band conviction
-        # adjustments the calibrator can't see (e.g. short-TTR FLB
-        # markets where empirical realized ROI is materially below
-        # what edge_lo predicts). MIN-merged across contributors by
-        # the aggregator. Default 1.0 = unchanged Kelly.
-        try:
-            _kelly_mult = float(getattr(qr, "kelly_multiplier", 1.0) or 1.0)
-        except (TypeError, ValueError):
-            _kelly_mult = 1.0
-        if not (0.0 < _kelly_mult <= 1.0):
-            _kelly_mult = 1.0
-        kelly_n = max(1, int(round(kelly_n * _kelly_mult))) if kelly_n > 0 else kelly_n
         max_n_by_cap = self._max_contracts_under_caps(
             market=market, module_id=primary_module,
             price=limit_price, action=qr_action,
         )
         # Audit-23.18 F13: when a strategy populates qr.desired_size
-        # (LIP MM does this since it's a maker-volume model, not a
-        # Kelly directional bet), USE THE STRATEGY'S SIZE clamped by
-        # caps. Pre-F13 the runner Kelly-sized every signal, which for
-        # maker quotes (signal_edge = ~1¢ half-spread) produced
-        # 1-contract orders even when per-event cap had room for 10+
-        # contracts. The bot was leaving 80-95% of available LIP
-        # rebate volume on the table.
+        # (LIP MM is a maker-volume model, not a Kelly directional bet;
+        # FLB / triangular_arb / weather size via core/sizing.py), USE
+        # THE STRATEGY'S SIZE clamped by caps. Pre-F13 the runner
+        # Kelly-sized every signal, which for maker quotes (signal_edge =
+        # ~1¢ half-spread) produced 1-contract orders even when per-event
+        # cap had room for 10+ — leaving 80-95% of LIP rebate volume on
+        # the table.
+        #
+        # Audit-59 B2: when desired_size is set, SHORT-CIRCUIT the runner's
+        # redundant Kelly recompute (it reads dynamic_bankroll → DB). The
+        # strategy already sized the trade; the runner only clamps to caps.
+        # kelly_n mirrors the intent so the rejected-cap log/record below
+        # reflects the real intended size (not a discarded Kelly number).
         desired = getattr(qr, "desired_size", None)
         if desired is not None and desired > 0:
             intent_n = int(desired)
-            size = min(intent_n, max_n_by_cap) if max_n_by_cap > 0 else 0
+            kelly_n = intent_n
         else:
+            kelly_n = self.risk.kelly_size(
+                edge=kelly_edge, price=kelly_cash_per_contract,
+            )
+            # Audit-25: Della Vedova lifecycle multiplier. Strategies set
+            # qr.kelly_multiplier ∈ (0, 1] to encode out-of-band conviction
+            # adjustments the calibrator can't see (e.g. short-TTR FLB
+            # markets where empirical realized ROI is materially below what
+            # edge_lo predicts). MIN-merged by the aggregator. 1.0 = off.
+            try:
+                _kelly_mult = float(getattr(qr, "kelly_multiplier", 1.0) or 1.0)
+            except (TypeError, ValueError):
+                _kelly_mult = 1.0
+            if not (0.0 < _kelly_mult <= 1.0):
+                _kelly_mult = 1.0
+            kelly_n = max(1, int(round(kelly_n * _kelly_mult))) if kelly_n > 0 else kelly_n
             intent_n = max(1, kelly_n or 1)
-            size = min(intent_n, max_n_by_cap) if max_n_by_cap > 0 else 0
+        size = min(intent_n, max_n_by_cap) if max_n_by_cap > 0 else 0
         # Audit-36: only reset the cap-reject streak when the cap WASN'T
         # the binding constraint (size met the strategy's full intent).
         # Pre-fix the streak reset on any size>0; on a saturated ticker

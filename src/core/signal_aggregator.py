@@ -187,14 +187,22 @@ class SignalAggregator:
         ) / total_w
 
         # Combined confidence: weighted average, penalised by disagreement.
-        # disagreement = stddev of fair_values across signals, normalised by 0.5.
+        # disagreement = stddev of fair_values across signals, normalised to
+        # a 0..1 scale so it's dimensionally comparable to the confidence it
+        # is subtracted from. Audit-59 B5: the code previously used the raw
+        # price-units stddev (max ~0.5 for two prices at 0 and 1) while the
+        # docstring claimed "/0.5" normalisation — a comment/code mismatch
+        # that under-penalised disagreement. Now matches the documented
+        # design. (Dormant under FLB-only: a single contributor has
+        # disagreement=0 → combined_conf=avg_conf, unchanged. This only
+        # affects the multi-strategy-on-same-(side,action) path.)
         if len(sigs) > 1:
             mean_fv = weighted_fv
             var = sum(
                 ((s.fair_value - mean_fv) ** 2 * w for s, w in zip(sigs, weights)),
                 Decimal("0"),
             ) / total_w
-            disagreement = float(var) ** 0.5
+            disagreement = (float(var) ** 0.5) / 0.5  # price-stddev → 0..1
         else:
             disagreement = 0.0
         avg_conf = float(total_w) / sum(
