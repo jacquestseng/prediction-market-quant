@@ -10,20 +10,32 @@ the live state. This file tells you *what to do*; STATE tells you
 
 ---
 
-## Audit-26 quick reference (2026-05-18)
+## Current state (updated 2026-06-01, audit-58)
 
-**Active strategy**: `flb_residual` (the alpha, live on Kalshi).
-**Paper-mode override**: `triangular_arb`, `weather_ensemble`
-(audit-50, new, paper-only until forward-test gate clears with 30
-settled fills + positive CLV per module).
-**Disabled**: `lip_mm`, `cross_venue_*` (3).
-**Removed audit-49 (2026-05-28)**: `informed_flow_fader` (Module 6) —
-thesis empirically inverted on Kalshi 2024 corpus per session-12.
-**Added audit-50 (2026-05-28)**: `weather_ensemble` (Module 12) —
-GFS-GEFS + ECMWF Open Data vs Kalshi `KXHIGH/KXLOW/KXRAIN` city
-markets; paper-mode launch. See `ROADMAP.md` for the strategy roadmap
-going forward and `docs/VPS_MIGRATION.md` for the Chicago/NoVA VPS
-migration checklist.
+**RUNTIME: the bot is STOPPED** (operator `pmq stop`). Leave stopped until
+the FLB universe allowlist lands. `notes/OPERATOR_STATE_2026-06-01.md` is the
+single source of truth for what's live.
+
+**The ONLY module that trades real money: `flb_residual`** (live on Kalshi).
+Verify any time with `pmq strategies`.
+
+| Module | State |
+|---|---|
+| `flb_residual` | **LIVE** (only real-money module) |
+| `cme_macro` | paper override (audit-58 — was live+ungated) |
+| `triangular_arb` | paper override |
+| `weather_ensemble` | paper override (needs ≥10 settlement days to promote) |
+| `lip_mm` | DISABLED + paper |
+| `cross_venue_*` (3) | DISABLED (blocked on empty outcome_mappings.yaml) |
+
+- **Removed audit-49**: `informed_flow_fader` (thesis empirically inverted).
+- **FLB universe fix pending** (audit-58): denylist → structure-based allowlist
+  (binary politics + binary sports MATCH). See
+  `notes/flb_universe_decision_2026-06-01.md`. Until it lands, FLB is still
+  EFFECTIVE=live in config — the bot being stopped is what's keeping it idle.
+- See `ROADMAP.md` §0 for next actions, `docs/VPS_MIGRATION.md` for VPS.
+
+### Earlier change-log notes (audit-26, 2026-05-18) — kept for reference
 
 **Audit-26 changes that need a `pmq restart` to activate:**
 - FLB favorite band lowered to `[0.75, 0.97]` (was 0.78) — ~30% more

@@ -161,7 +161,7 @@ The project is a working multi-module Kalshi + Polymarket.US quant trading syste
 - **Bayesian calibrator** at `src/core/bayesian_calibration.py` — Bürgi/Deng/Whelan 2026 prior + Le 2026 domain α intercepts. Powers FLB sizing via CI-lower edge. **Audit-23.16**: `compute_empirical_alphas_from_fills` + `apply_empirical_alphas` helpers compute per-Le-domain empirical α from settled fills (N≥30) and bound to ±0.20 from Le's prior. **NOT auto-applied** — operator decides, since current dataset is biased toward FLB's narrow favorite-band entry.
 - **Strategy configs**: `flb_config.py` (tier-aware filters, per-tier age/volume/spread/TTC, expanded excluded-series list), `lip_mm_config.py` (centralized LIP MM constants with research citations — qualifying fraction, annualized gate, hard ceiling, expanded exclusions). **Analytics**: `src/core/analytics.py` (audit-23.16, NEW) — settled-fill breakdowns powering the /analyze dashboard tab: `clv_summary`, `flb_band_breakdown`, `category_breakdown`, `fee_type_breakdown`, `ttc_bucket_breakdown`, `universe_scan_summary`.
 - **Dashboard** — **audit-55: now a package.** Shared infrastructure (theme/CSS, layout shell, KPI/table components, formatting + analytics helpers) lives in `src/live/dashboard/shared.py`; the page renderers + HTTP server stay in `src/live/project_dashboard.py` (unchanged `python -m src.live.project_dashboard` entrypoint) and pull shared names via a transitional bridge import. A **render-all-routes smoke test** (`tests/test_dashboard_smoke.py`) guards every route. Per-tab page atomization is the documented next step. Dark institutional theme, Tailwind + Chart.js via CDN. 4-bucket nav (Trade / Diagnose / Configure / Ops). CLV chart on /performance, LIP shadow rebate section, ticker/event/sort/fee_tier filters on /positions, PT-formatted timestamps everywhere, MTM display with per-contract $ alongside %. **Landing tab: URL `/overview` (canonical, audit-23.18 F17), display label "Overview"**. `/now` and `/` are legacy aliases preserved for old bookmarks; new docs + nav use `/overview`. **Audit-23.16 NEW**: `/analyze` tab (US spelling) — strategy breakdowns from settled fills + per-module Sortino/Sharpe/Calmar table (F17).
-- **CLI** at `src/cli.py` (33 commands as of audit-26): operational (`morning`, `doctor`, `readiness`, `predeploy`, `status`, `start`, `stop`, `runner`, `watch`); diagnostics (`violations`, `trace`, `why`, `universe`, `metrics`, `report`, `strategies`); strategy lifecycle (`enable-module`, `disable-module`, `disabled-modules`, `set-module-mode`, `clear-module-mode`, `module-modes`); incident response (`panic-stop`, `flatten`, `cancel-orders`, `killcheck`, `alert-test`); DB / reconciliation (`backtest`, `db-compact`, `prune-logs`, `ingest-settlements`, `resolutions`, `reconcile`).
+- **CLI** at `src/cli.py` (run `pmq --help` for the authoritative command list): operational (`morning`, `doctor`, `readiness`, `predeploy`, `status`, `start`, `stop`, `restart`, `runner`, `watch`); diagnostics (`violations`, `trace`, `why`, `universe`, `metrics`, `report`, `strategies`); strategy lifecycle (`enable-module`, `disable-module`, `disabled-modules`, `set-module-mode`, `clear-module-mode`, `module-modes`); incident response (`panic-stop`, `flatten`, `cancel-orders`, `killcheck`, `alert-test`); DB / reconciliation (`backtest`, `db-compact`, `prune-logs`, `ingest-settlements`, `resolutions`, `reconcile`).
 - **Fees** at `src/core/fees.py` — Session-19 rewrite: Kalshi `fee_type` (one of 'quadratic'|'quadratic_with_maker_fees'|'flat') lives on the SERIES not the market; `quadratic` (most series) has ZERO maker fee. Polymarket.US uses uniform Θ×C×p×(1−p) banker's-rounded to $0.01 (Θ=+0.05 taker, −0.0125 maker rebate).
 - **Reconcile** at `src/core/reconcile.py` — Audit-23.16 critical fix: reads `position_fp` (V2 fixed-point string) from `/portfolio/positions`, NOT the deprecated `position` integer. Audit-23.18 additions: (a) `_backfill_missing_fills` ingests REST fills missing from local DB on every cycle (closes WS-gap class), (b) `bot_known_tickers` unions fills+orders tables so an orders-only ticker drift fires CRITICAL (KXWTI blind-spot), (c) `reconcile_orders` distinguishes filled-vs-cancelled via local fill lookup (no more zombie orders silently marked cancelled when they actually filled), (d) REST `/portfolio/fills` `action+side` convention is normalised to user-intent (REST `sell no` → bot stores `side=yes action=sell fill_price=yes_price_dollars`).
 - **News killswitch** at `src/live/news_killswitch.py` — Audit-23.16 tuning: `MIN_KEYWORD_MATCHES=2` (was 1) + 300s per-market alert cooldown. Cuts spurious cross-topic matches from ~55/hr to ~1-3/hr while preserving Mitts-Ofir target.
@@ -378,7 +378,10 @@ signal, the SignalAggregator's zero-capital filter drops it
   `PMQ_FORWARD_TEST_GATE_OVERRIDE` unset.
 - **lip_mm**: DISABLED + module_modes override to `paper` (audit-24
   P3 staging pattern preserves paper routing if re-enabled).
-- **cme_macro**: idle (FOMC-event-driven, sparse).
+- **cme_macro**: PAPER (audit-58 override in `logs/module_modes.json`).
+  FOMC-event-driven + sparse; was a live forward-test-ungated path until
+  audit-58 paper-gated it. Promote with `pmq clear-module-mode cme_macro`
+  once it has a FOMC track record.
 - **cross_venue_***: disabled (awaiting outcome_mappings.yaml).
 - **triangular_arb**: idle + module_modes override to `paper`
   (audit-25 NEW; needs 30 paper fills + positive CLV to promote).
@@ -455,6 +458,47 @@ MM earned $0 actual rebate at $100 bankroll" — not a test, but
 load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
+
+- **audit-58 (2026-06-01)** — FLB loss root-cause + 13-agent deep audit →
+  operational/clarity/dead-weight fixes. **~915 passing.** Bot is STOPPED
+  (operator `pmq stop`); on `main`.
+
+  **FLB loss root-caused (no code change to FLB):** live realised −$40.64 is
+  entirely **6 out-of-scope outlier markets** (golf outright, exact-score
+  conjunction, spot ladders, Fed word-mention, WTA upset) the Bürgi/Le
+  research never covered; ex-outliers FLB is **+$63.85 / 83% hit**. The
+  research HOLDS — it's a UNIVERSE-control bug. DECISION: switch the FLB
+  denylist → a structure-based ALLOWLIST (binary politics + binary sports
+  MATCH only; category alone is insufficient — KXWTAMATCH & KXATPMATCH are
+  both "Sports"). Plan: `notes/flb_universe_decision_2026-06-01.md`. The
+  recent extra cash drop = old lip_mm gas/model positions (opened pre-disable)
+  + the golf market settling — NOT a new trend (`notes/loss_attribution_*`).
+
+  **cme_macro paper-gated** — it was `forward_test_gated=False` +
+  `default_enabled=True` + no override = a LIVE, ungated autonomous order
+  path (dormant only because FOMC is sparse). Now paper-overridden in
+  `logs/module_modes.json`. **Only `flb_residual` trades real money now.**
+
+  **Operational fixes (the start/stop "big mess"):**
+  - **A1** Windows graceful stop: `proc.terminate()` was a HARD kill that
+    skipped `_shutdown()` → resting Kalshi maker orders left on the book.
+    Now spawns the runner in a new process group + stops via CTRL_BREAK_EVENT;
+    runner handles SIGBREAK → `_shutdown`. (HUMAN: validate a live stop cycle.)
+  - **A2** orphaned `logs/_runner.pid` could wedge restart (rc=87). Lockfile
+    now stores `pid:create_time` (reused-PID safe); `_clean_stale_lockfiles()`
+    sweeps on stop. **A5** force-kill is now a tree-kill (`/T`).
+  - **A3** STATE.md / `pmq status` now report **STOPPED** when the supervisor
+    isn't heartbeating (was frozen showing "running / PID NNNN / all normal").
+  - **A6** Linux pgrep pattern (stray space), **A7** moved-file alert (404),
+    **A8** ALERTS.md rotation (1.8 MB→tail), **A11** daily_report glob,
+    **A12** pm_reconcile docstring.
+
+  **Dead-weight removed:** `_page_kalshi_flb`, `_signed_pnl`, `_freshness_dot`,
+  orphan informed_flow_fader `.pyc`, weekly cross-venue autostart task. KEPT
+  (audit claims disproved on verification): `lip_predicted_vs_realized` (real
+  empty table, not phantom), cross_venue/retail_flow/iff_config (Tier-2 + live
+  tests), FLB-config constants (live-money strategy). Full punch-list +
+  deferred items: `notes/audit58_punchlist.md`.
 
 - **audit-57 (2026-05-31)** — Test-isolation fix + weather YES-leg
   conservatism + settlement-day forward-test gate + log-formatter P6.d fix
@@ -1029,46 +1073,6 @@ load-bearing for any LIP-related work).
   beyond the additive exclusion entries; weather remains paper-mode +
   structurally isolated (FLB excludes KXHIGH/KXLOW/KXRAIN; registry/
   runner wiring additive; `_init_strategies` untouched).
-
-  **FLB (LIVE money) — 3 exclusion gaps closed.** A read-only audit of
-  168 live FLB fills confirmed the exclusion mechanism works as a
-  FORWARD filter (every fill on a currently-excluded series predates
-  that series' addition) AND found three series being filled on live
-  money RIGHT NOW (open positions 2026-05-29) that are structural
-  sisters of already-excluded classes — the prefix was simply missing
-  (same whack-a-mole as audit-48). Added to `EXCLUDED_SERIES_PREFIXES`:
-  `KXINXU` (S&P 500 hourly index level ladder — sister of KXSPX),
-  `KXNBATEAMTOTAL` (sister of KXNBATOTAL/KXMLBTEAMTOTAL),
-  `KXNBAOVERTIME` (NBA in-play tail variance). FLB health otherwise
-  clean: 88% hit rate / net −$10.68 on 50 settled (tracks audit-49's
-  −$12.02; loss still dominated by now-excluded structural outliers),
-  no duplicate trade_ids, no zombie orders, smart cancel-replace
-  churn healthy post-audit-38. The mention markets (KXTRUMPMENTION
-  etc) and tennis MATCH markets remain INTENTIONALLY allowed.
-
-  **Weather Module 12 — integer-settlement discretization (calibration
-  fix).** Kalshi KXHIGH/KXLOW settle on the NWS daily climate report,
-  an INTEGER °F, but the posterior compared CONTINUOUS ensemble members
-  against the strike. This systematically under-counted YES on "≥X"
-  markets and over-counted on "<X" markets by up to ~0.5°F of mass at
-  the boundary. Fix (`_posterior`): shift the strike threshold by ½°F
-  so we compute `P(round(member) <op> strike)` reusing the existing
-  tested `prob_*` methods (no member re-binning). Temp-only; rain/snow/
-  wind keep continuous thresholds. Boundary semantics (≥ floor / < cap /
-  inclusive band) per the audit-50.3 live probe. Verified end-to-end
-  against the warm 82-member cache.
-
-  **Weather hygiene + future-builder clarity.** Deduped a copy-paste
-  `STATION_LATLON` in `gfs_ensemble.py` (now re-exports
-  `weather_config`'s single source of truth — real consumers already
-  imported from there). Added a `GOAL / VALIDATED vs NOT-VALIDATED /
-  ISOLATION-FROM-FLB` block to the strategy docstring so future
-  sessions see at a glance what's load-bearing vs. what the forward
-  test still needs to settle (unvalidated bias priors, untuned floors/
-  Kelly, single-variable scope). No FLB source touched beyond the
-  additive exclusion entries; weather remains paper-mode + structurally
-  isolated (FLB excludes KXHIGH/KXLOW/KXRAIN; registry/runner wiring
-  is additive; `_init_strategies` untouched).
 
 - **audit-50.3 (2026-05-29)** — Weather-ensemble operational soundness
   audit + dashboard reorganization. 820/820 passing (+8 new tests).

@@ -8,18 +8,33 @@ DESIGN CHOICE (not from research): stdlib sqlite3 directly, no SQLAlchemy.
 The project keeps dependencies tight (see config.py header). The DAO is
 small and the schema is fixed.
 
-Per CLAUDE.md Section H — no migrations for v1. Drop-and-recreate is fine.
+Schema evolution (audit-58 correction): the original "no migrations —
+drop-and-recreate is fine" stance no longer fully holds. SCHEMA_SQL is
+idempotent (CREATE TABLE IF NOT EXISTS) and adds columns via
+``_ensure_schema_columns``; there is also a real guarded ATOMIC rebuild
+migration for ``daily_pnl_kill_switch`` (audit-56c, see below) so an
+existing operator DB is upgraded in place, not dropped.
 
-Tables:
+Tables (regenerate from sqlite_master if this drifts):
 - fills              — every fill we recorded (real or simulated).
 - signals            — strategy signals before risk/exec.
 - orders             — orders we attempted to place (paper or real).
 - heartbeats         — runner heartbeat snapshots.
-- lip_predicted_vs_realized — for the LIP reconcile harness.
+- market_mids        — latest mid per market (MTM source).
+- market_resolutions — settlement results (REST + WS).
 - reconciliation     — runner vs Kalshi diffs.
 - config_snapshots   — every runner-startup config dump.
 - alerts             — alert log (Part 5 D7).
 - daily_pnl          — nightly rollup, one row per (date, module_id).
+- daily_pnl_kill_switch — per-(date, venue, mode) daily-loss accumulator.
+- risk_blocks        — risk-manager rejections (diagnostics).
+- backtest_fills     — fills from backtest runs (backtest_id-scoped).
+- pm_trades          — Polymarket.US trade records.
+- lip_estimates      — LIP shadow-rebate estimates (session-19).
+- lip_predicted_vs_realized — LEGACY/UNUSED: a LIP reconcile-harness table
+                       that exists in older DBs (0 rows) but is not written
+                       or read by current code. Harmless; left in place.
+- weather_forecasts  — weather_ensemble emission log (audit-50.2).
 """
 from __future__ import annotations
 

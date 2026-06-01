@@ -271,3 +271,29 @@ until B1 (user-fill ingestion via /v1/ws/private) is implemented.
 - Fixed 5 baseline kill_criteria test failures (day-of-week ISO-
   week-straddle in seed helpers; snap base to Monday). **571
   tests passing, 0 failures.**
+
+
+---
+
+## 2026-06-01 (audit-57 / audit-58) — operator decisions
+
+**FLB universe: denylist → ALLOWLIST (decision, not yet implemented).**
+Live FLB realised −$40.64 = 6 out-of-scope outlier markets (golf outright,
+exact-score conjunction, spot ladders, Fed mention, WTA upset). Ex-outliers
++$63.85 / 83%%. Research (Bürgi favorite-longshot is BINARY-only; Le: politics
+underconfident, weather/entertainment reversed) says FLB should trade a
+structure-based ALLOWLIST of binary politics + binary sports MATCH, not chase a
+denylist. Category alone insufficient (KXWTAMATCH & KXATPMATCH both "Sports").
+Plan: notes/flb_universe_decision_2026-06-01.md. Bot STOPPED until it lands.
+
+**cme_macro → paper (decision).** It was a live, forward-test-ungated
+autonomous order path (dormant only by sparse FOMC). Paper-overridden until it
+has a FOMC track record. ONLY flb_residual now trades real money.
+
+**weather_ensemble stays paper** — first settlements (+$76.69) were all ONE
+weather day ≈ 1 sample. Promotion now also gated on ≥10 distinct settlement
+days (audit-57). YES-leg conservatism shipped (1.5x edge floor + half-Kelly).
+
+**Operational hardening (audit-58):** Windows graceful stop (CTRL_BREAK),
+lockfile PID-reuse + stale-sweep, STATE.md STOPPED detection, ALERTS.md
+rotation, tree-kill. HUMAN to validate a live start/stop cycle.

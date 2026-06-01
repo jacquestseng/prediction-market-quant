@@ -1721,7 +1721,9 @@ class Runner:
             # kalshi-flb's LIP-style MM scanner; FLB's directional
             # one-shot use case doesn't need the same liquidity floor.
             # Adverse-selection defense lives in the spread cap (5¢)
-            # and excluded-series list (114 prefixes). A truly toxic
+            # and the excluded-series list (see flb_config.EXCLUDED_SERIES_PREFIXES;
+            # audit-58: an allowlist is the planned structural replacement).
+            # A truly toxic
             # market — informed seller, news pending — usually shows
             # either a wide spread (cap kicks in) or sits in an
             # excluded microstructure series. $20 keeps SOME volume
