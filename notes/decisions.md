@@ -366,3 +366,21 @@ docs). Suite 915 passing.
 **DEFERRED (documented, not bugs):** B1/B2/B5 live-money refactors, B3/A4
 start/stop CLI consolidation (validate audit-58 fixes first), C verify-first
 dead-code, B12 dashboard atomization.
+
+## 2026-06-01 — audit-59 operational command fixes
+
+Operator-reported: pmq start/restart won't start, stop does nothing,
+strategies shows "mixed", violations stale. Root causes + fixes:
+- **Start deadlock**: bot stopped across settlements → settled positions
+  (Kalshi K=0) lingered as phantom drift → startup-repair rc=86 refused
+  → start failed forever (stopped bot never ingests the settlements that
+  clear it). Fixed: startup_repair ingests settlements first + only blocks
+  on genuine open-market drift (K≠0). Settled drift (K=0) is non-blocking.
+  Cleared the live state (ingested settlements; 10→8 open positions).
+- **Process-match false positive** (audit-53 class): _list_supervisor_pids
+  matched any cmdline containing the module names → pmq stop killed unrelated
+  shells. Fixed to require `python* -m src.live.supervisor|runner`.
+- pmq stop says "already STOPPED" instantly when nothing runs.
+- pmq strategies shows `K:<mode>/PM:<mode>` for cross_venue (not "mixed").
+- metrics/report "errors" were just argparse usage prompts (need a
+  positional arg) — not bugs.

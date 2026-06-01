@@ -508,8 +508,23 @@ load-bearing for any LIP-related work).
     (informed_flow_fader, gfs_ensemble), stale pytest cache, dead log
     artifacts (STOP_FOR_USER.previous.md, _NO_FILLS_ALERT_FIRED.tmp), empty
     logs/{backtest,demo} dirs. Archived superseded 2026-06-01 forensic/handoff
-    notes → `notes/archive/`. Moved `notes/polymarket_setup.md` →
-    `docs/POLYMARKET_SETUP.md`.
+    notes → `notes/archive/` (notes/ root 11→6).
+  - **Operational command fixes (operator-reported start/stop/strategies/
+    violations issues):** (1) START DEADLOCK — a bot stopped across
+    settlements left settled positions (Kalshi K=0) as phantom drift, so
+    startup-repair returned rc=86 and `pmq start`/`restart` failed forever
+    (the stopped bot never ingested the settlements that would clear it).
+    Fix: startup_repair now ingests settlements before the drift check and
+    only BLOCKS on genuine open-market drift (K≠0); settled drift (K=0) is
+    benign/non-blocking. (2) PROCESS-MATCH false positive (audit-53 class) —
+    `_list_supervisor_pids` matched any command-line containing the module
+    names (shells, diagnostics, the operator's own `pmq` commands), so
+    `pmq stop` thought the bot was running, waited 30s, force-killed an
+    unrelated shell; now requires `python* -m src.live.supervisor|runner`.
+    (3) `pmq stop` reports "already STOPPED" instantly when nothing runs.
+    (4) `pmq strategies` shows `K:<mode>/PM:<mode>` for cross_venue instead
+    of opaque "mixed". `pmq violations` staleness was the same settled-
+    phantom root cause; cleared by the settlement ingest (10→8 positions).
   - **news_killswitch KEPT (deliberately, overriding the "delete news"
     request):** the assessment found it is a LOAD-BEARING live safety net
     (Mitts-Ofir insider-flow defense, fail-open, on FLB's critical order
