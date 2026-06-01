@@ -1,26 +1,26 @@
-"""Pin the audit-32 cap-raise values + the rationale.
+"""Pin the production cap values + the rationale.
 
-Pre-audit-32 (audit-24 P9.1):  5% / 15% / 25% / 10%  — 5 concurrent slots.
-Audit-32 (2026-05-23):         5% / 20% / 35% / 10%  — 7 concurrent slots.
+audit-24 P9.1:           5% / 15% / 25% / 10%  — 5 concurrent slots.
+audit-32 (2026-05-23):   5% / 20% / 35% / 10%  — 7 concurrent slots.
+audit-59 (2026-06-01):   5% / 15% / 25% / 10%  — REVERTED to P9.1.
 
 This test pins the PRODUCTION default values defined in
-`src.core.config.Settings`. Tests run with a fixture (`conftest.py`
-`_reset_env`) that explicitly sets env-vars to the old values for
-test isolation, so this test instantiates a Settings object directly
+`src.core.config.Settings`. It instantiates a Settings object directly
 to inspect the dataclass defaults rather than reading settings_from_env.
 
-Why these numbers (audit-32 Kelly math):
-  - per_event 5% = 1/10 of single-trade full Kelly. UNCHANGED.
-    Per-trade tail risk is preserved; sizing logic is identical.
-  - per_module 35% = 7 concurrent slots × 5% per_event.
-    Aggregate Kelly fraction = 0.7 × full Kelly = 91% of full-Kelly
-    long-run growth rate (vs 75% at the old 25% cap; +21% growth).
-  - per_category 20% = 4 concurrent same-category trades. Still
-    < per_module so it binds and forces diversification, but
-    accommodates Sports-heavy days without false-binding.
-  - daily_loss 10% UNCHANGED. Tail risk cap kicks in identically.
+Why these numbers (audit-59 revert — see src/core/config.py rationale):
+  - per_event 5% = 1/10 of single-trade full Kelly. UNCHANGED across
+    every regime — per-trade tail risk is identical, and this is what
+    bounded each of the 6 audit-58 outlier losers to <= ~5% equity.
+  - per_module 25% = 5 concurrent slots × 5% per_event. Tighter than
+    audit-32's 35% (7 slots): FLB is net-negative live + unproven, and
+    the audit-59 allowlist now constrains its universe, so aggregate
+    concentration is tightened back to the conservative P9.1 level.
+  - per_category 15% = 3 concurrent same-category trades. Still
+    < per_module so it binds and forces diversification.
+  - daily_loss 10% UNCHANGED.
 
-Natural ordering preserved: per_event (5) < per_category (20) < per_module (35).
+Natural ordering preserved: per_event (5) < per_category (15) < per_module (25).
 """
 from __future__ import annotations
 
@@ -35,9 +35,9 @@ if PROJECT_ROOT not in sys.path:
 
 def test_production_caps_match_audit_32_values():
     """The defaults defined on the Settings dataclass must match the
-    audit-32 calibration. If a future tuning lowers per_module below
-    25% or raises per_event above 5%, this test trips and the author
-    has to update the rationale comment block."""
+    audit-59 calibration (reverted to audit-24 P9.1). If a future tuning
+    changes per_event/per_category/per_module, this test trips and the
+    author has to update the rationale comment block."""
     # Import after sys.path setup. We instantiate a Settings with the
     # minimum required args; everything else falls back to dataclass
     # defaults — which is exactly what we want to inspect.
@@ -55,16 +55,15 @@ def test_production_caps_match_audit_32_values():
         "Single-trade tail risk is the floor; do NOT raise without "
         "increasing daily_loss too."
     )
-    assert s.per_category_cap_pct == 0.20, (
-        "per_category at 20% allows 4 concurrent same-category slots "
-        "(audit-32). Must stay STRICTLY LESS than per_module so it "
-        "still binds and forces diversification."
+    assert s.per_category_cap_pct == 0.15, (
+        "per_category at 15% allows 3 concurrent same-category slots "
+        "(audit-59 revert to P9.1). Must stay STRICTLY LESS than "
+        "per_module so it still binds and forces diversification."
     )
-    assert s.per_module_cap_pct == 0.35, (
-        "per_module at 35% targets 7 concurrent slots × 5% per_event "
-        "= 0.7 × full Kelly aggregate (audit-32). Below 25% degrades "
-        "to old-design 5-slot regime; above 40% exits fractional-Kelly "
-        "safety band given n=35 settled live trades."
+    assert s.per_module_cap_pct == 0.25, (
+        "per_module at 25% targets 5 concurrent slots × 5% per_event "
+        "(audit-59 revert to P9.1). Re-widen to 35% only with a proven "
+        "net-positive FLB edge over n>=100 settled live trades."
     )
 
 
@@ -105,9 +104,9 @@ def test_concurrent_slots_at_full_per_event_cap():
         bankroll_usd=Decimal("1000"),
     )
     slots = s.per_module_cap_pct / s.per_event_cap_pct
-    assert 6 < slots <= 8, (
-        f"per_module / per_event = {slots:.1f} slots. Audit-32 "
-        f"targets ~7; outside [7±1] means a calibration drift."
+    assert 4 <= slots <= 6, (
+        f"per_module / per_event = {slots:.1f} slots. Audit-59 "
+        f"targets ~5 (P9.1); outside [5±1] means a calibration drift."
     )
 
 

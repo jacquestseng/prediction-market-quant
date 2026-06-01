@@ -112,32 +112,30 @@ class Settings:
 
     # Module sizing caps (overridable via env: KALSHI_CAP_*_PCT).
     #
-    # Audit-32 (2026-05-23) re-tune for FLB-only deployment. The
-    # audit-24 P9.1 values (5% / 15% / 25%) targeted ~5 concurrent
-    # events, but the bot was actually finding 6-7 events at a time
-    # — the per-module cap was binding at ~94% for days on end and
-    # capital wouldn't free up until multi-week positions settled.
-    # Without more concurrent slots, the n>=100 settled-fills bar
-    # required to statistically justify any cap-raise was
-    # unreachable (chicken-and-egg).
+    # Audit-59 (2026-06-01) REVERTED audit-32's widening (5/20/35) back to
+    # the audit-24 P9.1 values (5/15/25). Rationale: the audit-32 widening
+    # was predicated on FLB being a proven edge worth more concurrent
+    # slots; the audit-58 forensic showed FLB is net-NEGATIVE live
+    # (-$40.64) and at distance-to-kill=1, and the audit-59 structural
+    # allowlist now constrains FLB to research-backed binary series only.
+    # With the universe tighter and the edge unproven, tighter aggregate
+    # concentration is the conservative posture (operator decision,
+    # 2026-06-01; the FLB forensic explicitly suggested this if going
+    # allowlist — notes/flb_continue_here.md task 5).
     #
-    # The new values are derived in CLAUDE.md audit-32 (Kelly math:
-    # per-event 5% = 1/10 single-trade Kelly stays UNCHANGED — the
-    # per-trade conservatism is preserved. Per-module 35% = 7
-    # concurrent slots at 1/10 Kelly each = 0.7 × full Kelly
-    # aggregate, ~91% of full-Kelly long-run growth vs 75% at the
-    # old 25% cap. Per-category 20% preserves the "tighter than
-    # per_module so it binds" invariant). Tail risk is bounded by
-    # the daily-loss kill switch at 10% regardless of per-module
-    # value, so the structural worst-case-day is unchanged.
+    # per_event 5% is UNCHANGED (= 1/10 single-trade full Kelly) — it is
+    # what bounded every one of the 6 outlier losers to <= ~5% equity, and
+    # per-trade tail risk is identical across both cap regimes. Only the
+    # aggregate caps tighten: per_category 20->15 (4->3 same-category
+    # slots), per_module 35->25 (7->5 concurrent slots). daily_loss stays
+    # 10%. Natural ordering preserved: per_event (5) < per_category (15)
+    # < per_module (25) so each cap binds in some scenario.
     #
-    # Natural ordering preserved: per_event (5) < per_category (20)
-    # < per_module (35). Revert to audit-24 P9.1 values
-    # (5 / 15 / 25) when a 2nd live module activates so cross-
-    # module concentration stays bounded.
+    # Re-widen to 5/20/35 only with a proven FLB edge (net-positive CLV
+    # over n>=100 settled live) AND a documented capital-availability need.
     per_event_cap_pct: float = 0.05
-    per_category_cap_pct: float = 0.20
-    per_module_cap_pct: float = 0.35
+    per_category_cap_pct: float = 0.15
+    per_module_cap_pct: float = 0.25
 
     # Avellaneda-Stoikov gamma (risk aversion). 0.1 is the starter value
     # specified in CLAUDE.md Section E.
@@ -338,18 +336,13 @@ def load_settings(*, override_mode: Optional[RunMode] = None) -> Settings:
         rate_limit_tier=os.environ.get("KALSHI_RATE_TIER", "basic"),
         # Audit-33 (2026-05-23): the env-var fallbacks here MUST mirror
         # the Settings dataclass defaults, otherwise load_settings()
-        # silently downgrades the production caps. Pre-audit-33 the
-        # fallbacks were stale at audit-24 P9.1 values (0.15 / 0.25)
-        # while the dataclass defaults were already audit-32 (0.20 /
-        # 0.35), so the running bot at audit-32 time was actually at
-        # 5/15/25, not the documented 5/20/35. test_audit_32_caps
-        # passed because it instantiated Settings(...) directly,
-        # bypassing load_settings. The deeper-audit shipped a guard
-        # test (test_load_settings_matches_dataclass_defaults) that
-        # catches future drift.
+        # silently downgrades the production caps. The deeper-audit
+        # shipped a guard test (test_load_settings_matches_dataclass_defaults)
+        # that catches future drift. Audit-59 (2026-06-01): reverted to
+        # 5/15/25 alongside the dataclass defaults (kept in lockstep).
         per_event_cap_pct=float(os.environ.get("KALSHI_CAP_EVENT_PCT", "0.05")),
-        per_category_cap_pct=float(os.environ.get("KALSHI_CAP_CATEGORY_PCT", "0.20")),
-        per_module_cap_pct=float(os.environ.get("KALSHI_CAP_MODULE_PCT", "0.35")),
+        per_category_cap_pct=float(os.environ.get("KALSHI_CAP_CATEGORY_PCT", "0.15")),
+        per_module_cap_pct=float(os.environ.get("KALSHI_CAP_MODULE_PCT", "0.25")),
         as_gamma=float(os.environ.get("AS_GAMMA", "0.1")),
         kelly_fraction=float(os.environ.get("KELLY_FRACTION", "0.25")),
         log_level=os.environ.get("LOG_LEVEL", "INFO"),

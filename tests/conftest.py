@@ -84,16 +84,13 @@ def _reset_env(monkeypatch):
     # tests are insulated from operator overrides in .env.
     monkeypatch.setenv("KALSHI_MODE", "paper")
     monkeypatch.setenv("POLYMARKET_MODE", "paper")
-    # Audit-40 (2026-05-24): updated to audit-32 production caps
-    # (5/20/35/10). Pre-fix the conftest pinned to audit-24 P9.1 values
-    # (5/15/25/10), so any new cap-related test that didn't explicitly
-    # override would inherit OLD caps while production runs new ones.
-    # The audit-33 P1 test_load_settings_matches_dataclass_defaults
-    # works around this by popping these env-vars; future tests should
-    # match production by default.
+    # Audit-59 (2026-06-01): reverted to audit-24 P9.1 production caps
+    # (5/15/25/10) — see src/core/config.py rationale. Kept in lockstep
+    # with the dataclass defaults + env fallbacks so tests match
+    # production by default (the audit-33 drift-guard test asserts this).
     monkeypatch.setenv("KALSHI_CAP_EVENT_PCT", "0.05")
-    monkeypatch.setenv("KALSHI_CAP_CATEGORY_PCT", "0.20")
-    monkeypatch.setenv("KALSHI_CAP_MODULE_PCT", "0.35")
+    monkeypatch.setenv("KALSHI_CAP_CATEGORY_PCT", "0.15")
+    monkeypatch.setenv("KALSHI_CAP_MODULE_PCT", "0.25")
     monkeypatch.setenv("KALSHI_DAILY_LOSS_PCT", "0.10")
     # Audit-23.13: the dashboard's _normalise_mode and _per_venue_modes
     # call load_dotenv(override=True) on every request to pick up
