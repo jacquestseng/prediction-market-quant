@@ -1368,8 +1368,8 @@ def cmd_strategies(args) -> int:
           f"POLYMARKET_MODE={s.polymarket_mode}")
     print()
     print(f"{'module_id':32s}  {'venue':12s}  {'cap':>5s}  "
-          f"{'mode':9s}  status")
-    print("-" * 90)
+          f"{'mode':16s}  status")
+    print("-" * 96)
     for m in ALL_MANIFESTS:
         status_parts = []
         if m.module_id in disabled:
@@ -1380,11 +1380,15 @@ def cmd_strategies(args) -> int:
             status_parts.append("observe-only (capital=0)")
         if not status_parts:
             status_parts.append("active")
-        # Effective mode for this module on its primary venue
+        # Effective mode for this module on its primary venue.
+        # Audit-59: cross_venue modules trade BOTH venues, so show the
+        # explicit per-venue modes (e.g. "K:live/PM:paper") instead of the
+        # opaque "mixed" placeholder that read as a bug. (These modules are
+        # disabled scaffolds today; the label is informational.)
         venue_default = (
             s.mode if m.venue_kind == "kalshi"
             else s.polymarket_mode if m.venue_kind == "polymarket"
-            else "mixed"  # cross_venue uses both
+            else f"K:{s.mode}/PM:{s.polymarket_mode}"
         )
         eff = overrides.get(m.module_id, venue_default)
         eff_label = (
@@ -1393,7 +1397,7 @@ def cmd_strategies(args) -> int:
         )
         print(f"{m.module_id:32s}  {m.venue_kind:12s}  "
               f"{m.default_capital_allocation:.2f}   "
-              f"{eff_label:9s}  {' · '.join(status_parts)}")
+              f"{eff_label:16s}  {' · '.join(status_parts)}")
         print(f"{'':32s}  {m.description[:88]}")
         print()
     print("Legend: cap=default_capital_allocation · "
@@ -2924,6 +2928,19 @@ def cmd_stop(args) -> int:
     import time
     from src.live.supervisor import SHUTDOWN_SENTINEL_PATH
 
+    # Audit-59: if nothing is running, say so plainly instead of writing
+    # a sentinel and claiming a "graceful exit" (the old behavior printed
+    # success on an already-stopped bot, which read as "stop does nothing").
+    if not _supervisor_running():
+        try:
+            SHUTDOWN_SENTINEL_PATH.unlink()
+        except OSError:
+            pass
+        _clean_stale_lockfiles()
+        print("[pmq stop] bot is already STOPPED (no supervisor/runner "
+              "process running). Nothing to do.")
+        return 0
+
     SHUTDOWN_SENTINEL_PATH.parent.mkdir(parents=True, exist_ok=True)
     SHUTDOWN_SENTINEL_PATH.write_text(
         datetime.now(timezone.utc).isoformat(), encoding="utf-8",
@@ -2960,10 +2977,21 @@ def cmd_stop(args) -> int:
     return 1
 
 
+# Audit-59: match ONLY real python supervisor/runner processes.
+#   1. `$_.Name -like 'python*'` excludes shells (bash/pwsh) and the
+#      `pmq` CLI invocations that merely MENTION these module names in
+#      their command-line text — the false-positive that made
+#      `_supervisor_running()` return True when the bot was stopped, so
+#      `pmq stop` waited 30s and force-killed an unrelated shell, and the
+#      "already stopped" fast-path never fired (audit-53 self-match class).
+#   2. `-m src.live.supervisor` / `-m src.live.runner` matches the actual
+#      module invocation, NOT the dashboard (`-m src.live.project_dashboard`)
+#      and NOT `python -c "...src.live.runner..."` diagnostics.
 _PS_FIND_PROCS = (
     "Get-CimInstance Win32_Process  | "
-    "Where-Object { $_.CommandLine -like '*src.live.supervisor*' "
-    "-or $_.CommandLine -like '*src.live.runner*' }  | "
+    "Where-Object { $_.Name -like 'python*' -and ( "
+    "$_.CommandLine -like '*-m src.live.supervisor*' "
+    "-or $_.CommandLine -like '*-m src.live.runner*' ) }  | "
     "Select-Object -ExpandProperty ProcessId"
 )
 
@@ -2974,6 +3002,10 @@ def _list_supervisor_pids() -> list[int]:
     Windows uses ``Get-CimInstance Win32_Process`` (the modern PowerShell
     replacement for the deprecated WMIC tool — wmic was removed in
     Win11 24H2). Linux/macOS use pgrep. Empty list on any error.
+
+    Audit-59: matches only python processes running the supervisor/runner
+    MODULE (``-m src.live.supervisor`` / ``-m src.live.runner``), never a
+    shell or CLI that merely references the module names as text.
     """
     import subprocess
     pids: list[int] = []
@@ -2996,7 +3028,10 @@ def _list_supervisor_pids() -> list[int]:
             # Audit-58 A6: anchored regex, no stray space (was
             # "src.live.(supervisor |runner)" — the trailing space meant the
             # supervisor branch never matched, so Linux stop couldn't find it).
-            ["pgrep", "-f", r"src\.live\.(supervisor|runner)"],
+            # Audit-59: require the `-m ` module-invocation prefix so a shell
+            # that merely references the module name as text doesn't match
+            # (mirrors the Windows Name='python*' + '-m' fix).
+            ["pgrep", "-f", r"-m\s+src\.live\.(supervisor|runner)\b"],
             capture_output=True, text=True, timeout=5,
         )
         if out.returncode != 0:

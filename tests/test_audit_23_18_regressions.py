@@ -500,10 +500,12 @@ class _FakeKalshiClient:
         resting: Optional[list[dict]] = None,
         fills: Optional[list[dict]] = None,
         positions: Optional[list[dict]] = None,
+        settlements: Optional[list[dict]] = None,
     ):
         self._resting = resting or []
         self._fills = fills or []
         self._positions = positions or []
+        self._settlements = settlements or []
         self.cancelled_ids: list[str] = []
 
     async def get(self, path: str, params: Optional[dict] = None):
@@ -513,6 +515,8 @@ class _FakeKalshiClient:
             return {"fills": self._fills}
         if path == "/portfolio/positions":
             return {"market_positions": self._positions}
+        if path == "/portfolio/settlements":  # audit-59
+            return {"settlements": self._settlements}
         raise AssertionError(f"Unexpected client.get path: {path}")
 
     async def cancel_order(self, order_id: str) -> None:
@@ -594,8 +598,36 @@ def test_startup_repair_refuses_on_unrecoverable_drift():
     )
     summary = asyncio.run(run_startup_repair(client))
     assert summary["position_drift_rows"] >= 1
+    assert summary["blocking_drift_rows"] >= 1
     assert summary["ok"] is False
     assert "KXUNRECOVERED-1" in summary["sample_drift"]
+
+
+def test_startup_repair_settled_drift_is_non_blocking():
+    """Audit-59: a position that CLOSED on Kalshi while the bot was
+    stopped (Kalshi shows 0, local book still shows a qty) is benign —
+    it must NOT block startup (otherwise a stopped bot can never restart:
+    it never ingests the settlement that would clear the drift). Only
+    drift where Kalshi still holds a non-zero position blocks."""
+    import asyncio
+    from src.core.startup_repair import run_startup_repair
+
+    # Bot has a live long position; Kalshi shows the market is now flat
+    # (it settled/closed while we were stopped). No /settlements row for
+    # it (tests the k==0 reclassification independent of ingest).
+    _insert_fill_raw(
+        ticker="KXSETTLEDWHILESTOPPED-1", module="flb_residual",
+        action="buy", side="yes", qty=16, fill_price="0.84",
+        ts="2026-05-30T12:00:00Z", trade_id="settled-stop-1",
+    )
+    client = _FakeKalshiClient(
+        resting=[], fills=[], positions=[], settlements=[],
+    )
+    summary = asyncio.run(run_startup_repair(client))
+    assert summary["position_drift_rows"] >= 1, summary
+    assert summary["blocking_drift_rows"] == 0, summary
+    # NON-blocking → the supervisor will start the runner.
+    assert summary["ok"] is True, summary
 
 
 def _insert_fill_raw(

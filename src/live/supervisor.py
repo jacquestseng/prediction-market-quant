@@ -1612,8 +1612,10 @@ def main() -> int:
             print(
                 f"[supervisor] startup-repair: cancelled={_summary['cancelled']} "
                 f"ingested_fills={_summary['ingested_fills']} "
+                f"settlements_ingested={_summary.get('settlements_ingested', 0)} "
                 f"orders_resolved={_summary['orders_resolved']} "
                 f"drift_rows={_summary['position_drift_rows']} "
+                f"(blocking={_summary.get('blocking_drift_rows', 0)}) "
                 f"ok={_summary['ok']}",
                 flush=True,
             )
@@ -1622,8 +1624,12 @@ def main() -> int:
                 try:
                     _stop.write_text(
                         f"# Startup-repair refused to proceed\n\n"
-                        f"Post-repair position drift remains: "
-                        f"{_summary['position_drift_rows']} ticker(s). "
+                        f"GENUINE open-market position drift remains on "
+                        f"{_summary.get('blocking_drift_rows', _summary['position_drift_rows'])} "
+                        f"ticker(s) — Kalshi still shows a non-zero position "
+                        f"the bot's local book disagrees with (NOT a "
+                        f"settled-while-stopped position; those are now "
+                        f"auto-resolved by the settlement-ingest step).\n\n"
                         f"Sample: {_summary['sample_drift']}\n\n"
                         f"The supervisor will not start the runner until "
                         f"this is resolved. Investigate via:\n\n"

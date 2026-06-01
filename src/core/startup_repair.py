@@ -138,8 +138,14 @@ async def run_startup_repair(
             order is cancelled. Disable in dev when investigating
             stale-state scenarios.
         refuse_on_drift: when True (default), `summary['ok']` is
-            False if any position-drift remains after repair. The
-            supervisor inspects this and refuses to spawn the runner.
+            False if BLOCKING position-drift remains after repair — i.e.
+            drift on a market Kalshi still shows a non-zero position for
+            (a genuine open-market divergence). Audit-59: drift where
+            Kalshi shows ZERO (a position that closed/settled while the
+            bot was stopped) is NON-blocking — it's resolved by the
+            settlement-ingest step + the runtime reconcile loop, and a
+            closed market can't be re-traded. The supervisor inspects
+            `summary['ok']` and refuses to spawn the runner when False.
 
     Returns:
         {
@@ -158,7 +164,9 @@ async def run_startup_repair(
         "cancel_failures": 0,
         "ingested_fills": 0,
         "orders_resolved": 0,
+        "settlements_ingested": 0,   # audit-59
         "position_drift_rows": 0,
+        "blocking_drift_rows": 0,    # audit-59: drift on still-OPEN markets
         "sample_drift": "",
     }
 
@@ -237,9 +245,43 @@ async def run_startup_repair(
     post_count = _count_submitted_live()
     summary["orders_resolved"] = max(0, pre_count - post_count)
 
-    # E. Position drift check. After backfill, the bot's view should
-    # match Kalshi REST. Any remaining drift is a real divergence the
-    # operator must investigate.
+    # D.5 (audit-59). Ingest settlements BEFORE the drift check. When the
+    # bot is stopped across a settlement, the position closes on Kalshi
+    # (REST shows 0) but the local fills-based book still shows the old
+    # qty — `list_positions(include_closed=False)` only drops a ticker
+    # once a `market_resolutions` row exists for it (positions.py: a row
+    # with `market_result` is bucketed "resolved", not "open"). Without
+    # this step the settled position lingers as phantom drift, the drift
+    # check below sets ok=False, and the supervisor refuses to start —
+    # a DEADLOCK (stopped bot never ingests settlements, so `pmq start`
+    # fails forever). Ingesting here resolves settled-while-stopped
+    # positions so they drop out of the book and stop blocking start.
+    # Idempotent; the runtime settlements pipeline keeps doing this.
+    try:
+        from src.core.settlements import ingest_settlements
+        summary["settlements_ingested"] = await ingest_settlements(client)
+    except Exception as exc:
+        summary["settlements_ingested"] = 0
+        logger.warning(
+            "startup_repair_settlement_ingest_failed",
+            extra={"error": f"{type(exc).__name__}: {exc}"},
+        )
+
+    # E. Position drift check. After backfill + settlement ingest, the
+    # bot's view should match Kalshi REST.
+    #
+    # Audit-59: only GENUINE open-market divergence blocks startup. A row
+    # where Kalshi shows a NON-ZERO position the bot disagrees with (incl.
+    # the dangerous "bot is flat but Kalshi holds a real position" case,
+    # k!=0/bot=0) is a real divergence → refuse. A row where Kalshi shows
+    # ZERO (k=0/bot!=0) means the position already CLOSED on the venue
+    # (settled/expired) and the local DB just hasn't resolved it yet —
+    # benign for trading (a closed market has no orderbook; the bot can't
+    # re-trade it, and FLB holds to settlement anyway). Those are logged
+    # but DO NOT block start; the runtime settlement/reconcile pipeline
+    # finalises their P&L. This is the belt-and-suspenders for the edge
+    # where a settlement hasn't posted to /portfolio/settlements yet at
+    # the moment D.5 runs.
     try:
         positions_data = await client.get(
             "/portfolio/positions", params={"limit": 500}
@@ -262,19 +304,39 @@ async def run_startup_repair(
         bot_pos = _live_position_book()
         all_tickers = set(kalshi_pos) | set(bot_pos)
         drift_rows: list[tuple[str, int, int]] = []
+        blocking_rows: list[tuple[str, int, int]] = []
         for t in all_tickers:
             k = kalshi_pos.get(t, 0)
             b = bot_pos.get(t, 0)
             if k != b:
                 drift_rows.append((t, k, b))
+                if k != 0:
+                    # Kalshi still holds a position the bot disagrees on
+                    # (or the bot is unaware of a real position) → block.
+                    blocking_rows.append((t, k, b))
         summary["position_drift_rows"] = len(drift_rows)
+        summary["blocking_drift_rows"] = len(blocking_rows)
         if drift_rows:
             sample = ", ".join(
                 f"{t}: K={k} bot={b}" for t, k, b in drift_rows[:3]
             )
             summary["sample_drift"] = sample
-            if refuse_on_drift:
-                summary["ok"] = False
+        settled_only = drift_rows and not blocking_rows
+        if settled_only:
+            logger.warning(
+                "startup_repair_settled_drift_nonblocking",
+                extra={
+                    "n_settled_drift": len(drift_rows),
+                    "sample": summary["sample_drift"],
+                },
+            )
+        if blocking_rows and refuse_on_drift:
+            # Real open-market divergence — refuse, and report the
+            # blocking sample (not the benign settled rows).
+            summary["sample_drift"] = ", ".join(
+                f"{t}: K={k} bot={b}" for t, k, b in blocking_rows[:3]
+            )
+            summary["ok"] = False
     except Exception as exc:
         # Drift check failure is a soft warning — don't refuse to start
         # over a network blip. The 5-min reconcile cycle will catch any
