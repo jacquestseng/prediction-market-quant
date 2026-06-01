@@ -177,9 +177,20 @@ def test_polymarket_orders_unaffected_by_kalshi_status():
     )
 
 
+def _write_fresh_health(monkeypatch):
+    """Audit-58 A3: _diagnose() now reports STOPPED first if the supervisor
+    isn't heartbeating. These pause tests assume the bot IS running, so seed
+    a fresh health.json (mocked stale-check passes)."""
+    from src.live import state_writer
+    monkeypatch.setattr(state_writer, "_supervisor_health",
+                        lambda: {"ts": "fresh", "supervisor_uptime_seconds": 3600,
+                                 "runner_uptime_seconds": 3600, "runner_pid": 123})
+
+
 def test_state_writer_diagnose_shows_kalshi_pause(monkeypatch, tmp_path):
     """STATE.md's 'read nothing else today' line surfaces the pause
     window so the operator doesn't waste time chasing 'why no fills'."""
+    _write_fresh_health(monkeypatch)
     # Insert a heartbeat row whose raw_json reports trading_active=False
     from src.core import db
     raw = json.dumps({
@@ -204,12 +215,13 @@ def test_state_writer_diagnose_shows_kalshi_pause(monkeypatch, tmp_path):
     )
 
 
-def test_state_writer_diagnose_shows_exchange_pause_only():
+def test_state_writer_diagnose_shows_exchange_pause_only(monkeypatch):
     """exchange_active=False with trading_active=True is the rare
     intensive-pause state observed live on 2026-05-21. _diagnose must
     surface this — pre-fix it only fired on trading_active=False and
     silently passed through this case, leaving the operator without a
     'no fills is expected' explanation."""
+    _write_fresh_health(monkeypatch)
     from src.core import db
     db.insert_heartbeat(
         mode="paper",
@@ -232,9 +244,10 @@ def test_state_writer_diagnose_shows_exchange_pause_only():
     )
 
 
-def test_state_writer_diagnose_normal_when_trading_active():
+def test_state_writer_diagnose_normal_when_trading_active(monkeypatch):
     """When trading_active=True (steady state), the maintenance diagnostic
     must not trip — leaves the line for other diagnostics or 'all good'."""
+    _write_fresh_health(monkeypatch)
     from src.core import db
     db.insert_heartbeat(
         mode="paper",
@@ -255,6 +268,30 @@ def test_state_writer_diagnose_normal_when_trading_active():
     assert "paused" not in msg.lower(), (
         f"trading_active=True must not trigger pause diagnostic; got: {msg!r}"
     )
+
+
+def test_state_writer_diagnose_reports_stopped_when_health_stale(monkeypatch):
+    """Audit-58 A3: when the supervisor isn't heartbeating (stale/absent
+    health.json), _diagnose() must say STOPPED — not 'all normal' against
+    stale data. This was the operator-confusing bug: STATE.md kept showing
+    'running / PID NNNN' after `pmq stop`."""
+    from src.live import state_writer
+    # Force a stale/empty health payload (the real stopped-bot condition).
+    monkeypatch.setattr(state_writer, "_supervisor_health", lambda: {})
+    msg = state_writer._diagnose()
+    assert "STOPPED" in msg, f"_diagnose() must report STOPPED; got: {msg!r}"
+
+
+def test_health_is_stale_detects_old_timestamp():
+    """The freshness check: a >180s-old health.json ts is stale; a fresh one
+    is not."""
+    from datetime import datetime, timezone, timedelta
+    from src.live import state_writer
+    fresh = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
+    old = (datetime.now(timezone.utc) - timedelta(seconds=600)).isoformat()
+    assert state_writer._health_is_stale({"ts": old}) is True
+    assert state_writer._health_is_stale({"ts": fresh}) is False
+    assert state_writer._health_is_stale({}) is True  # missing ts
 
 
 def test_kalshi_exchange_status_helper_defaults_to_active():

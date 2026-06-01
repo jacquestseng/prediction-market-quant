@@ -70,13 +70,43 @@ def _paper_session_days() -> int:
     return len(days)
 
 
+# Audit-58 A3: health.json is written by the supervisor heartbeat (~60s).
+# If it is older than this, the supervisor is NOT running (operator did
+# `pmq stop`, or it crashed) and its PID/uptime/"running" fields are stale
+# lies. Treat a stale file as "no health" so STATE.md / `pmq status` report
+# STOPPED instead of frozen-"all normal". 3× the 60s heartbeat = 180s.
+HEALTH_STALE_AFTER_SECONDS = 180
+
+
+def _health_is_stale(health: dict) -> bool:
+    """True if health.json's timestamp is older than HEALTH_STALE_AFTER_SECONDS
+    (or missing/unparseable) → the supervisor is not currently alive."""
+    ts = health.get("ts")
+    if not ts:
+        return True
+    try:
+        from datetime import datetime as _dt
+        age = (datetime.now(timezone.utc) - _dt.fromisoformat(ts)).total_seconds()
+        return age > HEALTH_STALE_AFTER_SECONDS
+    except Exception:
+        return True
+
+
 def _supervisor_health() -> dict:
+    """Return the supervisor health payload, or {} if missing/stale.
+
+    Audit-58 A3: a stale file (supervisor not heartbeating) returns {} so
+    every consumer (render header, _diagnose, uptime/PID lines) correctly
+    treats the bot as STOPPED rather than rendering dead PID/uptime as live."""
     if not HEALTH_PATH.exists():
         return {}
     try:
-        return json.loads(HEALTH_PATH.read_text(encoding="utf-8"))
+        h = json.loads(HEALTH_PATH.read_text(encoding="utf-8"))
     except Exception:
         return {}
+    if _health_is_stale(h):
+        return {}
+    return h
 
 
 def _open_position_count() -> int:
@@ -354,6 +384,15 @@ def _diagnose() -> str:
     if (PROJECT_ROOT / "STOP_FOR_USER.md").exists():
         return ("⛔ STOP_FOR_USER.md exists — open it and resolve before "
                 "anything else.")
+
+    # Audit-58 A3: if the supervisor isn't heartbeating, the bot is STOPPED.
+    # Say so plainly instead of evaluating downstream checks against stale
+    # data and concluding "✅ All systems normal" while nothing is running.
+    if not _supervisor_health():
+        return ("⏹  Bot STOPPED — supervisor not heartbeating (no fresh "
+                "health.json). No trading is happening. Run `pmq start` to "
+                "resume, or this is expected if you stopped it intentionally.")
+
     breached = [c for c in _kill_criteria_summary() if c["breached"]]
     if breached:
         names = ", ".join(c["module_id"] for c in breached)
@@ -465,11 +504,23 @@ def render() -> str:
             f"(scheduled maintenance — Thursdays 3-5 AM ET)"
         )
     lines.append(f"- **Polymarket.US mode**: {pm_label}")
-    lines.append(f"- **Runner PID**: `{pid}`")
-    lines.append(f"- **Supervisor uptime**: `{_format_age(uptime_s)}`")
-    if runner_uptime_s > 0:
-        lines.append(f"- **Current runner uptime**: `{_format_age(runner_uptime_s)}`")
-    lines.append(f"- **Restarts last hour**: `{n_restarts}` / 10 cap")
+    # Audit-58 A3: explicit process state. `health` is {} when the
+    # supervisor isn't heartbeating (stopped/crashed), so don't render a
+    # stale PID/uptime as if the bot were live.
+    if health:
+        lines.append(f"- **Process**: ✅ running")
+        lines.append(f"- **Runner PID**: `{pid}`")
+        lines.append(f"- **Supervisor uptime**: `{_format_age(uptime_s)}`")
+        if runner_uptime_s > 0:
+            lines.append(
+                f"- **Current runner uptime**: `{_format_age(runner_uptime_s)}`"
+            )
+        lines.append(f"- **Restarts last hour**: `{n_restarts}` / 10 cap")
+    else:
+        lines.append(
+            "- **Process**: ⏹ STOPPED (supervisor not heartbeating; figures "
+            "below are last-known, not live)"
+        )
     lines.append(f"- **Balance**: {balance_str}")
     lines.append(f"- **Open positions**: {n_open}")
     if ws_age is not None:
