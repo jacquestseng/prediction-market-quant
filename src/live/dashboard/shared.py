@@ -1544,14 +1544,9 @@ def _md_to_html(md: str) -> str:
 # ---- Page builders -------------------------------------------------------
 
 
-def _freshness_dot(seconds_old: Optional[float]) -> str:
-    if seconds_old is None:
-        return '<span class="fresh-dot dead"></span>'
-    if seconds_old < 120:
-        return '<span class="fresh-dot"></span>'
-    if seconds_old < 600:
-        return '<span class="fresh-dot stale"></span>'
-    return '<span class="fresh-dot dead"></span>'
+# Audit-58 C: _freshness_dot removed — dead helper with zero callers (the
+# freshness pill is rendered inline elsewhere). The CSS classes it referenced
+# (fresh-dot / .stale / .dead) are still used by the inline renderer.
 
 
 def _last_heartbeat(*, mode_filter: Optional[str] = None) -> Optional[dict]:

@@ -8970,15 +8970,9 @@ def _page_research(_query: dict | None = None) -> str:
     return _layout("Research", body, active_path="/research")
 
 
-def _page_kalshi_flb(_query: dict | None = None) -> str:
-    audit = PROJECT_ROOT / "notes" / "kalshi_flb_deep_audit.md"
-    if not audit.exists():
-        return _layout("kalshi-flb deep audit",
-                       '<div class="text-gray-500">no deep audit on disk</div>',
-                       active_path="/kalshi-flb")
-    return _layout("kalshi-flb deep audit",
-                   _md_to_html(audit.read_text(encoding="utf-8")),
-                   active_path="/kalshi-flb")
+# Audit-58 C: _page_kalshi_flb removed — dead route handler. The /kalshi-flb
+# route maps to _page_performance_drill("flb_residual") (see the route table),
+# not this function; nothing referenced it.
 
 
 

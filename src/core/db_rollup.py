@@ -49,20 +49,10 @@ from src.core.db import cursor, get_conn, upsert_daily_pnl
 from src.core.pnl import realised_pnl_per_fill as _realised_pnl  # noqa: E402
 
 
-# Legacy export kept for backwards compatibility — old call sites that
-# import _signed_pnl from this module continue to work but receive a
-# settlement-unaware "cash at fill" number. Prefer _realised_pnl above.
-def _signed_pnl(action: str, side: str, qty: int, fill_price: Decimal, fee: Decimal) -> Decimal:
-    """**Deprecated** — pre-audit-3.1 cash-flow-at-fill formula.
-
-    Returns the cash that moved at the moment of fill (negative for
-    buys, positive for sells, minus fee). NOT realised P&L. Kept for
-    any external caller still wired to it; the rollup itself uses
-    ``_realised_pnl`` against market_resolutions.
-    """
-    notional = fill_price * Decimal(qty)
-    sign = Decimal(-1) if action == "buy" else Decimal(1)
-    return sign * notional - fee
+# Audit-58 C: the deprecated `_signed_pnl` (pre-audit-3.1 cash-at-fill formula)
+# was removed — it had zero callers in src or tests. All realised-P&L flows
+# through `_realised_pnl` (src.core.pnl.realised_pnl_per_fill), the single
+# source of truth.
 
 
 def realised_by_day(

@@ -68,24 +68,11 @@ Write-Host "registered scheduled task '$TaskName'." -ForegroundColor Green
 # `_fedwatch_refresh_loop` (see src/live/runner.py). The standalone
 # scheduled task is no longer needed — removed.
 
-# ---- Weekly cross-venue mapping discovery -----------------------------
-# Auto-promotes high-confidence cross-venue mappings via the structural
-# matcher. Sunday 06:00 UTC.
-$MapTaskName = "pmq discover mappings"
-$MapAction = New-ScheduledTaskAction `
-    -Execute $PY `
-    -Argument "-m tools.discover_outcome_mappings --from-structural --auto-promote" `
-    -WorkingDirectory $ROOT
-$MapTrigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At 06:00
-Register-ScheduledTask `
-    -TaskName $MapTaskName `
-    -Action $MapAction `
-    -Trigger $MapTrigger `
-    -Settings $Settings `
-    -Principal $Principal `
-    -Description "Weekly structural cross-venue mapping discovery (Sunday 06:00)." `
-    -Force | Out-Null
-Write-Host "registered scheduled task '$MapTaskName' (weekly Sunday 06:00)." -ForegroundColor Green
+# Audit-58 C: the weekly "pmq discover mappings" cross-venue task was removed.
+# Cross-venue (Modules 7/8/9) is inert and outcome_mappings.yaml is empty, so
+# the task ran `discover_outcome_mappings --auto-promote` weekly and produced
+# nothing forever (auto-promote on a dead pipeline is also needless risk).
+# Re-add it when cross-venue is unblocked (outcome_mappings.yaml populated).
 Write-Host ""
 Write-Host "Verify with:"
 Write-Host "  Get-ScheduledTask -TaskName '$TaskName'"
