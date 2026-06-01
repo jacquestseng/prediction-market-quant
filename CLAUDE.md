@@ -457,15 +457,29 @@ load-bearing for any LIP-related work).
 ### Recent audits (most recent first)
 
 - **audit-57 (2026-05-31)** — Test-isolation fix + weather YES-leg
-  conservatism + settlement-day forward-test gate + read-only dashboard
-  correctness audit. **897 passing, deterministic AND under random seed 1**
-  (`pytest tests/` defaults to sorted order via `pytest.ini`; `-p randomly`
-  opts in). Shipped on branch `audit-57-test-isolation` (test-isolation →
-  weather conservatism → settlement-day gate → docs); `main` untouched.
-  A one-off `test_log_lint` failure (3 pre-existing mixed-mode
-  `logs/paper/session_*.jsonl` files) was cleared by deleting those 3
-  files; a full `pytest tests/` run creates NO new corrupt files, so the
-  suite does NOT pollute logs (no conftest log-redirect needed).
+  conservatism + settlement-day forward-test gate + log-formatter P6.d fix
+  + read-only dashboard correctness audit. **899 passing, deterministic
+  AND under random seeds 1/777/2024** (`pytest tests/` defaults to sorted
+  order via `pytest.ini`; `-p randomly` opts in). Shipped on branch
+  `audit-57-test-isolation`; `main` untouched.
+
+  **Log-formatter P6.d corruption fix** (the recurring `test_log_lint`
+  failure — root-caused, not a stale-file fluke). `logging._JsonFormatter`
+  let an `extra={...}` value OVERWRITE the session fields it had already
+  set. `mode` is the P6.d audit anchor (every line in a paper session MUST
+  read `mode=paper`), but `venues/kalshi.py` logged `mode_violation_blocked`
+  with `extra={"mode": settings.mode}`; when a backtest VenueClient shared
+  the root logger, those records clobbered `mode=paper`→`mode=backtest` in
+  the on-disk paper session file → corrupt audit trail + intermittent lint
+  failure. Same class as audit-43's `extra={"module"/"msg"}` but one layer
+  deeper (silent JSON corruption, not a KeyError, so the audit-43 guard
+  missed it). Fix: the formatter relocates a colliding extra key to
+  `extra_<key>` (session anchor now uncorruptable); kalshi reports
+  `attempted_mode`; runner drops 3 redundant `extra` mode keys; +2
+  regression tests (formatter-overwrite + no-bare-extra-mode) with the
+  scan ignoring comments. Two pre-existing corrupt operator session logs
+  were repaired in place (offending value moved to `extra_mode`,
+  non-destructive).
 
   **Test isolation — real pre-existing bug fixed.** Added
   `pytest-randomly` (pinned in requirements.txt); it shuffles test order
