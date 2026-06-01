@@ -62,6 +62,7 @@ from src.strategies.flb_config import (
     lifecycle_multiplier,
     tier_from_ttc_hours,
 )
+from src.core.sizing import kelly_contracts  # audit-59 B1: shared Kelly sizing
 
 
 # Backwards-compatibility shim for the older band-based call sites used by
@@ -817,12 +818,13 @@ class FLBResidualStrategy(Strategy):
                 bankroll = 0.0
             price_f = float(quote_price)
             edge_f = max(0.0, float(fav_edge_lo_after_fee))
-            if bankroll > 0 and 0 < price_f < 1.0 and edge_f > 0:
-                f_star = edge_f / (1.0 - price_f)
-                sized_fraction = (
-                    f_star * float(self.kelly_fraction) * float(kelly_mult)
-                )
-                n = max(1, int(bankroll * sized_fraction / price_f))
+            # Audit-59 B1: shared fractional-Kelly sizing (src/core/sizing.py),
+            # golden-test-pinned. Returns None on degenerate inputs.
+            n = kelly_contracts(
+                bankroll=bankroll, edge=edge_f, price=price_f,
+                kelly_fraction=self.kelly_fraction, kelly_mult=kelly_mult,
+            )
+            if n is not None:
                 # Per-ticker headroom: subtract already-filled +
                 # outstanding so we never desire past the ticker cap.
                 ticker_cap = self._per_ticker_cap_contracts()

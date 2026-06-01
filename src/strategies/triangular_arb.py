@@ -47,6 +47,7 @@ from src.core.domain import (
     Signal,
 )
 from src.core.strategy_manifest import StrategyManifest
+from src.core.sizing import kelly_contracts  # audit-59 B1: shared Kelly sizing
 from src.strategies.base import Strategy
 from src.strategies.flb_config import lifecycle_multiplier
 from src.strategies.triangular_arb_config import (
@@ -395,20 +396,13 @@ class TriangularArbStrategy(Strategy):
             conf_raw = float(underprice) / 0.06  # 0.06 = 6¢ saturation
             conf = max(0.30, min(0.95, conf_raw))
             # Per-leg desired_size (Kelly off per_leg_edge × lifecycle).
-            desired_size: int | None = None
+            # Audit-59 B1: shared fractional-Kelly sizing (golden-pinned).
+            # Returns None on degenerate inputs (= the old guard's else).
             price_f = float(quote_price)
-            if (
-                bankroll_f > 0
-                and edge_f > 0
-                and 0 < price_f < 1.0
-            ):
-                f_star = edge_f / (1.0 - price_f)
-                sized_fraction = (
-                    f_star * KELLY_FRACTION * float(kelly_mult)
-                )
-                desired_size = max(1, int(
-                    bankroll_f * sized_fraction / price_f
-                ))
+            desired_size: int | None = kelly_contracts(
+                bankroll=bankroll_f, edge=edge_f, price=price_f,
+                kelly_fraction=KELLY_FRACTION, kelly_mult=kelly_mult,
+            )
             signals.append(Signal(
                 module_id=self.module_id,
                 market_ticker=m.ticker,

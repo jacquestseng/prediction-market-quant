@@ -210,6 +210,7 @@ from typing import Callable, Iterable, Optional
 
 from src.core.domain import MIN_TICK, Market, OrderBookSnapshot, Signal
 from src.core.fees import maker_fee_per_contract
+from src.core.sizing import kelly_contracts  # audit-59 B1: shared Kelly sizing
 from src.data.ensemble_forecast import (
     EnsembleForecast,
     EnsembleProvider,
@@ -971,15 +972,15 @@ class WeatherEnsembleStrategy(Strategy):
                 bankroll = 0.0
             price_f = float(quote_price)
             edge_f = float(edge_net)
-            if bankroll > 0 and 0 < price_f < 1.0 and edge_f > 0:
-                f_star = edge_f / (1.0 - price_f)
-                # Audit-57: half-Kelly on the YES band-buy leg (the
-                # empirically-losing direction); NO fades keep full Kelly.
-                yes_kelly_mult = WEATHER_YES_KELLY_MULT if side == "yes" else 1.0
-                sized_fraction = (
-                    f_star * float(self.kelly_fraction) * yes_kelly_mult
-                )
-                n = max(1, int(bankroll * sized_fraction / price_f))
+            # Audit-57: half-Kelly on the YES band-buy leg (the empirically-
+            # losing direction); NO fades keep full Kelly.
+            yes_kelly_mult = WEATHER_YES_KELLY_MULT if side == "yes" else 1.0
+            # Audit-59 B1: shared fractional-Kelly sizing (golden-pinned).
+            n = kelly_contracts(
+                bankroll=bankroll, edge=edge_f, price=price_f,
+                kelly_fraction=self.kelly_fraction, kelly_mult=yes_kelly_mult,
+            )
+            if n is not None:
                 ticker_cap = self._per_ticker_cap_contracts()
                 already = 0
                 if self.position_fn is not None:
