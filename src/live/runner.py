@@ -5795,13 +5795,25 @@ class Runner:
 
 
 def _install_sigint(runner: Runner) -> None:
-    """Install handlers for graceful shutdown on SIGINT and SIGTERM
-    (CLAUDE.md G10)."""
+    """Install handlers for graceful shutdown on SIGINT, SIGTERM, and
+    (Windows) SIGBREAK (CLAUDE.md G10).
+
+    Audit-58 A1: SIGBREAK is how a Windows graceful stop reaches a
+    backgrounded runner — `proc.terminate()` is a HARD kill on Windows
+    (skips _shutdown → resting Kalshi maker orders never cancelled). The
+    supervisor now spawns the runner in a new process group and sends
+    CTRL_BREAK_EVENT on stop; this handler turns that into request_stop()
+    so _shutdown() (cancel resting orders, flush DB, write STATE.md) runs."""
+    _names = {
+        getattr(os_signal, "SIGINT", None): "SIGINT",
+        getattr(os_signal, "SIGTERM", None): "SIGTERM",
+        getattr(os_signal, "SIGBREAK", None): "SIGBREAK",
+    }
     def handler(signum, frame):  # type: ignore[no-untyped-def]
-        sig_name = "SIGINT" if signum == os_signal.SIGINT else "SIGTERM"
+        sig_name = _names.get(signum, f"signal {signum}")
         print(f"\n[runner] {sig_name} — shutting down ...", flush=True)
         runner.request_stop()
-    for sig_attr in ("SIGINT", "SIGTERM"):
+    for sig_attr in ("SIGINT", "SIGTERM", "SIGBREAK"):
         sig = getattr(os_signal, sig_attr, None)
         if sig is None:
             # Windows: SIGTERM doesn't exist. Note for diagnostics.

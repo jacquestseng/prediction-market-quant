@@ -156,8 +156,22 @@ async def _terminate_runner_gracefully(
     """
     if proc.returncode is not None:
         return proc.returncode
+    # Audit-58 A1: deliver a GRACEFUL stop signal the runner can act on.
+    # On Windows, proc.terminate() is TerminateProcess() — a hard kill that
+    # skips the runner's SIGBREAK handler and _shutdown() (resting Kalshi
+    # maker orders would be left on the book). Because we spawned the runner
+    # in its own process group (CREATE_NEW_PROCESS_GROUP), we can send it
+    # CTRL_BREAK_EVENT, which its _install_sigint SIGBREAK handler turns into
+    # a clean request_stop(). On POSIX, proc.terminate() (SIGTERM) already
+    # reaches the runner's handler.
     try:
-        proc.terminate()
+        if sys.platform == "win32":
+            try:
+                os.kill(proc.pid, signal.CTRL_BREAK_EVENT)
+            except (ValueError, OSError, AttributeError):
+                proc.terminate()  # fallback: hard kill if CTRL_BREAK fails
+        else:
+            proc.terminate()
     except ProcessLookupError:
         return proc.returncode or 0
     try:
@@ -701,10 +715,19 @@ async def _runner_lifecycle() -> None:
             return
 
         print(f"[supervisor] launching runner (mode={os.environ.get('KALSHI_MODE','paper')})", flush=True)
+        # Audit-58 A1: on Windows, spawn the runner in its OWN process group
+        # so the supervisor can deliver CTRL_BREAK_EVENT to it for a GRACEFUL
+        # stop (otherwise proc.terminate() is a hard kill → _shutdown never
+        # runs → resting Kalshi maker orders are left on the book). On POSIX
+        # this is a no-op (SIGTERM already reaches the child).
+        _spawn_kwargs = {}
+        if sys.platform == "win32":
+            _spawn_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         proc = await asyncio.create_subprocess_exec(
             *RUNNER_CMD,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
+            **_spawn_kwargs,
         )
         _ACTIVE_PROC = proc
         restart_history.append(time.monotonic())
