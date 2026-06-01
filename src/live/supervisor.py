@@ -320,7 +320,7 @@ async def _check_no_fills_drought() -> None:
     produced zero fills in the last 6 hours during US business hours.
 
     Wired from `_emit_health` per session-7 zero-fills diagnosis
-    (notes/zero_fills_diagnosis.md). The 2-day silent fill drought
+    (notes/archive/zero_fills_diagnosis.md). The 2-day silent fill drought
     that motivated this diagnostic was invisible because the
     supervisor only watches restart count and clean-exit code; a
     runner can be perfectly healthy by those signals while emitting
@@ -396,7 +396,7 @@ async def _check_no_fills_drought() -> None:
         f"Zero fills in the last {DROUGHT_HOURS}h during US business "
         f"hours. Common causes: dormant watchlist (check "
         f"watchlist_pool log line), WS dead, all strategies disabled. "
-        f"See notes/zero_fills_diagnosis.md.",
+        f"See notes/archive/zero_fills_diagnosis.md.",
     )
     try:
         sentinel.parent.mkdir(parents=True, exist_ok=True)
@@ -1312,7 +1312,7 @@ async def _runner_lifecycle() -> None:
         # `runner_max_seconds_reached` near the end. Python on Windows
         # reports os._exit(-1) as 4294967295 which historically tripped
         # the runner_crash alert on every clean periodic restart.
-        # See notes/zero_fills_diagnosis.md (P1.2).
+        # See notes/archive/zero_fills_diagnosis.md (P1.2).
         clean_restart = _is_clean_max_seconds_exit(rc)
         if clean_restart:
             print(

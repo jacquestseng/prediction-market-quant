@@ -89,11 +89,16 @@ def _trailing_pnl_mean_std(*, days: int = 14) -> tuple[float, float]:
 
 
 def _paper_session_days() -> int:
-    """Distinct calendar days represented in logs/paper/."""
+    """Distinct calendar days represented in logs/paper/.
+
+    Audit-58 A11: glob only ``session_*.jsonl`` — iterating the whole
+    directory also counted ``fills_*.jsonl`` and other artifacts, inflating
+    the paper-runway day count. Mirrors the fix already in state_writer.py
+    and weekly_report.py (daily_report was missed)."""
     if not LOGS_PAPER_DIR.exists():
         return 0
     days = set()
-    for p in LOGS_PAPER_DIR.iterdir():
+    for p in LOGS_PAPER_DIR.glob("session_*.jsonl"):
         try:
             ts = p.stat().st_mtime
             d = datetime.fromtimestamp(ts, tz=timezone.utc).date()

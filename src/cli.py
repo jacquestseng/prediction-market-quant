@@ -2991,7 +2991,10 @@ def _list_supervisor_pids() -> list[int]:
         return pids
     try:
         out = subprocess.run(
-            ["pgrep", "-f", "src.live.(supervisor |runner)"],
+            # Audit-58 A6: anchored regex, no stray space (was
+            # "src.live.(supervisor |runner)" — the trailing space meant the
+            # supervisor branch never matched, so Linux stop couldn't find it).
+            ["pgrep", "-f", r"src\.live\.(supervisor|runner)"],
             capture_output=True, text=True, timeout=5,
         )
         if out.returncode != 0:

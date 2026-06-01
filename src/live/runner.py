@@ -974,7 +974,7 @@ class Runner:
         # placeholder.
         self._lip_incentives: dict[str, dict] = {}
         # Counters for heartbeat. Per session-7 zero-fills diagnosis
-        # (notes/zero_fills_diagnosis.md): without book/trade/signal
+        # (notes/archive/zero_fills_diagnosis.md): without book/trade/signal
         # counters, a quiet overnight session and a broken pipeline
         # look identical from the log. These let the operator (and
         # the no-fills supervisor alert) distinguish "markets are
@@ -1407,7 +1407,7 @@ class Runner:
     async def _build_watchlist(self) -> None:
         """Refresh LIP eligibility, pick the top N highest-volume markets.
 
-        Diagnosis from notes/zero_fills_diagnosis.md (session 7):
+        Diagnosis from notes/archive/zero_fills_diagnosis.md (session 7):
         previously this method probed only 60 LIP tickers (1.3% of the
         ~4,611-ticker universe) in hash-randomised order, and a subset
         of paper sessions ended up sampling only dormant long-tail

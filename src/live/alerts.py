@@ -122,17 +122,55 @@ def is_snoozed(code: str) -> bool:
     return until is not None and _time.monotonic() < until
 
 
+# Audit-58 A8: ALERTS.md is a write-only human trail (the dashboard reads
+# alerts from the DB, not this file). Without rotation it grew unbounded
+# (observed 1.8 MB). Keep a bounded tail: when the file exceeds
+# ALERTS_MD_MAX_BYTES, drop the oldest lines and keep the most recent
+# ALERTS_MD_KEEP_BYTES worth.
+ALERTS_MD_MAX_BYTES = 1_000_000   # rotate when over ~1 MB
+ALERTS_MD_KEEP_BYTES = 250_000    # keep the most recent ~250 KB of lines
+
+_ALERTS_MD_HEADER = (
+    "# Alerts log\n\nAppend-only record of alerts raised by "
+    "prediction-market-quant. Most-recent at bottom. Auto-trimmed to the "
+    "recent tail (see ALERTS_MD_MAX_BYTES); full history is in the DB "
+    "`alerts` table.\n\n"
+)
+
+
+def _maybe_rotate_alerts_md() -> None:
+    """Keep-tail rotation: if ALERTS_FILE is too big, retain only the most
+    recent ~ALERTS_MD_KEEP_BYTES of lines (rounded to a line boundary)."""
+    try:
+        if not ALERTS_FILE.exists():
+            return
+        if ALERTS_FILE.stat().st_size <= ALERTS_MD_MAX_BYTES:
+            return
+        data = ALERTS_FILE.read_text(encoding="utf-8", errors="replace")
+        tail = data[-ALERTS_MD_KEEP_BYTES:]
+        # Drop a possibly-partial first line so the tail starts clean.
+        nl = tail.find("\n")
+        if nl != -1:
+            tail = tail[nl + 1:]
+        ALERTS_FILE.write_text(
+            _ALERTS_MD_HEADER
+            + "_(older entries trimmed; see DB `alerts` table for full "
+            "history)_\n\n" + tail,
+            encoding="utf-8",
+        )
+    except OSError:
+        pass  # best-effort; never let log rotation break alerting
+
+
 def _append_alerts_md(*, severity: str, code: str, message: str) -> None:
-    """Append-only log so the dashboard can render history. Per CLAUDE.md D7."""
+    """Append a line to the human-readable trail (CLAUDE.md D7), with
+    keep-tail rotation (audit-58 A8)."""
     ts = datetime.now(timezone.utc).isoformat()
     line = f"- {ts} [{severity.upper()}] {code}: {message}\n"
     ALERTS_FILE.parent.mkdir(parents=True, exist_ok=True)
     if not ALERTS_FILE.exists():
-        ALERTS_FILE.write_text(
-            "# Alerts log\n\nAppend-only record of every alert raised by "
-            "prediction-market-quant. Most-recent at bottom.\n\n",
-            encoding="utf-8",
-        )
+        ALERTS_FILE.write_text(_ALERTS_MD_HEADER, encoding="utf-8")
+    _maybe_rotate_alerts_md()
     with open(ALERTS_FILE, "a", encoding="utf-8") as fh:
         fh.write(line)
 

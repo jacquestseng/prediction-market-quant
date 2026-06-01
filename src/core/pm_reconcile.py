@@ -2,17 +2,20 @@
 session-13 R1).
 
 Mirrors the Kalshi-side `src/core/reconcile.py` shape but targets
-Polymarket.US. Two reads per cycle (every 6h):
+Polymarket.US. Audit-58 A12: this docstring previously claimed PM
+position/order reconciliation was OMITTED — that is stale. All THREE
+reconcilers below are implemented and wired into ``reconcile_pm_loop``
+(called from the runner). Each cycle (every 6h) does three reads:
 
-1. ``GET /v1/account/balances`` — buyingPower vs internal cash. We
-   record a baseline on cold-start; on subsequent cycles we compare
-   bot-tracked PM cash vs PM-reported and alert on drift > $0.50.
+1. ``reconcile_pm_balance`` — ``GET /v1/account/balances`` buyingPower vs
+   internal cash. Baseline on cold-start; thereafter alert on drift > $0.50.
 
-2. PM has no ``/v1/orders`` GET endpoint exposed in our client (read
-   surface is order-book + balances only as of session-13). We omit
-   the position/order reconciliation that the Kalshi version does and
-   document the gap; future work: extend ``PolymarketClient`` with a
-   positions / open-orders read so this loop can do per-ticker drift.
+2. ``reconcile_pm_open_orders`` — compares PM-reported resting orders vs the
+   bot's local ``orders`` table; alerts on orders PM has that the bot doesn't
+   (and vice-versa).
+
+3. ``reconcile_pm_positions`` — compares PM-reported per-ticker positions vs
+   the bot's local position book; alerts on per-ticker drift.
 
 Gating:
 - Runs ONLY when ``POLYMARKET_MODE == 'live'``. PM has no demo
