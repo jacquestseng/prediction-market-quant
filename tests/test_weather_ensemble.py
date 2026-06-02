@@ -445,6 +445,38 @@ def test_nowcast_ignored_for_future_day_market(monkeypatch):
     assert len(sigs) == 1 and sigs[0].side == "no"  # ensemble, not obs
 
 
+def test_dispersion_calibration_deflates_overconfident_band_posterior():
+    """Audit-60: EMOS variance-inflation deflates a too-tight ensemble's
+    over-confident narrow-band posterior; preserves the mean; only widens
+    spread; leaves non-temperature variables untouched."""
+    from datetime import date
+    from src.data.ensemble_forecast import EnsembleForecast
+    from src.strategies.weather_ensemble import _calibrated_forecast
+    # Under-dispersed ensemble: 40 members tightly around 89.93 (σ ≈ 0.12).
+    members = tuple(89.93 + 0.4 * (i / 40 - 0.5) for i in range(40))
+    fc = EnsembleForecast(station="KMSY", valid_date=date(2026, 6, 3),
+                          variable="high_f", members=members,
+                          issued_at=NOW, providers=("test",))
+    raw_band = fc.prob_between(90 - 0.5, 91 + 0.5)
+    assert raw_band > 0.95, f"raw tight ensemble should be over-confident: {raw_band}"
+    cal = _calibrated_forecast(fc, "high_f", lead_days=1.0)
+    cal_band = cal.prob_between(90 - 0.5, 91 + 0.5)
+    assert cal_band < 0.5, f"calibration must deflate the band posterior: {cal_band}"
+    assert abs(cal.mean - fc.mean) < 0.05, "mean must be preserved"
+    assert cal.stdev > fc.stdev, "calibration must only WIDEN spread"
+    # Non-temperature variable: untouched (returned unchanged).
+    assert _calibrated_forecast(fc, "rain_in", 1.0) is fc
+
+
+def test_dispersion_sigma_floor_monotonic_bounded():
+    """Audit-60: the lead-time sigma floor is non-decreasing and bounded
+    to the literature-grounded [2.0, 4.5]°F daily-Tmax forecast-error range."""
+    from src.strategies.weather_config import dispersion_sigma_floor_f as floor
+    vals = [floor(d) for d in (0, 1, 2, 3, 4, 5, 10)]
+    assert vals == sorted(vals), "floor must be non-decreasing in lead time"
+    assert min(vals) >= 2.0 and max(vals) <= 4.5
+
+
 def test_preferred_markets_uses_raw_strike(monkeypatch):
     """Audit-51: a market whose strike lives ONLY in Market.raw (ticker
     suffix unparseable) must still be admitted to the universe — it was

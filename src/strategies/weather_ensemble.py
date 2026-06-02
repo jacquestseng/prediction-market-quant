@@ -236,6 +236,9 @@ from src.strategies.weather_config import (
     POSTERIOR_MAX_ENSEMBLE_SPREAD_F,
     POSTERIOR_MIN_ENSEMBLE_SPREAD_F,
     POSTERIOR_TAIL_FLOOR,
+    ENABLE_DISPERSION_CALIBRATION,
+    DISPERSION_INFLATION_FACTOR,
+    dispersion_sigma_floor_f,
     QUOTE_REFRESH_SECONDS,
     WEATHER_YES_EDGE_FLOOR_MULT,
     WEATHER_YES_KELLY_MULT,
@@ -789,12 +792,18 @@ class WeatherEnsembleStrategy(Strategy):
         # NWS point forecast retail uses. A blown-out ensemble (members
         # spread > POSTERIOR_MAX_ENSEMBLE_SPREAD_F) means model
         # disagreement is too high; the posterior is unreliable.
-        spread = fc.stdev
+        spread = fc.stdev  # RAW model spread — gates + logging use this.
         if wt.variable in ("high_f", "low_f"):
             if spread < POSTERIOR_MIN_ENSEMBLE_SPREAD_F:
                 return ()
             if spread > POSTERIOR_MAX_ENSEMBLE_SPREAD_F:
                 return ()
+
+        # Audit-60: EMOS dispersion calibration (see _calibrated_forecast).
+        # Inflate the under-dispersed member spread to the calibrated
+        # effective sigma BEFORE the nowcast fold + posterior, so a too-tight
+        # ensemble can no longer claim near-certainty on a 2°F band.
+        fc = _calibrated_forecast(fc, wt.variable, ttr_days)
 
         # Audit-52: T+0 NOWCAST fold-in. For a market settling on the
         # CURRENT station-local day, the realized daily extreme is already
@@ -1045,7 +1054,11 @@ class WeatherEnsembleStrategy(Strategy):
                 edge=float(edge),
                 edge_floor=float(edge_floor),
                 ensemble_mean=float(fc.mean),
-                ensemble_stdev=float(fc.stdev),
+                # Audit-60: log the RAW model spread (captured pre-inflation),
+                # not the calibration-inflated fc.stdev — so the reliability
+                # diagnostic recomputes calibration from the true model spread
+                # without double-counting the inflation.
+                ensemble_stdev=float(spread),
                 ensemble_n_members=fc.n_members,
                 bias_correction=float(bias),
                 providers=",".join(fc.providers),
@@ -1167,6 +1180,54 @@ def _posterior(fc: EnsembleForecast, wt: WeatherTicker) -> Optional[float]:
     else:
         return None
     return _clamp_posterior(raw)
+
+
+def _calibrated_forecast(fc, variable: str, lead_days: float):
+    """Audit-60: EMOS dispersion calibration — return ``fc`` with its member
+    spread inflated to the calibrated effective sigma
+    ``max(DISPERSION_INFLATION_FACTOR * raw_stdev, dispersion_sigma_floor_f(lead))``.
+
+    WHY: a raw finite multi-model ensemble is systematically UNDER-DISPERSED
+    for 2m temperature (Gneiting 2005). Our own reliability check showed the
+    raw posterior claiming 0.85–0.98 on narrow "between" bands that realized
+    YES ~0–1% of the time, with predicted EV ~19× realized CLV. Widening the
+    spread to a realistic effective sigma deflates those over-confident
+    posteriors (verified: a 0.12°F-spread ensemble on a 2°F band drops from
+    1.00 → ~0.22). Linear scaling about the mean preserves the mean (and
+    shape/skew); it ONLY widens spread, so it can only move a posterior
+    toward 0.5 — never inflate an edge.
+
+    Applied to temperature variables only (Gaussian-like); precip/wind are
+    non-Gaussian and would need a different family. Static literature-grounded
+    factor+floor for now; the documented upgrade is a per-station NGR fit
+    (bias a+b·mean, variance c+d·var) once ≥ MIN_NGR_TRAIN_DAYS settled days
+    of (forecast, observed) history accumulate — this helper is the seam
+    where that fit plugs in. Returns ``fc`` unchanged when calibration is
+    off, the variable is non-temperature, the ensemble is degenerate, or the
+    raw spread already exceeds the target."""
+    if not (ENABLE_DISPERSION_CALIBRATION and variable in ("high_f", "low_f")):
+        return fc
+    raw = fc.stdev
+    if raw <= 1e-6:
+        return fc
+    target = max(
+        DISPERSION_INFLATION_FACTOR * raw,
+        dispersion_sigma_floor_f(lead_days),
+    )
+    if target <= raw:
+        return fc
+    scale = target / raw
+    mu = fc.mean
+    inflated = tuple(mu + scale * (m - mu) for m in fc._corrected())
+    # bias already baked into _corrected() → carry bias_correction=0
+    return _replace_forecast(fc, members=inflated, bias_correction=0.0)
+
+
+def _replace_forecast(fc, **changes):
+    """dataclasses.replace for EnsembleForecast (module-level so the
+    calibration helper doesn't depend on a local import)."""
+    from dataclasses import replace as _r
+    return _r(fc, **changes)
 
 
 def _clamp_posterior(p: float) -> float:

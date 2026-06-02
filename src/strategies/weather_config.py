@@ -528,6 +528,62 @@ becomes ambiguous; the strategy already filters at MAX_TIME_TO_RESOLUTION
 but spread-based gating is a robust secondary filter."""
 
 
+# ---- Audit-60: ensemble dispersion calibration (EMOS variance-inflation) ----
+#
+# WHY: a raw finite multi-model ensemble is systematically UNDER-DISPERSED
+# for 2m temperature (Gneiting et al. 2005, MWR; the single most-reproduced
+# result in the post-processing literature). Our OWN reliability check
+# confirmed it pathologically: narrow "between" band markets returned
+# posteriors of 0.85–0.98 that realized YES ~0–1% of the time, and the
+# strategy's predicted EV (+$0.35/ct) was ~19× its realized CLV (+$0.02/ct)
+# — i.e. the raw posterior massively over-states edge. Two independent
+# external studies agree the RAW ensemble fraction barely beats the market;
+# the edge is in CALIBRATION + selection, not raw forecasting.
+#
+# THE FIX (EMOS variance-inflation step): widen the ensemble member spread
+# to a calibrated effective sigma BEFORE computing the threshold-crossing
+# posterior, so a too-tight ensemble can't claim 0.98 on a 2°F band. This
+# is the STATIC, literature-grounded stand-in for a per-station NGR fit's
+# variance term. It is NOT tuned to our 2-day sample (that would overfit
+# noise); the inflation factor sits mid-range of the documented 1.2–1.6×
+# under-dispersion, and the floor reflects documented daily-Tmax forecast
+# RMSE (~2°F at T+1 rising to ~3.5–4°F by T+5).
+#
+# UPGRADE PATH (think-ahead): once >= MIN_NGR_TRAIN_DAYS distinct settled
+# days of (forecast_mean, forecast_stdev, observed) history accumulate,
+# replace the static (factor, floor) with a per-station NGR fit
+# (mean a+b*ens_mean, var c+d*ens_var) over a NGR_TRAIN_WINDOW_DAYS rolling
+# window — and add isotonic recalibration of model->market probabilities
+# (CalibShi reported 14.8x ECE improvement on KXHIGHNY). The reliability
+# diagnostic (`analytics.weather_reliability_breakdown`) is the surface to
+# validate that fit before it goes live. Weather stays PAPER until then.
+ENABLE_DISPERSION_CALIBRATION: bool = True
+DISPERSION_INFLATION_FACTOR: float = 1.4
+"""Multiply the raw ensemble stdev by this (mid-range of the documented
+1.2–1.6× under-dispersion). The EFFECTIVE sigma is
+``max(FACTOR * raw_stdev, dispersion_sigma_floor_f(lead_days))``."""
+DISPERSION_SIGMA_FLOOR_BASE_F: float = 2.0
+DISPERSION_SIGMA_FLOOR_PER_DAY_F: float = 0.6
+DISPERSION_SIGMA_FLOOR_MAX_F: float = 4.5
+MIN_NGR_TRAIN_DAYS: int = 20
+"""Distinct settled days required before a per-station NGR fit replaces the
+static inflation (Gneiting's canonical window is ~40 days; we gate the
+FIT on >= 20 so it can start, capped by NGR_TRAIN_WINDOW_DAYS)."""
+NGR_TRAIN_WINDOW_DAYS: int = 40
+
+
+def dispersion_sigma_floor_f(lead_days: float) -> float:
+    """Minimum forecast sigma (°F) by lead time (days-to-valid-date).
+    Floors a too-tight ensemble at realistic daily-Tmax forecast error:
+    ~2°F at T+0/1 rising ~0.6°F/day to a 4.5°F cap. NOT a fit — a
+    literature-grounded prior on irreducible short-range forecast error."""
+    lead = max(0.0, lead_days)
+    return min(
+        DISPERSION_SIGMA_FLOOR_MAX_F,
+        DISPERSION_SIGMA_FLOOR_BASE_F + DISPERSION_SIGMA_FLOOR_PER_DAY_F * lead,
+    )
+
+
 # ---- TTR-aware edge floor (replaces flat EDGE_FLOOR_CENTS in edge gate) ----
 #
 # DESIGN CHOICE: the flat 8¢ floor is too restrictive on day-0 markets
@@ -641,6 +697,14 @@ __all__ = [
     "LE_CONFIDENCE_PENALTY",
     "POSTERIOR_MIN_ENSEMBLE_SPREAD_F",
     "POSTERIOR_MAX_ENSEMBLE_SPREAD_F",
+    "ENABLE_DISPERSION_CALIBRATION",
+    "DISPERSION_INFLATION_FACTOR",
+    "DISPERSION_SIGMA_FLOOR_BASE_F",
+    "DISPERSION_SIGMA_FLOOR_PER_DAY_F",
+    "DISPERSION_SIGMA_FLOOR_MAX_F",
+    "MIN_NGR_TRAIN_DAYS",
+    "NGR_TRAIN_WINDOW_DAYS",
+    "dispersion_sigma_floor_f",
     "is_weather_series",
     "station_for_city",
     "LIVE_HIGH_TEMP_CITIES",
