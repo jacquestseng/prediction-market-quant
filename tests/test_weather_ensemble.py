@@ -976,6 +976,65 @@ def test_weather_analytics_forward_test_progress(monkeypatch):
     assert out["gate_passes"] is False  # empty DB → not passing
 
 
+def _seed_weather_no_fill(idx, *, fill_price, outcome_yes, day):
+    """Seed one settled paper BUY-NO weather fill. ~97% of real weather
+    fills are buy-NO (fade-the-extreme), so the analytics CLV math MUST get
+    the NO conversion right."""
+    from datetime import date, datetime, timezone
+    from decimal import Decimal
+    from src.core import db
+    from src.core.domain import Fill
+    ts = datetime(2026, 5, day, 12, 0, tzinfo=timezone.utc).isoformat()
+    ticker = f"KXHIGHTNY-CLVBUG-{idx}"
+    f = Fill(
+        market_ticker=ticker, side="no", action="buy", quantity=1,
+        fill_price=Decimal(str(fill_price)), fee=Decimal("0"),
+        fill_time=datetime.fromisoformat(ts), simulated=True,
+        client_order_id=f"clvbug-{idx}", venue="kalshi",
+    )
+    db.insert_fill(fill=f, mode="paper", module_id="weather_ensemble",
+                   trade_id=f"clvbug-tid-{idx}")
+    db.upsert_market_resolution(
+        market_ticker=ticker,
+        market_result=("yes" if outcome_yes else "no"),
+        settlement_value_cents=(100 if outcome_yes else 0),
+        settled_ts=ts, source="rest_settlements",
+    )
+
+
+def test_weather_clv_sign_matches_realised_pnl_buy_no():
+    """Audit-65a regression: the weather forward-test CLV (settlement-based,
+    i.e. realised P&L per contract) MUST agree in sign with total realised
+    P&L. The prior buggy SQL scored a buy-NO as ``fill - payout`` instead of
+    ``(1 - fill) - payout``, INVERTING the winner/loser weighting on cheap
+    NO buys and flipping the aggregate sign (reported -$0.097 while realised
+    P&L was +$38.93). Two cheap buy-NO fills — one NO-winner, one NO-loser —
+    are net profitable; the metric must read positive."""
+    from src.core import analytics as _A
+    from src.core.pnl import realised_pnl_per_fill
+    from decimal import Decimal
+    # A: buy NO @ 0.20, settles NO → win, realised +0.80/ct
+    _seed_weather_no_fill(1, fill_price=0.20, outcome_yes=False, day=10)
+    # B: buy NO @ 0.20, settles YES → loss, realised -0.20/ct
+    _seed_weather_no_fill(2, fill_price=0.20, outcome_yes=True, day=11)
+    # Canonical realised P&L (the ground truth the metric must track).
+    pnl_a = realised_pnl_per_fill(action="buy", side="no", qty=1,
+                                  fill_price=Decimal("0.20"), fee=Decimal("0"),
+                                  settlement_value_cents=0)
+    pnl_b = realised_pnl_per_fill(action="buy", side="no", qty=1,
+                                  fill_price=Decimal("0.20"), fee=Decimal("0"),
+                                  settlement_value_cents=100)
+    assert float(pnl_a) > 0 and float(pnl_b) < 0
+    total_realised = float(pnl_a + pnl_b)
+    assert total_realised > 0  # net profitable
+    out = _A.weather_forward_test_progress(mode="paper")
+    assert out["n_settled_fills"] == 2
+    # The bug reported this NEGATIVE; correct is +0.30/ct (qty-weighted).
+    assert out["avg_clv_per_contract"] > 0
+    # Sign agreement with realised P&L is the invariant.
+    assert (out["avg_clv_per_contract"] > 0) == (total_realised > 0)
+
+
 def test_open_meteo_parse_payload():
     """Audit-50.2: Open-Meteo response parser turns realistic JSON into
     an EnsembleForecast with the right member count."""

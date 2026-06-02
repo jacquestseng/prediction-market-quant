@@ -1211,26 +1211,50 @@ def weather_forward_test_progress(
         )
         n_emissions = int(c.fetchone()["n"])
 
+        # Settlement-based per-contract edge (== realised P&L per contract,
+        # gross of fee). This MUST agree in sign with total realised P&L and
+        # with the canonical runner gate (runner._forward_test_summary).
+        #
+        # Audit-65a FIX: the prior formula computed the buy-NO leg as
+        # ``(payout - fill) * -1 = fill - payout``, which is the WRONG
+        # realised edge for a NO buy. The NO contract pays $1 on outcome=NO,
+        # so the correct per-contract edge is ``(1 - fill) - payout`` — the
+        # SAME YES-equivalent conversion ``weather_per_station_breakdown``
+        # already uses (lines ~1318-1322). The bug FLIPPED the sign on the
+        # buy-NO leg (which is ~97% of weather fills), so the panel reported
+        # avg_clv = -$0.097 while the true settlement edge is +$0.028 and the
+        # realised P&L is positive — the exact contradiction the operator
+        # flagged. Also switched AVG(per-fill) → qty-weighted SUM/SUM so the
+        # "per contract" label is literal and matches the canonical gate.
         c.execute(
             """SELECT COUNT(*) AS n_settled,
-                      AVG(
+                      SUM(
                         CASE WHEN f.action = 'buy'
-                             THEN ((mr.settlement_value_cents / 100.0) - CAST(f.fill_price AS REAL)) *
-                                  CASE WHEN f.side = 'yes' THEN 1.0 ELSE -1.0 END
+                             THEN (CASE WHEN f.side = 'yes'
+                                   THEN (mr.settlement_value_cents / 100.0)
+                                        - CAST(f.fill_price AS REAL)
+                                   ELSE (1.0 - CAST(f.fill_price AS REAL))
+                                        - (mr.settlement_value_cents / 100.0)
+                                   END) * f.qty
                              ELSE 0.0
                         END
-                      ) AS avg_clv
+                      ) AS total_edge,
+                      SUM(CASE WHEN f.action = 'buy' THEN f.qty ELSE 0 END)
+                        AS total_qty
                  FROM fills f
                  JOIN market_resolutions mr
                    ON mr.market_ticker = f.market_ticker
                 WHERE f.module_id = 'weather_ensemble'
                   AND f.mode = ?
-                  AND (mr.settlement_value_cents / 100.0) IS NOT NULL""",
+                  AND mr.settlement_value_cents IS NOT NULL""",
             (mode,),
         )
         row = c.fetchone()
         n_settled = int(row["n_settled"] or 0)
-        avg_clv = float(row["avg_clv"] or 0.0)
+        total_qty = int(row["total_qty"] or 0)
+        avg_clv = (
+            float(row["total_edge"] or 0.0) / total_qty if total_qty else 0.0
+        )
 
         # Audit-55c: total fills (settled + still-open). The gate counts
         # SETTLED fills (you need the outcome for CLV), but the operator
@@ -1245,6 +1269,39 @@ def weather_forward_test_progress(
         )
         n_total_fills = int(c.fetchone()["n_total"] or 0)
 
+        # Audit-65a: distinct settlement-DAY count. weather is a spatially+
+        # temporally correlated universe, so the REAL runner gate
+        # (runner._forward_test_summary) ALSO requires
+        # >= MIN_FORWARD_SETTLEMENT_DAYS distinct days — 281 fills on one
+        # weather day are ~1 independent sample, not 281. The panel must
+        # reflect that gate too, otherwise it would claim "PASSES" on a
+        # positive-CLV single-day sample while the runner still (correctly)
+        # refuses to promote.
+        c.execute(
+            """SELECT COUNT(DISTINCT substr(mr.settled_ts, 1, 10)) AS n_days
+                 FROM fills f
+                 JOIN market_resolutions mr
+                   ON mr.market_ticker = f.market_ticker
+                WHERE f.module_id = 'weather_ensemble'
+                  AND f.mode = ?
+                  AND mr.settlement_value_cents IS NOT NULL
+                  AND mr.settled_ts IS NOT NULL""",
+            (mode,),
+        )
+        n_settlement_days = int(c.fetchone()["n_days"] or 0)
+
+    # Mirror the runner's day gate without importing it at module load
+    # (circular: src.live.runner imports src.core.analytics).
+    try:
+        from src.live.runner import (
+            MIN_FORWARD_SETTLEMENT_DAYS as _MIN_DAYS,
+            DAY_GATED_MODULES as _DAY_GATED,
+        )
+        day_gated = "weather_ensemble" in _DAY_GATED
+        min_days = int(_MIN_DAYS)
+    except Exception:
+        day_gated, min_days = True, 10
+
     n_open_fills = max(0, n_total_fills - n_settled)
     fill_rate = (
         (100.0 * n_settled / n_emissions) if n_emissions > 0 else 0.0
@@ -1255,11 +1312,15 @@ def weather_forward_test_progress(
     gate_passes = (
         n_settled >= min_fills_for_promotion and avg_clv > 0.0
     )
+    if day_gated:
+        gate_passes = gate_passes and (n_settlement_days >= min_days)
     return {
         "n_settled_fills": n_settled,
         "n_total_fills": n_total_fills,
         "n_open_fills": n_open_fills,
         "n_emissions": n_emissions,
+        "n_settlement_days": n_settlement_days,
+        "min_settlement_days": min_days if day_gated else 0,
         "avg_clv_per_contract": round(avg_clv, 4),
         "fill_rate_pct": round(fill_rate, 1),
         "gate_pct": round(gate_pct, 1),

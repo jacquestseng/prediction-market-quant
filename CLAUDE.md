@@ -389,9 +389,13 @@ signal, the SignalAggregator's zero-capital filter drops it
 - **cross_venue_***: disabled (awaiting outcome_mappings.yaml).
 - **triangular_arb**: REMOVED audit-64 (0 signals ever; structural dead-end).
 - **weather_ensemble**: ACTIVE in paper (module_modes override).
-  Forward-testing — 318 paper fills, 0 settled, gate 0/30 as of
-  audit-56c; first settled CLV due ≈2026-05-31. Promote on ≥30
-  settled paper fills + positive CLV.
+  Forward-testing — as of audit-65a: 500 settled paper fills,
+  settlement-based avg CLV **+$0.0283/ct (POSITIVE)**, but only **3 of
+  the required 10 distinct settlement days** so the gate is correctly
+  BLOCKED on the correlated-day gate (not on edge). ~97% of those
+  settled fills predate the 06-02 EMOS/isotonic calibration, so even
+  the small positive edge is mostly pre-fix data. Promote on ≥30
+  settled fills + positive CLV + ≥10 settlement days.
 - **POLYMARKET_MODE=paper.** PM-live gated on `PMQ_PM_B1_READY=1`
   ack + same per-venue forward-test (P6.c). Risk envelope is now
   per-venue (audit-56c) so PM-live no longer blends with Kalshi.
@@ -459,6 +463,52 @@ MM earned $0 actual rebate at $100 bankroll" — not a test, but
 load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
+
+- **audit-65a (2026-06-02)** — FLB health check + weather metric-correctness
+  bug fix. **907 passing** (+1 regression). FLB + weather stay as-is (FLB live,
+  weather paper); the fix is display/gate-honesty only — no strategy-logic or
+  money-path change.
+  - **FLB verified working as intended.** Post-restart every signal is on an
+    allowlisted binary series (KXATPCHALLENGERMATCH/KXWNBAGAME, side=no =
+    buy-the-favorite); the single recent trade checks out. Realised P&L split:
+    **allowed-universe +$43.64 / 95 settled fills** (16 of 18 series positive)
+    vs **−$96.86 on the now-blocked leaked universe** → −$53 total is entirely
+    historical leak. Matches `pmq readiness` allowed-universe CLV +$0.1379/ct.
+  - **WEATHER CLV BUG FIXED (operator-caught: "CLV can't be negative if net
+    realised is positive").** `analytics.weather_forward_test_progress` (the
+    `/weather` dashboard + `pmq weather-status` panel) scored a buy-NO fill's
+    settlement edge as `(payout − fill) × −1 = fill − payout` instead of the
+    correct `(1 − fill) − payout`. On cheap buy-NO fills (~97% of weather
+    volume) this INVERTS the winner/loser weighting and **flips the aggregate
+    sign** — it reported avg CLV **−$0.0972/ct** while the true settlement-based
+    per-contract edge is **+$0.0283/ct** (== sign of the +$38.93 realised P&L,
+    and == the canonical runner gate `_forward_test_summary`). The SAME file's
+    `weather_per_station_breakdown` already used the correct conversion — only
+    the headline gate-progress query was wrong. The REAL promotion gate (runner
+    `_forward_test_summary`) was always correct, so this was **display-only** —
+    but it actively understated the strategy's edge. Fix: correct the NO
+    conversion + switch `AVG(per-fill)` → qty-weighted `SUM/SUM` to match the
+    canonical gate. +regression test pinning CLV-sign == realised-P&L-sign on a
+    buy-NO winner/loser pair.
+  - **Gate-honesty follow-on:** with CLV now correctly positive, the panel
+    would have flipped to "PASSES" — but the runner still (correctly) BLOCKS
+    weather on the **settlement-day gate (3/10 days)**. Threaded
+    `n_settlement_days` / `min_settlement_days` into
+    `weather_forward_test_progress` + the CLI + dashboard so `gate_passes` and
+    the displayed verdict include the day gate. Weather now reads honestly:
+    `CLV +$0.0283 (passes) · Settlement days 3/10 (blocks) · Gate BLOCKED`.
+  - **Full bug-class sweep (no other instances):** audited EVERY
+    settlement-based P&L/CLV/edge site — analytics (`_yes_eq` helper),
+    runner `_forward_test_summary`, kill_criteria (via `realised_by_day`),
+    metrics_io vectorized flip, dashboard/shared, cli, FLB backtest
+    `_settle_pnl`, bayesian_calibration — ALL handle the NO side correctly.
+    The weather panel was the only defective site. Also re-verified the
+    weather math/ops end-to-end: EMOS dispersion calibration (mean-preserving),
+    posterior ½°F integer discretization, `[0.02,0.98]` humility clamp,
+    isotonic PAV (correct, strict NO-OP until 200 pairs — inactive), nowcast
+    fold, binary Kelly `edge/(1−p)`, paper maker-fill realism (fills require a
+    real public trade through the quote — not fantasy), and paper isolation
+    (all 860 weather fills `simulated=1 mode=paper`). All sound.
 
 - **audit-65 (2026-06-02)** — Project-wide cleanup/streamlining sweep (19-agent
   read-only workflow: assess every area → adversarially verify → vetted

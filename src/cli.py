@@ -1179,6 +1179,10 @@ def cmd_weather_status(args) -> int:
           f"  ({progress['gate_pct']}% to promotion)")
     print(f"  Avg CLV per contract: ${progress['avg_clv_per_contract']:+.4f}"
           f"  ({'positive — passes' if progress['avg_clv_per_contract'] > 0 else 'negative — blocks'})")
+    if progress.get("min_settlement_days"):
+        print(f"  Settlement days:     {progress.get('n_settlement_days', 0)}"
+              f" / {progress['min_settlement_days']}"
+              f"  ({'enough' if progress.get('n_settlement_days', 0) >= progress['min_settlement_days'] else 'too few — blocks (correlated-day gate)'})")
     print(f"  Emissions logged:     {progress['n_emissions']}"
           f"  (fill rate {progress['fill_rate_pct']}%)")
     print(f"  Gate state:           "

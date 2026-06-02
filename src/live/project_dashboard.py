@@ -6991,11 +6991,27 @@ def _page_weather(query: dict | None = None) -> str:
         f'{progress["n_emissions"]}',
         sub=f'fill rate {progress["fill_rate_pct"]}%',
     )
+    # Audit-65a: weather is a correlated universe, so the gate ALSO needs
+    # enough DISTINCT settlement days (281 fills on one weather day ≈ 1
+    # sample). Surface it so a positive-CLV single-day sample doesn't read
+    # as "ready".
+    _min_days = progress.get("min_settlement_days", 0)
+    if _min_days:
+        _n_days = progress.get("n_settlement_days", 0)
+        cards += _kpi_card(
+            "Settlement days",
+            f'{_n_days} / {_min_days}',
+            tone="good" if _n_days >= _min_days else "warn",
+            sub="distinct settled days (correlated-universe gate)",
+        )
     cards += _kpi_card(
         "P6.c gate",
         "PASSES" if progress["gate_passes"] else "BLOCKED",
         tone="good" if progress["gate_passes"] else "bad",
-        sub="≥30 settled fills AND avg CLV > 0",
+        sub=(
+            "≥30 settled fills AND avg CLV > 0"
+            + (f" AND ≥{_min_days} settlement days" if _min_days else "")
+        ),
     )
     body += (
         '<div class="section-title">Forward-test gate '
