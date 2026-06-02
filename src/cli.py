@@ -6,7 +6,7 @@ Invoked as `pmq <subcommand>` via scripts/profile.ps1, or directly via
 Run via:
     python -m src.cli <subcommand> [args]
 
-28 subcommands (per audit-23.8 prune + audit-24 module-control):
+36 subcommands (operational + diagnostics + strategy-lifecycle + incident + DB):
   morning, doctor, readiness, predeploy, violations, status, trace,
   universe, metrics, report, backtest, alert-test, killcheck,
   strategies, enable-module, disable-module, disabled-modules,

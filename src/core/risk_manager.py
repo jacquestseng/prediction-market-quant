@@ -660,7 +660,17 @@ class RiskManager:
                 ):
                     if (_p.venue or "kalshi") == _venue:
                         seen_positions.append(_p)
-            except Exception:
+            except Exception as exc:
+                # Audit-59: do NOT swallow silently. A failed hydration
+                # leaves this venue's exposure rollup blank, so the
+                # per-event/category/module caps wouldn't bind on the next
+                # live order — the operator MUST know. (Was a bare
+                # `continue`.) Other venues still load.
+                logger.warning(
+                    "exposure_hydration_failed",
+                    extra={"venue": _venue,
+                           "error": f"{type(exc).__name__}: {exc}"},
+                )
                 continue
         for p in seen_positions:
             # Audit-22b P0: cap rollup MUST use capital-at-risk (cash

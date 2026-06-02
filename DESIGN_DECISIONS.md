@@ -158,7 +158,7 @@ yet.
   before forward validation risks over-fitting risk.
 - (b) Hand-curate FedWatch CSV from CME's public data. Rejected as
   high-effort low-leverage work for a single module; CME data
-  procurement is documented in `notes/cme_data_procurement.md` as
+  procurement is documented in `notes/archive/cme_data_procurement.md` as
   three options the user has not approved.
 - (c) Defer with re-eval date. **Chosen.** Keeps options open; forces
   a future decision rather than allowing indefinite drift.

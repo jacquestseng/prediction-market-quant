@@ -13,7 +13,7 @@
 > Read in order: **`pmq status` + `pmq strategies`** (live truth: what's
 > running, what's live/paper/disabled) → **CLAUDE.md Section J "what's
 > currently in production" + changelog (top = audit-59)** → this ROADMAP.
-> Bot is STOPPED. ~915 tests pass. KALSHI_MODE=live (FLB only),
+> Bot is STOPPED. ~917 tests pass. KALSHI_MODE=live (FLB only),
 > POLYMARKET_MODE=paper. **Only `flb_residual` is wired to trade real money**
 > (everything else paper/disabled; cme_macro was REMOVED audit-59).
 > (Historical 2026-06-01 forensics/handoffs are in `notes/archive/`.)
@@ -165,7 +165,7 @@ strategies × more venues), not chasing larger per-trade edges.
 
 ### Infrastructure that works
 
-- 890 tests pass on the laptop in ~60s
+- 917 tests pass on the laptop in ~55s (0 skips)
 - Strategy onboarding is one file + one registry line (audit-24 P3
   manifest workflow — see `docs/ADD_STRATEGY.md`)
 - Dashboard at `http://127.0.0.1:8765` (`pmq dashboard`) is dark

@@ -160,8 +160,9 @@ ALLOWED_EVENT_SERIES_PREFIXES = (
     "KXNEXTNBACOACH",      # Next NBA head coach (per team-year)
     "KXNEXTTEAMNBA",       # Next team for a player (NBA)
     "KXNEXTTEAMNFL",       # Next team for a player (NFL)
-    # ---- Reserved for future activation (currently 0 open) ----
-    # Re-add these IF they appear in the live universe:
+    # ---- NOT in Kalshi's catalog as of the 2026-05-19 universe scan ----
+    # (audit-28 found these prefixes had ZERO live markets.) Re-add ONLY if
+    # Kalshi later introduces them as real multi-outcome event series:
     #   KXSENATESEATS, KXHOUSESEATS, KXPRIMARYWINNER,
     #   KXMVPNBA, KXMVPNFL, KXMVPMLB, KXMVPNHL,
     #   KXROYNBA, KXROYNFL, KXROYMLB

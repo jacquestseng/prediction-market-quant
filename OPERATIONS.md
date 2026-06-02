@@ -410,8 +410,8 @@ KALSHI_BANKROLL_USD_LIVE=100
 
 Use this on day one to limit blast radius while you confirm the
 runner behaves correctly with real money. The cap also serves as
-the denominator for all percentage caps (per-event 5%, per-module
-20%, etc.), keeping absolute exposure small.
+the denominator for all percentage caps (per-event 5%, per-category
+15%, per-module 25%), keeping absolute exposure small.
 
 ### Uncapped (env var UNSET — recommended after first week)
 ```
@@ -429,16 +429,17 @@ denominator scales with actual capital. Recommended after:
 The dashboard shows `UNCAPPED (full venue cash)` in the bankroll
 card's sub-line when in this mode.
 
-### What auto-scales in uncapped mode (audit-32 values, FLB-only)
+### What auto-scales in uncapped mode (audit-59 values, FLB-only)
 - Per-event $ cap = **5%** × venue_cash (1/10 single-trade Kelly)
-- Per-category $ cap = **20%** × venue_cash (4 concurrent same-category slots)
-- Per-module $ cap = **35%** × venue_cash (7 concurrent slots; 0.7 × full Kelly aggregate)
+- Per-category $ cap = **15%** × venue_cash (3 concurrent same-category slots)
+- Per-module $ cap = **25%** × venue_cash (5 concurrent slots)
 - Daily-loss kill switch = **10%** × venue_cash (bounds tail risk)
 - FLB per-ticker cap (contracts) = (5% × bankroll) / $0.85 ≈ 30 at $500
-- FLB aggregate cap (contracts) = (35% × bankroll × 1.2) / $0.85
+- FLB aggregate cap (contracts) = (25% × bankroll × 1.2) / $0.85
 
 Natural ordering: per_event < per_category < per_module so each cap
-binds in some scenario. **Revert to (5/15/25/10) when a 2nd live
+binds in some scenario. **Re-widen to (5/20/35/10) only with a proven
+net-positive FLB edge over n≥100 settled live; revert further when a 2nd live
 module activates** — see audit-32 changelog for math + revert
 criteria.
 

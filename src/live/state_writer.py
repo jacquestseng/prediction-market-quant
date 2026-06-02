@@ -264,6 +264,10 @@ def _kill_criteria_summary() -> list[dict]:
         return []
 
 
+# NOTE (audit-59): this tuple is the LAST-RESORT fallback used only if the
+# `ALL_MANIFESTS` registry import fails — `_module_status()` reads the live
+# registry first. Kept hand-synced with the registry as a defensive constant;
+# the registry is the source of truth (don't add a module here alone).
 _REPORTED_MODULES = (
     "lip_mm", "flb_residual",
     "triangular_arb",
