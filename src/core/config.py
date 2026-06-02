@@ -121,7 +121,7 @@ class Settings:
     # With the universe tighter and the edge unproven, tighter aggregate
     # concentration is the conservative posture (operator decision,
     # 2026-06-01; the FLB forensic explicitly suggested this if going
-    # allowlist — notes/flb_continue_here.md task 5).
+    # allowlist — notes/archive/flb_continue_here.md task 5).
     #
     # per_event 5% is UNCHANGED (= 1/10 single-trade full Kelly) — it is
     # what bounded every one of the 6 outlier losers to <= ~5% equity, and

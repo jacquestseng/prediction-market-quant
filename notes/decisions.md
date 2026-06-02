@@ -400,3 +400,34 @@ strategies shows "mixed", violations stale. Root causes + fixes:
   REMINDER: FLB is near the kill-criteria wire on historical weeks — the
   allowlist prevents NEW out-of-scope losses but can't erase recorded ones, so
   it may still auto-disable on its next weekly eval (expected).
+
+## 2026-06-02 — audits 60–65 (post-restart wave)
+
+- **FLB allowlist COMPLETED** (audit-60): added every verified binary
+  head-to-head series in the live universe (KXNCAABBGAME [142 tickers],
+  KXMLBGAME, KXIIHFGAME, KXNCAASBGAME, KXVBAGAME, KXGBLGAME, KXT20MATCH,
+  KXATPDOUBLES, KXWTADOUBLES, KXCHESSMATCH, KXBOXING) + binary politics
+  KXHOUSERACE. Each verified 2-leg-per-event.
+- **3-way soccer REMOVED from allowlist** (audit-61, CRITICAL): KXCONMEBOLLIBGAME
+  + KXINTLFRIENDLYGAME (audit-59 mislabels) + KXISLGAME (audit-60 add) are
+  home/away/TIE markets — a draw settles the favorite leg to 0, breaking the
+  Bürgi binary residual. The exact multi-outcome leak the allowlist exists to
+  close. Only re-add a soccer series after confirming a draw-free knockout
+  2-leg structure.
+- **KXWTAMATCH stays DELIBERATELY EXCLUDED** (audit-60, operator-delegated to
+  Claude): live settled 3/5 (60%) hit / −$18.99; women's main-tour upset
+  variance + documented loss → not re-admitted (ITF women's KXITFWMATCH stays).
+- **triangular_arb REMOVED** (audit-64, operator decision): 0 signals EVER — the
+  Σ yes_ask<1 thesis structurally never holds on Kalshi; its probe wasted ~758
+  subscriptions/refresh. Clean removal (cme_macro pattern). Was previously
+  listed KEPT (audit-59) — superseded.
+- **weather_ensemble stays PAPER** — EMOS dispersion calibration (audit-60) +
+  isotonic recalibration infra (audit-62, no-op until ≥200 settled pairs) fixed
+  the severe under-dispersion (predicted EV was ~19× realized); settled paper
+  net +$39.74 but ~97% pre-calibration + only 3 correlated days. Edge UNPROVEN;
+  forward-test gate needs ≥10 settlement days. Roadmap: notes/weather_roadmap.md.
+- **CLV reporting** (audit-64): `pmq readiness` now shows FLB's allowed-universe
+  CLV (+$0.14/ct — the real forward edge) vs the contaminated full-history.
+- **Project cleanup** (audit-65): removed triangular/cme_macro doc-drift + dead
+  code + orphan artifacts + the unused yfinance dependency chain. Sound build,
+  zero FLB-path bugs. FLB byte-identical throughout audits 60–65.

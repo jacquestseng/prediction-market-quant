@@ -2,8 +2,8 @@
 
 Module 12 — Weather-ensemble (audit-50, 2026-05-28). Top-pick Tier 1
 strategy per ROADMAP.md §4.1. Trades Kalshi `KXHIGH` / `KXLOW` /
-`KXRAIN` / `KXTROPICAL` daily city markets using GFS-GEFS (31-member,
-NOAA NOMADS) and ECMWF Open Data (51-member) ensemble forecasts.
+`KXRAIN` / `KXTROPICAL` daily city markets using a 143-member Open-Meteo
+grand ensemble (GEFS 31 + ECMWF 51 + ICON 40 + GEM 21 = 143 members).
 
 The thesis (CLAUDE.md §C citation discipline):
   P1. Execution edge — maker-only quotes at bid+1¢; we sit on the

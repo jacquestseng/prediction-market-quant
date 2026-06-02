@@ -1431,7 +1431,8 @@ from src.core.strategy_manifest import StrategyManifest
 MANIFEST = StrategyManifest(
     module_id="weather_ensemble",
     description=(
-        "Module 12 — Weather ensemble (GFS-GEFS + ECMWF Open Data) vs "
+        "Module 12 — Weather ensemble (Open-Meteo 143-member grand ensemble: "
+        "GEFS+ECMWF+ICON+GEM) vs "
         "Kalshi KXHIGH/KXLOW/KXRAIN markets. Le 2026 short-horizon "
         "weather α = -0.09 implies retail mis-prices via deterministic "
         "NWS point forecast; we trade the ensemble distribution edge. "

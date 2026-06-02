@@ -4,7 +4,7 @@ The fix for FLB's live -$40.64 loss: the universe is now a STRUCTURE-
 based allowlist (research-backed binary politics + binary sports MATCH)
 instead of a forward-only denylist. See
 `notes/flb_universe_decision_2026-06-01.md` +
-`notes/flb_forensic_2026-06-01.md`.
+`notes/archive/flb_forensic_2026-06-01.md`.
 
 These pins guarantee:
   - an allowlisted Kalshi series still trades (edge preserved);
@@ -35,7 +35,7 @@ from src.strategies.flb_residual import FLBResidualStrategy
 
 
 # The 6 out-of-scope outlier markets that account for 100%+ of FLB's
-# live realised loss (notes/flb_forensic_2026-06-01.md §2).
+# live realised loss (notes/archive/flb_forensic_2026-06-01.md §2).
 SIX_HISTORICAL_LOSERS = [
     "KXWTAMATCH-26MAY14SWISVI",       # WTA tennis upset
     "KXTRUEV-26MAY15-T1266.85",       # Truth-Social spot-price ladder

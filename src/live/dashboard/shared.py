@@ -2964,6 +2964,9 @@ def _backtest_status(module_id: str) -> Optional[dict]:
 _MODULE_VENUES: dict[str, tuple[str, ...]] = {
     "lip_mm": ("kalshi",),
     "flb_residual": ("kalshi", "polymarket"),
+    # audit-65: weather is the active forward-test module — show it in the
+    # promotion-readiness table (Kalshi-only, paper, day-gated).
+    "weather_ensemble": ("kalshi",),
     "cross_venue_lead_lag": ("kalshi",),  # reads PM, trades K
     "cross_venue_retail_fade": ("kalshi", "polymarket"),
     "cross_venue_calibration_residual": ("kalshi", "polymarket"),

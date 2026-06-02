@@ -1113,7 +1113,7 @@ def is_excluded_series(market_ticker: str) -> bool:
 # Audit-59 (2026-06-01): STRUCTURE-BASED ALLOWLIST — the structural fix
 # for FLB's live loss. Plan + research basis:
 #   notes/flb_universe_decision_2026-06-01.md
-#   notes/flb_forensic_2026-06-01.md
+#   notes/archive/flb_forensic_2026-06-01.md
 #
 # WHY: FLB realised -$40.64 live; 100%+ of it was 6 out-of-scope markets
 # on series the Bürgi/Le research NEVER covered (golf outrights, exact-
