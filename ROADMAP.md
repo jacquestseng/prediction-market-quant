@@ -2,7 +2,7 @@
 
 **Last updated**: 2026-06-01 (audit-59)
 **Owner**: jacquestseng
-**RUNTIME: the bot is STOPPED** (operator did `pmq stop` 2026-06-01; runner+supervisor processes dead, only the read-only dashboard runs). The FLB universe fix has LANDED (audit-59, branch `audit-59`); restart is now gated only on the human start/stop validation (`notes/start_stop_validation_2026-06-01.md`). Live Kalshi cash ≈ $314.63; equity ≈ $320–425 incl. locked short collateral.
+**RUNTIME: the bot is STOPPED** (operator `pmq stop`; only the read-only dashboard runs). The FLB universe fix + audit-59 cleanup are **MERGED TO `main`**, and the **human start/stop validation is CONFIRMED (2026-06-01)** — the bot is ready to restart whenever the operator chooses (`pmq start`). Live Kalshi cash ≈ $314.63; equity ≈ $320–425 incl. locked short collateral.
 **Status of FLB**: LIVE-mode in config but currently STOPPED. **160 settled fills, ~83% market hit, net realised −$40.64** — entirely 6 out-of-scope outlier markets; ex-outliers +$63.85. **FIXED (audit-59): the FLB universe is now a STRUCTURE-based ALLOWLIST** (`ALLOWED_SERIES_PREFIXES` in flb_config.py — binary politics + binary sports MATCH; denylist still wins) gated at `_is_flb_eligible` + `on_orderbook`. Caps reverted 5/20/35 → 5/15/25. Plan: `notes/flb_universe_decision_2026-06-01.md`; forensics: `notes/archive/flb_forensic_2026-06-01.md`.
 **Status of weather_ensemble**: PAPER on Kalshi. **First settlements landed (audit-57): 24 markets / 281 fills / net +$76.69 / avg CLV +0.1028/ct — BUT all on ONE settlement day (26MAY30 highs) ≈ 1 independent sample.** The realised edge is entirely the NO/fade-the-extreme leg (Le 2026 thesis); narrow-band YES buys are net negative. Two fixes SHIPPED in response: (1) **YES-leg conservatism** — YES trades need 1.5× the edge floor + half-Kelly (NO unchanged); (2) **settlement-day forward-test gate** — promotion now also requires ≥10 distinct settlement days for weather, so it can't unlock live on one lucky day (weather is correctly `meets=False` today despite 281 fills). **Do NOT promote until ≥10 settlement days of positive CLV** — likely weeks away. Deferred weather work: nowcast raw-obs taker escalation, directional Le confidence, EMOS/bias fit (~60 days).
 
@@ -33,18 +33,18 @@
     removal, `cme_macro` paper-gated (was a live forward-test-ungated path).
 
 **Immediate next actions (in priority order):**
-1. ✅ **DONE (audit-59): FLB allowlist + Phase-2 safety + cleanup.** Allowlist,
-   caps reverted (5/15/25), A9 per-venue kill-cap, B4 disable-source, cme_macro
-   REMOVED, operational-command fixes (start deadlock / process-match / stop
-   UX), B1 (kelly_contracts) + B2 (Kelly short-circuit) + B5 (aggregator) +
-   dead-code removal + clarity docs (docs/ARCHITECTURE.md). Branch `audit-59`,
-   917 passing / 0 skips. Merge to `main` after the start/stop validation.
-2. **HUMAN: validate the start/stop fixes live** — THE remaining gate before
-   restart. Real `pmq start` / `pmq stop` / `pmq restart` cycle; confirm
-   resting orders cancel on stop + no orphaned PIDs (A1/A2 can't be proven in
-   tests). Checklist: `notes/start_stop_validation_2026-06-01.md`.
-3. **Restart FLB-only live** with the clean universe; monitor `/analyze` band
-   hit-rates + the kill-criteria distance for a week.
+1. ✅ **DONE (audit-59), MERGED TO `main`.** FLB allowlist, caps 5/15/25, A9
+   per-venue kill-cap, B4 disable-source, cme_macro REMOVED, operational-command
+   fixes (start deadlock / process-match / stop UX), B1 (kelly_contracts) + B2 +
+   B5 + dead-code removal + clarity docs (docs/ARCHITECTURE.md). 917 passing /
+   0 skips.
+2. ✅ **DONE: human start/stop validation CONFIRMED (2026-06-01).** Checklist
+   (now archived) was `notes/archive/start_stop_validation_2026-06-01.md`.
+3. **Restart FLB-only live** (operator's call: `pmq start`) with the clean
+   universe; monitor `/analyze` band hit-rates + the kill-criteria distance for
+   a week. ⚠️ FLB is near the kill-criteria wire on historical weeks — the
+   allowlist stops NEW out-of-scope losses but can't erase recorded ones, so it
+   may still auto-disable on its next weekly eval (expected, not a bug).
 4. **Off-machine backup** — local-only git repo (no remote); disk failure
    loses everything incl. live trading history.
 5. **Remaining deferred (audit-59):** only **B12** (split the 9.4k-LOC

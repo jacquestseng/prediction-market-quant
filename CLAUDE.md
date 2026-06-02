@@ -462,10 +462,11 @@ load-bearing for any LIP-related work).
 ### Recent audits (most recent first)
 
 - **audit-59 (2026-06-01)** — Implemented the audit-58 FLB universe fix +
-  Phase-2 safety + a thorough cleanup/streamlining pass (13-agent read-only
-  assessment → execution). Branch `audit-59`. **915 passing, 1 skipped.**
-  Bot remains STOPPED (restart gated on the human start/stop validation —
-  `notes/start_stop_validation_2026-06-01.md`).
+  Phase-2 safety + a thorough cleanup/streamlining pass (multi-agent read-only
+  assessments → verified execution). **917 passing, 0 skips. MERGED TO `main`;
+  human start/stop validation CONFIRMED.** Bot STOPPED, ready to restart at
+  operator's discretion. (Validation checklist archived:
+  `notes/archive/start_stop_validation_2026-06-01.md`.)
 
   - **FLB structural allowlist (THE fix for the −$40.64 leak).** New
     `ALLOWED_SERIES_PREFIXES` + `is_allowed_series()` in `flb_config.py`

@@ -13,9 +13,10 @@ the live state. This file tells you *what to do*; STATE tells you
 ## Current state (updated 2026-06-01, audit-59)
 
 **RUNTIME: the bot is STOPPED** (operator `pmq stop`). The FLB universe
-allowlist has LANDED (audit-59); restart is gated only on the human
-start/stop validation (`notes/start_stop_validation_2026-06-01.md`). Live
-truth is always `pmq status` + `pmq strategies` (not a static doc).
+allowlist + audit-59 cleanup are MERGED to `main`, and the human start/stop
+validation is CONFIRMED (2026-06-01) — the bot is ready to restart
+(`pmq start`) at the operator's discretion. Live truth is always
+`pmq status` + `pmq strategies` (not a static doc).
 
 **The ONLY module that trades real money: `flb_residual`** (live on Kalshi).
 Verify any time with `pmq strategies`.

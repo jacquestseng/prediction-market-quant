@@ -384,3 +384,19 @@ strategies shows "mixed", violations stale. Root causes + fixes:
 - pmq strategies shows `K:<mode>/PM:<mode>` for cross_venue (not "mixed").
 - metrics/report "errors" were just argparse usage prompts (need a
   positional arg) — not bugs.
+
+## 2026-06-01 — audit-59 VALIDATED + MERGED to main
+
+- **Human start/stop validation CONFIRMED** by the operator (the A1/A2/A5
+  Windows graceful-stop / lockfile / tree-kill fixes — the one gate that
+  couldn't be proven in tests). Checklist archived to notes/archive/.
+- **audit-59 merged to `main`** (fast-forward; 17 commits): FLB structural
+  allowlist, caps reverted 5/20/35→5/15/25, A9 per-venue kill-cap, B4
+  disable-source, cme_macro REMOVED, B1 (core/sizing) + B2 + B5, operational
+  command fixes (start-deadlock / process-match / stop UX), dead-code removal,
+  clarity docs (docs/ARCHITECTURE.md), changelog rotation, + a 6-agent
+  verification sweep. 917 tests passing, 0 skips.
+- Bot remains STOPPED; ready to restart (`pmq start`) at operator discretion.
+  REMINDER: FLB is near the kill-criteria wire on historical weeks — the
+  allowlist prevents NEW out-of-scope losses but can't erase recorded ones, so
+  it may still auto-disable on its next weekly eval (expected).
