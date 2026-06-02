@@ -1,6 +1,6 @@
 # ROADMAP — prediction-market-quant
 
-**Last updated**: 2026-06-01 (audit-58)
+**Last updated**: 2026-06-01 (audit-59)
 **Owner**: jacquestseng
 **RUNTIME: the bot is STOPPED** (operator did `pmq stop` 2026-06-01; runner+supervisor processes dead, only the read-only dashboard runs). The FLB universe fix has LANDED (audit-59, branch `audit-59`); restart is now gated only on the human start/stop validation (`notes/start_stop_validation_2026-06-01.md`). Live Kalshi cash ≈ $314.63; equity ≈ $320–425 incl. locked short collateral.
 **Status of FLB**: LIVE-mode in config but currently STOPPED. **160 settled fills, ~83% market hit, net realised −$40.64** — entirely 6 out-of-scope outlier markets; ex-outliers +$63.85. **FIXED (audit-59): the FLB universe is now a STRUCTURE-based ALLOWLIST** (`ALLOWED_SERIES_PREFIXES` in flb_config.py — binary politics + binary sports MATCH; denylist still wins) gated at `_is_flb_eligible` + `on_orderbook`. Caps reverted 5/20/35 → 5/15/25. Plan: `notes/flb_universe_decision_2026-06-01.md`; forensics: `notes/archive/flb_forensic_2026-06-01.md`.
@@ -33,24 +33,24 @@
     removal, `cme_macro` paper-gated (was a live forward-test-ungated path).
 
 **Immediate next actions (in priority order):**
-1. ✅ **DONE (audit-59): FLB allowlist** — implemented + caps reverted +
-   A9 + B4. Branch `audit-59`, 927 passing. Merge to `main` after the
-   start/stop validation (below).
+1. ✅ **DONE (audit-59): FLB allowlist + Phase-2 safety + cleanup.** Allowlist,
+   caps reverted (5/15/25), A9 per-venue kill-cap, B4 disable-source, cme_macro
+   REMOVED, operational-command fixes (start deadlock / process-match / stop
+   UX), B1 (kelly_contracts) + B2 (Kelly short-circuit) + B5 (aggregator) +
+   dead-code removal + clarity docs (docs/ARCHITECTURE.md). Branch `audit-59`,
+   917 passing / 0 skips. Merge to `main` after the start/stop validation.
 2. **HUMAN: validate the start/stop fixes live** — THE remaining gate before
-   restart. Do a real `pmq start` / `pmq stop` / `pmq restart` cycle on the
-   Windows box and confirm resting orders cancel on stop + no orphaned PIDs
-   (A1/A2 can't be proven in tests). Checklist:
-   `notes/start_stop_validation_2026-06-01.md`.
+   restart. Real `pmq start` / `pmq stop` / `pmq restart` cycle; confirm
+   resting orders cancel on stop + no orphaned PIDs (A1/A2 can't be proven in
+   tests). Checklist: `notes/start_stop_validation_2026-06-01.md`.
 3. **Restart FLB-only live** with the clean universe; monitor `/analyze` band
-   hit-rates + the kill-criteria distance for a week to confirm the leak is
-   closed and edge shows on a clean sample.
-4. **Off-machine backup** — this is a local-only git repo (no remote); a disk
-   failure loses everything incl. live trading history.
-5. **Audit-58/59 deferred backlog** (`notes/audit58_punchlist.md`): B1
-   kelly-helper unification, B2 Kelly short-circuit, B3/A4 canonical
-   is_bot_running (after start/stop validation), B5 aggregator, B12 dashboard
-   atomization, C verify-first dead-code. All clarity/streamlining; none
-   affect soundness.
+   hit-rates + the kill-criteria distance for a week.
+4. **Off-machine backup** — local-only git repo (no remote); disk failure
+   loses everything incl. live trading history.
+5. **Remaining deferred (audit-59):** only **B12** (split the 9.4k-LOC
+   `project_dashboard.py` per-tab) + **B3/A4** finish (process-match already
+   unified; the 3 "is-running" defs could fold into one canonical helper).
+   Both organizational, smoke-test-guarded, non-blocking for strategy work.
 6. **Strategy queue** (below) once Tier-1 paper modules settle: weather
    promote (needs ≥10 settlement days) → LIP-concentrate → Yang PM-US longshot
    → VPS.

@@ -583,7 +583,7 @@ load-bearing for any LIP-related work).
   (audit claims disproved on verification): `lip_predicted_vs_realized` (real
   empty table, not phantom), cross_venue/retail_flow/iff_config (Tier-2 + live
   tests), FLB-config constants (live-money strategy). Full punch-list +
-  deferred items: `notes/audit58_punchlist.md`.
+  deferred items: `notes/archive/audit58_punchlist.md`.
 
 - **audit-57 (2026-05-31)** — Test-isolation fix + weather YES-leg
   conservatism + settlement-day forward-test gate + log-formatter P6.d fix

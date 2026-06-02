@@ -37,50 +37,12 @@ Verify any time with `pmq strategies`.
 - New here? Read `docs/ARCHITECTURE.md` (the system map). See `ROADMAP.md` §0
   for next actions, `docs/VPS_MIGRATION.md` for VPS.
 
-### Earlier change-log notes (audit-26, 2026-05-18) — kept for reference
+## Promote a paper module to live
 
-**Audit-26 changes that need a `pmq restart` to activate:**
-- FLB favorite band lowered to `[0.75, 0.97]` (was 0.78) — ~30% more
-  eligible markets, Bürgi Table 4 + small-sample empirical backed.
-- Per-ticker concentration cap now counts in-flight maker orders
-  (was: filled-only) — closes the KStowers/SVI/ANSKUB accumulation
-  hole.
-- Live-snap spread filter (was: stale REST-cached market.* fields)
-  — closes the KXIPLPLAYOFF $0.64 adverse-selection hole.
-- News killswitch threshold raised 2 → 3 keywords — 8,359 fires
-  produced 0 actual saves; one false positive killed 3 valid +EV
-  FLB signals.
-- OneDrive remote-stop folder at `C:\Users\Owner\OneDrive\PMQ_STOP\`
-  — drop anything from phone to gracefully stop.
-- Dashboard "supervisor down" beacon — heartbeat staleness gate
-  catches dead supervisor instead of showing stale-green.
-- 35 new excluded series prefixes (114 total) — all
-  research/logic/sister-class backed.
-- Supervisor stdout redirect hardened — handles wscript-launched
-  sys.stdout=None case + uses os.dup2 to also catch C-level / child
-  process writes (fixes the "supervisor.out.log mtime stuck" bug).
-- STATE.md refresh always advances last_state_refresh on timeout/
-  exception — pre-fix a stuck write_state could hang every 60s tick
-  and drain the executor pool.
-
-**Audit-25 features (still active):**
-
-**Verify audit-25 is live** (the runner is using the new code path):
-```powershell
-venv\Scripts\python.exe scripts\check_audit25_live.py
-```
-Expects: `[OK] All recent FLB signals carry the audit-25 marker`.
-Look for `ttr=Xd kelly_mult=Y` in any FLB signal's rationale.
-
-**Verify audit-26 is live**: after `pmq restart`, any FLB signal
-rationale should show `fav_ask` at or above 0.75 (was 0.78); the
-new sub-band [0.75, 0.78) yields new signals not previously
-possible. Cap check now uses effective = filled + outstanding;
-see `runner._flb_outstanding_on_ticker_cached` (10s TTL).
-
-**Explore alternative tunings** (without changing prod):
-- Open dashboard → `/lab` tab → adjust curve params → re-run
-- Or CLI: `venv\Scripts\python.exe scripts\ab_test_audit25.py`
+(Historical audit-25/26 rollout/verification notes were removed audit-59 —
+those changes are long integrated; see the CLAUDE.md changelog for history.
+The FLB lifecycle-curve A/B lab is still live: dashboard `/lab` tab, or
+`venv\Scripts\python.exe scripts\ab_test_audit25.py`.)
 
 **Promote triangular_arb to live** (after ≥30 paper fills + positive CLV):
 ```powershell

@@ -295,7 +295,7 @@ function pmq {
         "alerts"  { Get-Content "$proj\ALERTS.md" -Tail 30 -Wait }
         "health"  { if (Test-Path "$proj\health.json") { Get-Content "$proj\health.json" } else { Write-Host "No health.json — supervisor not running." -ForegroundColor Yellow } }
         "test"    { Push-Location $proj; & $py -m pytest tests/ -q; Pop-Location }
-        "drift"   { Push-Location $proj; & $py tools/drift_check.py; Pop-Location }
+        "drift"   { Push-Location $proj; & $py -m src.cli reconcile; Pop-Location }
         "report"  {
             $kind = if ($rest -and $rest.Count -gt 0) { $rest[0] } else { "daily" }
             Push-Location $proj; & $py -m src.cli report $kind; Pop-Location

@@ -105,23 +105,41 @@ def _config_diff(prior_week_end: date) -> str:
 
 
 def _drift_check_summary() -> str:
-    """Run tools/drift_check.py and return a short summary."""
+    """Summarise the most recent position reconciliation.
+
+    Audit-59: the legacy one-shot `tools/drift_check.py` was removed (it
+    no longer existed — both this reader and `pmq drift` referenced a
+    missing file, so the weekly report printed "drift_check failed" every
+    week). Drift is now caught continuously: the runtime reconcile loop
+    writes the `reconciliation` table and startup-repair refuses to start
+    on genuine open-market drift. This reads the latest reconcile result
+    directly (real data, no subprocess).
+    """
     try:
-        out = subprocess.check_output(
-            [sys.executable, str(PROJECT_ROOT / "tools" / "drift_check.py")],
-            timeout=10, stderr=subprocess.STDOUT,
-        )
-        payload = json.loads(out.decode("utf-8"))
+        from src.core import db
+        with db.cursor() as c:
+            c.execute(
+                "SELECT ts, source, drift, note FROM reconciliation "
+                "ORDER BY id DESC LIMIT 20"
+            )
+            rows = [dict(r) for r in c.fetchall()]
     except Exception as exc:
-        return f"_drift_check failed: {exc}_"
-    n_failed = payload["n_checks"] - payload["n_passed"]
-    if n_failed == 0:
-        return f"All {payload['n_checks']} drift checks passed."
-    failed = [
-        f"- **{r['check']}**: {r['details']} (cite: {r['citation']})"
-        for r in payload["results"] if not r["passed"]
-    ]
-    return f"{n_failed} drift check(s) failed:\n\n" + "\n".join(failed)
+        return f"_reconciliation read failed: {exc}_"
+    if not rows:
+        return "No reconciliation rows yet (runner has not run a reconcile cycle)."
+    pos = next((r for r in rows if r.get("source") == "positions"), rows[0])
+    ts = pos.get("ts", "?")
+    drift = pos.get("drift")
+    try:
+        drift_zero = drift in (None, 0) or float(drift) == 0.0
+    except (TypeError, ValueError):
+        drift_zero = False
+    if drift_zero:
+        return f"Latest reconcile ({ts}, source={pos.get('source')}): no position drift."
+    return (
+        f"Latest reconcile ({ts}, source={pos.get('source')}): "
+        f"drift={drift} — {pos.get('note', '')}"
+    )
 
 
 def _paper_session_days() -> int:
