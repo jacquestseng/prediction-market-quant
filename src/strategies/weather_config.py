@@ -555,7 +555,7 @@ but spread-based gating is a robust secondary filter."""
 # (mean a+b*ens_mean, var c+d*ens_var) over a NGR_TRAIN_WINDOW_DAYS rolling
 # window — and add isotonic recalibration of model->market probabilities
 # (CalibShi reported 14.8x ECE improvement on KXHIGHNY). The reliability
-# diagnostic (`analytics.weather_reliability_breakdown`) is the surface to
+# diagnostic (`analytics.weather_calibration_summary`) is the surface to
 # validate that fit before it goes live. Weather stays PAPER until then.
 ENABLE_DISPERSION_CALIBRATION: bool = True
 DISPERSION_INFLATION_FACTOR: float = 1.4

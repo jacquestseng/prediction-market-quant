@@ -216,6 +216,40 @@ def test_large_ticker_set_chunked_across_subscribe_commands(monkeypatch):
     assert len(sent) == 1
 
 
+def test_snapshot_resync_targets_per_ticker_sid_across_chunks(monkeypatch):
+    """Audit-61: after chunked subscribes each chunk has its OWN sid;
+    request_snapshot_resync must group tickers by the sid they actually
+    arrived on (mirror._ticker_sid), not blast one stored channel sid —
+    else a gap on a non-last-chunk ticker resyncs against the wrong sid."""
+    if not os.environ.get("KALSHI_API_KEY_ID"):
+        pytest.skip("KALSHI_API_KEY_ID unset")
+    reset_settings_cache()
+    from src.data.kalshi_ws import KalshiWS
+
+    sent: list[dict] = []
+
+    class _FakeWS:
+        async def send(self, raw):
+            sent.append(json.loads(raw))
+
+        async def close(self):
+            pass
+
+    ws = KalshiWS(tickers=["A", "B", "C"])
+    ws._ws = _FakeWS()  # type: ignore[assignment]
+    # A arrived on sid 10 (chunk 1), B on sid 20 (chunk 2); C never seen.
+    ws.mirror._ticker_sid = {"A": 10, "B": 20}
+    ws._sids = {"orderbook_delta": 20}  # stored = last chunk's sid (fallback)
+
+    asyncio.run(ws.request_snapshot_resync(["A", "B", "C"]))
+
+    # One get_snapshot command per distinct sid, each carrying ONLY its
+    # own tickers. A → sid 10; B and C (fallback) → sid 20.
+    by_sid = {p["params"]["sid"]: set(p["params"]["market_tickers"]) for p in sent}
+    assert all(p["params"]["action"] == "get_snapshot" for p in sent)
+    assert by_sid == {10: {"A"}, 20: {"B", "C"}}
+
+
 # ---- Heartbeat watchdog ---------------------------------------------------
 
 

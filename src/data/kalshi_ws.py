@@ -509,23 +509,40 @@ class KalshiWS:
         research/kalshi_docs/websockets/orderbook_updates.md."""
         if not tickers:
             return
-        sid = self._sids.get("orderbook_delta")
-        if sid is None:
+        # Audit-61: with chunked subscribes (MAX_TICKERS_PER_SUBSCRIBE), each
+        # chunk is an INDEPENDENT orderbook_delta subscription with its own
+        # sid; self._sids holds only the LAST chunk's sid. Group each ticker
+        # under the sid it actually arrived on (mirror._ticker_sid) so the
+        # get_snapshot targets the correct subscription — otherwise a gap on a
+        # non-last-chunk ticker would resync against the wrong sid (silently
+        # ignored → ticker stays gap-suppressed until full reconnect). Fall
+        # back to the stored channel sid for a ticker not yet seen.
+        fallback = self._sids.get("orderbook_delta")
+        by_sid: dict[int, list[str]] = {}
+        for t in tickers:
+            sid = self.mirror._ticker_sid.get(t, fallback)
+            if sid is None:
+                continue
+            by_sid.setdefault(sid, []).append(t)
+        if not by_sid:
             return
-        payload = {
-            "id": self._next_id(),
-            "cmd": "update_subscription",
-            "params": {
-                "sid": sid,
-                "action": "get_snapshot",
-                "market_tickers": tickers,
-            },
-        }
-        try:
-            await self._send(payload)
-            logger.info("ws_snapshot_resync_requested", extra={"tickers": tickers})
-        except Exception as exc:
-            logger.warning("ws_snapshot_resync_failed", extra={"error": str(exc)})
+        for sid, group in by_sid.items():
+            payload = {
+                "id": self._next_id(),
+                "cmd": "update_subscription",
+                "params": {
+                    "sid": sid,
+                    "action": "get_snapshot",
+                    "market_tickers": group,
+                },
+            }
+            try:
+                await self._send(payload)
+                logger.info("ws_snapshot_resync_requested",
+                            extra={"tickers": group, "sid": sid})
+            except Exception as exc:
+                logger.warning("ws_snapshot_resync_failed",
+                               extra={"error": str(exc)})
 
     async def _replay_subscriptions(self) -> None:
         """Re-subscribe to channels after reconnecting."""

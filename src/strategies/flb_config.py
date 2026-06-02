@@ -1192,10 +1192,19 @@ ALLOWED_SERIES_PREFIXES: tuple[str, ...] = (
                             # NOTE: main-tour KXWTAMATCH is deliberately
                             # NOT allowlisted — worst upset magnet
                             # (-$24/4 markets); revisit with more data.
-    "KXIPLFINALS",          # [binary] IPL cricket final
+    "KXIPLFINALS",          # [binary] IPL cricket final (T20 ties → super-over
+                            # decides a winner, so effectively 2-way)
     "KXIPLPLAYOFF",         # [binary] IPL cricket playoff
-    "KXCONMEBOLLIBGAME",    # [binary] Copa Libertadores match winner
-    "KXINTLFRIENDLYGAME",   # [binary] international friendly match winner
+    # --- audit-61 REMOVED soccer GAME series: KXCONMEBOLLIBGAME,
+    #     KXINTLFRIENDLYGAME, KXISLGAME. Verified from market_mids that
+    #     they are 3-OUTCOME (home / away / TIE — e.g.
+    #     KXCONMEBOLLIBGAME-26MAY27FLUDLG → ['DLG','FLU','TIE']), NOT binary.
+    #     A draw settles the "favorite" team-leg to 0, so the Bürgi binary
+    #     favorite-longshot residual is undefined — this is the exact
+    #     multi-outcome-field leak the allowlist exists to close (an
+    #     audit-59 mislabel + my audit-60 KXISLGAME add). Only allowlist a
+    #     soccer series after confirming a draw-free (knockout-decided)
+    #     2-leg structure. ---
     "KXWNBAGAME",           # [binary] WNBA game winner (NOT KXWNBASPREAD)
     "KXNCAABBGAME",         # [binary] NCAA basketball GAME winner — verified
                             # head-to-head, 2-way, no tie (audit-60: 64/78
@@ -1215,9 +1224,8 @@ ALLOWED_SERIES_PREFIXES: tuple[str, ...] = (
     "KXIIHFGAME",           # [binary] IIHF hockey GAME winner (NOT KXIIHF,
                             # the multi-way tournament-outright field)
     "KXNCAASBGAME",         # [binary] NCAA softball game winner
-    "KXVBAGAME",            # [binary] volleyball game winner (head-to-head)
-    "KXISLGAME",            # [binary] soccer league game winner (2-way)
-    "KXGBLGAME",            # [binary] basketball-league game winner (2-way)
+    "KXVBAGAME",            # [binary] volleyball game winner (no draw possible)
+    "KXGBLGAME",            # [binary] basketball-league game winner (no draw — OT)
     "KXT20MATCH",           # [binary] T20 cricket match winner (sister of
                             # the allowlisted IPL cricket entries)
     "KXATPDOUBLES",         # [binary] ATP tennis doubles match winner

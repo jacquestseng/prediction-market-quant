@@ -107,9 +107,8 @@ def test_audit60_binary_universe_additions_trade():
         "KXMLBGAME-26MAY27COLLAD-LAD",       # MLB game winner
         "KXIIHFGAME-26MAY31NORCAN-NOR",      # IIHF hockey game winner
         "KXNCAASBGAME-26MAY29TEXMSST-TEX",   # NCAA softball game winner
-        "KXVBAGAME-26MAY28CHIDNG-CHI",       # volleyball game winner
-        "KXISLGAME-26MAY26HAHIRG-IRG",       # soccer league game winner
-        "KXGBLGAME-26MAY28PAOPAN-PAO",       # basketball-league game winner
+        "KXVBAGAME-26MAY28CHIDNG-CHI",       # volleyball game winner (no draw)
+        "KXGBLGAME-26MAY28PAOPAN-PAO",       # basketball-league game winner (no draw)
         "KXT20MATCH-26MAY30IVOKEN-KEN",      # T20 cricket match winner
         "KXATPDOUBLES-26MAY26ABC-FUC",       # ATP doubles match winner
         "KXWTADOUBLES-26MAY26ABC-XYZ",       # WTA doubles match winner
@@ -134,6 +133,23 @@ def test_audit60_lookalikes_stay_blocked():
         "KXCAGOVPRIMARYTOP3-26-X",  # primary top-3 (upset-prone, not binary)
     ]:
         assert is_allowed_series(t) is False, f"{t} must NOT be allowlisted"
+
+
+def test_three_way_soccer_game_series_not_allowlisted():
+    """Audit-61: soccer GAME series are 3-OUTCOME (home/away/TIE) — a draw
+    settles the favorite team-leg to 0, so the Bürgi binary favorite-longshot
+    residual is undefined. They must NOT be allowlisted (this was the
+    audit-59 mislabel + an audit-60 KXISLGAME add — removed). Guards against
+    re-adding any draw-capable team-sport GAME series."""
+    for t in [
+        "KXCONMEBOLLIBGAME-26MAY27FLUDLG-FLU",
+        "KXINTLFRIENDLYGAME-26MAY31BRAPAN-BRA",
+        "KXINTLFRIENDLYGAME-26MAY31NGRJAM-TIE",  # the draw leg itself
+        "KXISLGAME-26MAY26HAHIRG-IRG",
+    ]:
+        assert is_allowed_series(t) is False, (
+            f"{t} is a 3-way soccer (draw) market — must NOT be allowlisted"
+        )
 
 
 def test_ncaabb_game_added_but_siblings_stay_blocked():
