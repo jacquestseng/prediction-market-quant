@@ -47,6 +47,18 @@ from src.core.logging import get_logger
 logger = get_logger(__name__)
 
 
+# Audit-60: cap the number of market_tickers in a single WS `subscribe`
+# command. Kalshi documents NO max-tickers-per-command, and one giant
+# array has worked at ~1000 tickers — but it is untested infra as the
+# universe grows (the audit-60 FLB allowlist expansion adds large series
+# like KXNCAABBGAME). Kalshi subscriptions are ADDITIVE: multiple
+# subscribe commands on the same channel each get their own id + ack, and
+# per-market sequence/snapshot tracking is unaffected — so splitting a
+# large set into bounded chunks is behaviour-preserving (a set <= this
+# size still sends exactly one command). Defensive, not a correctness fix.
+MAX_TICKERS_PER_SUBSCRIBE = 500
+
+
 # ---- Local mirror ----------------------------------------------------------
 
 
@@ -430,28 +442,34 @@ class KalshiWS:
         if not ts:
             return
         self._subscribed_orderbook_initial_snapshot = send_initial_snapshot
-        payload = {
-            "id": self._next_id(),
-            "cmd": "subscribe",
-            "params": {
-                "channels": ["orderbook_delta"],
-                "market_tickers": ts,
-                "send_initial_snapshot": send_initial_snapshot,
-            },
-        }
-        await self._send(payload)
+        # Audit-60: chunk large ticker sets (see MAX_TICKERS_PER_SUBSCRIBE).
+        for i in range(0, len(ts), MAX_TICKERS_PER_SUBSCRIBE):
+            chunk = ts[i:i + MAX_TICKERS_PER_SUBSCRIBE]
+            payload = {
+                "id": self._next_id(),
+                "cmd": "subscribe",
+                "params": {
+                    "channels": ["orderbook_delta"],
+                    "market_tickers": chunk,
+                    "send_initial_snapshot": send_initial_snapshot,
+                },
+            }
+            await self._send(payload)
 
     async def subscribe_trades(self, tickers: Optional[list[str]] = None) -> None:
         ts = list(tickers or self.tickers)
         if not ts:
             return
         self._subscribed_trades = True
-        payload = {
-            "id": self._next_id(),
-            "cmd": "subscribe",
-            "params": {"channels": ["trade"], "market_tickers": ts},
-        }
-        await self._send(payload)
+        # Audit-60: chunk large ticker sets (see MAX_TICKERS_PER_SUBSCRIBE).
+        for i in range(0, len(ts), MAX_TICKERS_PER_SUBSCRIBE):
+            chunk = ts[i:i + MAX_TICKERS_PER_SUBSCRIBE]
+            payload = {
+                "id": self._next_id(),
+                "cmd": "subscribe",
+                "params": {"channels": ["trade"], "market_tickers": chunk},
+            }
+            await self._send(payload)
 
     async def subscribe_user(self) -> None:
         """Subscribe to user-private channels: fill, user_orders, market_positions.

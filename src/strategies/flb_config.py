@@ -1153,8 +1153,13 @@ def is_excluded_series(market_ticker: str) -> bool:
 # !! OMITTED because flb_config already denylists them as empirical money-
 # !! losers whose STRUCTURE is NOT a clean binary (the seed mis-classified
 # !! them; verified against the live denylist this session):
-# !!   - KXTRUTHSOCIAL  : DJT stock-price STRIKE LADDER, -$8.94 (audit-48)
-# !!                      (the forensic doc's "+$5.83 winner" was an error)
+# !!   - KXTRUTHSOCIAL  : DJT stock-price STRIKE LADDER. Excluded on
+# !!                      STRUCTURE (continuous underlying, not a clean
+# !!                      binary) — NOT on P&L. (audit-60 note: the live
+# !!                      settled fills actually show +$5.83, contradicting
+# !!                      the audit-48 "-$8.94 / +$5.83-was-an-error" claim;
+# !!                      either way the structure is wrong for FLB, so a
+# !!                      lucky settlement doesn't re-admit it.)
 # !!   - KXTRUMPPHOTO    : multi-day CONJUNCTION, negative theta (audit-30 P10)
 # !!   - KXNBA1HWINNER   : IN-PLAY first-half state (single-play variance)
 # !! The denylist is authoritative on these; do NOT re-admit them.
@@ -1172,6 +1177,10 @@ ALLOWED_SERIES_PREFIXES: tuple[str, ...] = (
     "KXTRUMPTIME",          # [binary] single Trump-event market
     "KXVOTEHUBTRUMPUPDOWN",  # [binary] approval up/down event
     "KXNBAAPOLOGY",         # [binary] mention-style single event
+    "KXHOUSERACE",          # [binary] US House district race — D vs R, a
+                            # clean 2-way election outcome. Le's STRONGEST
+                            # FLB domain (politics); the canonical binary
+                            # favorite. (audit-60 verified 2-leg D/R events.)
     # --- Sports: BINARY head-to-head MATCH / GAME winner ONLY (Bürgi
     #     favorite-longshot is binary). NOT outrights/fields/props/
     #     spreads/totals/in-play (those stay denied). ---
@@ -1188,6 +1197,36 @@ ALLOWED_SERIES_PREFIXES: tuple[str, ...] = (
     "KXCONMEBOLLIBGAME",    # [binary] Copa Libertadores match winner
     "KXINTLFRIENDLYGAME",   # [binary] international friendly match winner
     "KXWNBAGAME",           # [binary] WNBA game winner (NOT KXWNBASPREAD)
+    "KXNCAABBGAME",         # [binary] NCAA basketball GAME winner — verified
+                            # head-to-head, 2-way, no tie (audit-60: 64/78
+                            # live events are 2-outcome; 142 liquid tickers,
+                            # the largest research-backed binary-sports series
+                            # not previously allowlisted). NOT KXNCAABBREG
+                            # (season-win field) / KXNCAABSPREAD / KXNCAABTOTAL
+                            # (those stay denied).
+    # --- audit-60: complete the binary head-to-head sports universe.
+    #     Every entry below verified as 2-leg-per-event team/player-vs-
+    #     opponent (no 3+ outcome events) over the live universe — the
+    #     same Bürgi-binary structure as the proven tennis/soccer entries,
+    #     tagged [binary] (structure-backed, not yet per-series proven;
+    #     bounded by the per-event cap). Sport labels confirmed from
+    #     sample matchup codes. ---
+    "KXMLBGAME",            # [binary] MLB baseball game winner (e.g. COL/LAD)
+    "KXIIHFGAME",           # [binary] IIHF hockey GAME winner (NOT KXIIHF,
+                            # the multi-way tournament-outright field)
+    "KXNCAASBGAME",         # [binary] NCAA softball game winner
+    "KXVBAGAME",            # [binary] volleyball game winner (head-to-head)
+    "KXISLGAME",            # [binary] soccer league game winner (2-way)
+    "KXGBLGAME",            # [binary] basketball-league game winner (2-way)
+    "KXT20MATCH",           # [binary] T20 cricket match winner (sister of
+                            # the allowlisted IPL cricket entries)
+    "KXATPDOUBLES",         # [binary] ATP tennis doubles match winner
+    "KXWTADOUBLES",         # [binary] WTA tennis doubles match winner
+    "KXCHESSMATCH",         # [binary] chess match winner (2-player; structure-
+                            # clean binary, niche — watch the band breakdown)
+    "KXBOXING",             # [binary] boxing bout winner (combat head-to-head;
+                            # higher upset variance than tennis — per-event cap
+                            # bounds the tail). NOT UFC method/round props.
 )
 
 

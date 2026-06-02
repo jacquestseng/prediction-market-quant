@@ -58,17 +58,22 @@ PREFETCH_INTERVAL_SECONDS: float = 30 * 60.0
 fresh data quickly after publication."""
 
 
-PREFETCH_VARIABLES: tuple[str, ...] = ("high_f",)
-"""Audit-50.3: restricted to the variable Kalshi currently has live
-series for. Live probe verified KXHIGH<CITY> exists for NY/LAX/CHI/MIA/
-DEN/AUS today, KXLOW/KXRAIN/KXSNOW do NOT have active series. Pre-fix
-the prefetcher burned 200/270 HTTP calls on variables Kalshi doesn't
-trade.
+PREFETCH_VARIABLES: tuple[str, ...] = ("high_f", "low_f")
+"""Audit-54: the real Kalshi temperature series are KXHIGHT<CITY> /
+KXLOWT<CITY> (verified live). Audit-60: added ``low_f`` — Kalshi lists
+live KXLOWT markets for AUS/LAX/MIA (~95 liquid tickers) and the whole
+low-temp path (parser, posterior, T+0 nowcast, provider variable
+mapping, station coords) was already plumbed; only this prefetch
+variable was missing, so KXLOWT markets silently hit the `fc is None`
+fail-CLOSED branch and were never traded. ``low_f`` is fetched for
+every active station (a few cities are high-only — those low_f fetches
+just go uncached-but-unused, harmless). HTTP load: 15 stations × 2 vars
+= 30 calls/cycle, well under Open-Meteo's daily budget.
 
-Expansion path: when Kalshi adds KXLOW/KXRAIN/KXSNOW series, append
-the corresponding variable here AND add the city prefix to
-``WEATHER_SERIES_PREFIXES`` in ``weather_config``. The runner's
-universe probe will then pick them up automatically."""
+Expansion path: when Kalshi adds KXRAIN/KXSNOW/KXWIND daily series,
+append the corresponding variable here. (KXRAIN is currently MONTHLY-
+cumulative with an index strike — it needs a new settlement model in
+the strategy, not just a prefetch variable.)"""
 
 PREFETCH_STATIONS_ACTIVE: tuple[str, ...] = ()
 """Audit-54: superseded by ``weather_config.stations_for_live_series()``
@@ -105,9 +110,19 @@ def active_stations() -> tuple[str, ...]:
 
 
 def upcoming_dates(*, max_days: int = int(MAX_TIME_TO_RESOLUTION_DAYS)) -> tuple[date_cls, ...]:
-    """Return [today, today+1, ..., today+max_days] in UTC."""
+    """Return [today-1, today, ..., today+max_days] in UTC.
+
+    Audit-60: starts at UTC today-1, not today. The strategy parses a
+    market's settlement date as a STATION-LOCAL calendar date, but this
+    window is built from the UTC date. For a west-coast station near UTC
+    midnight, local-today can equal UTC-yesterday, which would fall
+    OUTSIDE a [today..] window and leave the current local trading day
+    un-prefetched (fc is None → fail-CLOSED → skipped). Including the
+    prior UTC day closes that boundary gap; the cost is one extra day of
+    cached forecast (the prefetch extracts all dates from one HTTP call
+    per station/variable, so this adds zero requests)."""
     today = datetime.now(timezone.utc).date()
-    return tuple(today + timedelta(days=i) for i in range(max_days + 1))
+    return tuple(today + timedelta(days=i) for i in range(-1, max_days + 1))
 
 
 def prefetch_once(

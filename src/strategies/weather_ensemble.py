@@ -564,7 +564,11 @@ class WeatherEnsembleStrategy(Strategy):
         ] = None,
         bankroll_fn: Optional[Callable[[], Decimal]] = None,
         per_event_cap_pct: float = 0.05,
-        per_module_cap_pct: float = 0.35,
+        # Kept synced to the config.py production default (audit-59
+        # reverted 0.35 → 0.25). Runtime is unaffected — the factory
+        # passes s.per_module_cap_pct from Settings — but this default
+        # binds for ad-hoc instantiation, so a stale value mis-sizes it.
+        per_module_cap_pct: float = 0.25,
         now_fn: Optional[Callable[[], datetime]] = None,
         mode: str = "paper",
         forecast_logger: Optional[Callable[..., None]] = None,

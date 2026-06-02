@@ -66,12 +66,20 @@ into the multi-outcome simplex. The closest published evidence is:
 
 Tunable constants ONLY. No logic. Pattern: `flb_config.py`.
 
+> **NOTE (audit-28/audit-60):** the snippet below is ILLUSTRATIVE. The
+> authoritative constants live in `src/strategies/triangular_arb_config.py`
+> and were retuned in audit-28 — the allowlist and TTR window shown here
+> are the CURRENT values, but always read the source for ground truth.
+> (audit-60 doc-sync: the original audit-25 allowlist named
+> KXSENATESEATS/KXPRIMARYWINNER/KX{ROY,MVP}* which had ZERO live markets;
+> they were removed in audit-28.)
+
 ```python
-"""Triangular-arb tunables. Audit-25.
+"""Triangular-arb tunables. Audit-25, retuned audit-28.
 
 Edge thresholds are intentionally conservative. Multi-outcome
 simplex violations on Kalshi tend to be 1-3¢ on event-grouped
-markets like KXSENATESEATS, KXNBAMVP, KXOSCARWINNER. Set the
+markets like KXOSCARPIC, KXNEXTTEAMNBA, KXNEXTUKPM. Set the
 minimum mispricing comfortably above the 2-sided spread we'd
 pay to enter — otherwise we burn fees on noise.
 """
@@ -103,24 +111,29 @@ MAX_LEG_PRICE = Decimal("0.40")
 # stale tail outcomes (e.g. eliminated candidates). The event
 # stays "open" but the tail markets have effectively zero
 # probability, distorting Σ pᵢ. Use known-good series only.
-ALLOWED_EVENT_SERIES_PREFIXES = (
-    "KXSENATESEATS",     # Senate seat-count
-    "KXHOUSESEATS",      # House seat-count
-    "KXPRIMARYWINNER",   # Primary winner
-    "KXOSCARWINNER",     # Oscar winner
-    "KXEMMYWINNER",
-    "KXMVPNBA", "KXMVPNFL", "KXMVPMLB", "KXMVPNHL",
-    "KXROYNBA", "KXROYNFL", "KXROYMLB",
+ALLOWED_EVENT_SERIES_PREFIXES = (   # audit-28 — verified-live only
+    # Awards: winner-take-one
+    "KXOSCARPIC", "KXOSCARDIR", "KXOSCARACTR", "KXOSCARACTO",
+    "KXEMMYWINNER", "KXGRAMMYAOTY", "KXGRAMMYWINNER", "KXTONYAWARD",
+    # Politics: single winner per election/appointment
+    "CONTROLS", "CONTROLH", "GOVPARTY", "KXPRESPARTY",
+    "KXNEXTSPEAKER", "KXNEXTPRESSEC", "KXNEXTLABORSEC", "KXNEXTDEF",
+    "KXNEXTAG", "KXNEXTUKPM", "KXNEXTISRAELPM", "KXNEXTROMANIAPM",
+    "KXBRPRESIDENT", "KXXISUCCESSOR", "KXNEWPOPE",
+    # Sports management: single hire per team/year
+    "KXNEXTMANAGERMLB", "KXNEXTNBACOACH", "KXNEXTTEAMNBA", "KXNEXTTEAMNFL",
 )
 
-# Maximum time-to-resolution in days. Multi-outcome events often
-# extend weeks-to-months; cap matches FLB's TUNED_MAX_TTR_DAYS=30
-# for capital-lockup parity.
-TRIANGULAR_MAX_TTR_DAYS = 30
+# Maximum time-to-resolution in days. Audit-28: raised 30 → 180.
+# Multi-outcome winner-take-one events (next-PM, award winners) have
+# year-long horizons; a 30d cap rejected EVERY live event. Capital
+# lockup is gated by TRIANGULAR_MIN_ANN_RETURN_PCT=5% instead.
+TRIANGULAR_MAX_TTR_DAYS = 180
 
-# Minimum time-to-resolution. Same logic as FLB — late-stage
-# events have informed-flow dominance. 6h is conservative.
-TRIANGULAR_MIN_TTR_HOURS = 6
+# Minimum time-to-resolution. Audit-28: raised 6h → 48h (the 6h floor
+# sat in the dead zone where retail compression already closed the
+# residual; Della Vedova §5.1 shows edge ≈ 0 in the final days).
+TRIANGULAR_MIN_TTR_HOURS = 48
 
 # Kelly fraction (separate knob from FLB so they can drift).
 TRIANGULAR_KELLY_FRACTION = 0.10

@@ -171,6 +171,51 @@ def test_subscription_metadata_tracked_for_replay(monkeypatch, tmp_path):
     assert "fill" in chs
 
 
+def test_large_ticker_set_chunked_across_subscribe_commands(monkeypatch):
+    """Audit-60: a ticker set larger than MAX_TICKERS_PER_SUBSCRIBE is
+    split into multiple additive subscribe commands (orderbook + trade),
+    and every ticker appears exactly once across the chunks. A set at/below
+    the cap still sends exactly one command (no behaviour change)."""
+    if not os.environ.get("KALSHI_API_KEY_ID"):
+        pytest.skip("KALSHI_API_KEY_ID unset")
+    reset_settings_cache()
+    from src.data.kalshi_ws import KalshiWS, MAX_TICKERS_PER_SUBSCRIBE
+
+    sent: list[dict] = []
+
+    class _FakeWS:
+        async def send(self, raw):
+            sent.append(json.loads(raw))
+
+        async def close(self):
+            pass
+
+    n = MAX_TICKERS_PER_SUBSCRIBE * 2 + 5  # spans 3 chunks
+    tickers = [f"KXT-{i}" for i in range(n)]
+    ws = KalshiWS(tickers=tickers)
+    ws._ws = _FakeWS()  # type: ignore[assignment]
+
+    asyncio.run(ws.subscribe_orderbooks(send_initial_snapshot=True))
+    import math
+    expected_chunks = math.ceil(n / MAX_TICKERS_PER_SUBSCRIBE)
+    assert len(sent) == expected_chunks == 3
+    # Every command is a valid orderbook subscribe; union == all tickers, no dupes.
+    seen: list[str] = []
+    for s in sent:
+        assert s["cmd"] == "subscribe"
+        assert s["params"]["channels"] == ["orderbook_delta"]
+        assert len(s["params"]["market_tickers"]) <= MAX_TICKERS_PER_SUBSCRIBE
+        seen.extend(s["params"]["market_tickers"])
+    assert seen == tickers  # order-preserving, complete, no duplication
+
+    # A small set → exactly one command.
+    sent.clear()
+    ws2 = KalshiWS(tickers=["A", "B"])
+    ws2._ws = _FakeWS()  # type: ignore[assignment]
+    asyncio.run(ws2.subscribe_orderbooks())
+    assert len(sent) == 1
+
+
 # ---- Heartbeat watchdog ---------------------------------------------------
 
 

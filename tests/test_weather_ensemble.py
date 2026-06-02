@@ -1042,7 +1042,10 @@ def test_prefetcher_restricted_to_active_stations():
     assert {"KATL", "KBOS", "KPHX", "KSEA"} <= stations
     # Forward-looking-only stations (no live series) are NOT included.
     assert "KPHL" not in stations and "KPDX" not in stations
-    assert PREFETCH_VARIABLES == ("high_f",)
+    # Audit-60: prefetch covers the two LIVE temperature variables
+    # (highs + lows — KXHIGHT and KXLOWT both have live Kalshi series).
+    # Still excludes dead variables (rain/snow/wind have no daily series).
+    assert PREFETCH_VARIABLES == ("high_f", "low_f")
 
 
 def test_strategy_best_sibling_edge_defers_to_higher_edge(monkeypatch):

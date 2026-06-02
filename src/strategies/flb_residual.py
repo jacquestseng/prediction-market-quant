@@ -188,19 +188,18 @@ class FLBResidualStrategy(Strategy):
         outstanding_qty_fn: Optional[Callable[[str], int]] = None,
         best_sibling_edge_fn: Optional[Callable[[str, str], Optional[float]]] = None,
         bankroll_fn: Optional[Callable[[], Decimal]] = None,
-        # Audit-35 (2026-05-23): __init__ defaults are intentionally
-        # synced to the audit-32 production caps (5% / 35%). Pre-fix
-        # the per_module_cap_pct default was 0.25 — the audit-24 P9.1
-        # value, stale since audit-32. The PRODUCTION runtime is
-        # unaffected (the factory at L1153 explicitly passes
-        # `s.per_module_cap_pct` from Settings), but backtests +
-        # ad-hoc test instantiations of `FLBResidualStrategy()` used
-        # the stale 0.25 silently. Now mirrors the dataclass default.
-        # If a future cap retune changes Settings, update here too —
+        # __init__ defaults are kept synced to the PRODUCTION caps in
+        # `config.py` (audit-59 reverted audit-32's 5%/35% back to
+        # 5%/25% — see CLAUDE.md Section E). The PRODUCTION runtime is
+        # unaffected either way (the factory at L1153 explicitly passes
+        # `s.per_module_cap_pct` from Settings); these defaults only bind
+        # for backtests + ad-hoc `FLBResidualStrategy()` instantiation,
+        # so a stale value would silently mis-size those paths. If a
+        # future cap retune changes Settings, update here too —
         # `test_audit_32_caps::test_production_caps_match_audit_32_values`
         # guards the dataclass side.
         per_event_cap_pct: float = 0.05,
-        per_module_cap_pct: float = 0.35,
+        per_module_cap_pct: float = 0.25,
     ) -> None:
         super().__init__(module_id=module_id, capital_allocation=capital_allocation)
         self.calibrator = calibrator or get_default_calibrator()
@@ -1211,9 +1210,10 @@ from src.core.strategy_manifest import StrategyManifest
 MANIFEST = StrategyManifest(
     module_id="flb_residual",
     description="Module 5 — Bürgi residual on Kalshi favorites. "
-                "Always BUY the favorite side. Validated alpha module "
-                "(91% hit rate, +$9.57 realised on 23 settled live "
-                "fills as of 2026-05-14).",
+                "Always BUY the favorite side. Universe is a structure-"
+                "based allowlist (audit-59): research-backed binary "
+                "politics + binary sports head-to-head only. See "
+                "/analyze for live per-band hit rate + CLV.",
     venue_kind="kalshi",
     default_capital_allocation=0.20,
     default_enabled=True,

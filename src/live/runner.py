@@ -1685,6 +1685,7 @@ class Runner:
                 TUNED_MAX_TTR_DAYS,
                 lifecycle_priority,
                 is_excluded_series,
+                is_allowed_series,
             )
             flb_min_fav = TUNED_FAVORITE_MIN_PRICE
             flb_max_fav = TUNED_FAVORITE_MAX_PRICE
@@ -1738,6 +1739,14 @@ class Runner:
                 # leaving the bot signal-starved (e.g. 13 signals/day vs
                 # ~300/day after audit-26 expanded the exclusion list).
                 if is_excluded_series(m.ticker):
+                    return False
+                # Audit-60: mirror the on_orderbook STRUCTURAL ALLOWLIST
+                # money-gate (flb_residual.py:460) here at the watchlist
+                # stage so the FLB slots aren't spent on band-eligible-but-
+                # non-allowlisted Kalshi markets that on_orderbook will
+                # reject anyway. Kalshi-scoped; PM keeps its band-only
+                # universe. is_excluded_series above still wins.
+                if m.venue == "kalshi" and not is_allowed_series(m.ticker):
                     return False
                 if m.close_time is not None:
                     dt = m.close_time - now

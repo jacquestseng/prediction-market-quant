@@ -95,6 +95,61 @@ def test_is_allowed_series_accepts_research_backed():
     assert is_allowed_series("KXITFMATCH-26JUN-XYZ") is True
     # prefix covers sub-variants (KXTRUMPMENTION matches ...MENTIONB)
     assert is_allowed_series("KXTRUMPMENTIONB-26MAY-FOO") is True
+    # audit-60: NCAA basketball GAME winner (binary head-to-head) added.
+    assert is_allowed_series("KXNCAABBGAME-26MAY29UICGET-UIC") is True
+
+
+def test_audit60_binary_universe_additions_trade():
+    """audit-60: the full binary head-to-head sports + binary politics
+    additions all trade (research-backed structure, verified 2-leg)."""
+    adds = [
+        "KXHOUSERACE-26-D",                  # binary politics D-vs-R
+        "KXMLBGAME-26MAY27COLLAD-LAD",       # MLB game winner
+        "KXIIHFGAME-26MAY31NORCAN-NOR",      # IIHF hockey game winner
+        "KXNCAASBGAME-26MAY29TEXMSST-TEX",   # NCAA softball game winner
+        "KXVBAGAME-26MAY28CHIDNG-CHI",       # volleyball game winner
+        "KXISLGAME-26MAY26HAHIRG-IRG",       # soccer league game winner
+        "KXGBLGAME-26MAY28PAOPAN-PAO",       # basketball-league game winner
+        "KXT20MATCH-26MAY30IVOKEN-KEN",      # T20 cricket match winner
+        "KXATPDOUBLES-26MAY26ABC-FUC",       # ATP doubles match winner
+        "KXWTADOUBLES-26MAY26ABC-XYZ",       # WTA doubles match winner
+        "KXCHESSMATCH-26JUN02AFIRGDOM-AFIR",  # chess match winner
+        "KXBOXING-26MAY29RAMIREVOKHID-RAMIRE",  # boxing bout winner
+    ]
+    for t in adds:
+        assert is_allowed_series(t) is True, f"{t} must be allowlisted"
+        assert is_excluded_series(t) is False, f"{t} must not be denylisted"
+
+
+def test_audit60_lookalikes_stay_blocked():
+    """The structural siblings of the audit-60 adds must NOT leak in:
+    outright fields, totals, set-winners, primaries, the deliberate WTA
+    main-tour exclusion."""
+    for t in [
+        "KXIIHF-26-NOR",            # hockey tournament OUTRIGHT field (not GAME)
+        "KXWTAMATCH-26JUN01ABC-X",  # deliberate exclusion (upset magnet)
+        "KXWTASETWINNER-26-X",      # in-play single-SET winner
+        "KXWNBATOTAL-26-X",         # totals prop
+        "KXIPLTEAMTOTAL-26-X",      # totals prop
+        "KXCAGOVPRIMARYTOP3-26-X",  # primary top-3 (upset-prone, not binary)
+    ]:
+        assert is_allowed_series(t) is False, f"{t} must NOT be allowlisted"
+
+
+def test_ncaabb_game_added_but_siblings_stay_blocked():
+    """audit-60: KXNCAABBGAME (binary game winner) trades, but its
+    non-binary structural siblings (season-win field, spread, total)
+    must NOT — a prefix collision or over-broad add would re-open the
+    wrong-structure tail the allowlist exists to close."""
+    assert is_allowed_series("KXNCAABBGAME-26MAY29UICGET-GET") is True
+    assert is_excluded_series("KXNCAABBGAME-26MAY29UICGET-GET") is False
+    # season-win-count FIELD — multi-outcome, not binary
+    assert is_allowed_series("KXNCAABBREG-26MORG-WV") is False
+    # spread / total — denylisted props
+    assert is_allowed_series("KXNCAABSPREAD-x") is False
+    assert is_excluded_series("KXNCAABSPREAD-x") is True
+    assert is_allowed_series("KXNCAABTOTAL-x") is False
+    assert is_excluded_series("KXNCAABTOTAL-x") is True
 
 
 def test_is_allowed_series_rejects_out_of_scope():
