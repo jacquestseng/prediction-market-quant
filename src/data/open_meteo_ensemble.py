@@ -308,6 +308,15 @@ def _parse_openmeteo(
     if not target_idx:
         return None
 
+    # Audit-62 (H1): a daily MAX/MIN over a PARTIAL day is biased — e.g. a
+    # boundary day at the edge of the forecast horizon (or the prepended
+    # UTC today-1) that returns only morning hours would systematically
+    # UNDER-state the afternoon high. Require a near-complete day (≥23 of
+    # 24 hours) before emitting a temperature aggregate; fail CLOSED (skip
+    # the market) otherwise. (Sum-based vars like precip are not gated here.)
+    if agg in ("max", "min") and len(target_idx) < 23:
+        return None
+
     members_out: list[float] = []
     providers_out: list[str] = []
 

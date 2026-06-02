@@ -980,17 +980,23 @@ def test_open_meteo_parse_payload():
     """Audit-50.2: Open-Meteo response parser turns realistic JSON into
     an EnsembleForecast with the right member count."""
     from src.data.open_meteo_ensemble import _parse_openmeteo
-    # 3 members + control, 2 hourly points on the target day.
+    # 3 members + control. Audit-62: a FULL 24-hour day on the target date
+    # (real Open-Meteo returns 24 hourly points/day; the daily-max guard now
+    # requires ≥23) + one hour of the next day. Peak at local noon.
+    hours = [f"2026-05-29T{h:02d}:00" for h in range(24)] + ["2026-05-30T00:00"]
+
+    def _day(peak: float, base: float) -> list[float]:
+        vals = [base] * 24
+        vals[12] = peak          # daily max at noon
+        return vals + [base - 20.0]   # next-day hour (lower, different day)
+
     payload = {
         "hourly": {
-            "time": [
-                "2026-05-29T00:00", "2026-05-29T12:00",
-                "2026-05-30T00:00",
-            ],
-            "temperature_2m":         [70.0, 80.0, 50.0],
-            "temperature_2m_member01": [72.0, 82.0, 52.0],
-            "temperature_2m_member02": [68.0, 78.0, 48.0],
-            "temperature_2m_member03": [71.0, 81.0, 51.0],
+            "time": hours,
+            "temperature_2m":          _day(80.0, 70.0),
+            "temperature_2m_member01": _day(82.0, 72.0),
+            "temperature_2m_member02": _day(78.0, 68.0),
+            "temperature_2m_member03": _day(81.0, 71.0),
         }
     }
     fc = _parse_openmeteo(

@@ -572,6 +572,26 @@ FIT on >= 20 so it can start, capped by NGR_TRAIN_WINDOW_DAYS)."""
 NGR_TRAIN_WINDOW_DAYS: int = 40
 
 
+# ---- Audit-62: isotonic recalibration of the posterior (data-gated) ----
+# Complementary to the EMOS dispersion step above: EMOS fixes ensemble
+# SPREAD; isotonic fixes the residual posterior->realised-frequency mapping
+# (monotone, non-parametric). CalibShi reported ~14.8x ECE improvement on
+# 8,494 settled KXHIGHNY markets — the best-supported weather-calibration
+# technique in the public corpus. Implemented pure-Python (PAV, no sklearn)
+# in src/strategies/weather_calibration.py. STRICT NO-OP until
+# MIN_ISOTONIC_SAMPLES settled (posterior, outcome) pairs exist — so it is
+# zero-risk to ship now and auto-activates as the forward test accumulates.
+ENABLE_ISOTONIC_CALIBRATION: bool = True
+MIN_ISOTONIC_SAMPLES: int = 200
+"""Pooled settled (posterior, outcome) pairs required before the isotonic
+fit activates. CalibShi used 8,494; 200 is a conservative floor for a
+robust pooled fit. Per-station isotonic is the documented refinement once
+each station has its own >=~150 settled obs (notes/weather_roadmap.md)."""
+ISOTONIC_REFIT_TTL_SECONDS: float = 3600.0
+"""Refit cadence — the calibrator re-reads settled history at most once per
+hour, so the hot path never hits the DB more than 1×/hour."""
+
+
 def dispersion_sigma_floor_f(lead_days: float) -> float:
     """Minimum forecast sigma (°F) by lead time (days-to-valid-date).
     Floors a too-tight ensemble at realistic daily-Tmax forecast error:
@@ -705,6 +725,9 @@ __all__ = [
     "MIN_NGR_TRAIN_DAYS",
     "NGR_TRAIN_WINDOW_DAYS",
     "dispersion_sigma_floor_f",
+    "ENABLE_ISOTONIC_CALIBRATION",
+    "MIN_ISOTONIC_SAMPLES",
+    "ISOTONIC_REFIT_TTL_SECONDS",
     "is_weather_series",
     "station_for_city",
     "LIVE_HIGH_TEMP_CITIES",

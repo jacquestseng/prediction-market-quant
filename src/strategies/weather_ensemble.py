@@ -836,6 +836,21 @@ class WeatherEnsembleStrategy(Strategy):
         if post is None:
             return ()
 
+        # Audit-62: ISOTONIC recalibration of the FORECAST posterior. Applied
+        # ONLY when there is no nowcast obs — an obs-informed posterior is
+        # realised truth, not a forecast, and must not be remapped by a
+        # forecast-fit calibrator. STRICT NO-OP until ≥ MIN_ISOTONIC_SAMPLES
+        # settled (posterior, outcome) pairs exist, so this is zero-risk now
+        # and auto-activates as the forward test accumulates. Fixes the
+        # residual posterior→realised-frequency miscalibration the EMOS
+        # spread step does not (CalibShi 14.8× ECE). See weather_calibration.
+        if nowcast_obs is None:
+            try:
+                from src.strategies.weather_calibration import apply_calibration
+                post = apply_calibration(post, mode=self.mode)
+            except Exception:
+                pass  # calibration is best-effort; never block emission
+
         # Audit-50.2 REWORK: edge = raw posterior − raw market mid.
         # The audit-50 implementation shrunk the market mid toward 0.5
         # before computing edge (using Le's slope) — that was
@@ -1194,8 +1209,21 @@ def _calibrated_forecast(fc, variable: str, lead_days: float):
     spread to a realistic effective sigma deflates those over-confident
     posteriors (verified: a 0.12°F-spread ensemble on a 2°F band drops from
     1.00 → ~0.22). Linear scaling about the mean preserves the mean (and
-    shape/skew); it ONLY widens spread, so it can only move a posterior
-    toward 0.5 — never inflate an edge.
+    shape/skew) and only WIDENS spread.
+
+    Effect on the posterior (audit-62 correction — the earlier "only moves
+    toward 0.5, never inflates an edge" claim was imprecise): widening a
+    fixed-mean distribution moves a one-sided (gt/lt) posterior monotonically
+    toward 0.5, and drives a narrow `between`-band posterior toward 0 (a
+    fixed-width band holds less mass as spread grows). In BOTH cases it
+    REMOVES over-confidence. It CAN flip the traded side when the calibrated
+    posterior crosses the market mid (e.g. an over-confident band YES at 0.9
+    becomes a NO fade at 0.4) — that is intended and correct (the reliability
+    data shows those bands realise low). The residual risk — that the σ-floor
+    over-widens and manufactures tail mass on an extreme `gt`/`lt` strike — is
+    bounded by the floor being set to real daily-Tmax forecast RMSE (not an
+    arbitrary multiple), the [0.02,0.98] clamp, the extreme-market-mid guard,
+    and the YES-leg conservatism (1.5× floor + half-Kelly).
 
     Applied to temperature variables only (Gaussian-like); precip/wind are
     non-Gaussian and would need a different family. Static literature-grounded
@@ -1292,7 +1320,12 @@ def _confidence(
     signal on the same ticker. Weather rarely overlaps other modules,
     so this is mostly cosmetic. Kept defensive.
     """
-    edge_above_floor = max(0.0, float(edge_net) - float(EDGE_FLOOR_CENTS))
+    # Audit-62 (M5): measure edge above the SAME TTR-scaled floor the trade
+    # gate uses (edge_floor_for_horizon), not the flat EDGE_FLOOR_CENTS — else
+    # a legit T+0 trade clearing the 5¢ floor scored edge_above_floor<0.
+    edge_above_floor = max(
+        0.0, float(edge_net) - float(edge_floor_for_horizon(ttr_days))
+    )
     edge_term = min(0.9, 0.5 + 10.0 * edge_above_floor)
     # TTR sweet spot 0.5d-3d.
     if ttr_days < 0.5:
