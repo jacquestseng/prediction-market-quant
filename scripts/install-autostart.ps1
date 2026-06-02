@@ -62,12 +62,6 @@ Register-ScheduledTask `
 
 Write-Host "registered scheduled task '$TaskName'." -ForegroundColor Green
 
-# CME FedWatch scrape: previously a daily scheduled task running
-# `src.data.cme_fedwatch_scraper`. As of session 9.1 (2026-05-08), the
-# runner pulls FedWatch implied probabilities INTERNALLY every hour via
-# `_fedwatch_refresh_loop` (see src/live/runner.py). The standalone
-# scheduled task is no longer needed — removed.
-
 # Audit-58 C: the weekly "pmq discover mappings" cross-venue task was removed.
 # Cross-venue (Modules 7/8/9) is inert and outcome_mappings.yaml is empty, so
 # the task ran `discover_outcome_mappings --auto-promote` weekly and produced

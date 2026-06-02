@@ -1,5 +1,12 @@
 # FLB universe: denylist → allowlist decision (research-grounded, 2026-06-01)
 
+> **IMPLEMENTED audit-59.** The structure-based allowlist is now live in
+> `flb_config.py` (`ALLOWED_SERIES_PREFIXES` / `is_allowed_series()`). Note:
+> the seed list below had 3 wrong entries (KXTRUTHSOCIAL stock ladder,
+> KXTRUMPPHOTO conjunction, KXNBA1HWINNER in-play) that are actually
+> denylisted non-binary money-losers — they were caught and omitted on
+> implementation.
+
 **Decision: ALLOWLIST, but STRUCTURE-based (series-family), not category-based.**
 A pure category allowlist does NOT work (proven below). Keep the denylist as a
 secondary safety net. Rationale is grounded in Bürgi 2025 + Le 2026, not vibes.

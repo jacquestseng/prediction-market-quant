@@ -113,7 +113,7 @@ primary capital-efficiency metric.
 Yes. The current Section I criteria are:
 - lip_mm: 3 weeks of negative weekly Sharpe in paper
 - flb_residual: 3 weeks of weekly hit rate < 85% in paper
-- cme_macro: 5 consecutive FOMC misses with gap > 5¢
+- cme_macro: 5 consecutive FOMC misses with gap > 5¢ (cme_macro REMOVED audit-59)
 
 These are mostly fine. **Refinements:**
 - lip_mm: replace "weekly Sharpe" with **weekly Sortino** (heavy left tail
@@ -123,7 +123,7 @@ These are mostly fine. **Refinements:**
   AND `ann_return_on_locked_capital_pct > 1%` (matches the entry gate).
   All three must hold; one breaching for 3 weeks = breach.
 - cme_macro: keep as-is. FOMC misses are discrete events; statistical
-  metrics are noise-dominated at small N.
+  metrics are noise-dominated at small N. (cme_macro REMOVED audit-59)
 
 These are tightenings, not loosenings. Each addition has its
 rationale documented above.

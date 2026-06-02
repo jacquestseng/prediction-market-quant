@@ -24,17 +24,19 @@ Verify any time with `pmq strategies`.
 | Module | State |
 |---|---|
 | `flb_residual` | **LIVE** (only real-money module) |
-| `triangular_arb` | paper override |
 | `weather_ensemble` | paper override (needs ≥10 settlement days to promote) |
 | `lip_mm` | DISABLED + paper |
 | `cross_venue_*` (3) | DISABLED (blocked on empty outcome_mappings.yaml) |
 
 - **Removed**: `informed_flow_fader` (audit-49, thesis inverted); `cme_macro`
-  (audit-59, live+ungated FOMC arb — dropped).
-- **FLB universe fix LANDED** (audit-59): structure-based allowlist (binary
-  politics + binary sports MATCH) in `flb_config.ALLOWED_SERIES_PREFIXES`,
-  gated at `_is_flb_eligible` + `on_orderbook`. Caps reverted to 5/15/25.
-  FLB is EFFECTIVE=live in config; the bot being STOPPED is what keeps it idle.
+  (audit-59, live+ungated FOMC arb — dropped); `triangular_arb` (audit-64,
+  0 signals ever — Σ yes_ask<1 structurally never holds on Kalshi).
+- **FLB universe fix LANDED** (audit-59, completed audit-60/61): structure-based
+  allowlist (binary politics + binary sports head-to-head) in
+  `flb_config.ALLOWED_SERIES_PREFIXES` (26 prefixes; 3-way soccer removed
+  audit-61), gated at `_is_flb_eligible` + `on_orderbook`. Caps 5/15/25.
+  FLB is EFFECTIVE=live and the bot is RUNNING; `pmq readiness` shows FLB's
+  allowed-universe CLV (+$0.14/ct) vs the contaminated full-history figure.
 - New here? Read `docs/ARCHITECTURE.md` (the system map). See `ROADMAP.md` §0
   for next actions, `docs/VPS_MIGRATION.md` for VPS.
 
@@ -44,12 +46,6 @@ Verify any time with `pmq strategies`.
 those changes are long integrated; see the CLAUDE.md changelog for history.
 The FLB lifecycle-curve A/B lab is still live: dashboard `/lab` tab, or
 `venv\Scripts\python.exe scripts\ab_test_audit25.py`.)
-
-**Promote triangular_arb to live** (after ≥30 paper fills + positive CLV):
-```powershell
-pmq clear-module-mode triangular_arb
-pmq stop; pmq start
-```
 
 **Promote weather_ensemble to live** (after ≥30 paper fills + positive CLV):
 ```powershell

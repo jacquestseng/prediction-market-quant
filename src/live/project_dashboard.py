@@ -1249,14 +1249,9 @@ def _page_promotion(_query: dict | None = None) -> str:
     #     row when (a) it has zero history AND (b) the venue's mode
     #     env-var is not set — i.e. the operator hasn't started running
     #     that venue yet, so the row is informational noise.
-    # Audit-59: cme_macro removed — no longer a blocked module.
-    blocked_modules: set[str] = set()
     hidden_rows: list[tuple[str, str]] = []  # (module, venue) of skipped
     for mid, venues in _MODULE_VENUES.items():
         if mid in inert_modules:
-            continue
-        if mid in blocked_modules:
-            hidden_rows.append((mid, "—"))
             continue
         for venue in venues:
             r = _promotion_readiness(mid, venue)
@@ -2461,12 +2456,6 @@ def _markets_watchlist_html(venue_filter: str = "") -> str:
     """
     try:
         with db.cursor() as c:
-            # Universe snapshot KPIs (totals, category breakdown)
-            c.execute(
-                "SELECT ts, raw_json FROM config_snapshots "
-                " WHERE mode='universe' ORDER BY id DESC LIMIT 1"
-            )
-            snap_row = c.fetchone()
             # Live mids — what the watchlist is currently tracking
             mid_sql = (
                 "SELECT market_ticker, venue, mid, yes_bid, yes_ask, ts, "
@@ -2480,28 +2469,9 @@ def _markets_watchlist_html(venue_filter: str = "") -> str:
             c.execute(mid_sql, mid_params)
             mid_rows = list(c.fetchall())
     except Exception:
-        snap_row, mid_rows = None, []
+        mid_rows = []
 
     out = ""
-    # Universe-level KPIs (from snapshot)
-    if snap_row is not None:
-        try:
-            data = json.loads(snap_row["raw_json"])
-        except Exception:
-            data = {}
-        out += (
-            f'<div class="text-xs mb-3" style="color:var(--fg-2);">'
-            f'Universe snapshot: <code>{html.escape(snap_row["ts"])}</code></div>'
-        )
-        cards = ""
-        for k, label in (
-            ("n_markets", "MARKETS"), ("n_lip", "LIP"),
-            ("n_flb", "FLB"), ("n_sports", "SPORTS"),
-            ("n_political", "POLITICAL"), ("n_cme", "CME"),
-        ):
-            cards += _kpi_card(label, str(data.get(k, "—")))
-        out += f'<div class="grid grid-cols-3 md:grid-cols-6 gap-3 mb-5">{cards}</div>'
-
     # Live mids — split per venue, with freshness indicator
     if not mid_rows:
         out += (
@@ -5004,8 +4974,8 @@ def _ord_fill_html(p) -> str:
     # labelled "re-quotes" was actually "every order row in the DB"
     # (every cancel-replace = 1 row). For a maker bot that's 100-5000
     # rows per fill — looks like a bug if you read "re-quotes" as
-    # "trade attempts." For a taker (CME macro) it's ~1:1 because every
-    # signal hits the book. Now: explicit "fills / posts" with the
+    # "trade attempts." For a taker-urgency module it's ~1:1 because
+    # every signal hits the book. Now: explicit "fills / posts" with the
     # implied efficiency, regardless of strategy type.
     n_o = int(p.n_orders or 0)
     n_f = int(p.n_fills or 0)
@@ -7817,39 +7787,6 @@ def _kill_criteria_table_html() -> str:
     return out
 
 
-def _page_universe(_query: dict | None = None) -> str:
-    body = ""
-    with db.cursor() as c:
-        c.execute(
-            "SELECT ts, raw_json FROM config_snapshots "
-            " WHERE mode='universe' ORDER BY id DESC LIMIT 1"
-        )
-        row = c.fetchone()
-    if not row:
-        body += '<div class="text-gray-500 text-sm">no universe snapshot yet — run the runner</div>'
-        return _layout("Universe", body, active_path="/universe")
-    body += f'<div class="text-xs text-gray-500 mb-3">Latest: <code>{html.escape(row["ts"])}</code></div>'
-    try:
-        data = json.loads(row["raw_json"])
-    except Exception:
-        body += f'<pre>{html.escape(row["raw_json"][:1000])}</pre>'
-        return _layout("Universe", body, active_path="/universe")
-    cards = ""
-    for k in ("n_markets", "n_lip", "n_flb", "n_cme", "n_sports", "n_political"):
-        cards += _kpi_card(k.replace("n_", "").upper(), str(data.get(k, "—")))
-    body += f'<div class="grid grid-cols-3 md:grid-cols-6 gap-3 mb-5">{cards}</div>'
-    top = data.get("tickers_top20_by_volume") or []
-    body += '<div class="section-title">Top 20 by volume <span class="caption">market universe</span></div>'
-    body += '<div class="surface p-3"><div class="grid grid-cols-2 md:grid-cols-4 gap-2 text-sm">'
-    for t in top:
-        body += (
-            f'<a href="/trace?ticker={html.escape(t)}" '
-            f'class="block px-2 py-1 surface-2 mono text-xs hover:bg-gray-700">{html.escape(t)}</a>'
-        )
-    body += "</div></div>"
-    return _layout("Universe", body, active_path="/universe")
-
-
 def _page_backtests(_query: dict | None = None) -> str:
     """Backtest report viewer.
 
@@ -9123,7 +9060,6 @@ _ROUTES = {
     "/alerts": _page_alerts,
     "/logs": _page_logs,
     "/research": _page_research,
-    "/universe": _page_universe,
     # Legacy back-compat aliases — kept so old bookmarks don't 404:
     "/killcriteria": _page_promotion,  # kill criteria fold into Gates page
     "/params": _page_system,            # config-snapshots fold into Ops page

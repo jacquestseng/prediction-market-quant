@@ -227,7 +227,7 @@ def fee_for_fill(
 # rounding to nearest $0.01 on the total fee. Uniform across markets.
 #
 # Note: the May 2025 50%-taker-rebate promotional bonus expired April 30
-# 2026 (i.e., before today, 2026-05-06). Don't model the promo.
+# 2026. Don't model the promo.
 
 _PMUS_TAKER_THETA = Decimal("0.05")
 _PMUS_MAKER_THETA = Decimal("-0.0125")

@@ -6,8 +6,7 @@ Per the brief:
 - Week-over-week module performance.
 - Promotion eligibility: P6.c gate status.
 - Parameter drift: config diffs vs prior week.
-- Research drift: re-run drift-detection (D8) and surface code diverging
-  from cited research.
+- Position reconciliation: surface the latest reconcile result.
 - Recommendations: short bulleted "this week, consider..." from rules.
 
 The user reviews Sunday nights and logs decisions in
@@ -18,7 +17,6 @@ from __future__ import annotations
 import argparse
 import json
 import statistics
-import subprocess
 import sys
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -258,7 +256,7 @@ def _format(week_end: date) -> str:
     lines.append("")
 
     # Research drift
-    lines.append("## Research drift (drift_check.py)")
+    lines.append("## Position reconciliation (latest)")
     lines.append("")
     lines.append(_drift_check_summary())
     lines.append("")

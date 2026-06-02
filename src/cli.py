@@ -6,9 +6,9 @@ Invoked as `pmq <subcommand>` via scripts/profile.ps1, or directly via
 Run via:
     python -m src.cli <subcommand> [args]
 
-35 subcommands (operational + diagnostics + strategy-lifecycle + incident + DB):
+34 subcommands (operational + diagnostics + strategy-lifecycle + incident + DB):
   morning, doctor, readiness, predeploy, violations, status, trace,
-  universe, metrics, report, backtest, alert-test, killcheck,
+  metrics, report, backtest, alert-test, killcheck,
   strategies, enable-module, disable-module, disabled-modules,
   set-module-mode, clear-module-mode, module-modes,
   panic-stop, stop, flatten, cancel-orders, db-compact,
@@ -106,7 +106,7 @@ def cmd_why(args) -> int:
         print("Signals by module:")
         if not sigs:
             print("  NONE — no strategy is signaling this market.")
-            print("  Check: is the ticker in your watchlist? See `pmq universe`.")
+            print("  Check: is the ticker in your watchlist? See `pmq strategies`.")
             print("  Check: is the series in EXCLUDED_SERIES_PREFIXES?")
         for r in sigs:
             print(f"  {r['module_id']}: {r['n']} signals")
@@ -292,27 +292,6 @@ def cmd_trace(args) -> int:
     return 0
 
 
-def cmd_universe(args) -> int:
-    from src.core import db
-    with db.cursor() as c:
-        c.execute(
-            "SELECT ts, raw_json FROM config_snapshots "
-            "  WHERE mode='universe' ORDER BY id DESC LIMIT 1"
-        )
-        row = c.fetchone()
-    if not row:
-        print("(no universe snapshot recorded yet)")
-        return 1
-    try:
-        data = json.loads(row["raw_json"])
-    except Exception:
-        print(row["raw_json"])
-        return 0
-    print(f"=== Universe @ {row['ts']} ===\n")
-    print(json.dumps(data, indent=2))
-    return 0
-
-
 def cmd_alert_test(args) -> int:
     from src.live import alerts
     alerts.info("cli_alert_test", "smoke alert from CLI")
@@ -347,6 +326,7 @@ def cmd_backtest(args) -> int:
             sys.executable, "-m", "src.backtest.run_flb",
             "--after", "2024-06-01", "--max-total-trades", "200000", "--queue-priority",
         ],
+        "weather_ensemble": [sys.executable, "-m", "src.backtest.run_weather_ensemble"],
     }
     if mid not in cmd_map:
         print(f"unknown module: {mid}")
@@ -1355,7 +1335,6 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--days", type=int, default=7)
     sp.set_defaults(func=cmd_prune_logs)
 
-    sub.add_parser("universe", help="latest universe selector snapshot").set_defaults(func=cmd_universe)
 
     # Audit-64: `triarb` subcommand removed — triangular_arb (Module 11) deleted.
 
@@ -1671,7 +1650,7 @@ def cmd_violations(args) -> int:
 
     Three classes of breach:
       1. Per-event:     sum |notional| over markets in event > 5% bankroll
-      2. Per-module:    sum over module > 20% bankroll
+      2. Per-module:    sum over module > 25% bankroll
       3. Single-position: collateral on a SHORT > per-event cap
          (a short at low price like SELL YES @ $0.06 has $0.94 capital
          at risk per contract — pre-fix the cap saw only the cash flow)

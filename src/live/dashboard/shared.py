@@ -22,7 +22,7 @@ Information architecture (operator-decision-driven):
 - /research       Paper-to-module index + Kalshi-doc reference table.
 
 Legacy routes kept for back-compat:
-- /strategies, /killcriteria, /universe, /backtests, /params, /trace,
+- /strategies, /killcriteria, /backtests, /params, /trace,
   /logs, /alerts, /kalshi-flb.
 
 CLAUDE.md D2 + session-5 (institutional dashboard overhaul) + session-7
@@ -563,7 +563,6 @@ h1 { font-weight: 700; }
 #   /alerts    — embedded into /system (full-page version is the link)
 #   /logs      — debug-only; the CLI (`pmq logs`) is preferred
 #   /research  — linked from /strategies (the dossier page)
-#   /universe  — content is embedded into /markets
 #
 # Deleted routes (session-19): /killcriteria (covered by /strategies +
 # /promotion), /params (config-snapshots history is in /system), /

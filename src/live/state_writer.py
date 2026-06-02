@@ -610,7 +610,7 @@ def render() -> str:
     lines.append("")
     lines.append("| Module | Status | 30d Sortino | Hit rate | Ann ret on capital | Fills | Distance to kill |")
     lines.append("|---|---|---:|---:|---:|---:|---:|")
-    # Module list expanded for session 6 to include Module 6 IFF and
+    # Module list expanded for session 6 to include
     # the three cross-venue Modules 7-9 (which currently observe-only).
     # Suppress per-module risk-adjusted stats below MIN_FILLS_FOR_STATS
     # to keep the "100% hit rate / 730% return on 2 fills" noise out of

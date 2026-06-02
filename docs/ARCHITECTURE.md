@@ -14,8 +14,8 @@ live/      runner, supervisor, news_killswitch, weather_prefetcher,
            dashboard/, project_dashboard, state_writer, readiness_check
   │  (wires everything; the only layer that runs long-lived processes)
   ▼
-strategies/  flb_residual, lip_market_maker, triangular_arb,
-             weather_ensemble, cross_venue, + *_config.py, registry, base
+strategies/  flb_residual, lip_market_maker, weather_ensemble,
+             cross_venue, + *_config.py, registry, base
   │  (depend ONLY on core/ + data/; same code runs in backtest and live)
   ▼
 backtest/   run_flb, run_lip_mm, run_weather_ensemble (replay over Becker)
@@ -53,7 +53,6 @@ Kalshi WS/REST ─► runner._markets / orderbook mirror
 |---|---|---|---|---|
 | **flb_residual** | `strategies/flb_residual.py` | Kalshi | **LIVE** (only real money) | Bürgi favorite-longshot; **structural allowlist** universe |
 | weather_ensemble | `strategies/weather_ensemble.py` | Kalshi | paper (forward-test) | Le 2026 weather α; 143-member ensemble vs market |
-| triangular_arb | `strategies/triangular_arb.py` | Kalshi | paper (idle) | multi-outcome simplex residual |
 | lip_mm | `strategies/lip_market_maker.py` | Kalshi | DISABLED | LIP rebate maker (capital-diffusion failure at small bankroll) |
 | cross_venue_* (×3) | `strategies/cross_venue.py` | K+PM | DISABLED (Stage 2) | lead-lag / retail-fade / calibration; need outcome_mappings.yaml |
 | ~~cme_macro~~ | — | — | **REMOVED audit-59** | FOMC arb (live+ungated; dropped) |
@@ -65,8 +64,8 @@ ONLY from the registry (`test_runner_init_uses_registry` guards this).
 
 ## 4. What relies on what (the load-bearing edges)
 
-- **`core/sizing.kelly_contracts`** ← flb_residual, triangular_arb,
-  weather_ensemble (the ONE Kelly formula; golden-test-pinned).
+- **`core/sizing.kelly_contracts`** ← flb_residual, weather_ensemble
+  (the ONE Kelly formula; golden-test-pinned).
 - **`core/risk_manager`** ← runner (caps + per-venue kill switch + dynamic
   equity). Reads `core/pnl.realised_pnl_per_fill` (the ONE realised-P&L formula).
 - **`core/positions.list_positions`** ← risk_manager, dashboard, reconcile,

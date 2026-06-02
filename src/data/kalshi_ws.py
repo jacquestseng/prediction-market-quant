@@ -801,7 +801,7 @@ class KalshiWS:
                     logger.exception("fill_callback_failed", extra={"raw": msg})
             return
 
-        if t in ("ticker", "market_lifecycle_v2", "market_positions", "user_orders"):
+        if t in ("ticker", "market_positions", "user_orders"):
             logger.debug("ws_other", extra={"type": t})
             return
 

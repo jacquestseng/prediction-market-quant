@@ -45,7 +45,6 @@ References:
 """
 from __future__ import annotations
 
-import datetime as _dt
 from datetime import date as date_cls, datetime, timezone
 from typing import Iterable, Optional
 
@@ -250,25 +249,6 @@ class OpenMeteoEnsembleProvider(EnsembleProvider):
                        "variable": variable, "n_members": fc.n_members},
             )
         return fc
-
-    def prefetch_many(
-        self,
-        *,
-        stations: Iterable[str],
-        valid_dates: Iterable[date_cls],
-        variables: Iterable[Variable],
-    ) -> int:
-        """Prefetch (station, variable) over all valid_dates. Audit-54:
-        ONE HTTP call per (station, variable) — all dates extracted from
-        the single response — so the call budget is stations × variables
-        (e.g. 15 × 1 = 15), NOT × days. Returns the count of cached
-        (station, date, variable) forecasts."""
-        dates = list(valid_dates)
-        ok = 0
-        for s in stations:
-            for v in variables:
-                ok += self.prefetch_days(station=s, variable=v, dates=dates)
-        return ok
 
 
 def _parse_openmeteo(

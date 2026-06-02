@@ -700,7 +700,7 @@ class ExecutionLayer:
             # Audit-23.7: flip the orders row to 'filled' on every fill
             # path (paper taker, backtest, live/demo). Symmetric to the
             # maker/on_public_trade flip in runner._on_trade. Pre-fix,
-            # taker fills (FLB/CME-macro) left orders.status='submitted'
+            # taker fills (e.g. FLB) left orders.status='submitted'
             # so prune_stale_paper_orders deleted the parent post 24h
             # later, surfacing as "fills > posts" on the dashboard.
             if fill.client_order_id:

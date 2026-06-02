@@ -21,8 +21,8 @@ Design intent (audit-50; streamlined audit-52):
 Reference:
   research/papers/le_2026_decomposing_crowd_wisdom.pdf §3 (weather
     domain α = -0.09 — explains why retail mis-prices these markets)
-  ROADMAP.md §4.1 (architecture decision: 31-member GEFS + 51-member
-    ECMWF Open Data, station-bias corrected)
+  ROADMAP.md §4.1 (architecture decision: 143-member / 4-model grand
+    ensemble — GEFS 31 + ECMWF 51 + ICON 40 + GEM 21, station-bias corrected)
 """
 from __future__ import annotations
 
@@ -52,11 +52,12 @@ class EnsembleForecast:
 
     ``members`` is the per-member point forecast value, in the units
     declared by ``variable``. ``providers`` records which underlying
-    forecast systems contributed (GEFS / ECMWF / synthetic).
+    forecast systems contributed (GEFS / ECMWF / ICON / GEM / synthetic).
 
     Mathematical contract:
       - ``len(members)`` is the total member count across all
-        contributing providers (e.g. 31 GEFS + 51 ECMWF = 82).
+        contributing providers (e.g. GEFS 31 + ECMWF 51 + ICON 40 +
+        GEM 21 = 143).
       - ``issued_at`` is the model-run timestamp, NOT now. Freshness
         checks compare this to wall-clock.
       - ``bias_correction`` is a SCALAR added to each member before

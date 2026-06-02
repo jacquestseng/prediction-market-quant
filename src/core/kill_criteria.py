@@ -14,6 +14,9 @@ Criteria (post-2026-05-06 session 3 metric refresh):
     (b) weekly Sortino < 0
     (c) ann_return_on_locked_capital_pct < 1%  (matches the entry gate)
   (audit-59: cme_macro removed — Module 3 deleted.)
+- weather_ensemble (Module 12, paper): 3 consecutive weeks of NEGATIVE
+  WEEKLY SORTINO (same shape as lip_mm). Hit-rate is NOT a reliable
+  kill metric here, so the calibration is Sortino-only.
 
 Hit-rate floor of 85% is per-band weighted, refined from the brief's
 flat 90% — Bürgi paper expects 78% at the 70-80¢ band so a uniform

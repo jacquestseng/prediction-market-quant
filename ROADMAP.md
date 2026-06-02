@@ -1,8 +1,8 @@
 # ROADMAP — prediction-market-quant
 
-**Last updated**: 2026-06-01 (audit-59)
+**Last updated**: 2026-06-01 (audit-64)
 **Owner**: jacquestseng
-**RUNTIME: the bot is STOPPED** (operator `pmq stop`; only the read-only dashboard runs). The FLB universe fix + audit-59 cleanup are **MERGED TO `main`**, and the **human start/stop validation is CONFIRMED (2026-06-01)** — the bot is ready to restart whenever the operator chooses (`pmq start`). Live Kalshi cash ≈ $314.63; equity ≈ $320–425 incl. locked short collateral.
+**RUNTIME: the bot is RUNNING** (operator `pmq start`; supervisor + runner + read-only dashboard). The FLB universe fix + audit-59 cleanup are **MERGED TO `main`**, and the **human start/stop validation is CONFIRMED (2026-06-01)**. Live Kalshi cash ≈ $314.63; equity ≈ $320–425 incl. locked short collateral.
 **Status of FLB**: LIVE-mode in config but currently STOPPED. **160 settled fills, ~83% market hit, net realised −$40.64** — entirely 6 out-of-scope outlier markets; ex-outliers +$63.85. **FIXED (audit-59): the FLB universe is now a STRUCTURE-based ALLOWLIST** (`ALLOWED_SERIES_PREFIXES` in flb_config.py — binary politics + binary sports MATCH; denylist still wins) gated at `_is_flb_eligible` + `on_orderbook`. Caps reverted 5/20/35 → 5/15/25. Plan: `notes/flb_universe_decision_2026-06-01.md`; forensics: `notes/archive/flb_forensic_2026-06-01.md`.
 **Status of weather_ensemble**: PAPER on Kalshi. **First settlements landed (audit-57): 24 markets / 281 fills / net +$76.69 / avg CLV +0.1028/ct — BUT all on ONE settlement day (26MAY30 highs) ≈ 1 independent sample.** The realised edge is entirely the NO/fade-the-extreme leg (Le 2026 thesis); narrow-band YES buys are net negative. Two fixes SHIPPED in response: (1) **YES-leg conservatism** — YES trades need 1.5× the edge floor + half-Kelly (NO unchanged); (2) **settlement-day forward-test gate** — promotion now also requires ≥10 distinct settlement days for weather, so it can't unlock live on one lucky day (weather is correctly `meets=False` today despite 281 fills). **Do NOT promote until ≥10 settlement days of positive CLV** — likely weeks away. Deferred weather work: nowcast raw-obs taker escalation, directional Le confidence, EMOS/bias fit (~60 days).
 
@@ -13,7 +13,7 @@
 > Read in order: **`pmq status` + `pmq strategies`** (live truth: what's
 > running, what's live/paper/disabled) → **CLAUDE.md Section J "what's
 > currently in production" + changelog (top = audit-59)** → this ROADMAP.
-> Bot is STOPPED. ~917 tests pass. KALSHI_MODE=live (FLB only),
+> Bot is RUNNING. ~907 tests pass. KALSHI_MODE=live (FLB only),
 > POLYMARKET_MODE=paper. **Only `flb_residual` is wired to trade real money**
 > (everything else paper/disabled; cme_macro was REMOVED audit-59).
 > (Historical 2026-06-01 forensics/handoffs are in `notes/archive/`.)
@@ -36,7 +36,7 @@
 1. ✅ **DONE (audit-59), MERGED TO `main`.** FLB allowlist, caps 5/15/25, A9
    per-venue kill-cap, B4 disable-source, cme_macro REMOVED, operational-command
    fixes (start deadlock / process-match / stop UX), B1 (kelly_contracts) + B2 +
-   B5 + dead-code removal + clarity docs (docs/ARCHITECTURE.md). 917 passing /
+   B5 + dead-code removal + clarity docs (docs/ARCHITECTURE.md). 907 passing /
    0 skips.
 2. ✅ **DONE: human start/stop validation CONFIRMED (2026-06-01).** Checklist
    (now archived) was `notes/archive/start_stop_validation_2026-06-01.md`.
@@ -119,13 +119,13 @@ strategies × more venues), not chasing larger per-trade edges.
 
 ### What's paper
 
-- **`triangular_arb`** — Kalshi multi-outcome simplex residual. Paper
-  mode override pre-installed (`logs/module_modes.json`). Promote after
-  ≥30 settled paper fills + positive CLV.
 - **`weather_ensemble`** (shipped audit-50, hardened 51, fixed 54;
-  audit-56c) — Module 12. **Forward test: 318 paper fills, 0 settled,
-  gate 0/30 — first settled CLV due ≈May 31** (26MAY30 markets resolve
-  overnight). Real tickers are `KXHIGHT<CITY>` / `KXLOWT<CITY>` (audit-54).
+  audit-56c) — Module 12. **Forward test: first settlements landed
+  (24 markets / +$76.69 / +0.10 CLV) but on ONE settlement day; the
+  settlement-day gate (≥10 distinct days) correctly keeps it `meets=False`.
+  Next calibration lever once ≥60 settled days: EMOS + isotonic
+  recalibration of the ensemble posterior.** Real tickers are
+  `KXHIGHT<CITY>` / `KXLOWT<CITY>` (audit-54).
   Trades Kalshi city high/low markets against a live **143-member
   4-model grand ensemble** (GEFS 31 + ECMWF 51 + ICON 40 + GEM 21)
   via the Open-Meteo Ensemble API (free JSON, no auth) when
@@ -165,7 +165,7 @@ strategies × more venues), not chasing larger per-trade edges.
 
 ### Infrastructure that works
 
-- 917 tests pass on the laptop in ~55s (0 skips)
+- 907 tests pass on the laptop in ~55s (0 skips)
 - Strategy onboarding is one file + one registry line (audit-24 P3
   manifest workflow — see `docs/ADD_STRATEGY.md`)
 - Dashboard at `http://127.0.0.1:8765` (`pmq dashboard`) is dark

@@ -58,9 +58,8 @@ Per-manifest fields:
 
   default_capital_allocation : float
       Fraction of bankroll allocated to this module at cold start.
-      0.0 = observe-only (callbacks still fire, no orders emitted —
-      see comment in runner.py about IFF). Aggregator drops any
-      signal whose capital is 0.
+      0.0 = observe-only (callbacks still fire, no orders emitted).
+      Aggregator drops any signal whose capital is 0.
 
   default_enabled : bool
       False = ``CrossVenue*`` skeletons that are wired but inert.

@@ -9,7 +9,7 @@ The current roster (`pmq strategies`):
 - `lip_mm` — Kalshi maker (currently disabled by operator pending
   bankroll-gated re-enable with concentration refactor)
 - `flb_residual` — Kalshi favorite-longshot residual (the alpha — LIVE)
-- `triangular_arb` — Kalshi multi-outcome simplex residual (paper)
+- `weather_ensemble` — Kalshi city high/low temp vs 143-member ensemble (paper, forward-test)
 - `cross_venue_lead_lag` / `cross_venue_retail_fade` /
   `cross_venue_calibration_residual` — gated on
   `config/outcome_mappings.yaml`
