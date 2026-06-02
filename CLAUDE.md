@@ -142,7 +142,7 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of audit-23.18 (2026-05-13):
 
 - **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq`. Polymarket added as second venue per revised P5.
-- **~58,000 LOC src + 22,000 LOC tests, 931 tests (all passing, 0 skips) as of audit-62.** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~60s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
+- **~58,000 LOC src + 22,000 LOC tests, 932 tests (all passing, 0 skips) as of audit-63.** Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~60s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
 - **Modules** (current optimized config — see `flb_config.py` + `lip_mm_config.py` for tuned constants):
   - **Module 0 lip_mm** — Kalshi-only market maker. Post-at-inside with AS-derived ceiling + skew floor (NOT canonical Avellaneda-Stoikov — see `lip_mm_canonical_form` memory). Cap=15 per market, hard ceiling 2×cap, aggregate 100. **Audit-23.15 EV gates**: two-sided rebate gate (single-sided fills back off to no-rebate score), cross-strike correlation guard (`event_position_fn`), annualized-return gate `MIN_LIP_ANNUALIZED_RETURN_PCT=2%`, realistic `LIP_QUALIFYING_FRACTION=0.65` discount on rebate accrual, hard horizon `MAX_HORIZON_DAYS=45`. Excluded series: sports player props (KXMLBHR/HIT/KS/etc), in-play (KXNHLFIRSTGOAL, KXNBASPREAD), intraday crypto/index, news-driven (KXLLM*, KXALBUMEQUIV), and all daily/weekly/monthly oil+gas (KXAAAGASD/M, KXWTID/M, KXBRENT*).
   - **Module 5 flb_residual** — favorite-longshot residual; **session-19 canonical form: always BUY the favorite side** (no SELL paths). Tuned: favorite band `[0.75, 0.97]`, longshot `[0.03, 0.25]` (audit-26 widened from [0.78, 0.97] / [0.01, 0.22]), max TTR 30d, Kelly 0.25, edge floor $0.003, min annualized EV 5%, min TTR 60min. Per-ticker cap 12, aggregate 200. **Audit-23.16**: per-Bürgi-band realised win rate tracking via `analytics.flb_band_breakdown` — surfaces band-specific underperformance before aggregate kill criterion trips. **Audit-59: STRUCTURE-based universe ALLOWLIST** (`ALLOWED_SERIES_PREFIXES`) — FLB trades a Kalshi series only if research-backed (binary politics + binary sports MATCH) AND not denylisted; the fix for the audit-58 −$40.64 out-of-scope-universe leak. See Section J + `notes/flb_universe_decision_2026-06-01.md`. **Audit-60/61: allowlist = the research-backed binary universe** (26 prefixes after audit-61's soccer removal) — verified binary head-to-head sports GAME/MATCH winners (KXNCAABBGAME [142 tickers, the big one], KXMLBGAME, KXIIHFGAME, KXNCAASBGAME, KXVBAGAME, KXGBLGAME, KXT20MATCH, KXATPDOUBLES, KXWTADOUBLES, KXCHESSMATCH, KXBOXING) + binary politics (KXHOUSERACE, D-vs-R). Each verified 2-leg-per-event. **Audit-61 REMOVED the 3-way soccer GAME series (KXCONMEBOLLIBGAME + KXINTLFRIENDLYGAME — audit-59 mislabels — and KXISLGAME, an audit-60 add): they are home/away/TIE markets, so a draw settles the "favorite" leg to 0 and the Bürgi binary residual is undefined — the exact multi-outcome leak the allowlist exists to close. Only re-add a soccer series after confirming a draw-free knockout 2-leg structure (`test_three_way_soccer_game_series_not_allowlisted` guards this).** Denylist still wins; KXWTAMATCH stays deliberately excluded. The allowlist is now ALSO applied at the runner watchlist stage (`_build_watchlist._is_flb_eligible`) so discovery slots aren't spent on markets `on_orderbook` would reject. **NOTE the real FLB volume ceiling is the per_module 25% cap on the ~$380 bankroll (~4–5 concurrent events), NOT the allowlist — raise bankroll to scale volume.**
@@ -460,6 +460,31 @@ MM earned $0 actual rebate at $100 bankroll" — not a test, but
 load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
+
+- **audit-63 (2026-06-02)** — Post-restart verification + operational lockfile-
+  parse fix. Confirmed the operator's `pmq restart` is ACTIVE on the latest code
+  (runner started after all edits; allowlist=26, soccer blocked, isotonic infra
+  loaded inactive at 56/200 pairs, mode=live stamped on every log line, FLB
+  emitting only on allowlisted series). All `pmq` commands work (status/doctor/
+  strategies/readiness/violations/db-compact/predeploy/disabled-modules/
+  module-modes). 932 passing.
+  - **OPERATIONAL BUG FIXED (real, not cosmetic): three CLI guards still parsed
+    the lockfile with `int(read_text())`, which throws on the audit-58
+    `pid:create_time` format → pid 0.** Effects: `pmq doctor` reported
+    "supervisor lockfile present but unreadable" on a healthy supervisor
+    (cosmetic), but `pmq db-compact` and `pmq predeploy` concluded the
+    supervisor was DOWN → would delete the live lockfile and VACUUM / mutate
+    the DB UNDER a running supervisor (dangerous). All three now route through
+    the canonical `singleton_lock._read_holder` (which already handles both
+    formats + is tested). Verified `pmq db-compact` now correctly refuses under
+    the live supervisor. +1 regression test.
+  - Verified clean: caps live at 5/15/25; cme_macro references in src/ are all
+    REMOVAL COMMENTS (no orphan code); FLB live universe is allowlist-clean
+    (recent signals KXWNBAGAME only; the 06-01 "leak" signals are a pre-
+    allowlist instance). NOTE: FLB readiness CLV still shows −$0.07/ct because
+    it's computed over the CONTAMINATED pre-allowlist history (incl. the now-
+    excluded soccer/junk) — see the audit synthesis: the forward CLV should be
+    read on allowed-series fills only; needs ≥30 clean settled to prove edge.
 
 - **audit-62 (2026-06-02)** — Weather optimization wave + deep correctness/
   sophistication review. Implemented the highest-value SAFE items; wrote the

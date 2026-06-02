@@ -724,12 +724,18 @@ def cmd_doctor(args) -> int:
     lock = LOGS_DIR / "_supervisor.pid"
     if lock.exists():
         try:
-            pid = int(lock.read_text().strip())
+            # Audit-63: use the canonical parser — the lockfile is now
+            # "pid:create_time" (audit-58 A2), so the old int(read_text())
+            # threw → "present but unreadable" even on a healthy supervisor.
+            from src.core.singleton_lock import _read_holder
+            pid, _ct = _read_holder(lock)
             from src.live.supervisor import _pid_alive
-            if _pid_alive(pid):
+            if pid and _pid_alive(pid):
                 print(f"  supervisor pid: {pid} (alive)")
-            else:
+            elif pid:
                 print(f"  supervisor pid: {pid} (STALE — process dead)")
+            else:
+                print(f"  supervisor lockfile: present but unreadable")
         except Exception:
             print(f"  supervisor lockfile: present but unreadable")
     else:
@@ -961,9 +967,14 @@ def cmd_db_compact(args) -> int:
     pid_path = LOGS_DIR / "_supervisor.pid"
     if pid_path.exists():
         from src.live.supervisor import _pid_alive
+        # Audit-63: parse via the canonical reader — the lockfile is
+        # "pid:create_time" (audit-58 A2). The old int() threw on that →
+        # pid=0 → this guard wrongly judged the supervisor DOWN, deleted its
+        # live lockfile, and VACUUMed the DB UNDER a running supervisor.
         try:
-            pid = int((pid_path.read_text() or "0").strip())
-        except (ValueError, OSError):
+            from src.core.singleton_lock import _read_holder
+            pid, _ct = _read_holder(pid_path)
+        except Exception:
             pid = 0
         if pid and _pid_alive(pid):
             print(
@@ -1037,9 +1048,11 @@ def cmd_predeploy(args) -> int:
     pid_path = LOGS_DIR / "_supervisor.pid"
     if pid_path.exists():
         from src.live.supervisor import _pid_alive
+        # Audit-63: canonical "pid:create_time" parse (see db-compact guard).
         try:
-            pid = int((pid_path.read_text() or "0").strip())
-        except (ValueError, OSError):
+            from src.core.singleton_lock import _read_holder
+            pid, _ct = _read_holder(pid_path)
+        except Exception:
             pid = 0
         supervisor_running = bool(pid and _pid_alive(pid))
     if supervisor_running:

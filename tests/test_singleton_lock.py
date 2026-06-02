@@ -6,6 +6,24 @@ import os
 from src.core import singleton_lock
 
 
+def test_pid_create_time_lockfile_not_misread_as_zero(tmp_path):
+    """Audit-63 regression: the audit-58 "pid:create_time" lockfile format
+    must parse to the embedded PID, NOT 0. A naive int(read_text()) threw on
+    the colon → pid 0, which made `pmq doctor` report 'unreadable' and —
+    worse — made `pmq db-compact`/`predeploy` think the supervisor was DOWN
+    and mutate the DB under a live supervisor. The CLI guards now route
+    through _read_holder; pin its contract here."""
+    lock = tmp_path / "_supervisor.pid"
+    lock.write_text("8488:13424870313.700525", encoding="utf-8")
+    pid, ct = singleton_lock._read_holder(lock)
+    assert pid == 8488, "pid:create_time must parse to the embedded pid"
+    assert ct == 13424870313.700525
+    # Legacy bare-PID still works.
+    lock.write_text("4242", encoding="utf-8")
+    pid2, ct2 = singleton_lock._read_holder(lock)
+    assert pid2 == 4242 and ct2 is None
+
+
 def test_acquire_then_second_refuses(tmp_path):
     lock = tmp_path / "_x.pid"
     ok, holder = singleton_lock.acquire(lock)
