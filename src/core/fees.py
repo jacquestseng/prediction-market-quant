@@ -243,7 +243,13 @@ def _bankers_round_to_cent(x: Decimal) -> Decimal:
 def polymarket_us_taker_fee_per_contract(price: Decimal) -> Decimal:
     """Polymarket.US taker fee in dollars per contract.
 
-    Returns a POSITIVE Decimal (fee paid). Returns 0 outside (0,1)."""
+    Returns a POSITIVE Decimal (fee paid). Returns 0 outside (0,1).
+
+    RETAINED (audit-65, operator decision): this + the maker-rebate helper
+    below are the PM per-contract analog of Kalshi's `maker_fee_per_contract`
+    — the seam strategies subtract from edge during sizing. Kept for the
+    planned move of FLB + other strategies onto Polymarket.US. (Currently
+    exercised by tests; will be wired into PM strategy sizing on that move.)"""
     if price <= _ZERO or price >= _ONE:
         return _ZERO
     return _PMUS_TAKER_THETA * price * (_ONE - price)

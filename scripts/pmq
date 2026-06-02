@@ -33,27 +33,39 @@ case "$cmd" in
     start)
         # Background supervisor under nohup. systemd is preferred for
         # production VPS deployments (see scripts/pmq-supervisor.service).
+        # Audit-65: the supervisor writes its OWN canonical lockfile
+        # logs/_supervisor.pid ("pid:create_time", via src/core/singleton_lock)
+        # and the runner writes logs/_runner.pid. We do NOT write a separate
+        # divergent logs/supervisor.pid — the old bug: bash and Python tracked
+        # different files, so `pmq stop` left the Python locks behind and the
+        # next start could wedge. NOTE: this Linux path is latent until VPS
+        # deploy — smoke a real start/stop cycle before relying on it.
         cd "$PROJ"
         nohup "$PY" -m src.live.supervisor \
             >> logs/supervisor.out.log 2>> logs/supervisor.err.log &
-        echo $! > logs/supervisor.pid
-        echo "supervisor started, pid=$(cat logs/supervisor.pid)"
+        echo "supervisor launched (pid=$!); it acquires logs/_supervisor.pid"
         ;;
     stop)
         cd "$PROJ"
-        if [ -f logs/supervisor.pid ]; then
-            pid="$(cat logs/supervisor.pid)"
-            kill -TERM "$pid" 2>/dev/null || true
-            # Wait up to 10s for graceful shutdown
-            for _ in $(seq 1 10); do
-                kill -0 "$pid" 2>/dev/null || break
-                sleep 1
-            done
-            kill -KILL "$pid" 2>/dev/null || true
-            rm -f logs/supervisor.pid
+        # Read the CANONICAL Python lockfile (format "pid" or "pid:create_time").
+        lock="logs/_supervisor.pid"
+        if [ -f "$lock" ]; then
+            pid="$(cut -d: -f1 < "$lock")"
+            if [ -n "$pid" ]; then
+                kill -TERM "$pid" 2>/dev/null || true
+                # Wait up to 10s for graceful shutdown (supervisor cascades
+                # the runner shutdown).
+                for _ in $(seq 1 10); do
+                    kill -0 "$pid" 2>/dev/null || break
+                    sleep 1
+                done
+                kill -KILL "$pid" 2>/dev/null || true
+            fi
+            # Clean BOTH Python locks so the next start isn't wedged.
+            rm -f logs/_supervisor.pid logs/_runner.pid
             echo "supervisor stopped"
         else
-            echo "no supervisor.pid found (already stopped or never started via pmq)"
+            echo "no logs/_supervisor.pid found (already stopped or never started)"
         fi
         ;;
     *)
