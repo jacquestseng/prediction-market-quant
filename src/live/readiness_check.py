@@ -182,10 +182,32 @@ def _check_forward_test(*, venue: str, modules: list[str], want_live: bool) -> C
                     f" days={s.get('n_settlement_days', 0)}"
                     if m in DAY_GATED_MODULES else ""
                 )
-                per_mod.append(
-                    f"{m}[{src_label}] n={s['n_fills_settled']}{days_note} "
-                    f"avg_clv=${s['avg_clv_per_contract']:+.4f}/ct"
-                )
+                # Audit-64: for FLB, the headline CLV over ALL history is
+                # contaminated by the now-excluded universe (the audit-58/61
+                # leak series). Surface the ALLOWED-UNIVERSE CLV — the markets
+                # FLB trades NOW — as the operator-relevant forward edge, with
+                # the full-history figure kept for context.
+                if m == "flb_residual":
+                    s_allow = _forward_test_summary(
+                        venue=venue, module_id=m, mode=src_label,
+                        allowed_series_only=True,
+                    )
+                    n_excl = s.get("n_fills_settled", 0) - s_allow.get(
+                        "n_fills_settled", 0
+                    )
+                    per_mod.append(
+                        f"{m}[{src_label}] allowed-universe "
+                        f"n={s_allow['n_fills_settled']} "
+                        f"avg_clv=${s_allow['avg_clv_per_contract']:+.4f}/ct "
+                        f"(full-history n={s['n_fills_settled']} "
+                        f"${s['avg_clv_per_contract']:+.4f}/ct, "
+                        f"{n_excl} now-excluded)"
+                    )
+                else:
+                    per_mod.append(
+                        f"{m}[{src_label}] n={s['n_fills_settled']}{days_note} "
+                        f"avg_clv=${s['avg_clv_per_contract']:+.4f}/ct"
+                    )
         return CheckResult(
             f"forward_test_{venue}", "OK",
             "; ".join(per_mod),
@@ -390,9 +412,10 @@ async def run_readiness_checks(*, target_mode: str = "live") -> list[CheckResult
     # Audit-35 (2026-05-23): load active modules from the manifest
     # registry instead of the hardcoded list. Pre-fix the static
     # `["lip_mm", "flb_residual"]` (a) hard-included `lip_mm` even
-    # though audit-24 disabled it, (b) hard-excluded `triangular_arb`
-    # added in audit-25, and (c) silently un-gated any new strategy
-    # added via the audit-24 P3 manifest workflow. Now: pull from
+    # though audit-24 disabled it, (b) hard-excluded modules added
+    # after the list was written (e.g. weather_ensemble), and (c)
+    # silently un-gated any new strategy added via the audit-24 P3
+    # manifest workflow. Now: pull from
     # `ALL_MANIFESTS`, filter out operator-disabled modules (read
     # from `logs/disabled_modules.json` via kill_criteria), filter
     # out cross_venue scaffolds (`enabled=False` in class), and only

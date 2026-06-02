@@ -1,8 +1,8 @@
 """Fractional-Kelly contract sizing — the ONE place the real-money sizing
 math lives (audit-59 B1).
 
-Before this, the identical formula was inlined in three strategies
-(flb_residual, triangular_arb, weather_ensemble). Duplicated money math is
+Before this, the identical formula was inlined in multiple strategies
+(flb_residual, weather_ensemble). Duplicated money math is
 exactly the kind of thing that drifts silently — one copy gets a fix the
 others don't. `tests/test_kelly_sizing_golden.py` pins the EXACT integer
 outputs for a matrix of inputs; this helper must reproduce them byte-for-byte

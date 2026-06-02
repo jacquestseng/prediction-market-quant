@@ -251,7 +251,7 @@ def _maker_forward_test_summary(
 
 def _forward_test_summary(
     *, venue: str, module_id: Optional[str] = None,
-    mode: str = "paper",
+    mode: str = "paper", allowed_series_only: bool = False,
 ) -> dict:
     """Audit-22c I1: compute forward-testing stats for a venue + module.
 
@@ -308,7 +308,7 @@ def _forward_test_summary(
         with db.cursor() as c:
             c.execute(
                 "SELECT f.fill_price, f.qty, f.action, f.side, "
-                "       f.client_order_id, "
+                "       f.client_order_id, f.market_ticker, "
                 "       r.settlement_value_cents, r.settled_ts "
                 "  FROM fills f "
                 "  JOIN market_resolutions r "
@@ -332,8 +332,23 @@ def _forward_test_summary(
     n_fill_rows = 0
     total_qty = 0
     cum_clv = 0.0
+    n_excluded = 0
+    # Audit-64: optionally restrict to the CURRENT allowlisted FLB universe
+    # so the reported CLV reflects the universe the strategy trades NOW —
+    # not contaminated by now-excluded series (the audit-58/61 leak markets
+    # whose losses otherwise drag the headline figure for the rest of time).
+    _allow = _excl = None
+    if allowed_series_only:
+        from src.strategies.flb_config import (
+            is_allowed_series as _allow, is_excluded_series as _excl,
+        )
     for r in rows:
         try:
+            if allowed_series_only:
+                t = r["market_ticker"]
+                if not (_allow(t) and not _excl(t)):
+                    n_excluded += 1
+                    continue
             fill_px = float(r["fill_price"])
             payout = float(r["settlement_value_cents"]) / 100.0
             qty = int(r["qty"])
@@ -385,6 +400,7 @@ def _forward_test_summary(
         "avg_clv_per_contract": avg,
         "meets_threshold": meets,
         "metric": "clv",
+        "n_excluded_out_of_universe": n_excluded,
     }
 
 
@@ -1943,60 +1959,9 @@ class Runner:
                     extra={"ticker": t, "error": f"{type(exc).__name__}: {exc}"},
                 )
 
-        # Audit-28: triangular_arb universe probe. The strategy needs
-        # ALL sibling legs of multi-outcome events visible to compute
-        # Σ yes_ask. The LIP probe alone only catches the subset that
-        # is LIP-eligible AND highest-period-reward; we need a
-        # dedicated per-series probe so allowlisted political /
-        # award / sports-management events (typically non-LIP) are
-        # always subscribed. Adds ~30 REST calls per 5min refresh
-        # (well within Basic tier 100/s budget) and at most a few
-        # hundred extra tickers.
-        triarb_tickers: set[str] = set()
-        try:
-            from src.strategies.triangular_arb_config import (
-                ALLOWED_EVENT_SERIES_PREFIXES,
-                MIN_EVENT_LEGS,
-            )
-            from collections import defaultdict as _dd
-            by_event_probe: dict[str, list[Market]] = _dd(list)
-            for series_prefix in ALLOWED_EVENT_SERIES_PREFIXES:
-                try:
-                    legs, _ = await self.client.get_markets(
-                        status="open",
-                        limit=200,
-                        series_ticker=series_prefix,
-                    )
-                except Exception:
-                    continue
-                for m_obj in (legs or []):
-                    if not m_obj or not m_obj.ticker or not m_obj.event_ticker:
-                        continue
-                    by_event_probe[m_obj.event_ticker].append(m_obj)
-            # Only keep events with the minimum sibling count
-            for evt, legs in by_event_probe.items():
-                if len(legs) < MIN_EVENT_LEGS:
-                    continue
-                for m_obj in legs:
-                    # Cache + flag for subscribe
-                    self._markets[m_obj.ticker] = m_obj
-                    triarb_tickers.add(m_obj.ticker)
-            if triarb_tickers:
-                logger.info(
-                    "triarb_universe_probed",
-                    extra={
-                        "n_events": sum(
-                            1 for legs in by_event_probe.values()
-                            if len(legs) >= MIN_EVENT_LEGS
-                        ),
-                        "n_tickers": len(triarb_tickers),
-                    },
-                )
-        except Exception as exc:
-            logger.warning(
-                "triarb_universe_probe_failed",
-                extra={"error": f"{type(exc).__name__}: {exc}"},
-            )
+        # Audit-64: triangular_arb (Module 11) removed — 0 signals ever
+        # (Σ yes_ask < 1 structurally never holds on Kalshi), so its
+        # dedicated per-series event-sibling probe is gone.
 
         # Audit-50: weather_ensemble universe probe. Weather markets
         # (KXHIGH / KXLOW / KXRAIN / ...) aren't typically LIP-eligible
@@ -2079,7 +2044,6 @@ class Runner:
 
         # Final subscribe set = watchlist + position-held tickers
         # + tickers with resting orders (audit-44)
-        # + triangular_arb event-sibling sets
         # + weather_ensemble series probe (audit-50).
         # Audit-22 C1: also DROP stale tickers — anything currently
         # subscribed that's neither in the new watchlist nor backing an
@@ -2091,7 +2055,6 @@ class Runner:
             watch_tickers
             | position_tickers
             | outstanding_order_tickers
-            | triarb_tickers
             | weather_tickers
         )
         keep = set(all_tickers)
@@ -2130,32 +2093,8 @@ class Runner:
             except Exception:
                 logger.debug("mirror_subscribe_failed", extra={"ticker": t})
 
-        # Audit-25 (triangular arb): rebuild event-siblings index from
-        # the current Kalshi universe. Indexed by event_ticker; each
-        # entry is the list of sibling Market objects from
-        # ``self._markets``. Triangular arb's hot path looks up by
-        # event_ticker on every book update; we want the lookup to be
-        # O(1) dict access, not a per-call scan of self._markets.
-        # Cleared + rebuilt on every watchlist refresh (~5min cadence).
-        # NOTE: only includes markets currently in self._markets — this
-        # naturally excludes settled / inactive markets dropped from
-        # the watchlist on the previous refresh.
-        try:
-            siblings_idx: dict[str, list[Market]] = {}
-            for tkr, mkt in self._markets.items():
-                if getattr(mkt, "venue", "kalshi") != "kalshi":
-                    continue
-                evt = getattr(mkt, "event_ticker", None)
-                if not evt:
-                    continue
-                siblings_idx.setdefault(evt, []).append(mkt)
-            self._kalshi_event_siblings_index = siblings_idx
-        except Exception as exc:
-            logger.warning(
-                "event_siblings_index_build_failed",
-                extra={"error": f"{type(exc).__name__}: {exc}"},
-            )
-            self._kalshi_event_siblings_index = {}
+        # Audit-64: triangular_arb removed — the event-siblings index it
+        # consumed (rebuilt here per refresh) is gone with it.
 
         logger.info(
             "watchlist_built",
@@ -2172,11 +2111,6 @@ class Runner:
                     outstanding_order_tickers - watch_tickers - position_tickers
                 ),
                 "n_subscribed_total": len(all_tickers),
-                "n_event_siblings_indexed": sum(
-                    1 for legs in (
-                        getattr(self, "_kalshi_event_siblings_index", {})
-                    ).values() if len(legs) >= 3
-                ),
             },
         )
 
@@ -2657,28 +2591,8 @@ class Runner:
         self._lip_event_cache = (now, per_event)
         return int(per_event.get(event_ticker, 0))
 
-    def _kalshi_event_siblings_cached(
-        self, event_ticker: str,
-    ) -> list[Market]:
-        """Audit-25 (triangular arb): all Kalshi markets in the same
-        event as `event_ticker`, drawn from the current universe cache.
-
-        Triangular arb is event-driven — it needs ALL sibling legs
-        visible to compute Σ yes_ask. The cache is rebuilt at
-        ``_build_watchlist`` time and stored on
-        ``self._kalshi_event_siblings_index``. Returns an empty list
-        when the event isn't in the current universe.
-
-        We DO NOT hit Kalshi REST per-call here — that would be
-        ~10 RPC/sec on a busy event and burn the rate budget. The
-        cache is fine even if a leg's mid is briefly stale; the
-        strategy's edge gate (3¢ basket underprice) is much larger
-        than mid-update lag.
-        """
-        index: dict[str, list[Market]] = getattr(
-            self, "_kalshi_event_siblings_index", {},
-        )
-        return list(index.get(event_ticker, []))
+    # Audit-64: _kalshi_event_siblings_cached removed with triangular_arb
+    # (the only consumer of the event-siblings index).
 
     # ---- handlers ------------------------------------------------------
 
@@ -3354,7 +3268,7 @@ class Runner:
         )
         # Audit-23.18 F13: when a strategy populates qr.desired_size
         # (LIP MM is a maker-volume model, not a Kelly directional bet;
-        # FLB / triangular_arb / weather size via core/sizing.py), USE
+        # FLB / weather size via core/sizing.py), USE
         # THE STRATEGY'S SIZE clamped by caps. Pre-F13 the runner
         # Kelly-sized every signal, which for maker quotes (signal_edge =
         # ~1¢ half-spread) produced 1-contract orders even when per-event

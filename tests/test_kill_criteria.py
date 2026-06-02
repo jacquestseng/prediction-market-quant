@@ -6,7 +6,6 @@ logic could disable a healthy module silently. These tests cover:
 
 - check_lip_mm: 3 consecutive negative-Sharpe weeks
 - check_flb_residual: per-band weighted hit-rate target (Bürgi)
-- check_triangular_arb: dual-condition (hit_rate < 80% AND Sortino < 0)
 - run_all_checks: returns one entry per module
 """
 from __future__ import annotations
@@ -129,16 +128,16 @@ def test_check_flb_residual_no_data():
 
 
 def test_run_all_checks_returns_one_per_module():
-    """Audit-59: 4 strategies have kill criteria (lip_mm, flb_residual,
-    triangular_arb, weather_ensemble). cross_venue_* are observe-only so
-    they don't have kill criteria yet. informed_flow_fader removed
-    audit-49; cme_macro removed audit-59."""
+    """Audit-64: 3 strategies have kill criteria (lip_mm, flb_residual,
+    weather_ensemble). cross_venue_* are observe-only so they don't have
+    kill criteria yet. informed_flow_fader removed audit-49; cme_macro
+    removed audit-59; triangular_arb removed audit-64."""
     results = run_all_checks()
-    assert len(results) == 4
+    assert len(results) == 3
     module_ids = {r.module_id for r in results}
     assert module_ids == {
         "lip_mm", "flb_residual",
-        "triangular_arb", "weather_ensemble",
+        "weather_ensemble",
     }
 
 

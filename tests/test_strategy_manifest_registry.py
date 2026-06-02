@@ -19,23 +19,23 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 
-def test_registry_lists_all_seven_strategies():
+def test_registry_lists_all_strategies():
     """Audit-24 P3 (updated audit-25): the registry exports the
     canonical strategy set. Adding a new strategy means adding to
     ALL_MANIFESTS; deletions go through a PR that explicitly removes
     BOTH the strategy file AND its registry entry.
 
-    Audit-25 added triangular_arb (Module 11). Audit-49 removed
-    informed_flow_fader (Module 6) — thesis empirically inverted on
-    Kalshi 2024 corpus. Audit-50 added weather_ensemble (Module 12)
-    — Tier 1 pick per ROADMAP.md §4.1. Audit-59 removed cme_macro
-    (Module 3); the set is now 7."""
+    Audit-49 removed informed_flow_fader (Module 6) — thesis empirically
+    inverted on Kalshi 2024 corpus. Audit-50 added weather_ensemble
+    (Module 12) — Tier 1 pick per ROADMAP.md §4.1. Audit-59 removed
+    cme_macro (Module 3). Audit-64 removed triangular_arb (Module 11) —
+    0 signals ever; Σ yes_ask < 1 structurally never holds on Kalshi.
+    The set is now 6."""
     from src.strategies.registry import ALL_MANIFESTS
     ids = [m.module_id for m in ALL_MANIFESTS]
     assert set(ids) == {
         "lip_mm",
         "flb_residual",
-        "triangular_arb",      # Audit-25
         "weather_ensemble",    # Audit-50
         "cross_venue_lead_lag",
         "cross_venue_retail_fade",
@@ -66,7 +66,7 @@ def test_kalshi_modules_filter():
     # Kalshi-only modules per current registry
     assert "lip_mm" in ids
     assert "flb_residual" in ids
-    assert "triangular_arb" in ids
+    assert "weather_ensemble" in ids
     # cross-venue ones must be filtered out
     assert "cross_venue_lead_lag" not in ids
 

@@ -891,7 +891,7 @@ def _page_now(query: dict | None = None) -> str:
     # Inactive modules collapse into a one-line footer below the grid.
     _ALL_MODULES = (
         "lip_mm", "flb_residual",
-        "triangular_arb", "cross_venue_retail_fade",
+        "cross_venue_retail_fade",
     )
     try:
         from src.core import kill_criteria as _kc
@@ -1631,7 +1631,7 @@ def _page_performance(query: dict | None = None) -> str:
     cards: list[str] = []
     _perf_all = (
         "lip_mm", "flb_residual",
-        "triangular_arb", "cross_venue_retail_fade",
+        "cross_venue_retail_fade",
     )
     try:
         from src.core import kill_criteria as _kc
@@ -7653,7 +7653,6 @@ def _page_strategies(_query: dict | None = None) -> str:
     _module_venue_badges = {
         "lip_mm": "K only",
         "flb_residual": "K + PM",
-        "triangular_arb": "K only (multi-outcome events)",
         "weather_ensemble": "K only (temp markets)",
         "cross_venue_lead_lag": "PM→K (read PM, trade K)",
         "cross_venue_retail_fade": "K + PM",
@@ -7661,7 +7660,7 @@ def _page_strategies(_query: dict | None = None) -> str:
     }
     for mid in (
         "lip_mm", "flb_residual",
-        "triangular_arb", "weather_ensemble",
+        "weather_ensemble",
         "cross_venue_lead_lag", "cross_venue_retail_fade",
         "cross_venue_calibration_residual",
     ):

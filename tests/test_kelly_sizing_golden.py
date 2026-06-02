@@ -4,7 +4,7 @@ This pins the EXACT integer contract count the sizing formula produces for a
 matrix of (bankroll, edge, price, kelly_fraction, kelly_mult). It is the
 contract that the planned shared `kelly_contracts()` helper (audit-58 B1) must
 reproduce BYTE-IDENTICALLY when the duplicated inline formula in
-flb_residual / triangular_arb / weather_ensemble is unified.
+flb_residual / weather_ensemble is unified.
 
 The formula (the only real-money sizing math in the system):
     f_star = edge / (1 - price)

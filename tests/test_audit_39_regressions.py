@@ -16,11 +16,6 @@ HIGH (audit-38 follow-up) — multi-resting-order edge case in smart
   order existed. Fix: always cancel stale_ids first, then decide
   whether to skip placement.
 
-MEDIUM — triangular_arb._event_ttr_days uses effective_deadline()
-  shared helper so multi-outcome events where some legs close early
-  via expected_expiration_time are correctly captured (same audit-30
-  P12 fix class FLB had).
-
 MEDIUM — positions._signed_qty WARN-logs unknown action / side so
   data-integrity holes are visible to the operator instead of silently
   treating the row as BUY YES.
@@ -121,15 +116,8 @@ def test_smart_cancel_replace_cancels_stale_when_keeping_close():
     )
 
 
-def test_triangular_arb_uses_effective_deadline():
-    """audit-39: triangular_arb._event_ttr_days must use the shared
-    effective_deadline helper (audit-30 P14) for early-close support."""
-    src = Path(
-        PROJECT_ROOT, "src", "strategies", "triangular_arb.py"
-    ).read_text(encoding="utf-8")
-    assert "from src.core.deadlines import effective_deadline" in src, (
-        "audit-39 triangular_arb deadline fix missing"
-    )
+# Audit-64: test_triangular_arb_uses_effective_deadline removed —
+# triangular_arb (Module 11) deleted.
 
 
 def test_positions_signed_qty_logs_unknown_action():

@@ -107,19 +107,21 @@ def test_lip_probe_size_is_at_least_300():
 
 def test_rate_limit_budget_headroom_remains_comfortable():
     """Sanity check on total scanner token cost vs Basic-tier budget.
-    Refresh cost ≈ probe_size × 10 + n_pages × 10 + n_triarb_series × 10
+    Refresh cost ≈ probe_size × 10 + n_pages × 10 + n_weather_series × 10
     All-Kalshi-reads, billed at 10 tokens default. Basic tier read
     budget is 200/sec = 720,000/hr. Even with the tightened settings,
     scanner usage should stay below 10% of budget — a comfortable
     headroom for ad-hoc REST traffic (reconcile, settlements, balance
-    polls, exchange-status, fill backfill)."""
+    polls, exchange-status, fill backfill).
+    (Audit-64: the triangular_arb event-sibling probe was removed with
+    the module — its ~30 series/refresh no longer count.)"""
     from src.live.runner import Runner
     # Refresh budget in tokens (each call = 10 tokens default)
     probe_calls = 300       # LIP probe
     page_calls = 20         # FLB pagination
-    triarb_calls = 30       # ~30 allowlisted series (rough upper bound)
+    weather_calls = 30      # ~13 live weather series + headroom
     misc_per_refresh = 50   # category + fee_type lookups (cached)
-    calls_per_refresh = probe_calls + page_calls + triarb_calls + misc_per_refresh
+    calls_per_refresh = probe_calls + page_calls + weather_calls + misc_per_refresh
     tokens_per_refresh = calls_per_refresh * 10
     refreshes_per_hour = 3600 / Runner.FLB_REFRESH_SECONDS
     hourly_tokens = tokens_per_refresh * refreshes_per_hour

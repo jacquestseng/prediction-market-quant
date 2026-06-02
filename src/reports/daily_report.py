@@ -213,7 +213,7 @@ def _format_report(day: date) -> str:
     cutoff = datetime.now(timezone.utc) - timedelta(days=30)
     module_ids = [s.module_id for s in stats] or [
         "lip_mm", "flb_residual",
-        "triangular_arb", "weather_ensemble",
+        "weather_ensemble",
     ]
     # Audit-56: scope each module's metric table to its EFFECTIVE mode so
     # this promotion-decision surface shows the live track record for live

@@ -79,11 +79,11 @@ def test_runner_and_readiness_kalshi_gateset_match():
     )
 
     # Scenario 2: current production state (lip_mm disabled, lip_mm +
-    # triangular_arb paper-overridden)
+    # weather_ensemble paper-overridden)
     disabled = {"lip_mm",
                 "cross_venue_lead_lag", "cross_venue_retail_fade",
                 "cross_venue_calibration_residual"}
-    overrides = {"lip_mm": "paper", "triangular_arb": "paper"}
+    overrides = {"lip_mm": "paper", "weather_ensemble": "paper"}
     active = [m for m in all_ids if m not in disabled]
     runner_set = set(_compute_runner_kalshi_gateset(active, overrides))
     readiness_set = set(_compute_readiness_kalshi_gateset(overrides, disabled))
@@ -120,11 +120,11 @@ def test_forward_test_gated_flag_drives_the_gate():
 
 def test_trading_modules_are_forward_test_gated():
     """Positive side: the modules that DO trade on every market should
-    be in the gate. Pin lip_mm + flb_residual + triangular_arb as True
+    be in the gate. Pin lip_mm + flb_residual + weather_ensemble as True
     so a future manifest edit that flips one of them by accident fails
     this test."""
     from src.strategies.registry import get_manifest
-    for mid in ("lip_mm", "flb_residual", "triangular_arb"):
+    for mid in ("lip_mm", "flb_residual", "weather_ensemble"):
         m = get_manifest(mid)
         assert m is not None, f"manifest missing for {mid}"
         assert m.forward_test_gated is True, (

@@ -32,7 +32,6 @@ from typing import Optional
 from src.core.strategy_manifest import StrategyManifest
 from src.strategies.lip_market_maker import MANIFEST as LIP_MM_MANIFEST
 from src.strategies.flb_residual import MANIFEST as FLB_RESIDUAL_MANIFEST
-from src.strategies.triangular_arb import MANIFEST as TRIANGULAR_ARB_MANIFEST
 from src.strategies.weather_ensemble import MANIFEST as WEATHER_ENSEMBLE_MANIFEST
 from src.strategies.cross_venue import (
     MANIFEST_LEAD_LAG,
@@ -64,10 +63,15 @@ from src.strategies.cross_venue import (
 # events are sparse), paper-gated in audit-58 and deleted here per the
 # operator's instruction to drop the FOMC-arbitrage strategy. No shared
 # primitives; FLB untouched.
+#
+# Audit-64 (2026-06-02): triangular_arb (Module 11) removed — 0 signals
+# ever; the Σ yes_ask < 1 multi-outcome simplex residual structurally
+# never holds on Kalshi (vig keeps the basket ≥ 1). Dead strategy in
+# paper mode; clean deletion. No shared primitives (kelly_contracts in
+# src/core/sizing.py is shared with FLB/weather and stays); FLB untouched.
 ALL_MANIFESTS: tuple[StrategyManifest, ...] = (
     LIP_MM_MANIFEST,
     FLB_RESIDUAL_MANIFEST,
-    TRIANGULAR_ARB_MANIFEST,
     WEATHER_ENSEMBLE_MANIFEST,
     MANIFEST_LEAD_LAG,
     MANIFEST_RETAIL_FADE,

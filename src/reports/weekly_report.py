@@ -185,7 +185,7 @@ def _format(week_end: date) -> str:
         _venue_default = "paper"
     for mid in (
         "lip_mm", "flb_residual",
-        "triangular_arb", "weather_ensemble",
+        "weather_ensemble",
     ):
         try:
             _mid_mode = (

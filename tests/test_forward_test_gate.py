@@ -324,3 +324,35 @@ def test_forward_test_venue_filtering():
         assert "0 fills" in reason
     finally:
         _wipe("FT-VEN-")
+
+
+def test_allowed_series_only_filters_out_of_universe_fills():
+    """Audit-64: _forward_test_summary(allowed_series_only=True) reports CLV
+    over the CURRENT allowlisted FLB universe only — so the now-excluded
+    (audit-58/61 leak) series don't contaminate the forward-edge figure."""
+    from src.live.runner import _forward_test_summary
+    _wipe("KXATPMATCH-FT64")
+    _wipe("KXSPACEXCOUNT-FT64")
+    # Allowed series, winning favorite (buy yes @0.80 → settles yes): +CLV.
+    _seed_paper_fills(ticker="KXATPMATCH-FT64-A", module_id="flb_residual",
+                      side="yes", action="buy", qty=10, fill_price="0.80",
+                      settled_yes=True, n_fills=3)
+    # NOT-allowed series, losing (buy yes @0.80 → settles no): -CLV.
+    _seed_paper_fills(ticker="KXSPACEXCOUNT-FT64-B", module_id="flb_residual",
+                      side="yes", action="buy", qty=10, fill_price="0.80",
+                      settled_yes=False, n_fills=3)
+    try:
+        full = _forward_test_summary(venue="kalshi", module_id="flb_residual")
+        allowed = _forward_test_summary(
+            venue="kalshi", module_id="flb_residual", allowed_series_only=True,
+        )
+        # Full set sees both series (6 trades); allowed-only sees just ATP (3).
+        assert full["n_fills_settled"] == 6
+        assert allowed["n_fills_settled"] == 3
+        assert allowed["n_excluded_out_of_universe"] == 3
+        # The out-of-universe losers drag the full CLV below the clean one.
+        assert allowed["avg_clv_per_contract"] > full["avg_clv_per_contract"]
+        assert allowed["avg_clv_per_contract"] > 0  # ATP winner is +CLV
+    finally:
+        _wipe("KXATPMATCH-FT64")
+        _wipe("KXSPACEXCOUNT-FT64")
