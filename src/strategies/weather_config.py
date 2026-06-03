@@ -474,11 +474,31 @@ NOWCAST_OBS_MAX_AGE_HOURS: float = 6.0
 # precisely because the NWS integer settlement can differ from the real-time
 # obs). Weather is PAPER-overridden, so these takers route through the paper
 # simulator — this builds + validates the mechanism with zero real-money risk.
-ENABLE_NOWCAST_TAKER: bool = True
+# DISABLED by default (audit-65a, post-build validation). EMPIRICAL FINDING:
+# the "nowcast-certain" premise is FALSE on this system's data. On 178 genuinely
+# determined cases (rigorous monotone-bound logic, not just post>=0.98), 0/178
+# settled the determined way — because the real-time observation feed runs
+# ~2°F HOTTER than the settling NWS Daily Climate Report (median overstatement
+# 2.0°F). Settlement is the next-day CLI/CF6 product (2-min-averaged, integer-
+# rounded, LOCAL-STANDARD-TIME window, revisable DOWN) — NOT the api.weather.gov
+# real-time temp the nowcast folds in. So "obs crossed the strike" does NOT
+# imply "settles YES": the certainty is an illusion created by an obs source
+# that diverges from the settlement source, and the divergence is largest
+# exactly at the strike (where any edge lives). External research agrees: the
+# easy repricings are taken by seconds-latency bots (a 30-min solo is exit
+# liquidity), and the marginal ones are basis risk, not edge.
+#
+# To EVER re-enable, the obs pipeline must read the SETTLEMENT-ALIGNED datum
+# (ASOS DSM / CF6) with an explicit LST-window check, gate on a >=2°F margin
+# past the strike, cap certainty near 0.96 (the prelim can revise down), and
+# PASS a basis-risk backtest (obs-at-decision vs final CLI, bucketed by margin)
+# first. The mechanism below is preserved behind this flag but is OFF until
+# that work is done. See notes/nowcast_taker_basis_risk_2026-06-02.md.
+ENABLE_NOWCAST_TAKER: bool = False
 
 # Minimum net edge (after the taker fee) required to cross the spread on a
-# nowcast-certain trade. 5¢ is comfortably above the ~0.3–1.1¢ taker fee in
-# this price range and demands a real, large stale gap before we take.
+# nowcast-certain trade. 5¢ clears the ~0.3–1.1¢ taker fee, but per the finding
+# above the real gate is the obs/settlement basis risk, which this does NOT fix.
 NOWCAST_TAKER_MIN_NET_EDGE: _Decimal = _Decimal("0.05")
 
 

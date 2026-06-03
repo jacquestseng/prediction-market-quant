@@ -412,22 +412,25 @@ def test_nowcast_forces_certain_yes_when_obs_passes_strike(monkeypatch):
     snap = _make_snap(yes_bid="0.40", no_bid="0.52")
     sigs = list(asyncio.run(strat.on_orderbook(snap, m)))
     assert len(sigs) == 1 and sigs[0].side == "yes"
-    # Audit-65a: the market is stale (mid 0.44) on a DETERMINED outcome
-    # (post 0.98), so the nowcast-certain TAKER escalation fires: cross to the
-    # ask (yes_ask = 1 - no_bid = 0.48) with urgency 'high' (taker IOC).
-    assert sigs[0].fair_value == Decimal("0.48")
-    assert sigs[0].urgency == "high"
-    assert "TAKER" in sigs[0].rationale
+    # Audit-65a: the nowcast folds the observed high into the posterior (→ BUY
+    # YES). The nowcast-certain TAKER is DISABLED by default (the obs runs ~2°F
+    # hotter than the settling NWS Climate Report — see weather_config), so this
+    # stays a patient maker at yes_bid+1¢; the certainty lives in the rationale.
+    assert sigs[0].fair_value == Decimal("0.41")
+    assert sigs[0].urgency == "maker_only"
+    assert "TAKER" not in sigs[0].rationale
     assert "post=0.9800" in sigs[0].rationale
     assert "nowcast_obs=80.0" in sigs[0].rationale
 
 
-def test_nowcast_taker_gated_by_min_net_edge(monkeypatch):
-    """Audit-65a: the taker fires ONLY when the determined-outcome edge after
-    the taker fee clears NOWCAST_TAKER_MIN_NET_EDGE — i.e. the market is
-    genuinely stale, never a marginal cross. With the threshold raised above
-    the available edge, the same nowcast-certain trade stays a patient maker.
-    Proves the gate (not just that takers can fire)."""
+def test_nowcast_taker_mechanism_fires_only_when_explicitly_enabled(monkeypatch):
+    """Audit-65a: the nowcast-certain TAKER is OFF by default (obs/settlement
+    basis risk — the obs runs ~2°F hot vs the settling CLI, so on this system's
+    data 0/178 determined cases settled the determined way). This test pins (a)
+    OFF-by-default = patient maker, and (b) the mechanism is correct when a
+    future operator re-enables it AFTER doing the basis-risk work: it crosses to
+    the ask with urgency 'high' (taker IOC) when the determined-outcome edge
+    after the taker fee clears the floor."""
     import src.strategies.weather_ensemble as we
     from src.data import nws_station_bias as nb
     nb.reset_cache_for_tests()
@@ -442,17 +445,22 @@ def test_nowcast_taker_gated_by_min_net_edge(monkeypatch):
             value_f=80.0, n_obs=10, as_of=now or datetime.now(UTC),
         )
     monkeypatch.setattr(no, "read_cached_observed", fake_read)
-    # Raise the taker floor above the trade's ~0.48 net edge → must stay maker.
-    monkeypatch.setattr(we, "NOWCAST_TAKER_MIN_NET_EDGE", Decimal("0.60"))
     prov = MockEnsembleProvider(mean=60.0, stdev=3.0, n_members=82, issued_at=now)
-    strat = we.WeatherEnsembleStrategy(provider=prov, now_fn=lambda: now)
     m = _make_market(yes_bid="0.40", no_bid="0.52", close_in_hours=31)
     snap = _make_snap(yes_bid="0.40", no_bid="0.52")
-    sigs = list(asyncio.run(strat.on_orderbook(snap, m)))
-    assert len(sigs) == 1 and sigs[0].side == "yes"
-    assert sigs[0].urgency == "maker_only"          # gate blocked the cross
-    assert sigs[0].fair_value == Decimal("0.41")    # patient maker, yes_bid+1¢
-    assert "TAKER" not in sigs[0].rationale
+
+    # (a) OFF by default → patient maker.
+    strat = we.WeatherEnsembleStrategy(provider=prov, now_fn=lambda: now)
+    off = list(asyncio.run(strat.on_orderbook(snap, m)))
+    assert off[0].urgency == "maker_only" and off[0].fair_value == Decimal("0.41")
+
+    # (b) Explicitly enabled → mechanism crosses to the ask as a taker IOC.
+    monkeypatch.setattr(we, "ENABLE_NOWCAST_TAKER", True)
+    strat2 = we.WeatherEnsembleStrategy(provider=prov, now_fn=lambda: now)
+    on = list(asyncio.run(strat2.on_orderbook(snap, m)))
+    assert on[0].urgency == "high"                 # taker IOC
+    assert on[0].fair_value == Decimal("0.48")     # cross to yes_ask
+    assert "TAKER" in on[0].rationale
 
 
 def test_nowcast_ignored_for_future_day_market(monkeypatch):
