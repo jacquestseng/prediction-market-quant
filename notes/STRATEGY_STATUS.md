@@ -33,17 +33,27 @@ Status legend: **LIVE** (real money) · **PAPER** (forward-testing) · **BUILD-N
 | **Combinatorial / logically-linked arb** | **NO** | ~62% of detected dependencies don't pay; $95K total / ~$100/trade; bot-dominated. |
 | **Flagship market-making** | **NO** | Effective spread ~0 on top-100; <0.5% on majors. Jump/Wintermute/SIG own it. |
 
-## Parked scaffolds — decision pending (this session)
+## Parked scaffolds — DECISION: KEEP PARKED, do NOT delete (entangled with active PM infra)
 
 | Strategy | Status | Note |
 |---|---|---|
-| **cross_venue_lead_lag (Module 7)** | **PARKED → review** | Research: worth only a READ-ONLY quote-skew input, marginal, unproven on .US. Blocked on empty outcome_mappings.yaml. Has minor option value as a skew signal. |
-| **cross_venue_retail_fade (Module 8)** | **PARKED → likely NO** | Its single-venue ancestor's thesis INVERTED on Kalshi (Module 6 deleted for this). Cross-venue rescue is speculative + unbuilt backtest. Reuses retail_flow.py + iff_config.py. |
-| **cross_venue_calibration_residual (Module 9)** | **PARKED → review** | Calibration-residual is sound IN PRINCIPLE (Le), but the cross-venue framing adds the outcome_mappings blocker for little gain over an on-Kalshi domain overlay. |
+| **cross_venue_lead_lag (Module 7)** | **PARKED (keep)** | Research: worth a READ-ONLY quote-skew input (marginal, unproven .US). If ever wanted, rebuild as a quote-skew INPUT, not a strategy module. |
+| **cross_venue_retail_fade (Module 8)** | **PARKED (keep)** | Weakest thesis (single-venue ancestor inverted on Kalshi). Reuses retail_flow.py + iff_config.py. Inert (enabled=False/capital=0). |
+| **cross_venue_calibration_residual (Module 9)** | **PARKED (keep)** | Calibration-residual better done on-Kalshi (Le) than cross-venue; inert. |
 
-> Deletion decision for Modules 7/8/9 is being finalized with the in-flight
-> saturation/competition research. The clearest NO is retail-fade (Module 8);
-> lead-lag may be kept as a future read-only skew input. See the next commit.
+> **DELETION VERDICT (audit-65a): do NOT delete the cross-venue infrastructure.**
+> The three strategy modules are inert (`enabled=False`, `capital=0`, zero runtime
+> cost), but they sit on top of **load-bearing P5/PM plumbing that is NOT a NO**:
+> `domain.py`'s `venue`/`outcome_id` routing primitives, `risk_manager.py`'s
+> `cross_venue_outcome_lock_check` + the **per-venue risk envelope (audit-56c)**, and
+> the shared risk plumbing the **active weather module** uses — all of which support
+> the **active Polymarket.US venue** (`POLYMARKET_MODE=paper`, on the roadmap). A
+> wholesale deletion would damage PM support; deleting just the three inert classes is
+> a non-trivial multi-file refactor for cosmetic benefit with real regression risk.
+> Same principle as audit-59 KEEPING the news killswitch despite a "delete" request:
+> don't delete load-bearing infrastructure. **The genuine NOs are already gone**
+> (triangular_arb audit-64, cme_macro audit-59, informed_flow_fader audit-49) — there
+> is nothing left to safely delete. Decluttering is done.
 
 ## The trap to avoid (operator's own concern)
 Don't build "the exact same thing other algo/retail traders do." The saturated,
