@@ -412,11 +412,47 @@ def test_nowcast_forces_certain_yes_when_obs_passes_strike(monkeypatch):
     snap = _make_snap(yes_bid="0.40", no_bid="0.52")
     sigs = list(asyncio.run(strat.on_orderbook(snap, m)))
     assert len(sigs) == 1 and sigs[0].side == "yes"
-    # fair_value is the maker quote (yes_bid 0.40 + 1¢); the certainty is
-    # in the posterior, surfaced via the rationale.
-    assert sigs[0].fair_value == Decimal("0.41")
+    # Audit-65a: the market is stale (mid 0.44) on a DETERMINED outcome
+    # (post 0.98), so the nowcast-certain TAKER escalation fires: cross to the
+    # ask (yes_ask = 1 - no_bid = 0.48) with urgency 'high' (taker IOC).
+    assert sigs[0].fair_value == Decimal("0.48")
+    assert sigs[0].urgency == "high"
+    assert "TAKER" in sigs[0].rationale
     assert "post=0.9800" in sigs[0].rationale
     assert "nowcast_obs=80.0" in sigs[0].rationale
+
+
+def test_nowcast_taker_gated_by_min_net_edge(monkeypatch):
+    """Audit-65a: the taker fires ONLY when the determined-outcome edge after
+    the taker fee clears NOWCAST_TAKER_MIN_NET_EDGE — i.e. the market is
+    genuinely stale, never a marginal cross. With the threshold raised above
+    the available edge, the same nowcast-certain trade stays a patient maker.
+    Proves the gate (not just that takers can fire)."""
+    import src.strategies.weather_ensemble as we
+    from src.data import nws_station_bias as nb
+    nb.reset_cache_for_tests()
+    monkeypatch.setattr(nb, "BIAS_FILE_PATH",
+                        nb.BIAS_FILE_PATH.parent / "missing.json")
+    import src.data.nws_observations as no
+    now = datetime(2026, 5, 29, 20, 0, tzinfo=UTC)
+
+    def fake_read(*, station, variable, local_date, now=None, max_age_hours=6.0):
+        return no.ObservedExtreme(
+            station=station, local_date=local_date, variable=variable,
+            value_f=80.0, n_obs=10, as_of=now or datetime.now(UTC),
+        )
+    monkeypatch.setattr(no, "read_cached_observed", fake_read)
+    # Raise the taker floor above the trade's ~0.48 net edge → must stay maker.
+    monkeypatch.setattr(we, "NOWCAST_TAKER_MIN_NET_EDGE", Decimal("0.60"))
+    prov = MockEnsembleProvider(mean=60.0, stdev=3.0, n_members=82, issued_at=now)
+    strat = we.WeatherEnsembleStrategy(provider=prov, now_fn=lambda: now)
+    m = _make_market(yes_bid="0.40", no_bid="0.52", close_in_hours=31)
+    snap = _make_snap(yes_bid="0.40", no_bid="0.52")
+    sigs = list(asyncio.run(strat.on_orderbook(snap, m)))
+    assert len(sigs) == 1 and sigs[0].side == "yes"
+    assert sigs[0].urgency == "maker_only"          # gate blocked the cross
+    assert sigs[0].fair_value == Decimal("0.41")    # patient maker, yes_bid+1¢
+    assert "TAKER" not in sigs[0].rationale
 
 
 def test_nowcast_ignored_for_future_day_market(monkeypatch):

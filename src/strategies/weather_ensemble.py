@@ -209,7 +209,7 @@ from decimal import Decimal
 from typing import Callable, Iterable, Optional
 
 from src.core.domain import MIN_TICK, Market, OrderBookSnapshot, Signal
-from src.core.fees import maker_fee_per_contract
+from src.core.fees import maker_fee_per_contract, taker_fee_per_contract
 from src.core.sizing import kelly_contracts  # audit-59 B1: shared Kelly sizing
 from src.data.ensemble_forecast import (
     EnsembleForecast,
@@ -225,6 +225,8 @@ from src.strategies.weather_config import (
     KELLY_FRACTION,
     MAX_BOOK_SPREAD,
     NOWCAST_OBS_MAX_AGE_HOURS,
+    ENABLE_NOWCAST_TAKER,
+    NOWCAST_TAKER_MIN_NET_EDGE,
     LE_CONFIDENCE_BOOST,
     LE_CONFIDENCE_PENALTY,
     LE_WEATHER_SLOPE_SHORT_HORIZON,
@@ -907,7 +909,37 @@ class WeatherEnsembleStrategy(Strategy):
             fav_bid = no_bid
             cost = no_ask
 
-        quote_price = max(MIN_TICK, min(Decimal("0.99"), fav_bid + MIN_TICK))
+        # Audit-65a: nowcast-certain TAKER escalation (see weather_config). When
+        # the observed temp has ALREADY determined the outcome, we are the
+        # informed party picking off a stale maker quote, not a losing taker.
+        # P1: take ONLY when the determined-outcome edge AFTER the taker fee
+        # clears a comfortable margin (the market is genuinely stale, not
+        # repriced). Otherwise fall back to the patient maker quote. Weather is
+        # paper-overridden, so any taker routes through the paper simulator.
+        is_taker = False
+        if ENABLE_NOWCAST_TAKER and nowcast_certain:
+            # certainty on the FAVORED side: post is clamped to ~[0.02, 0.98],
+            # so the determined side reads ~0.98 (the clamp prices residual
+            # NWS-settlement risk — that's why we use post, not 1.0).
+            certainty = Decimal(str(post if side == "yes" else 1.0 - post))
+            # Only the genuinely-determined side qualifies (the other side reads
+            # ~0.02 and never clears the margin — self-protecting, but explicit).
+            if certainty >= Decimal("1") - Decimal(str(POSTERIOR_TAIL_FLOOR)) - Decimal("1e-9"):
+                taker_fee = taker_fee_per_contract(
+                    cost,
+                    fee_type=market.fee_type or "quadratic",
+                    fee_multiplier=getattr(market, "fee_multiplier", 1.0),
+                )
+                taker_net = (certainty - cost) - taker_fee
+                if taker_net >= NOWCAST_TAKER_MIN_NET_EDGE:
+                    is_taker = True
+
+        if is_taker:
+            # Cross the spread: IOC buy at the ask (the runner turns urgency
+            # 'high' + fair_value into a taker IOC, post_only=False).
+            quote_price = cost
+        else:
+            quote_price = max(MIN_TICK, min(Decimal("0.99"), fav_bid + MIN_TICK))
 
         # Maker fee net of edge — same approach as FLB.
         per_contract_fee = maker_fee_per_contract(
@@ -1038,7 +1070,8 @@ class WeatherEnsembleStrategy(Strategy):
 
         rationale = (
             f"weather {wt.series_prefix} {side.upper()} @ {quote_price} "
-            f"(bid+1¢) station={wt.station} valid={wt.valid_date} "
+            f"({'TAKER(nowcast-certain,cross-ask)' if is_taker else 'maker bid+1¢'}) "
+            f"station={wt.station} valid={wt.valid_date} "
             f"var={wt.variable} strike={wt.strike_kind}({wt.strike_low}"
             f"{('-' + str(wt.strike_high)) if wt.strike_high else ''}) "
             f"post={post:.4f} mid={mid} edge={edge:+.4f} "
@@ -1107,9 +1140,15 @@ class WeatherEnsembleStrategy(Strategy):
                 # fills. It must be the bid+1¢ maker quote, exactly like
                 # FLB (flb_residual.py:837). The posterior lives in the
                 # rationale + weather_forecasts row for analytics.
+                #
+                # Audit-65a: on a nowcast-certain trade fair_value is the ASK
+                # (a deliberate cross) and urgency='high' so the runner routes
+                # it as a taker IOC (post_only=False) — the one P1-sanctioned
+                # taker case (determined outcome, edge ≫ spread+fee, no adverse
+                # selection). Otherwise the patient maker quote / maker_only.
                 fair_value=quote_price,
                 confidence=conf,
-                urgency="maker_only",
+                urgency="high" if is_taker else "maker_only",
                 horizon_seconds=max(60, int(ttr_days * 86400.0)),
                 rationale=rationale,
                 source_paper="research/papers/le_2026_decomposing_crowd_wisdom.pdf",

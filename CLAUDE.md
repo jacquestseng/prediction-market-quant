@@ -464,6 +464,25 @@ load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
 
+- **audit-65a-taker (2026-06-02)** — Built the **nowcast-certain weather TAKER**
+  escalation (`weather_ensemble` + `weather_config`). 912 passing; weather stays
+  PAPER (routes through the paper sim → zero real-money risk; FLB untouched).
+  - **The one P1-sanctioned taker case.** "Takers lose" is an average over
+    UNINFORMED takers crossing the spread with no edge. When the observed temp has
+    already crossed the strike, the outcome is DETERMINED (realized physics) and WE
+    are the informed party picking off a stale maker quote — the inverse of the
+    losing-taker pattern. When `nowcast_certain` AND the determined-outcome edge
+    after the taker fee clears `NOWCAST_TAKER_MIN_NET_EDGE` (5¢), the Signal
+    escalates to `urgency='high'` + `fair_value=ask` (the runner routes that as a
+    taker IOC, `post_only=False`); otherwise it stays the patient maker quote.
+  - **Beats the taker fee ~11–14×.** Kalshi taker fee = 0.07·p·(1−p) ≈ 0.6¢/ct at
+    p=0.90; a determined-outcome edge is ~8–13¢. The 5¢ MIN_NET_EDGE also absorbs
+    residual NWS-settlement risk (posterior clamped to 0.98, not 1.0) and ensures
+    we only cross on a GENUINELY stale market, never a marginal edge. +2 tests
+    (taker fires on stale book; gate keeps it maker when the edge floor isn't met).
+  - Next: validate the taker path against real paper flow → per-station NGR +
+    isotonic activation as settled days accrue. Plan: `notes/MASTER_EDGE_PLAN_2026-06-02.md`.
+
 - **audit-65a (2026-06-02)** — FLB health check + weather metric-correctness
   bug fix. **907 passing** (+1 regression). FLB + weather stay as-is (FLB live,
   weather paper); the fix is display/gate-honesty only — no strategy-logic or

@@ -452,6 +452,36 @@ ENABLE_T0_NOWCAST: bool = True
 NOWCAST_OBS_MAX_AGE_HOURS: float = 6.0
 
 
+# ---- Nowcast-certain TAKER escalation (audit-65a) -------------------------
+#
+# P1 says: be a MAKER by default; take ONLY when
+#   estimated_edge − spread − adverse_selection − fees > margin.
+# The nowcast-certain case is the textbook (and arguably only) place that
+# inequality holds overwhelmingly: the observed temp has ALREADY crossed the
+# strike, so the outcome is determined (realized physics, not a forecast).
+# There is no adverse selection against us — WE are the informed party picking
+# off a stale maker quote the market hasn't repriced (the inverse of the
+# losing-taker pattern: makers lose to informed takers, and here we ARE that
+# informed taker). The Kalshi taker fee is 0.07·p·(1−p), which is TINY at the
+# extreme prices these trades live at (~0.6¢/ct at p=0.90), so a determined-
+# outcome edge of ~8–13¢ beats it ~11–14×.
+#
+# DISCIPLINE: only escalate when the determined-outcome edge AFTER the taker
+# fee clears NOWCAST_TAKER_MIN_NET_EDGE — i.e. the market is GENUINELY stale,
+# not already repriced to certainty. If the gate fails we fall back to the
+# patient maker quote (never a marginal cross). The MIN_NET_EDGE also absorbs
+# residual settlement-source risk (the posterior is clamped to 0.98, not 1.0,
+# precisely because the NWS integer settlement can differ from the real-time
+# obs). Weather is PAPER-overridden, so these takers route through the paper
+# simulator — this builds + validates the mechanism with zero real-money risk.
+ENABLE_NOWCAST_TAKER: bool = True
+
+# Minimum net edge (after the taker fee) required to cross the spread on a
+# nowcast-certain trade. 5¢ is comfortably above the ~0.3–1.1¢ taker fee in
+# this price range and demands a real, large stale gap before we take.
+NOWCAST_TAKER_MIN_NET_EDGE: _Decimal = _Decimal("0.05")
+
+
 # ---- Station-bias policy (audit-51) ---------------------------------------
 #
 # The literature °C priors in BIAS_DEFAULTS_C are UNVALIDATED guesses that
@@ -712,6 +742,8 @@ __all__ = [
     "WEATHER_MAX_MARKET_MID",
     "ENABLE_T0_NOWCAST",
     "NOWCAST_OBS_MAX_AGE_HOURS",
+    "ENABLE_NOWCAST_TAKER",
+    "NOWCAST_TAKER_MIN_NET_EDGE",
     "LE_WEATHER_SLOPE_SHORT_HORIZON",
     "LE_CONFIDENCE_BOOST",
     "LE_CONFIDENCE_PENALTY",
