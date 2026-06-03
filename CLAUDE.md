@@ -389,13 +389,19 @@ signal, the SignalAggregator's zero-capital filter drops it
 - **cross_venue_***: disabled (awaiting outcome_mappings.yaml).
 - **triangular_arb**: REMOVED audit-64 (0 signals ever; structural dead-end).
 - **weather_ensemble**: ACTIVE in paper (module_modes override).
-  Forward-testing — as of audit-65a: 500 settled paper fills,
-  settlement-based avg CLV **+$0.0283/ct (POSITIVE)**, but only **3 of
-  the required 10 distinct settlement days** so the gate is correctly
-  BLOCKED on the correlated-day gate (not on edge). ~97% of those
-  settled fills predate the 06-02 EMOS/isotonic calibration, so even
-  the small positive edge is mostly pre-fix data. Promote on ≥30
-  settled fills + positive CLV + ≥10 settlement days.
+  **Audit-65a: now FORECAST-ONLY** — the T+0 nowcast fold AND the
+  nowcast taker are both DISABLED (`ENABLE_T0_NOWCAST=False`,
+  `ENABLE_NOWCAST_TAKER=False`): the obs source (momentary hourly METAR
+  max) is misaligned + noisy-both-ways vs the 2-min-averaged settling
+  max and was contaminating posteriors. The forward test now runs on the
+  pure EMOS-calibrated ensemble. Forward-testing — as of audit-65a: 500
+  settled paper fills, settlement-based avg CLV **+$0.0283/ct** but only
+  **3 of the required 10 settlement days** so the gate is correctly
+  BLOCKED on the correlated-day gate. ~97% of those fills predate the
+  06-02 EMOS calibration + the nowcast disable, so the historical CLV is
+  contaminated. Promote on ≥30 settled fills + positive CLV + ≥10
+  settlement days (and a clean post-disable sample). Re-add nowcast only
+  with a settlement-aligned datum (ASOS DSM/CF6 + LST window).
 - **POLYMARKET_MODE=paper.** PM-live gated on `PMQ_PM_B1_READY=1`
   ack + same per-venue forward-test (P6.c). Risk envelope is now
   per-venue (audit-56c) so PM-live no longer blends with Kalshi.
@@ -490,6 +496,18 @@ load-bearing for any LIP-related work).
     + explicit LST window), debias the ~2°F obs bias, gate ≥2°F margin past strike,
     cap certainty ~0.96, and PASS a basis-risk backtest. Full finding:
     `notes/nowcast_taker_basis_risk_2026-06-02.md`.
+  - **Follow-up: the nowcast MAKER fold is ALSO now DISABLED** (`ENABLE_T0_NOWCAST
+    =False`). A fuller characterization (momentary-obs minus settled-band-center
+    over 23 same-day markets) showed the obs is **noisy BOTH ways** vs the settling
+    max — median −1.1°F, mean −3.5°F, stdev 5.7°F — because `fetch_observed_extreme`
+    reads `max(momentary hourly METAR)`, not the 2-min-averaged official daily max
+    that settles (+ an IANA-tz/local-daylight vs local-STANDARD-time window shift).
+    A constant haircut can't fix a noisy-both-ways estimator (2.5°F haircut → 0/23
+    signal retained). For an unproven strategy whose job is to measure the
+    CALIBRATED-FORECAST edge, the misaligned obs is a confound — so weather's
+    forward test now runs on the **pure EMOS-calibrated ensemble posterior**.
+    Mechanism + prefetch preserved; re-enable with the same settlement-aligned-
+    datum prerequisite. 912 passing.
 
 - **audit-65a (2026-06-02)** — FLB health check + weather metric-correctness
   bug fix. **907 passing** (+1 regression). FLB + weather stay as-is (FLB live,

@@ -385,10 +385,14 @@ def test_obs_cache_write_read_roundtrip(monkeypatch, tmp_path):
     ) is None
 
 
-def test_nowcast_forces_certain_yes_when_obs_passes_strike(monkeypatch):
-    """Audit-52: on a T+0 market, an observed high already past the strike
-    makes the posterior settled-certain (clamped 0.98) regardless of a
-    COOL ensemble — the strategy flips to BUY YES."""
+def test_nowcast_fold_off_by_default_on_by_flag(monkeypatch):
+    """Audit-65a: the T+0 nowcast FOLD is DISABLED by default — the obs source
+    (momentary hourly METAR max) is misaligned with the 2-min-averaged NWS daily
+    max that settles, and is noisy both ways vs it (see weather_config). Pins:
+    (a) default OFF → the cool ensemble alone → BUY NO (obs ignored); (b)
+    explicitly enabled → the observed high (80°F) folds in → posterior clamps
+    certain → BUY YES (patient maker; the nowcast TAKER stays off)."""
+    import src.strategies.weather_ensemble as we
     from src.data import nws_station_bias as nb
     nb.reset_cache_for_tests()
     monkeypatch.setattr(nb, "BIAS_FILE_PATH",
@@ -396,41 +400,41 @@ def test_nowcast_forces_certain_yes_when_obs_passes_strike(monkeypatch):
     import src.data.nws_observations as no
     now = datetime(2026, 5, 29, 20, 0, tzinfo=UTC)  # 16:00 EDT, local 5/29
 
-    def fake_read(*, station, variable, local_date, now=None,
-                  max_age_hours=6.0):
+    def fake_read(*, station, variable, local_date, now=None, max_age_hours=6.0):
         return no.ObservedExtreme(
             station=station, local_date=local_date, variable=variable,
             value_f=80.0, n_obs=10, as_of=now or datetime.now(UTC),
         )
     monkeypatch.setattr(no, "read_cached_observed", fake_read)
-    # COOL ensemble — without nowcast P(≥75)≈0 → would BUY NO.
-    prov = MockEnsembleProvider(mean=60.0, stdev=3.0, n_members=82,
-                                issued_at=now)
-    strat = WeatherEnsembleStrategy(provider=prov, now_fn=lambda: now)
-    # valid_date 2026-05-29 == station-local today; tight book; far TTR.
+    prov = MockEnsembleProvider(mean=60.0, stdev=3.0, n_members=82, issued_at=now)
     m = _make_market(yes_bid="0.40", no_bid="0.52", close_in_hours=31)
     snap = _make_snap(yes_bid="0.40", no_bid="0.52")
-    sigs = list(asyncio.run(strat.on_orderbook(snap, m)))
-    assert len(sigs) == 1 and sigs[0].side == "yes"
-    # Audit-65a: the nowcast folds the observed high into the posterior (→ BUY
-    # YES). The nowcast-certain TAKER is DISABLED by default (the obs runs ~2°F
-    # hotter than the settling NWS Climate Report — see weather_config), so this
-    # stays a patient maker at yes_bid+1¢; the certainty lives in the rationale.
-    assert sigs[0].fair_value == Decimal("0.41")
-    assert sigs[0].urgency == "maker_only"
-    assert "TAKER" not in sigs[0].rationale
-    assert "post=0.9800" in sigs[0].rationale
-    assert "nowcast_obs=80.0" in sigs[0].rationale
+
+    # (a) default OFF → cool ensemble (mean 60, P(>=75)~0) → BUY NO, obs ignored.
+    off = list(asyncio.run(
+        we.WeatherEnsembleStrategy(provider=prov, now_fn=lambda: now)
+        .on_orderbook(snap, m)))
+    assert len(off) == 1 and off[0].side == "no"
+    assert "nowcast_obs" not in off[0].rationale
+
+    # (b) enabled → fold applies → BUY YES (patient maker; taker still off).
+    monkeypatch.setattr(we, "ENABLE_T0_NOWCAST", True)
+    on = list(asyncio.run(
+        we.WeatherEnsembleStrategy(provider=prov, now_fn=lambda: now)
+        .on_orderbook(snap, m)))
+    assert len(on) == 1 and on[0].side == "yes"
+    assert on[0].fair_value == Decimal("0.41") and on[0].urgency == "maker_only"
+    assert "TAKER" not in on[0].rationale
+    assert "post=0.9800" in on[0].rationale
+    assert "nowcast_obs=80.0" in on[0].rationale
 
 
-def test_nowcast_taker_mechanism_fires_only_when_explicitly_enabled(monkeypatch):
-    """Audit-65a: the nowcast-certain TAKER is OFF by default (obs/settlement
-    basis risk — the obs runs ~2°F hot vs the settling CLI, so on this system's
-    data 0/178 determined cases settled the determined way). This test pins (a)
-    OFF-by-default = patient maker, and (b) the mechanism is correct when a
-    future operator re-enables it AFTER doing the basis-risk work: it crosses to
-    the ask with urgency 'high' (taker IOC) when the determined-outcome edge
-    after the taker fee clears the floor."""
+def test_nowcast_taker_off_by_default_fires_only_when_enabled(monkeypatch):
+    """Audit-65a: with the fold ENABLED, the nowcast-certain TAKER is still OFF
+    by default (obs/settlement basis risk: 0/178 determined cases settled the
+    determined way). Pins (a) taker off → patient maker, (b) taker on → crosses
+    to the ask with urgency 'high' (taker IOC) — the mechanism is preserved and
+    correct for if a future operator does the basis-risk work and re-enables."""
     import src.strategies.weather_ensemble as we
     from src.data import nws_station_bias as nb
     nb.reset_cache_for_tests()
@@ -445,19 +449,23 @@ def test_nowcast_taker_mechanism_fires_only_when_explicitly_enabled(monkeypatch)
             value_f=80.0, n_obs=10, as_of=now or datetime.now(UTC),
         )
     monkeypatch.setattr(no, "read_cached_observed", fake_read)
+    # Fold ON (so nowcast_certain can arise); taker independently gated below.
+    monkeypatch.setattr(we, "ENABLE_T0_NOWCAST", True)
     prov = MockEnsembleProvider(mean=60.0, stdev=3.0, n_members=82, issued_at=now)
     m = _make_market(yes_bid="0.40", no_bid="0.52", close_in_hours=31)
     snap = _make_snap(yes_bid="0.40", no_bid="0.52")
 
-    # (a) OFF by default → patient maker.
-    strat = we.WeatherEnsembleStrategy(provider=prov, now_fn=lambda: now)
-    off = list(asyncio.run(strat.on_orderbook(snap, m)))
+    # (a) taker OFF by default → patient maker.
+    off = list(asyncio.run(
+        we.WeatherEnsembleStrategy(provider=prov, now_fn=lambda: now)
+        .on_orderbook(snap, m)))
     assert off[0].urgency == "maker_only" and off[0].fair_value == Decimal("0.41")
 
-    # (b) Explicitly enabled → mechanism crosses to the ask as a taker IOC.
+    # (b) taker explicitly enabled → mechanism crosses to the ask as a taker IOC.
     monkeypatch.setattr(we, "ENABLE_NOWCAST_TAKER", True)
-    strat2 = we.WeatherEnsembleStrategy(provider=prov, now_fn=lambda: now)
-    on = list(asyncio.run(strat2.on_orderbook(snap, m)))
+    on = list(asyncio.run(
+        we.WeatherEnsembleStrategy(provider=prov, now_fn=lambda: now)
+        .on_orderbook(snap, m)))
     assert on[0].urgency == "high"                 # taker IOC
     assert on[0].fair_value == Decimal("0.48")     # cross to yes_ask
     assert "TAKER" in on[0].rationale
@@ -465,11 +473,15 @@ def test_nowcast_taker_mechanism_fires_only_when_explicitly_enabled(monkeypatch)
 
 def test_nowcast_ignored_for_future_day_market(monkeypatch):
     """Audit-52: nowcast applies ONLY to the current station-local day.
-    A future-day market ignores observations (mean-60 ensemble → BUY NO)."""
+    A future-day market ignores observations (mean-60 ensemble → BUY NO).
+    Audit-65a: fold ENABLED here so this exercises the future-day GUARD, not
+    the (now-default-off) ENABLE_T0_NOWCAST flag."""
+    import src.strategies.weather_ensemble as we
     from src.data import nws_station_bias as nb
     nb.reset_cache_for_tests()
     monkeypatch.setattr(nb, "BIAS_FILE_PATH",
                         nb.BIAS_FILE_PATH.parent / "missing.json")
+    monkeypatch.setattr(we, "ENABLE_T0_NOWCAST", True)
     import src.data.nws_observations as no
 
     def fake_read(*, station, variable, local_date, now=None,
@@ -481,7 +493,7 @@ def test_nowcast_ignored_for_future_day_market(monkeypatch):
     monkeypatch.setattr(no, "read_cached_observed", fake_read)
     prov = MockEnsembleProvider(mean=60.0, stdev=3.0, n_members=82,
                                 issued_at=NOW)
-    strat = WeatherEnsembleStrategy(provider=prov, now_fn=_now_fn)
+    strat = we.WeatherEnsembleStrategy(provider=prov, now_fn=_now_fn)
     # now=5/28 16:00 (NOW), market valid 5/29 → future day → no nowcast.
     m = _make_market()  # KXHIGHNY-26MAY29-T75, valid 2026-05-29
     snap = _make_snap()

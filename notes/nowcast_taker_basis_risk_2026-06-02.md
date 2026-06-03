@@ -48,11 +48,43 @@ sits in the worst-possible quadrant for a slow solo.
 
 ## Decision
 
-`ENABLE_NOWCAST_TAKER = False` (default). The mechanism is preserved + tested
-(fires correctly when explicitly enabled) but OFF. The nowcast MAKER fold-in
-(`ENABLE_T0_NOWCAST`) is left ON for now — it's paper and judged by the
-settlement-based forward-test CLV — but it is ALSO contaminated by the ~2°F hot
-obs and should be revisited (debias the obs / read the settlement-aligned datum).
+BOTH the taker AND the maker fold are now disabled:
+- `ENABLE_NOWCAST_TAKER = False`
+- `ENABLE_T0_NOWCAST = False`  ← the MAKER fold, disabled after the deeper
+  characterization below.
+
+The mechanism for both is preserved + tested (fires correctly when explicitly
+enabled) but OFF by default.
+
+### Why the maker fold was ALSO disabled (deeper characterization)
+
+The failure-only sample above ("obs > cap yet settled in-band") showed a ~2°F
+overstatement and made it look like a constant hot bias. A FULLER measurement —
+momentary-obs minus settled-band-center across 23 distinct same-day between-band
+markets that settled YES — tells a more honest story:
+
+```
+median = -1.1°F   mean = -3.5°F   stdev = 5.7°F   range [-20.3, +2.5]
+```
+
+So the hourly-METAR-max obs is **noisy BOTH WAYS** vs the 2-min-averaged settling
+max: it USUALLY *understates* the final high (low-resolution hourly sampling
+misses the peak → median below center), but OCCASIONALLY *overstates* it (a
+momentary spike above the averaged max → the +tail, up to +2.5°F). The
+overstatement tail is what flipped the marginal "determined" cases (0/178).
+
+**A constant haircut cannot fix a noisy-both-ways estimator** — the data shows a
+2.5°F haircut destroys ALL retained signal (0/23). The root problem is that
+`nws_observations.fetch_observed_extreme` reads `max(momentary hourly METAR temp)`,
+which is simply NOT the quantity that settles (the official 2-min-averaged daily
+max from the CLI/CF6). Secondary: the obs window uses IANA-tz (local DAYLIGHT
+time) midnight, but settlement uses local STANDARD time (a 1-hour shift; matters
+most for lows).
+
+For an UNPROVEN strategy whose entire current job is to honestly measure whether a
+CALIBRATED FORECAST has edge, a noisy misaligned input is a confound. So weather's
+forward test now runs on the **pure ensemble posterior** (EMOS-calibrated;
+isotonic pending data). Cleaner to evaluate, and the contamination is gone.
 
 ## Conditions to EVER re-enable (all required)
 1. **Read the settlement-aligned datum** — ASOS DSM / CF6 (2-min-avg max), with an

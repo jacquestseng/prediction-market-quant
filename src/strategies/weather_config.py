@@ -439,12 +439,31 @@ WEATHER_MAX_MARKET_MID: _Decimal = _Decimal("0.90")
 # ---- T+0 nowcasting (audit-52) --------------------------------------------
 #
 # For a market settling on the CURRENT station-local day, fold the realized
-# observed daily extreme (NWS api.weather.gov) into the ensemble as a hard
-# monotone bound: realized daily-max >= observed-high-so-far. This is the
-# top un-captured edge (ROADMAP §4.1) — once the observed high passes the
-# strike the "high >= strike" contract is settled-certain. See
-# src/data/nws_observations.py for the rationale + fail-OPEN semantics.
-ENABLE_T0_NOWCAST: bool = True
+# observed daily extreme into the ensemble as a monotone bound: realized
+# daily-max >= observed-high-so-far.
+#
+# DISABLED by default (audit-65a, post-validation). The IDEA is sound (the daily
+# high can't fall below what's realized) but the IMPLEMENTATION reads the wrong
+# quantity: `nws_observations.fetch_observed_extreme` takes max() of *momentary
+# hourly METAR* temperatures, whereas Kalshi settles on the *2-minute-averaged*
+# official NWS daily max (CLI/CF6). These are different numbers, and the obs is
+# NOISY BOTH WAYS vs the settling value: across 23 settled same-day markets the
+# momentary obs minus the settled band-center had MEDIAN −1.1°F but a ±6°F spread
+# (hourly sampling usually UNDERstates the peak, but a momentary spike can
+# OVERstate the averaged max by up to +2.5°F). A constant haircut can't fix a
+# noisy-both-ways estimator (a 2.5°F haircut destroys ALL signal); and on the
+# high-confidence subset the spike contamination made 0/178 "determined" cases
+# settle the determined way (see notes/nowcast_taker_basis_risk_2026-06-02.md).
+# Secondary issue: the obs window uses IANA-tz (local DAYLIGHT time) midnight,
+# but settlement uses local STANDARD time — a 1-hour shift (matters most for
+# lows). For an UNPROVEN strategy whose job is to honestly measure the CALIBRATED
+# FORECAST edge, a noisy misaligned input is a confound — so the forward test now
+# runs on the pure ensemble posterior. Mechanism + prefetch preserved.
+#
+# Re-enable ONLY after the obs reads the SETTLEMENT-ALIGNED daily max (ASOS DSM /
+# CF6 2-min-average, or spike-robust ASOS 5-min sampling) with an explicit LST
+# window — same prerequisite as the nowcast TAKER (ENABLE_NOWCAST_TAKER).
+ENABLE_T0_NOWCAST: bool = False
 
 # Observed-obs cache staleness: a same-day observed extreme is a MONOTONE
 # bound so a slightly stale obs is still valid (just less tight); this only
