@@ -636,6 +636,7 @@ async def _run_daily_snapshot_block(loop: asyncio.AbstractEventLoop, today: date
                 prune_stale_paper_orders,
                 prune_old_heartbeats,
                 prune_old_market_mids,
+                prune_old_price_history,
                 prune_old_alerts,
             )
             # Audit-33 (2026-05-23): tightened from 30d → 7d. Signals
@@ -681,6 +682,14 @@ async def _run_daily_snapshot_block(loop: asyncio.AbstractEventLoop, today: date
             n_mids = await asyncio.wait_for(
                 loop.run_in_executor(
                     None, lambda: prune_old_market_mids(retention_days=7),
+                ),
+                timeout=60.0,
+            )
+            # audit-66e: prune the append-only price_history (research data
+            # foundation for price-dynamics edges). 30d window.
+            await asyncio.wait_for(
+                loop.run_in_executor(
+                    None, lambda: prune_old_price_history(retention_days=30),
                 ),
                 timeout=60.0,
             )

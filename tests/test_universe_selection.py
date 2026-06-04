@@ -159,17 +159,27 @@ def test_flb_skips_far_future():
 
 
 def test_flb_works_on_polymarket():
-    """FLB on PM uses the same Bürgi band filter (with a one-time
-    Kalshi-prior caveat warning at quote time, not here)."""
+    """FLB on PM uses the same Bürgi band filter, now gated by the PM
+    STRUCTURAL allowlist (audit-66) so it only trades verified-binary PM
+    series — never PM's many multi-outcome championship/primary futures.
+    A PM-allowlisted favorite (D-vs-R chamber control) is picked; a
+    multi-outcome PM future in the same band is rejected."""
     from src.strategies.flb_residual import FLBResidualStrategy
     flb = FLBResidualStrategy(module_id="flb_residual")
-    m_pm = _mk_market(
-        ticker="aec-nfl-kc-phi", yes_ask=Decimal("0.85"), yes_bid=Decimal("0.84"),
+    m_allowed = _mk_market(
+        ticker="paccc-usho-midterms-2026-11-03-rep",
+        yes_ask=Decimal("0.85"), yes_bid=Decimal("0.84"),
+        venue="polymarket", category="politics",
+    )
+    m_multi = _mk_market(
+        ticker="tec-mlb-champ-2026-09-27-atl",  # 11-leg championship future
+        yes_ask=Decimal("0.85"), yes_bid=Decimal("0.84"),
         venue="polymarket", category="sports",
     )
-    picked = flb.preferred_markets_polymarket(all_markets=[m_pm])
+    picked = flb.preferred_markets_polymarket(all_markets=[m_allowed, m_multi])
     assert picked is not None
-    assert m_pm in picked
+    assert m_allowed in picked, "PM-allowlisted binary favorite must be picked"
+    assert m_multi not in picked, "multi-outcome PM future must be rejected"
 
 
 # ---- LIP MM universe selection -------------------------------------------

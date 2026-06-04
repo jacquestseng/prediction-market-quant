@@ -976,6 +976,12 @@ class Runner:
         # ticker or Polymarket slug; both are unique within their venue
         # and we encode venue on the Market object itself).
         self._markets: dict[str, Market] = {}
+        # audit-66: PM tickers classified as genuine 2-outcome binary events
+        # (set each _build_pm_watchlist from the full PM pull). FLB-on-PM's
+        # money gate reads this via pm_binary_ticker_fn. Empty until the first
+        # PM watchlist build, so FLB-on-PM only trades the static politics
+        # allowlist until then (fail-safe).
+        self._pm_binary_tickers: set[str] = set()
         # Active LIP-eligible ticker set, refreshed every LIP_REFRESH_SECONDS
         self._lip_tickers: set[str] = set()
         # Per-market LIP incentive payload (period_reward cents,
@@ -1702,6 +1708,10 @@ class Runner:
                 lifecycle_priority,
                 is_excluded_series,
                 is_allowed_series,
+                # audit-66c: underconfident band-extension (paper module) universe
+                UNDERCONFIDENT_FAVORITE_MIN_PRICE,
+                UNDERCONFIDENT_FAVORITE_MAX_PRICE,
+                is_underconfident_allowed_series,
             )
             flb_min_fav = TUNED_FAVORITE_MIN_PRICE
             flb_max_fav = TUNED_FAVORITE_MAX_PRICE
@@ -1846,12 +1856,69 @@ class Runner:
             )
             for m in flb_watch:
                 self._markets[m.ticker] = m
+
+            # audit-66c: SEPARATE underconfident-band pool for the PAPER
+            # `flb_underconfident` module (Le politics band-extension). Live
+            # FLB's band is [0.75, 0.97]; the mid-range [0.55, 0.75) politics
+            # favorites it skips would otherwise NEVER be subscribed, so the
+            # paper module would gather ZERO data. Subscribe them HERE, but
+            # APPENDED AFTER the live FLB watchlist + capped, so the live
+            # edge's slots are never displaced (subscription is read-only —
+            # live FLB's on_orderbook band gate ignores <0.75; only the paper
+            # module trades them). Politics-only, same spread/vol/horizon
+            # operational gates as live FLB.
+            UC_WATCHLIST_CAP = 25
+            already = {m.ticker for m in flb_watch}
+
+            def _is_uc_eligible(m: Market) -> bool:
+                if m.ticker in already:
+                    return False
+                if m.venue != "kalshi":
+                    return False
+                if m.status not in ("active", "open"):
+                    return False
+                if is_excluded_series(m.ticker):
+                    return False
+                if not is_underconfident_allowed_series(m.ticker):
+                    return False
+                if m.close_time is not None:
+                    dt = m.close_time - now
+                    if dt < min_horizon or dt > flb_max_horizon:
+                        return False
+                # favorite ask = max(yes_ask, no_ask=1-yes_bid); in [0.55, 0.75)
+                fa = None
+                if m.yes_ask is not None and m.yes_bid is not None:
+                    fa = max(m.yes_ask, Decimal("1") - m.yes_bid)
+                elif m.yes_ask is not None:
+                    fa = m.yes_ask
+                if fa is None or not (
+                    UNDERCONFIDENT_FAVORITE_MIN_PRICE <= fa
+                    < UNDERCONFIDENT_FAVORITE_MAX_PRICE
+                ):
+                    return False
+                sp = _spread_cents(m)
+                if sp is not None and sp > FLB_MAX_SPREAD_CENTS:
+                    return False
+                if _vol_24h_dollars(m) < FLB_MIN_VOL_24H_DOLLARS:
+                    return False
+                return True
+
+            uc_eligible = [m for m in flb_candidates if _is_uc_eligible(m)]
+            uc_eligible.sort(key=_flb_rank_key)
+            uc_watch = self._diversify_by_event_ticker(
+                uc_eligible, target_size=UC_WATCHLIST_CAP,
+            )
+            for m in uc_watch:
+                self._markets[m.ticker] = m
+
             logger.info(
                 "flb_watchlist_pool",
                 extra={
                     "n_scanned": len(flb_candidates),
                     "n_extreme_price_eligible": len(flb_eligible),
                     "n_picked": len(flb_watch),
+                    "n_underconfident_eligible": len(uc_eligible),
+                    "n_underconfident_picked": len(uc_watch),
                     "max_horizon_days": flb_max_horizon.days,
                 },
             )
@@ -3919,11 +3986,32 @@ class Runner:
         from src.strategies.flb_config import (
             TUNED_FAVORITE_MIN_PRICE, TUNED_FAVORITE_MAX_PRICE,
             TUNED_LONGSHOT_MAX_PRICE, TUNED_LONGSHOT_MIN_PRICE,
+            is_pm_allowed_series, pm_binary_event_tickers,
         )
         # Symmetric mirror of favorite band (1-max_fav = 0.03).
         flb_lng_min = TUNED_LONGSHOT_MIN_PRICE
 
+        # audit-66: classify genuine 2-outcome PM events from the FULL pull
+        # (complete per-event leg counts) so FLB can trade finals / 2-way
+        # races, not just the static politics allowlist — without leaking
+        # into multi-outcome futures. This set is also the runtime money
+        # gate (flb.pm_binary_ticker_fn reads it via self._pm_binary_tickers).
+        self._pm_binary_tickers = pm_binary_event_tickers(mkts)
+        logger.info(
+            "pm_binary_events_classified",
+            extra={"n_binary_tickers": len(self._pm_binary_tickers)},
+        )
+
+        def _is_pm_flb_eligible(t: str) -> bool:
+            return is_pm_allowed_series(t) or t in self._pm_binary_tickers
+
         def _is_flb_extreme(m: Market) -> bool:
+            # audit-66: mirror the on_orderbook PM universe control at the
+            # watchlist stage so PM subscription slots aren't spent on
+            # multi-outcome futures FLB's money gate will reject. The money
+            # gate (flb_residual.on_orderbook) stays authoritative.
+            if not _is_pm_flb_eligible(m.ticker):
+                return False
             if m.yes_ask is not None and (
                 TUNED_FAVORITE_MIN_PRICE <= m.yes_ask <= TUNED_FAVORITE_MAX_PRICE
             ):

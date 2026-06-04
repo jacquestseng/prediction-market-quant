@@ -1235,7 +1235,94 @@ ALLOWED_SERIES_PREFIXES: tuple[str, ...] = (
     "KXBOXING",             # [binary] boxing bout winner (combat head-to-head;
                             # higher upset variance than tennis — per-event cap
                             # bounds the tail). NOT UFC method/round props.
+    # --- audit-66: extend the PROVEN maker-NO favorite-longshot harvest into
+    #     more BINARY World/Media/politics event markets. These are the
+    #     structural siblings of the proven winners (KXTRUMPMENTION +$3.50/16-0,
+    #     KXNBAAPOLOGY, KXTRUMPTIME) — discrete "will <event> happen [by date]"
+    #     yes/no markets in Le's strongest FLB domain (politics/World), where
+    #     retail over-prices the narrative longshot and FLB fades it (BUY the
+    #     NO favorite). Each verified binary (single-market or independent
+    #     mention/deadline yes/no — NOT a multi-outcome partition) from live
+    #     market_mids. Entertainment is DELIBERATELY EXCLUDED (Le 2026
+    #     opposite-direction bias — the domain_filter already blocks
+    #     category=='Entertainment' as defense in depth), and the multi-outcome
+    #     time-bucket ladder KXEVENTTIMES is excluded by construction. ---
+    "KXPERSONMENTION",      # [binary] generic person-says-word mention (direct
+                            # sibling of the proven KXTRUMPMENTION family)
+    "KXTRUMPAPOLOGY",       # [binary] Trump-apology deadline event (sibling of
+                            # the allowlisted KXNBAAPOLOGY)
+    "KXTRUMPKENNEDYNAME",   # [binary] political naming event (by-deadline yes/no)
+    "KXMURKOWSKIENDORSE",   # [binary] political endorsement single event
+    "KXPLATNERDROPOUT",     # [binary] candidate-dropout single event
 )
+
+
+# ---- audit-66c: Le-domain band-EXTENSION (underconfident-domain favorites) --
+# Le 2026 (research/papers, already cited): POLITICS is UNDERCONFIDENT — slope
+# ~1.48, intercept +0.151 — so favorites are systematically UNDER-priced and the
+# effect is LARGEST in the 0.55-0.80 mid-range. FLB's main band is [0.75, 0.97],
+# so it SKIPS the under-priced politics favorites in [0.55, 0.75) — exactly where
+# Le says the edge is biggest. This config powers a SEPARATE, PAPER-GATED module
+# (`flb_underconfident`) that trades that gap on politics/World ONLY (the
+# underconfident domain), NON-OVERLAPPING with the live FLB band, reusing all the
+# proven FLB machinery. The live calibrator's Le α supplies the per-market edge;
+# the existing edge_lo + annualized-EV gates still must clear (a thin 0.65 edge is
+# filtered). Sports stays [0.75,0.97] (Le: short-sports well-calibrated, slope
+# ~1.0 — no mid-range edge there). Entertainment/weather EXCLUDED (Le: those are
+# OVERconfident, opposite sign — the domain_filter already blocks them).
+# See notes/edge_hunt_synthesis_2026-06-04.md.
+UNDERCONFIDENT_FAVORITE_MIN_PRICE = Decimal("0.55")
+UNDERCONFIDENT_FAVORITE_MAX_PRICE = Decimal("0.75")  # live FLB owns [0.75, 0.97]
+
+# Politics/World subset of ALLOWED_SERIES_PREFIXES — the underconfident-domain
+# universe for the band-extension. (KXHOUSERACE = D-vs-R; the rest are binary
+# mention/deadline/event markets in Le's strongest FLB domain.) Sports prefixes
+# are deliberately NOT here (Le: short-sports is well-calibrated).
+UNDERCONFIDENT_ALLOWED_SERIES_PREFIXES: tuple[str, ...] = (
+    "KXTRUMPMENTION", "KXLASTWORDMENTION", "KXHEARINGMENTION", "KXTRUMPTIME",
+    "KXVOTEHUBTRUMPUPDOWN", "KXNBAAPOLOGY", "KXHOUSERACE", "KXPERSONMENTION",
+    "KXTRUMPAPOLOGY", "KXTRUMPKENNEDYNAME", "KXMURKOWSKIENDORSE", "KXPLATNERDROPOUT",
+)
+
+
+def is_underconfident_allowed_series(market_ticker: str) -> bool:
+    """audit-66c: True if the series is in the politics/World underconfident-
+    domain subset (the band-extension universe). Used by the PAPER-gated
+    `flb_underconfident` module; the live FLB allowlist is unaffected."""
+    return any(
+        market_ticker.startswith(p) for p in UNDERCONFIDENT_ALLOWED_SERIES_PREFIXES
+    )
+
+
+# Le 2026 politics calibration slope (logit space): realised_logit = intercept
+# + slope * price_logit. Politics is UNDERCONFIDENT (slope>1, intercept>0), so
+# the favorite's TRUE probability exceeds its price in the mid-range — the edge
+# the band-extension harvests and the GENERIC calibrator under-applies (its
+# mid-range politics edge_lo is ~0, disagreeing with Le's headline slope; the
+# paper test resolves which is right against settlement). Central Le estimates;
+# the HAIRCUT is the one clear discount ("half-believe Le until the forward
+# test confirms") — it also covers Le's slope CI (0.93-1.83) + the calibrator's
+# skepticism. Politics-only (the only Le underconfident domain worth trading;
+# weather/entertainment are OVERconfident = opposite sign, excluded).
+LE_POLITICS_SLOPE = 1.48
+LE_POLITICS_INTERCEPT = 0.151
+LE_EDGE_HAIRCUT = 0.5  # size on HALF the Le-implied edge (paper-test safety)
+
+
+def le_underconfident_true_prob(fav_price: float) -> float:
+    """audit-66c: Le-slope TRUE probability of a politics FAVORITE priced at
+    `fav_price`, via the logit calibration line. Returns a probability in
+    (0,1). For fav_price <= 0 or >= 1 (degenerate), returns fav_price
+    unchanged. This is the band-extension's fair-value model — it encodes
+    Le's measured politics underconfidence that the generic Bürgi/Whelan
+    calibrator does not. The caller applies LE_EDGE_HAIRCUT for sizing.
+    """
+    import math
+    if fav_price <= 0.0 or fav_price >= 1.0:
+        return fav_price
+    price_logit = math.log(fav_price / (1.0 - fav_price))
+    true_logit = LE_POLITICS_INTERCEPT + LE_POLITICS_SLOPE * price_logit
+    return 1.0 / (1.0 + math.exp(-true_logit))
 
 
 def is_allowed_series(market_ticker: str) -> bool:
@@ -1253,6 +1340,132 @@ def is_allowed_series(market_ticker: str) -> bool:
     See notes/flb_universe_decision_2026-06-01.md.
     """
     return any(market_ticker.startswith(p) for p in ALLOWED_SERIES_PREFIXES)
+
+
+# ---- Polymarket.US structural allowlist (audit-66) ----------------------
+# FLB-on-Polymarket forward testing. The Kalshi allowlist above is built
+# from `KX...` series prefixes and is scoped to venue=='kalshi'; PM has its
+# own slug namespace (lowercase `prefix-...-leg`), so it needs its OWN
+# structural allowlist or FLB would leak into PM's MANY multi-outcome
+# championship/primary futures (e.g. `tec-mlb-champ-...-{atl,sd,chc,phi,...}`
+# = an 11-leg field, `tec-fifa-wc-...-winner` = 9 legs). The Bürgi
+# favorite-longshot residual is BINARY-only; on a multi-outcome field the
+# "favorite" leg's complement is a longshot-basket, NOT the binary residual
+# — the exact leak the Kalshi allowlist closed (audit-59 −$40.64).
+#
+# CONSERVATIVE SEED — only prefixes VERIFIED 2-leg-per-event from live
+# `market_mids`. Grow this the same disciplined way the Kalshi list grew
+# (audit-59→60→61): confirm a draw-free 2-outcome structure before adding.
+# PM stays POLYMARKET_MODE=paper; this gate makes the paper forward test
+# measure the SAME binary edge as Kalshi, not a multi-outcome confound.
+PM_ALLOWED_SERIES_PREFIXES: tuple[str, ...] = (
+    # --- Binary politics: D-vs-R chamber control (Le's strongest FLB
+    #     domain; structurally identical to the Kalshi KXHOUSERACE entry).
+    #     Verified 2-leg from market_mids: → ['dem','rep']. ---
+    "paccc-usho-midterms",   # [binary] US House control — Democrat vs Republican
+    "paccc-usse-midterms",   # [binary] US Senate control — Democrat vs Republican
+    # NOTE: deliberately NOT seeded yet (revisit after 2-leg verification):
+    #   - `enwc-usgubp-*` / `enwc-ushrp-*` district races — some are PRIMARIES
+    #     with >2 candidates (observed 4- and 10-leg events) → multi-outcome.
+    #   - `tec-*-winner` / `tec-*-champ` outrights — multi-team fields.
+    #   - 2-finalist award markets (mlb cy/roy/mvp) — finalist count varies.
+)
+
+
+def is_pm_allowed_series(market_ticker: str) -> bool:
+    """audit-66: True if a Polymarket.US slug is on the PM structural
+    allowlist (research-backed binary head-to-head only).
+
+    The PM analogue of is_allowed_series. Callers scope this to
+    venue=='polymarket'. FLB trades a PM market ONLY if this returns True
+    — there is no PM denylist yet because the allowlist is already a
+    strict positive filter (a PM market not explicitly verified-binary is
+    rejected, fail-CLOSED). Keeps FLB-on-PM forward testing measuring the
+    binary Bürgi edge, never a multi-outcome leak.
+    """
+    return any(market_ticker.startswith(p) for p in PM_ALLOWED_SERIES_PREFIXES)
+
+
+# ---- audit-66: PM runtime STRUCTURAL binary-event classifier --------------
+# The PM allowlist above is a static prefix list (always-binary politics). But
+# PM's biggest *volume* of clean binaries is dynamic: championship/playoff
+# FINALS (e.g. `tec-nba-champ-...` once down to 2 teams: ny/sa) and 2-candidate
+# races. Those can't be prefix-allowlisted because the SAME series is a 30-leg
+# multi-outcome field early in the season — only the *current leg count*
+# distinguishes a tradeable binary from a multi-outcome leak. So we classify at
+# runtime from the full PM market pull.
+#
+# A PM event is a genuine BINARY iff: exactly 2 active legs, NEITHER a draw/tie
+# leg (soccer 3-way protection — the audit-61 lesson), AND the two legs' YES
+# prices sum to ≈1.0 (the decisive structural test: two mutually-exclusive-and-
+# exhaustive outcomes sum to 1; two longshot legs of a partially-observed
+# multi-outcome field sum to ≪1, so the sum-to-1 gate is ROBUST to a partial
+# market pull that happens to show only 2 of N legs).
+PM_DRAW_TOKENS: frozenset[str] = frozenset({"draw", "tie", "tied", "nc", "void"})
+PM_BINARY_SUM_LO: float = 0.90   # two-leg YES sum must fall in [lo, hi] to be
+PM_BINARY_SUM_HI: float = 1.10   # accepted as a complete binary outcome space
+
+
+def pm_event_key(ticker: str) -> str:
+    """The PM event slug = the ticker minus its final `-leg` token
+    (`tec-nba-champ-2026-07-01-ny` → `tec-nba-champ-2026-07-01`). Legs of
+    the same event share this key."""
+    return ticker.rsplit("-", 1)[0] if "-" in ticker else ticker
+
+
+def pm_binary_event_tickers(markets) -> set[str]:
+    """audit-66: from a list of PM Market objects, return the set of tickers
+    that belong to a genuine 2-outcome BINARY event (per the rule above).
+
+    Pass the FULL PM market pull (`_build_pm_watchlist` already lists ~500
+    open PM markets) so the per-event leg count is complete. FLB-on-PM then
+    trades a market iff it is on the static PM allowlist OR in this set —
+    closing the multi-outcome leak while unlocking the finals/2-way volume.
+    """
+    from collections import defaultdict
+
+    def _yes(m) -> Optional[float]:
+        # Use the MID (spread-removed) so two complementary legs of a true
+        # binary sum to ≈1.0 regardless of the per-leg vig; yes_ask alone
+        # inflates the sum (e.g. an NBA-champ ny+sa summed to 1.14 on asks),
+        # which would either falsely reject a binary or falsely accept an
+        # incomplete field. Fall back to ask/last when one side is missing.
+        yb, ya = getattr(m, "yes_bid", None), getattr(m, "yes_ask", None)
+        try:
+            if yb is not None and ya is not None:
+                return (float(yb) + float(ya)) / 2.0
+        except (TypeError, ValueError):
+            pass
+        for attr in ("yes_ask", "yes_bid", "last_price"):
+            v = getattr(m, attr, None)
+            if v is not None:
+                try:
+                    return float(v)
+                except (TypeError, ValueError):
+                    continue
+        return None
+
+    by_event: dict[str, list] = defaultdict(list)
+    for m in markets:
+        if getattr(m, "venue", None) != "polymarket":
+            continue
+        by_event[pm_event_key(m.ticker)].append(m)
+
+    out: set[str] = set()
+    for _ev, legs in by_event.items():
+        if len(legs) != 2:
+            continue  # exactly-two-leg requirement
+        if any(
+            m.ticker.rsplit("-", 1)[-1].lower() in PM_DRAW_TOKENS for m in legs
+        ):
+            continue  # soccer / draw-capable → reject the whole event
+        ys = [_yes(m) for m in legs]
+        if any(y is None for y in ys):
+            continue
+        s = sum(ys)  # type: ignore[arg-type]
+        if PM_BINARY_SUM_LO <= s <= PM_BINARY_SUM_HI:
+            out.update(m.ticker for m in legs)
+    return out
 
 
 # ---- Per-band Bürgi targets (kill criterion thresholds) ----

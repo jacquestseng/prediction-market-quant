@@ -189,6 +189,28 @@ CREATE TABLE IF NOT EXISTS market_mids (
 );
 CREATE INDEX IF NOT EXISTS idx_market_mids_ts ON market_mids(ts);
 
+-- audit-66e: APPEND-ONLY price history (unlike market_mids, which keeps only
+-- the latest snapshot per (ticker,venue)). This is the data foundation for
+-- testing PRICE-DYNAMICS edges the project is currently blind to: momentum,
+-- short-term reversal, mean-reversion, statistical pairs/correlation arb,
+-- volatility, and patient-horizon (minutes-hours) over/under-reaction. One row
+-- per market per persist cycle. Pruned to a retention window (rows accumulate
+-- fast). Research-only today (no live strategy reads it); see
+-- src/research/price_dynamics.py.
+CREATE TABLE IF NOT EXISTS price_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    venue TEXT NOT NULL DEFAULT 'kalshi',
+    market_ticker TEXT NOT NULL,
+    yes_bid TEXT,
+    yes_ask TEXT,
+    mid TEXT,
+    last_price TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_price_history_ticker_ts
+    ON price_history(market_ticker, venue, ts);
+CREATE INDEX IF NOT EXISTS idx_price_history_ts ON price_history(ts);
+
 -- Risk-rejected order intents (session-16 T49). When the risk manager
 -- rejects an order via ``risk.evaluate()`` the intent never reaches
 -- the DB ``orders`` table — leaving the funnel diagnostic with no
@@ -1549,6 +1571,67 @@ def upsert_market_mid(
                 json.dumps(raw or {}),
             ),
         )
+        # audit-66e: ALSO append to the append-only price_history (same
+        # transaction). market_mids keeps only the latest snapshot; this
+        # accumulates the PRICE PATH so price-dynamics edges (momentum,
+        # reversal, mean-reversion, pairs/correlation, volatility) become
+        # testable. Best-effort: a failure here must never break the MTM
+        # upsert above, so it's swallowed (research data, not money path).
+        try:
+            c.execute(
+                """INSERT INTO price_history
+                   (ts, venue, market_ticker, yes_bid, yes_ask, mid, last_price)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    ts_value,
+                    venue,
+                    market_ticker,
+                    None if yes_bid is None else str(yes_bid),
+                    None if yes_ask is None else str(yes_ask),
+                    None if mid is None else str(mid),
+                    None if last_price is None else str(last_price),
+                ),
+            )
+        except Exception:
+            pass
+
+
+def prune_old_price_history(*, retention_days: int = 30) -> int:
+    """audit-66e: prune append-only price_history beyond the retention
+    window (it grows ~one row/market/persist-cycle). 30 days is enough to
+    fit momentum/reversal/mean-reversion at the patient (minutes-hours-days)
+    horizon. Returns rows deleted."""
+    from datetime import timedelta as _td
+    cutoff = (datetime.now(timezone.utc) - _td(days=retention_days)).isoformat()
+    try:
+        with cursor() as c:
+            c.execute("DELETE FROM price_history WHERE ts < ?", (cutoff,))
+            return c.rowcount or 0
+    except Exception:
+        return 0
+
+
+def load_price_path(
+    *, market_ticker: str, venue: str = "kalshi",
+) -> "list[tuple[str, Optional[float], Optional[float], Optional[float]]]":
+    """audit-66e research helper: return the (ts, mid, yes_bid, yes_ask)
+    price path for a market, oldest-first. Empty until price_history
+    accumulates. Used by src/research/price_dynamics.py."""
+    out: list = []
+    with cursor() as c:
+        c.execute(
+            "SELECT ts, mid, yes_bid, yes_ask FROM price_history "
+            " WHERE market_ticker = ? AND venue = ? ORDER BY ts ASC",
+            (market_ticker, venue),
+        )
+        for row in c.fetchall():
+            def _f(v):
+                try:
+                    return float(v) if v is not None else None
+                except (TypeError, ValueError):
+                    return None
+            out.append((row["ts"], _f(row["mid"]), _f(row["yes_bid"]), _f(row["yes_ask"])))
+    return out
 
 
 def upsert_market_resolution(
@@ -1888,6 +1971,8 @@ __all__ = [
     "upsert_lip_estimate",
     "upsert_market_resolution",
     "upsert_market_mid",
+    "prune_old_price_history",
+    "load_price_path",
     "insert_risk_block",
     "latest_resolution_settled_ts",
     "insert_backtest_fill",

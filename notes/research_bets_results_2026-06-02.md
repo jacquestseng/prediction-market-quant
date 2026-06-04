@@ -64,3 +64,33 @@ Bet 1 (round-number) is the stronger lead and is worth a proper controlled study
 it's a genuinely differentiated, unpublished edge that plugs into the existing weather
 fade. Bet 2 (time-of-day) is a cheap overlay to revisit once FLB has more settled n.
 Neither changes live behavior yet; both are logged here so they aren't forgotten.
+
+---
+
+## UPDATE 2026-06-03 — Bet 1 (round-number) FALSIFIED on the controlled test. PHANTOM.
+
+The preliminary signal above measured `market_mid − OUR posterior`. But the weather
+research itself concluded the **market beats our model** (DM=4.17) and our posterior is
+anti-calibrated — so "market prices round strikes higher than our posterior" can simply
+mean "our posterior is most wrong at round strikes," NOT "the market is mispriced."
+
+Ran the **model-INDEPENDENT** test the original note said was required — regress the
+calibration residual `(realized settlement outcome − market_mid)` on strike round-ness,
+which removes our model entirely (settlement is ground truth):
+
+| Group | mean(outcome − market_mid) | n (settled markets) |
+|---|---:|---:|
+| Round-5 strike | **+0.0111** | 45 |
+| Off-round | **−0.0208** | 59 |
+| **Difference (round − off)** | **+0.0319, z = 0.39** | — |
+
+**NOT significant. The signal vanishes against reality.** The market is ~well-calibrated
+at BOTH round and off-round strikes (residual ≈ 0). The "+17¢ / +21¢" gap in the table
+above was an **artifact of our miscalibrated posterior**, exactly the confound the note
+warned about ("round strikes may correlate with distance-from-forecast-mean; EMOS shipped
+mid-sample"). This is a **phantom edge** — do NOT build the round-number selection overlay.
+Honest n is the 104 settled markets (the 6,448 "rows" were emission-level, autocorrelated).
+
+Lesson reinforced: any edge measured against our own model is suspect until re-measured
+against realized settlement. Bet 2 (time-of-day) is FLB-realised-P&L based (ground truth),
+so it's not subject to this confound — but its n-per-bucket is still too small to act on.
