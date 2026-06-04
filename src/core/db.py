@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -1577,26 +1578,48 @@ def upsert_market_mid(
         # reversal, mean-reversion, pairs/correlation, volatility) become
         # testable. Best-effort: a failure here must never break the MTM
         # upsert above, so it's swallowed (research data, not money path).
+        #
+        # audit-66g THROTTLE: upsert_market_mid is called ~every 5s/market
+        # (MTM refresh), which appended ~494k rows/h and bloated the DB
+        # 46MB -> 782MB in 6h. Minutes-hours price-dynamics research does
+        # NOT need 5s granularity — throttle to one row per market per
+        # _PRICE_HISTORY_MIN_INTERVAL_S via an in-memory last-append cache
+        # (resets on restart; ~universe-size dict; no per-call DB query).
         try:
-            c.execute(
-                """INSERT INTO price_history
-                   (ts, venue, market_ticker, yes_bid, yes_ask, mid, last_price)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    ts_value,
-                    venue,
-                    market_ticker,
-                    None if yes_bid is None else str(yes_bid),
-                    None if yes_ask is None else str(yes_ask),
-                    None if mid is None else str(mid),
-                    None if last_price is None else str(last_price),
-                ),
-            )
+            _ph_key = (market_ticker, venue)
+            _ph_now = time.monotonic()
+            if (
+                _ph_now - _price_hist_last_append.get(_ph_key, 0.0)
+                >= _PRICE_HISTORY_MIN_INTERVAL_S
+            ):
+                c.execute(
+                    """INSERT INTO price_history
+                       (ts, venue, market_ticker, yes_bid, yes_ask, mid, last_price)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        ts_value,
+                        venue,
+                        market_ticker,
+                        None if yes_bid is None else str(yes_bid),
+                        None if yes_ask is None else str(yes_ask),
+                        None if mid is None else str(mid),
+                        None if last_price is None else str(last_price),
+                    ),
+                )
+                _price_hist_last_append[_ph_key] = _ph_now
         except Exception:
             pass
 
 
-def prune_old_price_history(*, retention_days: int = 30) -> int:
+# audit-66g: price_history write throttle. upsert_market_mid fires ~every 5s
+# per market (MTM refresh); minutes-hours research needs only ~5-min snapshots.
+# One row per (ticker,venue) per interval, gated by an in-memory last-append
+# cache (resets each process; bounded by the subscribed-universe size).
+_PRICE_HISTORY_MIN_INTERVAL_S = 300.0
+_price_hist_last_append: dict[tuple[str, str], float] = {}
+
+
+def prune_old_price_history(*, retention_days: int = 7) -> int:
     """audit-66e: prune append-only price_history beyond the retention
     window (it grows ~one row/market/persist-cycle). 30 days is enough to
     fit momentum/reversal/mean-reversion at the patient (minutes-hours-days)

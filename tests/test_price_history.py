@@ -27,17 +27,37 @@ def _write(yb, ya, ts):
     )
 
 
-def test_price_history_appends_while_market_mids_overwrites():
+def _no_throttle(monkeypatch):
+    """Disable the audit-66g write throttle so each upsert appends."""
+    monkeypatch.setattr(db, "_PRICE_HISTORY_MIN_INTERVAL_S", 0.0)
+    db._price_hist_last_append.clear()
+
+
+def test_price_history_appends_while_market_mids_overwrites(monkeypatch):
+    _no_throttle(monkeypatch)
     for i, (yb, ya) in enumerate([(0.60, 0.62), (0.64, 0.66), (0.70, 0.72)]):
         _write(yb, ya, f"2026-06-04T0{i}:00:00+00:00")
     with db.cursor() as c:
         c.execute("SELECT COUNT(*) n FROM market_mids WHERE market_ticker='KXPHTEST-1'")
         assert c.fetchone()["n"] == 1, "market_mids keeps ONE row (overwrite)"
         c.execute("SELECT COUNT(*) n FROM price_history WHERE market_ticker='KXPHTEST-1'")
-        assert c.fetchone()["n"] == 3, "price_history APPENDS each update"
+        assert c.fetchone()["n"] == 3, "price_history APPENDS each update (throttle off)"
 
 
-def test_load_price_path_returns_ordered_path():
+def test_price_history_throttled_by_default(monkeypatch):
+    """audit-66g: with the default ~5-min throttle, rapid MTM upserts append
+    only ONE row per market (prevents the 355M-rows/30d DB bloat)."""
+    monkeypatch.setattr(db, "_PRICE_HISTORY_MIN_INTERVAL_S", 300.0)
+    db._price_hist_last_append.clear()
+    for i, (yb, ya) in enumerate([(0.60, 0.62), (0.64, 0.66), (0.70, 0.72)]):
+        _write(yb, ya, f"2026-06-04T0{i}:00:00+00:00")
+    with db.cursor() as c:
+        c.execute("SELECT COUNT(*) n FROM price_history WHERE market_ticker='KXPHTEST-1'")
+        assert c.fetchone()["n"] == 1, "rapid upserts throttle to one row"
+
+
+def test_load_price_path_returns_ordered_path(monkeypatch):
+    _no_throttle(monkeypatch)
     for i, (yb, ya) in enumerate([(0.50, 0.52), (0.55, 0.57)]):
         _write(yb, ya, f"2026-06-04T1{i}:00:00+00:00")
     path = db.load_price_path(market_ticker="KXPHTEST-1")
@@ -46,7 +66,8 @@ def test_load_price_path_returns_ordered_path():
     assert all(isinstance(p[1], float) for p in path)
 
 
-def test_prune_old_price_history():
+def test_prune_old_price_history(monkeypatch):
+    _no_throttle(monkeypatch)
     _write(0.5, 0.52, "2020-01-01T00:00:00+00:00")  # ancient
     deleted = db.prune_old_price_history(retention_days=30)
     assert deleted >= 1

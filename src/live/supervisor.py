@@ -685,11 +685,13 @@ async def _run_daily_snapshot_block(loop: asyncio.AbstractEventLoop, today: date
                 ),
                 timeout=60.0,
             )
-            # audit-66e: prune the append-only price_history (research data
-            # foundation for price-dynamics edges). 30d window.
+            # audit-66e/g: prune the append-only price_history (research data
+            # for price-dynamics edges). 7d window — the writer is throttled
+            # to ~5-min snapshots (audit-66g) so 7d of paths is ample and the
+            # table stays bounded (~2M rows vs the 355M/30d unthrottled bloat).
             await asyncio.wait_for(
                 loop.run_in_executor(
-                    None, lambda: prune_old_price_history(retention_days=30),
+                    None, lambda: prune_old_price_history(retention_days=7),
                 ),
                 timeout=60.0,
             )
