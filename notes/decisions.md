@@ -431,3 +431,20 @@ strategies shows "mixed", violations stale. Root causes + fixes:
 - **Project cleanup** (audit-65): removed triangular/cme_macro doc-drift + dead
   code + orphan artifacts + the unused yfinance dependency chain. Sound build,
   zero FLB-path bugs. FLB byte-identical throughout audits 60–65.
+
+## 2026-06-04 — weather_ensemble CUT (audit-66h)
+DECISION: disable weather_ensemble (forecast-only). Was paper-active (highest-
+churn module: 9,528 emissions). Evidence over 1,147 settled paper fills / 4
+settlement days: realised **−$32.80**, **50% win**, **CLV −$0.0099/ct** — and the
+reliability curve is FLAT (~0.35–0.54 actual-YES regardless of prediction; 0.05-
+predictions realise 0.34, 0.95 realise 0.60) = near-zero discriminating power, so
+the isotonic recalibration (still NO-OP at 138/200 pairs) has no signal to remap.
+Confirms the standing "market beats our forecast (DM=4.17), forecast-only weather
+is a commodity" verdict — upgrades it from deprioritize to CUT. Day-by-day was
+wildly volatile (+$76.69 / −$46.53 / −$68.17 / +$5.21); the one positive day was
+the pre-calibration over-confident regime, i.e. the "edge" was a miscalibration
+artifact that vanished once calibration was fixed.
+RE-ENABLE CRITERIA: a VALIDATED calibration breakthrough (a settlement-aligned
+datum like ASOS DSM/CF6 + NBM anchor that yields a non-flat reliability curve and
+positive settled CLV over ≥10 days). Not before. Cross-venue/lip_mm stay disabled
+as-is. FLB live + flb_underconfident paper untouched.
