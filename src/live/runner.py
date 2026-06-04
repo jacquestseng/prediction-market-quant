@@ -5021,6 +5021,29 @@ class Runner:
             if not date_hdr:
                 logger.warning("clock_drift_no_date_header")
                 return
+            # audit-66f: during the scheduled maintenance pause (Kalshi
+            # Thu 3-5 AM ET) the /exchange/status response is served from
+            # cache with a FROZEN `Date` header, so the measured "drift"
+            # grows spuriously as local time advances and the >300s guard
+            # crash-loops the runner (2026-06-04 incident: Date stuck at
+            # 07:02:50 while local advanced 12-16 min → 10 crashes → the
+            # supervisor halted). If the exchange reports a maintenance
+            # pause, the Date header is unreliable AND we won't trade
+            # anyway (the order-placement gate skips orders while paused),
+            # so we must NOT fatally exit on drift here. A genuinely-
+            # drifted local clock is still caught by the next check (and
+            # the hourly re-check) once the Date header is fresh again
+            # post-maintenance. See research/kalshi_docs/getting_started/
+            # maintenance_and_pauses.md.
+            _exchange_paused = False
+            try:
+                _body = r.json()
+                _exchange_paused = not (
+                    bool(_body.get("trading_active", True))
+                    and bool(_body.get("exchange_active", True))
+                )
+            except Exception:
+                _exchange_paused = False
             server_time = parsedate_to_datetime(date_hdr)
             local_time = datetime.now(timezone.utc)
             drift = (local_time - server_time).total_seconds()
@@ -5036,6 +5059,21 @@ class Runner:
             )
             fail_threshold = 25 if pm_live else 300
             warn_threshold = 15 if pm_live else 120
+            if abs_drift > fail_threshold and _exchange_paused:
+                # audit-66f: spurious drift from the frozen maintenance-
+                # cache Date header. Do NOT crash-loop; the order gate
+                # blocks trading during the pause and the next check
+                # re-measures against a fresh Date once trading resumes.
+                logger.warning(
+                    "clock_drift_check_skipped_exchange_paused",
+                    extra={
+                        "drift_s": drift,
+                        "note": "exchange in maintenance pause; Date header "
+                                "unreliable (cached). Not fatal — order gate "
+                                "prevents trading; will re-check post-pause.",
+                    },
+                )
+                return
             if abs_drift > fail_threshold:
                 # Audit-23.17: auto-recover via w32tm /resync /force on
                 # Windows before failing. The 2026-05-13 04:15-04:20
