@@ -1,5 +1,26 @@
 # Where to pivot — the final answer (2026-06-03)
 
+> **⚠️ UPDATE (later same day, 3 adversarial confirmation agents): BOTH Path A and Path B
+> below were OVERTURNED as TOP picks. Read this banner first.**
+> - **Path A (CoW solving) = NO for a $1-20k solo.** The bond alone is ~$130k (reduced) to
+>   ~$740k (full) — 6-20× the budget — before gas float + private inventory. No documented
+>   solo has ever profited (the one public solo repo archived Feb-2026, no profit claim);
+>   second-price rewards collapse to ~0 on routes a solo can win; win-rate 74%→33% by gas;
+>   Barter consolidating >50%; subsidy capped at 50% of revenue + emissions→0 (CIP-74/85).
+>   "Permissionless = merit wins" was marketing; building a solver ≠ winning batches. The
+>   capital-gate co-ceiling I flagged as the "honest catch" turned out to be the whole story.
+> - **Path B (alt-data) = ONLY-UNDER-CONDITIONS, far smaller than framed.** The fund tier
+>   ($25k-2.5M/yr) is effectively closed to a no-track-record solo (compliance/DDQ/FISD/MNPI
+>   gates, ~20 buyers/dataset, 75+ day trials, ~90% of vendors stall <$2M). The achievable
+>   tier is a self-serve scraping/monitoring API ($20-500/mo) — real but a 12-36mo churn
+>   treadmill, and the DOMINANT risk is LITIGATION (Proxycurl killed at $10M ARR by a
+>   LinkedIn suit, Jul-2025; valuable data is behind logins = §1201 existential risk).
+> - **The genuine best path = a BORING vertical micro-SaaS chosen DISTRIBUTION-FIRST**
+>   (the niche IS the channel). Clever-edge plays rank LOWEST risk-adjusted for an
+>   AI-augmented solo; building is commoditized; distribution + retention discipline is the
+>   moat. See the closing section of `pivot_build_dont_trade` memory for the full corrected
+>   verdict + first step.
+
 Capstone of 7 deep sweeps across trading, building, platforms, onchain solvers, and
 contrarian automation. Supersedes the surface-level take in `pivot_direction_2026-06-03.md`
 (the cross-venue terminal idea was correctly rejected as saturated). Two genuine,
