@@ -1,0 +1,101 @@
+# Next steps — plan of record (2026-06-05, audit-66j+)
+
+Operator directive: *"make a plan to do all of these and start where you can.
+be careful but thorough."* The four threads below are sequenced by
+**risk × value × readiness**. Real-money (FLB-live) changes get max care;
+paper/read-only work proceeds freely.
+
+Status legend: ✅ done this session · �» in progress · ⏳ data-gated/waiting ·
+🧭 planned (own focused turn) · 👤 needs operator.
+
+---
+
+## Where we stand (the honest frame)
+
+- **FLB is the one validated live edge** and — per this session's rigorous
+  read — healthy on its allowlisted universe: **+$63 / 89% fill-win /
+  45-of-50 markets (sign-test p≈4e-9) / +$0.146/ct**, and **NOT decaying**
+  (weekly CLV slope +0.016/wk, STABLE/UP). The edge concentrates in **thin
+  sports** (tennis +$30, cricket/IPL +$15, WNBA) at CLV +0.15–0.27; mention
+  markets are weaker (+0.06). See `pmq flb-health`.
+- But the adversarial verdict (`flb_edge_shrinking_verdict`) still holds a
+  **12–18mo decay clock** + **capacity cap**, and FLB is **throughput-bound,
+  not capital-bound** (deploys ~$1.29 vs a $19 cap; 1/44 clips cap out). So:
+  **harvest + prove + diversify before the clock runs, don't scale capital.**
+- Weather is correctly **cut**; the nowcast taker is **dead** (basis risk).
+  Don't reopen either.
+
+---
+
+## Thread A — Press FLB throughput (the binding constraint)
+
+The lever is *more binary opportunities*, not bankroll. Sub-steps:
+
+- ✅ **A1. FLB decay monitor SHIPPED** — `pmq flb-health` (+ `analytics.
+  flb_decay_report`, +2 tests). Per-series CLV + weekly trend + decay slope,
+  allowlisted-universe only, flags negative-CLV series. **Re-run weekly.**
+- 🚩 **A2. KXBOXING is the only negative-CLV series** (−$0.51, 0/6 win, CLV
+  −0.02) — and the bot is currently quoting it post-restart. n=6 is too small
+  to exclude, but **watch it**: if it stays negative past ~n=12–15, denylist
+  it (boxing favorites may be upset-prone, the WTA-class pattern). Tracked by
+  `pmq flb-health`.
+- 🧭 **A3. Expand the verified-binary universe** (more clips). Two fronts,
+  both the established audit-59/60/61 pattern (verify draw-free 2-leg
+  structure from `market_mids` BEFORE allowlisting; +regression test; FLB
+  backtest must stay byte-identical):
+    - **PM (Polymarket.US) sports games** — paper, lower risk; gives
+      FLB-on-PM forward-test volume (`is_pm_allowed_series`). Prioritise this.
+    - **More Kalshi thin-sports series** (the high-CLV lane) — live-money,
+      max care; propose + verify + test, surface for operator review before
+      it affects live trading. Bias toward thin sports over liquid politics.
+- ⏳ **A4. Bankroll is the LAST lever** — only matters once clips actually cap
+  out (they don't yet). Don't add capital until A3 raises clip sizes. 👤
+
+## Thread B — Build a 2nd orthogonal engine
+
+- 🧭 **B1. Niche binary-sports outcome modeling** (chess/Elo first, per
+  `weather_commodity_expand_sports`). Orthogonal to FLB (models the *outcome*,
+  not the favorite-longshot residual), reuses infra, structural-overround
+  edge. Build as a **paper module from day one** via the audit-24 P3 manifest
+  workflow (`docs/ADD_STRATEGY.md`): new `src/strategies/<name>.py` + factory
+  + MANIFEST + one registry line + `pmq set-module-mode <name> paper` BEFORE
+  restart. Validate ≥30 settled paper + positive CLV before any promotion.
+  Its own focused turn — do NOT rush onto the live path.
+
+## Thread C — Mine the new price-history data
+
+- ✅ **C1. Collector verified working** — `price_history` 143k rows / 762
+  tickers, append-only (audit-66e). `src/research/price_dynamics.py` runs.
+- ⏳ **C2. Preliminary signal (1 day only — NOT robust):** weak **short-horizon
+  reversal** — 5¢+ moves give back ~1.5–1.8¢ within 1h (t≈−2.2 to −2.6),
+  decayed by 6h. Marginal after spread+fees. **Re-run `python -m
+  src.research.price_dynamics` weekly** as it accrues; needs a few weeks +
+  move-size conditioning + cost-adjusted validation before it could graduate
+  to a paper strategy. Gated on accrual.
+
+## Thread D — Harden & operationalize
+
+- ✅ **D1. audit-66j committed** (kill-criteria fix) + this turn's decay
+  monitor.
+- 🧭 **D2. Deferred allowed-universe health-metric pass** — make the
+  dashboard `/strategies` + daily/weekly reports filter FLB health metrics to
+  the allowlisted universe (consistent with the kill criteria), so the
+  full-history −110974% ann-ret artifact stops scaring the operator. Held
+  this session to avoid operator-surface divergence; do it as ONE consistent
+  pass across all surfaces (the render-all-routes smoke test guards it).
+- 🧭 **D3. Dashboard per-tab atomization** — the project's standing deferral
+  (organizational only; pattern in `dashboard_refactor_status` memory).
+- 👤 **D4. VPS for 24/7 uptime** (audit-49 prep) — needs operator (their
+  machine/accounts). The maintenance-window crash class (audit-66f) is fixed,
+  so the local bot is stable; VPS is about always-on, not correctness.
+
+---
+
+## Recommended execution order (next turns)
+
+1. **A3-PM** (expand PM verified-binary sports — paper, safe, adds forward
+   volume) → **B1** (scaffold the sports-modeling paper module).
+2. **A3-Kalshi** (propose thin-sports allowlist adds for operator review).
+3. **D2** (health-metric pass) when there's a clean focused window.
+4. **Weekly cadence:** `pmq flb-health` + `python -m src.research.price_dynamics`
+   → revisit A2 (KXBOXING), C2 (reversal signal), and decay.

@@ -348,6 +348,51 @@ def cmd_metrics(args) -> int:
     return 0
 
 
+def cmd_flb_health(args) -> int:
+    """FLB edge-decay monitor (audit-66j). Read-only; re-run weekly.
+
+    Surfaces per-series settlement-CLV + the weekly CLV trend over FLB's
+    CURRENT allowlisted universe (leak-free, same scope as the kill
+    criteria + forward-test gate). Flags any series drifting negative as
+    an exclusion/watch candidate. See memory `flb_edge_shrinking_verdict`.
+    """
+    from src.core.analytics import flb_decay_report
+    rpt = flb_decay_report(mode=args.mode, days=args.days)
+    if args.json:
+        print(json.dumps(rpt, indent=2, default=str))
+        return 0
+    if not rpt:
+        print(f"no settled allowlisted FLB fills in the last {args.days}d "
+              f"(mode={args.mode})")
+        return 0
+    print("=" * 66)
+    print(f"  FLB edge-decay monitor | mode={rpt['mode']} | "
+          f"last {rpt['window_days']}d | allowlisted universe only")
+    print("=" * 66)
+    print(f"  TOTAL: {rpt['n_fills']} fills / {rpt['total_qty']} ct / "
+          f"net CLV ${rpt['total_clv_dollars']:+.2f} / "
+          f"avg ${rpt['avg_clv_per_contract']:+.4f}/ct")
+    print(f"  WEEKLY TREND: slope {rpt['clv_slope_per_week']}/wk → "
+          f"{rpt['trend']}")
+    for w in rpt["weekly"]:
+        print(f"    {w['week']}  fills={w['n_fills']:3d} ct={w['contracts']:4d} "
+              f"net=${w['total_clv_dollars']:+7.2f} "
+              f"clv/ct=${w['clv_per_contract']:+.4f}")
+    print("  PER SERIES (CLV-ranked; the edge lives in thin sports):")
+    print(f"    {'series':24s} {'fills':>5} {'ct':>5} {'net$':>8} "
+          f"{'clv/ct':>8} {'win%':>5}")
+    for s in rpt["per_series"]:
+        flag = "  ⚠ NEG" if s["clv_per_contract"] < 0 else ""
+        print(f"    {s['series']:24s} {s['n_fills']:5d} {s['contracts']:5d} "
+              f"{s['total_clv_dollars']:+8.2f} {s['clv_per_contract']:+8.4f} "
+              f"{100*s['win_rate']:5.0f}{flag}")
+    if rpt["negative_clv_series"]:
+        print(f"  ⚠ NEGATIVE-CLV series (watch / exclusion candidates): "
+              f"{', '.join(rpt['negative_clv_series'])}")
+    print("=" * 66)
+    return 0
+
+
 def cmd_ingest_settlements(args) -> int:
     from src.core.settlements import ingest_settlements_once_sync
     n = ingest_settlements_once_sync()
@@ -1364,6 +1409,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--days", type=int, default=30)
     sp.add_argument("--bankroll", type=float, default=1000.0)
     sp.set_defaults(func=cmd_metrics)
+
+    sp = sub.add_parser(
+        "flb-health",
+        help="FLB edge-decay monitor: per-series CLV + weekly trend (allowlisted universe)",
+    )
+    sp.add_argument("--days", type=int, default=90)
+    sp.add_argument("--mode", default="live")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_flb_health)
 
     sub.add_parser(
         "ingest-settlements",

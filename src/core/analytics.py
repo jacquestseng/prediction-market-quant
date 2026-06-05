@@ -690,6 +690,152 @@ def clv_summary(
 clv_vs_closing_line_summary = clv_summary
 
 
+# ---- FLB decay monitor (audit-66j) --------------------------------------
+
+
+def flb_decay_report(
+    *, mode: Optional[str] = "live", days: int = 90,
+) -> Optional[dict]:
+    """FLB edge-decay monitor over its CURRENT allowlisted universe.
+
+    The adversarial confirmation (memory `flb_edge_shrinking_verdict`)
+    put a 12–18-month decay clock on the FLB favorite-longshot residual
+    and noted the durable edge lives in THIN sports, not liquid politics.
+    This is the recurring early-warning surface for that: it reports, over
+    settled FLB fills on the allowlisted universe only (so historical
+    leak-market noise can't contaminate the read — same scope as the
+    audit-64 forward-test gate and the audit-66j kill criteria):
+
+      - per-SERIES settlement-CLV (which series carry the edge; a series
+        drifting negative is an exclusion/watch candidate — e.g. the
+        boxing-favorite-upset class);
+      - per-WEEK CLV trend + a least-squares slope (is the edge fading
+        week-over-week?).
+
+    Settlement-based CLV per the `clv_summary` convention (YES-equivalent
+    edge vs the {0,1} settlement). READ-ONLY. Re-run weekly. Returns None
+    if no settled allowlisted fills exist in the window.
+    """
+    from src.strategies.flb_config import (
+        is_allowed_series, is_excluded_series,
+    )
+
+    def _allowed(t: str) -> bool:
+        return bool(t) and is_allowed_series(t) and not is_excluded_series(t)
+
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    where_parts = [
+        "f.module_id = 'flb_residual'",
+        "r.settlement_value_cents IS NOT NULL",
+        "f.ts >= ?",
+    ]
+    params: list = [cutoff]
+    if mode:
+        where_parts.append("f.mode = ?")
+        params.append(mode)
+    where_sql = " AND ".join(where_parts)
+    try:
+        with db.cursor() as c:
+            c.execute(
+                f"""SELECT f.fill_price, f.qty, f.action, f.side,
+                           f.market_ticker,
+                           r.settlement_value_cents,
+                           COALESCE(r.settled_ts, f.ts) AS settle_ts
+                      FROM fills f
+                      JOIN market_resolutions r
+                        ON r.market_ticker = f.market_ticker
+                     WHERE {where_sql}
+                     LIMIT 50000""",
+                params,
+            )
+            rows = [dict(r) for r in c.fetchall()]
+    except Exception:
+        return None
+
+    per_series: dict[str, list] = {}   # [clv$, qty, n_fills, n_won]
+    per_week: dict[str, list] = {}     # [clv$, qty, n_fills]
+    tot_clv = 0.0
+    tot_qty = 0
+    n = 0
+    for r in rows:
+        t = r["market_ticker"]
+        if not _allowed(t):
+            continue
+        try:
+            fill_px = float(r["fill_price"])
+            qty = int(r["qty"])
+            payout = float(r["settlement_value_cents"]) / 100.0
+        except (TypeError, ValueError):
+            continue
+        yes_eq_fill, yes_eq_action = _yes_eq(fill_px, r["side"], r["action"])
+        edge_per = (payout - yes_eq_fill) if yes_eq_action == "buy" else (yes_eq_fill - payout)
+        clv = edge_per * qty
+        series = t.split("-")[0]
+        s = per_series.setdefault(series, [0.0, 0, 0, 0])
+        s[0] += clv; s[1] += qty; s[2] += 1; s[3] += (1 if edge_per > 0 else 0)
+        # ISO-week of the settlement day
+        try:
+            d = datetime.fromisoformat(str(r["settle_ts"]).replace("Z", "+00:00"))
+            wk = f"{d.isocalendar()[0]}-W{d.isocalendar()[1]:02d}"
+        except (TypeError, ValueError):
+            wk = "?"
+        w = per_week.setdefault(wk, [0.0, 0, 0])
+        w[0] += clv; w[1] += qty; w[2] += 1
+        tot_clv += clv; tot_qty += qty; n += 1
+
+    if n == 0 or tot_qty == 0:
+        return None
+
+    series_list = [
+        {
+            "series": k, "n_fills": v[2], "contracts": v[1],
+            "total_clv_dollars": round(v[0], 4),
+            "clv_per_contract": round(v[0] / v[1], 4) if v[1] else 0.0,
+            "win_rate": round(v[3] / v[2], 4) if v[2] else 0.0,
+        }
+        for k, v in per_series.items()
+    ]
+    series_list.sort(key=lambda d: -d["total_clv_dollars"])
+    negative = [s["series"] for s in series_list if s["clv_per_contract"] < 0]
+
+    weeks = sorted(w for w in per_week if w != "?")
+    weekly = [
+        {
+            "week": w, "n_fills": per_week[w][2], "contracts": per_week[w][1],
+            "total_clv_dollars": round(per_week[w][0], 4),
+            "clv_per_contract": round(per_week[w][0] / per_week[w][1], 4) if per_week[w][1] else 0.0,
+        }
+        for w in weeks
+    ]
+    # Least-squares slope of weekly CLV/contract vs week index.
+    slope = None
+    clvs = [wk["clv_per_contract"] for wk in weekly]
+    if len(clvs) >= 3:
+        m = len(clvs)
+        xs = list(range(m))
+        xm = sum(xs) / m
+        ym = sum(clvs) / m
+        den = sum((x - xm) ** 2 for x in xs)
+        slope = (sum((xs[i] - xm) * (clvs[i] - ym) for i in range(m)) / den) if den else 0.0
+    trend = (
+        "insufficient_weeks" if slope is None
+        else ("DECAYING" if slope < -0.005 else "STABLE/UP")
+    )
+    return {
+        "mode": mode,
+        "window_days": days,
+        "n_fills": n,
+        "total_qty": tot_qty,
+        "total_clv_dollars": round(tot_clv, 4),
+        "avg_clv_per_contract": round(tot_clv / tot_qty, 4),
+        "per_series": series_list,
+        "negative_clv_series": negative,
+        "weekly": weekly,
+        "clv_slope_per_week": (round(slope, 5) if slope is not None else None),
+        "trend": trend,
+    }
+
+
 # ---- LIP MM net edge summary --------------------------------------------
 
 
