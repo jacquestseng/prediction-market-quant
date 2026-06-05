@@ -381,6 +381,11 @@ signal, the SignalAggregator's zero-capital filter drops it
   audit-58 −$40.64 universe leak (6 out-of-scope outlier markets).
   Forward-test gate uses live evidence
   (n ≥ 30 settled with positive avg CLV per active module).
+  **Audit-66j: the KILL criteria (`check_flb_residual`) also judge FLB on
+  this allowlisted universe only** (was full-history → leak settlements
+  could false-auto-disable a strategy that is +$63/89% on its real
+  universe). Allowed-universe forward edge: +$0.146/ct over 105 settled
+  (`pmq readiness`); full-history −$0.04/ct is the leak drag.
   `PMQ_FORWARD_TEST_GATE_OVERRIDE` unset.
 - **lip_mm**: DISABLED + module_modes override to `paper` (audit-24
   P3 staging pattern preserves paper routing if re-enabled).
@@ -388,8 +393,13 @@ signal, the SignalAggregator's zero-capital filter drops it
   path; paper-gated audit-58, deleted per operator instruction).
 - **cross_venue_***: disabled (awaiting outcome_mappings.yaml).
 - **triangular_arb**: REMOVED audit-64 (0 signals ever; structural dead-end).
-- **weather_ensemble**: ACTIVE in paper (module_modes override).
-  **Audit-65a: now FORECAST-ONLY** — the T+0 nowcast fold AND the
+- **weather_ensemble**: **DISABLED (cut audit-66h)** — forward test was
+  1147 settled paper fills net −$32.80 / 50% win / CLV −$0.0099/ct with a
+  FLAT reliability curve (near-zero discriminating power → isotonic can't
+  help); confirmed the commodity verdict. Code preserved; re-enable only on
+  a validated calibration breakthrough (non-flat reliability + positive CLV
+  ≥10 settlement days). History below kept for context —
+  **Audit-65a: was FORECAST-ONLY** — the T+0 nowcast fold AND the
   nowcast taker are both DISABLED (`ENABLE_T0_NOWCAST=False`,
   `ENABLE_NOWCAST_TAKER=False`): the obs source (momentary hourly METAR
   max) is misaligned + noisy-both-ways vs the 2-min-averaged settling
@@ -469,6 +479,56 @@ MM earned $0 actual rebate at $100 bankroll" — not a test, but
 load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
+
+- **audit-66j (2026-06-05)** — FLB health review + kill-criteria allowed-universe
+  fix + benign-rejection log hygiene. **940 passing** (+2 regression); FLB
+  backtest byte-identical; FLB stays live, weather paper. No money-path change.
+  - **FLB is healthy on its real universe.** Statistical review of 191 settled
+    live fills: the headline −$33.68 / −3.02 Sortino is ENTIRELY the now-excluded
+    historical leak (−$96.86 on golf/spot-ladder/3-way-soccer/WTA series the
+    allowlist closed). On the **current allowlisted universe**: **+$63.18 / 89%
+    fill-win / 45-of-50 markets profitable (sign-test p≈4e-9) / net-per-market
+    t=4.24**, positive EVERY week and strongest in the last two (W22 +$21.81,
+    W23 +$22.14). The allowlist HOLDS in production: 0 leak fills since 06-01
+    (the 3 `allowed=False` open positions are pre-allowlist legacy settling out).
+  - **CRITICAL-class latent fix: kill-criteria now judges FLB on its CURRENT
+    allowlisted universe** (`kill_criteria.check_flb_residual`), mirroring the
+    audit-64 forward-test-gate fix. Pre-66j the weekly Sortino/hit/ann-return
+    summed EVERY fill, so leak-market settlements registered triple-breach weeks
+    (ann −1045% / −528%) — non-consecutive today (so no kill YET) but a 3-week
+    cluster of leak settlements could **false-auto-disable the live alpha**.
+    Threaded an optional `ticker_filter` predicate through
+    `db_rollup.realised_by_day` + the three `_weekly_*` helpers (default `None`
+    → byte-identical for lip_mm/weather/every other caller); `check_flb_residual`
+    passes FLB's allowlist predicate to all three legs + the per-band target
+    query. Verified on the live DB: FLB distance 2 (1/3 breach) → **3 (0/3)**;
+    every allowed-universe week is positive. +2 regression tests (leak losses
+    must NOT breach; allowlisted losses alongside leak STILL breach — proving the
+    filter isn't a blanket off-switch). Also fixed a test-seeder `trade_id`
+    collision the companion test exposed.
+  - **#2 display clarity:** added a STATE.md footnote — the per-module
+    Sortino/Hit/Ann columns are FULL-HISTORY (still carry the leak losses) while
+    the kill decision + `pmq readiness` forward edge are the allowed-universe
+    authoritative health signal. (A full allowed-universe health-metric pass
+    across the dashboard/reports is deferred — a partial filter would create
+    operator-surface divergence; the standing "minimize live-monitor churn"
+    decision applies.)
+  - **#3 log hygiene:** `'post only cross'` (the benign maker-protection
+    rejection — cached book moved vs live book between preflight and Kalshi's
+    match; no bad fill) was re-logged in the runner as a full ERROR traceback
+    even though execution.place already categorised + DB-marked + DEBUG-logged
+    it. Now logged at WARNING (`quote_post_only_cross`) without a stack; every
+    other place-failure keeps the full traceback.
+  - **Ops verified sound:** 940 tests green, `pmq readiness` GO (allowed-universe
+    CLV +$0.1461/ct), `pmq killcheck` 0 breached, reconcile drift=0, all caps
+    respected, real balance ~$455. NOTE: the **live runner (PID 10968, 22.5h)
+    is on pre-66j code — a `pmq restart` is needed for the kill-criteria + log
+    changes to take effect in-process** (no urgency: FLB is not being
+    auto-disabled; the supervisor re-evaluates on restart).
+  - **flb_underconfident (paper, Module 5b):** too early — 10 settled fills, all
+    one day / two KXTRUMPMENTION markets (26 of 39 ct in one loser). Watch the
+    mention-market scope (the toxic-class concern) + concentration; needs ≥30
+    settled + positive CLV before any promotion.
 
 - **audit-65a-taker (2026-06-02)** — Built the **nowcast-certain weather TAKER**,
   then **DISABLED it on validation** (the operator's skepticism was right).

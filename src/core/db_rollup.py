@@ -33,7 +33,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
@@ -60,6 +60,7 @@ def realised_by_day(
     *,
     mode: Optional[str] = None,
     since_iso: Optional[str] = None,
+    ticker_filter: Optional[Callable[[str], bool]] = None,
 ) -> dict[str, dict]:
     """Per-settlement-day realised P&L + win count for a module,
     computed ON-THE-FLY from fills + market_resolutions, optionally
@@ -75,6 +76,16 @@ def realised_by_day(
     materialize window, so the 8-week kill criterion sees the full 8
     weeks (the rollup only materialised ~30 days).
 
+    Audit-66j: optional ``ticker_filter`` predicate restricts the rows
+    to markets the predicate accepts. The kill-criteria pass FLB's
+    CURRENT allowlisted-universe predicate (``is_allowed_series and not
+    is_excluded_series``) so a strategy is judged ONLY on the universe it
+    still trades — historical now-excluded leak-market settlements (the
+    audit-58/61 −$96 outlier series) no longer drive a false auto-disable.
+    Default ``None`` = no ticker filtering (byte-identical to pre-66j for
+    lip_mm / weather and every other caller). Mirrors the
+    ``allowed_series_only`` filter audit-64 added to the forward-test gate.
+
     Returns ``{day: {"pnl": float, "n": int, "wins": int}}`` where a
     "win" is a settled fill with positive realised P&L (matches the
     rollup's hit-rate definition).
@@ -89,6 +100,7 @@ def realised_by_day(
         params.append(since_iso)
     sql = (
         "SELECT COALESCE(r.settled_ts, f.ts) AS settle_ts, "
+        "       f.market_ticker, "
         "       f.action, f.side, f.qty, f.fill_price, f.fee, "
         "       r.settlement_value_cents, r.market_result "
         "  FROM fills f "
@@ -102,6 +114,8 @@ def realised_by_day(
         rows = c.fetchall()
     for r in rows:
         if r["settlement_value_cents"] is None or r["market_result"] is None:
+            continue
+        if ticker_filter is not None and not ticker_filter(r["market_ticker"]):
             continue
         day = (r["settle_ts"] or "")[:10]
         if not day:

@@ -3738,8 +3738,26 @@ class Runner:
                 order=order, market=market,
                 module_id=primary_module,
             )
-        except Exception:
-            logger.exception("execution_place_failed", extra={"ticker": qr.market_ticker})
+        except Exception as exc:
+            # Audit-66j: 'post only cross' is a BENIGN, expected maker-
+            # protection rejection — the post_only flag did its job. The
+            # cached book moved vs the live book between the pre-placement
+            # snap and Kalshi's match attempt, so the resting quote would
+            # have crossed the spread; Kalshi refused it and NO bad fill
+            # occurred. execution.place already categorised it
+            # (status=rejected_post_only_cross), marked the DB row, and
+            # DEBUG-logged it before re-raising for telemetry. Re-logging
+            # it here as an ERROR + full traceback is noise that buries
+            # genuine failures. Log it at WARNING without a stack; keep the
+            # full traceback for every other (unexpected) place failure.
+            if "post only cross" in str(exc).lower():
+                logger.warning(
+                    "quote_post_only_cross",
+                    extra={"ticker": qr.market_ticker},
+                )
+            else:
+                logger.exception(
+                    "execution_place_failed", extra={"ticker": qr.market_ticker})
             return
         if fill is not None:
             self._n_fills_last_60s += 1

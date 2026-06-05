@@ -14,6 +14,10 @@ Criteria (post-2026-05-06 session 3 metric refresh):
     (b) weekly Sortino < 0
     (c) ann_return_on_locked_capital_pct < 1%  (matches the entry gate)
   (audit-59: cme_macro removed — Module 3 deleted.)
+  (audit-66j: all three metrics are computed over FLB's CURRENT
+   allowlisted universe only — see check_flb_residual — so historical
+   now-excluded leak-market settlements can't false-trip the auto-disable
+   of a strategy that is healthy on the universe it still trades.)
 - weather_ensemble (Module 12, paper): 3 consecutive weeks of NEGATIVE
   WEEKLY SORTINO (same shape as lip_mm). Hit-rate is NOT a reliable
   kill metric here, so the calibration is Sortino-only.
@@ -26,7 +30,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 
 from src.core.db import cursor
 from src.core.logging import get_logger
@@ -74,6 +78,7 @@ def _module_effective_mode(module_id: str) -> Optional[str]:
 
 def _weekly_sortinos(
     module_id: str, *, weeks: int = 8, mode: Optional[str] = None,
+    ticker_filter: Optional[Callable[[str], bool]] = None,
 ) -> list[float]:
     """Most recent N weekly Sortino values for a module.
 
@@ -97,7 +102,8 @@ def _weekly_sortinos(
     """
     from src.core.db_rollup import realised_by_day
     cutoff = (datetime.now(timezone.utc).date() - timedelta(weeks=weeks)).isoformat()
-    by_day = realised_by_day(module_id, mode=mode, since_iso=cutoff)
+    by_day = realised_by_day(
+        module_id, mode=mode, since_iso=cutoff, ticker_filter=ticker_filter)
     if not by_day:
         return []
     import math
@@ -134,6 +140,7 @@ _weekly_sharpes = _weekly_sortinos
 
 def sortino_trend(
     module_id: str, *, weeks: int = 4, mode: Optional[str] = None,
+    ticker_filter: Optional[Callable[[str], bool]] = None,
 ) -> Optional[float]:
     """Audit-22 F4: return the weekly slope of the Sortino series for
     `module_id` over the most recent `weeks`. Positive = improving,
@@ -150,7 +157,8 @@ def sortino_trend(
         slope = Σ((x_i - x̄)(y_i - ȳ)) / Σ((x_i - x̄)²)
     over (week_index, sortino) pairs. No SciPy dependency.
     """
-    sortinos = _weekly_sortinos(module_id, weeks=weeks, mode=mode)
+    sortinos = _weekly_sortinos(
+        module_id, weeks=weeks, mode=mode, ticker_filter=ticker_filter)
     # Drop empty leading weeks (no fills); we want the trend across
     # observed performance only.
     sortinos = [s for s in sortinos if s != 0.0]
@@ -169,6 +177,7 @@ def sortino_trend(
 
 def _weekly_ann_return_on_locked_capital(
     module_id: str, *, weeks: int = 8, mode: Optional[str] = None,
+    ticker_filter: Optional[Callable[[str], bool]] = None,
 ) -> list[float]:
     """Per-week annualised return on locked capital (%).
 
@@ -188,7 +197,8 @@ def _weekly_ann_return_on_locked_capital(
     # _weekly_sortinos) and the capital-at-risk denominator filtered by
     # the same mode, so a paper-override module's fills can't dilute a
     # live module's ROIC (or vice versa).
-    by_day = realised_by_day(module_id, mode=mode, since_iso=cutoff)
+    by_day = realised_by_day(
+        module_id, mode=mode, since_iso=cutoff, ticker_filter=ticker_filter)
     # Audit-56b: bucket capital-at-risk by SETTLEMENT day (joining to
     # market_resolutions), matching realised_by_day's settlement-day axis
     # and settled-only set. Pre-fix the denominator grouped by FILL day,
@@ -214,24 +224,33 @@ def _weekly_ann_return_on_locked_capital(
         # (the third AND-condition <1%) effectively never trigger.
         # Now: per-fill capital_at_risk = action='buy'  → fill_price × qty
         #                               = action='sell' → (1-fill_price) × qty
+        # Audit-66j: select market_ticker per row (no SQL GROUP BY) so the
+        # numerator's ``ticker_filter`` can be applied to the SAME rows in
+        # Python before per-day aggregation — keeping numerator and
+        # denominator on an identical (allowed-universe, settlement-day) set.
         c.execute(
             "SELECT date(COALESCE(r.settled_ts, f.ts)) AS day, "
-            "       SUM(CASE WHEN f.action = 'sell' "
-            "                THEN (1.0 - CAST(f.fill_price AS REAL)) * f.qty "
-            "                ELSE CAST(f.fill_price AS REAL) * f.qty END) "
+            "       f.market_ticker AS market_ticker, "
+            "       CASE WHEN f.action = 'sell' "
+            "            THEN (1.0 - CAST(f.fill_price AS REAL)) * f.qty "
+            "            ELSE CAST(f.fill_price AS REAL) * f.qty END "
             "         AS capital_at_risk "
             "  FROM fills f "
             "  JOIN market_resolutions r ON r.market_ticker = f.market_ticker "
-            " WHERE " + " AND ".join(cap_where) + " "
-            " GROUP BY day",
+            " WHERE " + " AND ".join(cap_where),
             cap_params,
         )
         notional_rows = c.fetchall()
     if not by_day or not notional_rows:
         return []
     pnl_by_day = {day: float(e["pnl"]) for day, e in by_day.items()}
-    cap_by_day = {r["day"]: float(r["capital_at_risk"] or 0.0)
-                  for r in notional_rows}
+    cap_by_day: dict[str, float] = {}
+    for r in notional_rows:
+        if ticker_filter is not None and not ticker_filter(r["market_ticker"]):
+            continue
+        cap_by_day[r["day"]] = (
+            cap_by_day.get(r["day"], 0.0) + float(r["capital_at_risk"] or 0.0)
+        )
     by_week_pnl: dict[tuple[int, int], float] = {}
     by_week_cap: dict[tuple[int, int], float] = {}
     for day, pnl in pnl_by_day.items():
@@ -253,12 +272,14 @@ def _weekly_ann_return_on_locked_capital(
 
 def _weekly_hit_rates(
     module_id: str, *, weeks: int = 8, mode: Optional[str] = None,
+    ticker_filter: Optional[Callable[[str], bool]] = None,
 ) -> list[float]:
     # Audit-56: mode-aware per-day win/n from the on-the-fly source (see
     # _weekly_sortinos), n-weighted into a per-ISO-week hit rate.
     from src.core.db_rollup import realised_by_day
     cutoff = (datetime.now(timezone.utc).date() - timedelta(weeks=weeks)).isoformat()
-    by_day = realised_by_day(module_id, mode=mode, since_iso=cutoff)
+    by_day = realised_by_day(
+        module_id, mode=mode, since_iso=cutoff, ticker_filter=ticker_filter)
     if not by_day:
         return []
     by_week: dict[tuple[int, int], list[tuple[float, int]]] = {}
@@ -319,9 +340,31 @@ def check_flb_residual() -> KillCheck:
     band targets given the current week's per-band fill counts. If we
     don't have per-band data (legacy fills pre-2026-05-06), we fall
     back to a uniform 85% conservative floor.
+
+    Audit-66j: ALL THREE conditions are evaluated over FLB's CURRENT
+    allowlisted universe only (``is_allowed_series and not
+    is_excluded_series``), mirroring the audit-64 forward-test-gate fix.
+    Pre-66j the weekly Sortino / hit-rate / ann-return summed EVERY FLB
+    fill, so settlements of the now-excluded audit-58/61 leak series
+    (golf / spot-ladders / 3-way soccer / WTA, −$96 of historical
+    outliers FLB no longer trades) registered triple-breach weeks and
+    could false-auto-disable a strategy that is +$63 / 89% on the
+    universe it actually trades today. Judging a strategy on a universe
+    it can no longer enter is the wrong kill question.
     """
+    # Audit-66j: FLB allowed-universe predicate (Kalshi-scoped, denylist
+    # wins) — the single gate FLB's live order path enforces, reused here
+    # so the kill decision matches the trade decision.
+    from src.strategies.flb_config import (
+        is_allowed_series as _is_allowed, is_excluded_series as _is_excluded,
+    )
+
+    def _flb_allowed(ticker: str) -> bool:
+        return bool(ticker) and _is_allowed(ticker) and not _is_excluded(ticker)
+
     _flb_mode = _module_effective_mode("flb_residual")
-    rates = _weekly_hit_rates("flb_residual", mode=_flb_mode)
+    rates = _weekly_hit_rates(
+        "flb_residual", mode=_flb_mode, ticker_filter=_flb_allowed)
     if len(rates) < 3:
         return KillCheck("flb_residual", False, 3, "insufficient data", {"rates": rates})
 
@@ -333,7 +376,7 @@ def check_flb_residual() -> KillCheck:
     try:
         with cursor() as c:
             c.execute(
-                """SELECT f.ts, f.fill_price
+                """SELECT f.ts, f.fill_price, f.market_ticker
                      FROM fills f
                     WHERE f.module_id = 'flb_residual' AND f.ts >= ?
                     ORDER BY f.ts""",
@@ -341,9 +384,15 @@ def check_flb_residual() -> KillCheck:
             )
             rows = c.fetchall()
         # Bin by ISO week and compute the n-weighted target per week.
+        # Audit-66j: same allowed-universe filter as the hit-rate series so
+        # the per-week TARGET floor is computed from the SAME fills the
+        # realized hit rate is — a band mix from now-excluded series can't
+        # skew the threshold against the current universe.
         per_week_bands: dict[tuple[int, int], list[float]] = {}
         for r in rows:
             try:
+                if not _flb_allowed(r["market_ticker"]):
+                    continue
                 d = datetime.fromisoformat(r["ts"].replace("Z", "+00:00")).date()
                 price = float(r["fill_price"])
             except (TypeError, ValueError):
@@ -379,8 +428,10 @@ def check_flb_residual() -> KillCheck:
     # ann-return-on-locked-capital are computed mode-aware from fills via
     # realised_by_day (audit-56); fall back to "insufficient" if either
     # series is short.
-    sortinos = _weekly_sortinos("flb_residual", mode=_flb_mode)
-    ann_returns = _weekly_ann_return_on_locked_capital("flb_residual", mode=_flb_mode)
+    sortinos = _weekly_sortinos(
+        "flb_residual", mode=_flb_mode, ticker_filter=_flb_allowed)
+    ann_returns = _weekly_ann_return_on_locked_capital(
+        "flb_residual", mode=_flb_mode, ticker_filter=_flb_allowed)
     if len(sortinos) < 3 or len(ann_returns) < 3:
         return KillCheck(
             "flb_residual", False, 3,

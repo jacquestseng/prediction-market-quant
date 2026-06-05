@@ -641,6 +641,25 @@ def render() -> str:
         "not a fault state._"
     )
     lines.append("")
+    # Audit-66j clarity: the per-module Sortino / Hit-rate / Ann-ret
+    # columns above are FULL-HISTORY over every fill, so for flb_residual
+    # they still carry the now-excluded audit-58/61 leak-market losses
+    # (golf / spot-ladders / 3-way soccer / WTA) the allowlist closed —
+    # which is why the headline can read negative while the strategy is
+    # net-positive on the universe it trades today. The KILL decision and
+    # the forward-test edge are judged on the CURRENT allowlisted universe
+    # (kill_criteria.check_flb_residual + `pmq readiness`), not these
+    # full-history columns. See the "Kill criteria" line below for the
+    # authoritative health verdict.
+    lines.append(
+        "_Note: the `flb_residual` Sortino / Hit-rate / Ann-ret columns are "
+        "**full-history** (they still include the now-excluded leak-market "
+        "losses the allowlist closed). The **kill decision** below and the "
+        "allowed-universe forward edge (`pmq readiness`) are judged only on "
+        "the universe FLB trades today — that is the authoritative health "
+        "signal._"
+    )
+    lines.append("")
 
     # Kill criteria
     lines.append("## Kill criteria")
