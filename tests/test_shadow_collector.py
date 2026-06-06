@@ -95,3 +95,32 @@ def test_shadow_clv_and_segmentation():
     assert seg["n_fills"] >= 2  # 2 settled shadow markets
     univ = {s["segment"]: s for s in seg["by_universe"]}
     assert "excluded/other" in univ  # KXTESTSH is not allowlisted
+
+
+def test_materialize_idempotent():
+    """Audit-66j #20: re-running keeps the EARLIEST entry_ts, refreshes
+    last_seen, and writes 0 new rows the second time."""
+    _ph("KXTESTSH-idem-A", [0.78, 0.80, 0.82])
+    first = materialize_shadow_signals()
+    assert first["new_entries_written"] >= 1
+    with db.cursor() as c:
+        c.execute("SELECT entry_ts FROM shadow_signals WHERE market_ticker='KXTESTSH-idem-A'")
+        entry_ts_1 = c.fetchone()["entry_ts"]
+    second = materialize_shadow_signals()
+    assert second["new_entries_written"] == 0          # nothing new
+    with db.cursor() as c:
+        c.execute("SELECT entry_ts FROM shadow_signals WHERE market_ticker='KXTESTSH-idem-A'")
+        entry_ts_2 = c.fetchone()["entry_ts"]
+    assert entry_ts_1 == entry_ts_2                     # earliest preserved
+
+
+def test_shadow_no_favorite_winning_clv():
+    """Audit-66j #20: a NO favorite that WINS → CLV = 1 - entry (positive),
+    pinning the favorite-axis conversion on the NO side."""
+    _ph("KXTESTSH-nowin-A", [0.40, 0.20])              # NO favorite @ 0.80
+    _settle("KXTESTSH-nowin-A", yes=False)             # NO wins
+    materialize_shadow_signals()
+    rows = {r["market_ticker"]: r for r in shadow_clv_rows()}
+    r = rows["KXTESTSH-nowin-A"]
+    assert r["favorite_side"] == "no"
+    assert abs(r["clv"] - 0.20) < 1e-6                 # 1.0 - 0.80

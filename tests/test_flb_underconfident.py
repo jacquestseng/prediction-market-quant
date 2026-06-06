@@ -131,3 +131,29 @@ def test_registry_includes_underconfident_paper_module():
     mani = get_manifest("flb_underconfident")
     assert mani.venue_kind == "kalshi"
     assert mani.forward_test_gated is True  # must clear P6.c before live
+
+
+def test_override_band_mirrors_longshot_band_for_no_side():
+    """Audit-66j #9 regression: the [0.55,0.75] favorite-band override must
+    derive the LONGSHOT band [1-0.75, 1-0.55] = [0.25,0.45] so the NO/fade
+    side reaches the watchlist. Pre-fix the longshot band stayed [0.03,0.25]
+    and _is_flb_eligible dropped every NO-favorite (yes_bid 0.25-0.45)."""
+    s = _ext_strategy()
+    assert s.LONGSHOT_MIN_PRICE == Decimal("0.25")
+    assert s.LONGSHOT_MAX_PRICE == Decimal("0.45")
+    # A NO-favorite at 0.65 (no_ask 0.65) ⇒ yes_bid ~0.35 must be eligible.
+    no_fav = Market(
+        ticker="KXHOUSERACE-26-R", event_ticker="EV", series_ticker="SR",
+        status="active",
+        yes_bid=Decimal("0.35"), yes_ask=Decimal("0.36"),
+        no_bid=Decimal("0.64"), no_ask=Decimal("0.65"),
+        last_price=Decimal("0.35"), volume=50_000, open_interest=500,
+        fee_type="quadratic", lip_eligible=False, category="politics",
+        expiration_time=datetime.now(timezone.utc) + timedelta(days=5),
+        venue="kalshi", raw={"volume_24h_fp": "200"},
+    )
+    assert s._is_flb_eligible(no_fav) is True
+    # Live FLB (no override) keeps the live longshot band → unchanged.
+    live = FLBResidualStrategy()
+    assert live.LONGSHOT_MIN_PRICE == Decimal("0.03")
+    assert live.LONGSHOT_MAX_PRICE == Decimal("0.25")
