@@ -1,0 +1,176 @@
+"""Sharp-odds prefetcher (audit-67) — the orchestrator that turns sharp
+bookmaker odds into the per-Kalshi-ticker fair probabilities `sports_model` quotes
+around. The weather/chess prefetcher pattern: this fills the cache (probs.json);
+the strategy reads it cache-only on the hot path.
+
+Pipeline (per configured league):
+  1. Read the league's live Kalshi head-to-head markets from `market_mids`
+     (kept warm by the universe sweep), grouped by event → its two leg codes +
+     each leg's current mid.
+  2. Pull the odds-API events for the league's sport_key, de-vig each book, take
+     the sharp consensus fair P(home) (fair_value.consensus_fair).
+  3. MATCH each Kalshi event to an odds event (event_map.match_event — both-team
+     alias set-equality + date window; safe-on-miss).
+  4. Assign each Kalshi leg its fair P(yes) = P(that team wins), and write
+     probs.json (rich {p_yes, as_of, …}) atomically + a sports_fair_odds audit
+     row + log matched/unmatched (the unmatched list verifies/extends alias maps).
+
+READ-ONLY: pulls odds + reads market_mids; writes the probs cache + an audit
+table. NO orders. Runs off the hot path (CLI / a supervised loop offloaded to a
+thread).
+"""
+from __future__ import annotations
+
+import json
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+from src.core import db
+from src.core.logging import get_logger
+from src.data.odds.event_map import (
+    LEAGUES, parse_kalshi_event_date, match_event, code_to_team,
+)
+from src.data.odds.fair_value import consensus_fair
+from src.data.odds.provider import OddsProvider
+from src.data.sports_model_probs import DEFAULT_PROBS_PATH
+
+logger = get_logger(__name__)
+
+
+def _event_key(ticker: str) -> str:
+    return ticker.rsplit("-", 1)[0]
+
+
+def _kalshi_events_for(series_prefix: str) -> dict[str, dict[str, tuple[str, Optional[float]]]]:
+    """{event: {leg_code: (ticker, mid)}} from market_mids for a series."""
+    out: dict[str, dict[str, tuple[str, Optional[float]]]] = defaultdict(dict)
+    try:
+        with db.cursor() as c:
+            c.execute(
+                "SELECT market_ticker, mid FROM market_mids "
+                "WHERE (venue='kalshi' OR venue IS NULL) AND market_ticker LIKE ?",
+                (series_prefix + "-%",),
+            )
+            rows = c.fetchall()
+    except Exception:
+        return {}
+    for r in rows:
+        t = r["market_ticker"]
+        leg = t.rsplit("-", 1)[-1]
+        try:
+            mid = float(r["mid"]) if r["mid"] is not None else None
+        except (TypeError, ValueError):
+            mid = None
+        out[_event_key(t)][leg] = (t, mid)
+    return out
+
+
+def _write_probs(probs: dict, path: Path) -> None:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(probs, indent=2, sort_keys=True), encoding="utf-8")
+    tmp.replace(p)
+
+
+def _record_audit(rows: list[tuple]) -> None:
+    if not rows:
+        return
+    try:
+        with db.cursor() as c:
+            c.executemany(
+                "INSERT INTO sports_fair_odds "
+                "(as_of, venue, market_ticker, league, fair_p_yes, market_mid, "
+                " n_books, sharp_used) VALUES (?,?,?,?,?,?,?,?)",
+                rows,
+            )
+        db.get_conn().commit()
+    except Exception as exc:
+        logger.warning("sports_fair_odds_write_failed", extra={"error": str(exc)})
+
+
+def prefetch_sports_probs(
+    *, odds_provider: OddsProvider, probs_path: Path = DEFAULT_PROBS_PATH,
+    now_iso: Optional[str] = None,
+) -> dict:
+    """Build probs.json + the audit table from live Kalshi events + odds. Returns
+    a summary. Idempotent; safe to run on a schedule."""
+    now = now_iso or datetime.now(timezone.utc).isoformat()
+    probs: dict[str, dict] = {}
+    audit: list[tuple] = []
+    matched = unmatched = 0
+    unmatched_examples: list[str] = []
+
+    for cfg in LEAGUES:
+        kalshi_events = _kalshi_events_for(cfg.kalshi_series)
+        if not kalshi_events:
+            continue
+        try:
+            odds_events = odds_provider.get_events(cfg.odds_sport_key)
+        except Exception as exc:
+            logger.warning("sports_prefetch_odds_failed",
+                           extra={"sport": cfg.odds_sport_key, "error": str(exc)})
+            odds_events = []
+        if not odds_events:
+            continue
+        for event, legs in kalshi_events.items():
+            if len(legs) != 2:
+                continue
+            codes = frozenset(legs.keys())
+            kdate = parse_kalshi_event_date(event)
+            m = match_event(kalshi_codes=codes, kalshi_date=kdate,
+                            odds_events=odds_events, cfg=cfg)
+            if m is None:
+                unmatched += 1
+                if len(unmatched_examples) < 12:
+                    unmatched_examples.append(f"{event}:{sorted(codes)}")
+                continue
+            fp = consensus_fair(m)
+            if fp is None:
+                continue
+            matched += 1
+            for code, (ticker, mid) in legs.items():
+                team = code_to_team(code, cfg)
+                if team == m.home_team:
+                    p_yes = fp.p_home
+                elif team == m.away_team:
+                    p_yes = fp.p_away
+                else:
+                    continue
+                probs[ticker] = {
+                    "p_yes": round(p_yes, 4), "as_of": now,
+                    "league": cfg.kalshi_series, "n_books": fp.n_books,
+                    "sharp": fp.sharp_used,
+                }
+                audit.append((now, "kalshi", ticker, cfg.kalshi_series,
+                              str(round(p_yes, 4)),
+                              (str(mid) if mid is not None else None),
+                              fp.n_books, 1 if fp.sharp_used else 0))
+
+    _write_probs(probs, probs_path)
+    _record_audit(audit)
+    summary = {
+        "leagues": len(LEAGUES), "matched_events": matched,
+        "unmatched_events": unmatched, "probs_written": len(probs),
+        "unmatched_examples": unmatched_examples,
+    }
+    logger.info("sports_odds_prefetch", extra={k: v for k, v in summary.items()
+                                               if k != "unmatched_examples"})
+    if unmatched and unmatched_examples:
+        # Surface the unmatched Kalshi events so the operator can verify/extend
+        # the alias maps from REAL codes (the discovery loop).
+        logger.info("sports_odds_unmatched",
+                    extra={"examples": unmatched_examples})
+    return summary
+
+
+def make_default_odds_provider() -> OddsProvider:
+    """The live source by default (The Odds API, ODDS_API_KEY-gated; []-graceful
+    when absent). Tests/offline inject a FileOddsProvider instead."""
+    from src.data.odds.provider import TheOddsAPIProvider
+    return TheOddsAPIProvider()
+
+
+__all__ = ["prefetch_sports_probs", "make_default_odds_provider"]

@@ -1,0 +1,93 @@
+"""Audit-67: the sharp-odds prefetcher (end-to-end).
+
+Live Kalshi WNBA events (market_mids) + matching sharp odds (FileOddsProvider) →
+probs.json with the correct per-leg fair P(yes) + a sports_fair_odds audit row →
+the sports_model provider reads it (freshness-aware)."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from datetime import datetime, timezone
+
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from src.core import db
+from src.data.odds.provider import FileOddsProvider
+from src.data.sports_model_probs import FileModelProbProvider
+from src.live.sports_odds_prefetcher import prefetch_sports_probs
+
+_SEA = "KXWNBAGAME-26JUN07SEADAL-SEA"
+_DAL = "KXWNBAGAME-26JUN07SEADAL-DAL"
+
+
+def _seed_mids():
+    ts = datetime.now(timezone.utc).isoformat()
+    with db.cursor() as c:
+        for t, mid in ((_SEA, "0.55"), (_DAL, "0.45")):
+            c.execute(
+                "INSERT OR REPLACE INTO market_mids "
+                "(market_ticker, venue, yes_bid, yes_ask, mid, ts, ingested_ts) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (t, "kalshi", "0.54", "0.56", mid, ts, ts),
+            )
+        db.get_conn().commit()
+
+
+def _odds_file(tmp_path, commence="2026-06-07T23:30:00Z"):
+    payload = {"basketball_wnba": [{
+        "id": "w1", "sport_key": "basketball_wnba", "commence_time": commence,
+        "home_team": "Seattle Storm", "away_team": "Dallas Wings",
+        "bookmakers": [{"key": "pinnacle", "markets": [{"key": "h2h", "outcomes": [
+            {"name": "Seattle Storm", "price": 1.5},
+            {"name": "Dallas Wings", "price": 2.5}]}]}],
+    }]}
+    p = tmp_path / "odds.json"
+    p.write_text(json.dumps(payload), encoding="utf-8")
+    return p
+
+
+def test_prefetch_assigns_correct_per_leg_fair_prob(tmp_path):
+    _seed_mids()
+    probs_path = tmp_path / "probs.json"
+    prov = FileOddsProvider(_odds_file(tmp_path))
+    s = prefetch_sports_probs(odds_provider=prov, probs_path=probs_path)
+    assert s["matched_events"] == 1 and s["probs_written"] == 2
+
+    probs = json.loads(probs_path.read_text(encoding="utf-8"))
+    # Pinnacle 1.5/2.5 → de-vig P(Seattle)=0.625, P(Dallas)=0.375.
+    assert abs(probs[_SEA]["p_yes"] - 0.625) < 1e-3
+    assert abs(probs[_DAL]["p_yes"] - 0.375) < 1e-3
+    assert probs[_SEA]["sharp"] is True and probs[_SEA]["league"] == "KXWNBAGAME"
+
+    # The strategy provider reads it, freshness-aware.
+    fp = FileModelProbProvider(path=probs_path)
+    assert abs(fp.prob_yes(_SEA) - 0.625) < 1e-3
+    assert abs(fp.prob_yes_fresh(_SEA, max_age_seconds=3600) - 0.625) < 1e-3
+    assert fp.prob_yes_fresh(_SEA, max_age_seconds=0) is None   # stale gate fires
+
+    # Audit table populated.
+    with db.cursor() as c:
+        c.execute("SELECT COUNT(*) n FROM sports_fair_odds WHERE market_ticker=?", (_SEA,))
+        assert c.fetchone()["n"] == 1
+
+
+def test_prefetch_no_match_writes_nothing_and_counts_unmatched(tmp_path):
+    _seed_mids()
+    # Odds event for a DIFFERENT WNBA game → Kalshi SEA/DAL event is unmatched.
+    payload = {"basketball_wnba": [{
+        "id": "w2", "sport_key": "basketball_wnba",
+        "commence_time": "2026-06-07T23:30:00Z",
+        "home_team": "Atlanta Dream", "away_team": "Chicago Sky",
+        "bookmakers": [{"key": "pinnacle", "markets": [{"key": "h2h", "outcomes": [
+            {"name": "Atlanta Dream", "price": 1.8},
+            {"name": "Chicago Sky", "price": 2.0}]}]}],
+    }]}
+    op = tmp_path / "odds.json"
+    op.write_text(json.dumps(payload), encoding="utf-8")
+    probs_path = tmp_path / "probs.json"
+    s = prefetch_sports_probs(odds_provider=FileOddsProvider(op), probs_path=probs_path)
+    assert s["matched_events"] == 0 and s["unmatched_events"] >= 1
+    assert json.loads(probs_path.read_text(encoding="utf-8")) == {}   # safe: nothing

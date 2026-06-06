@@ -234,6 +234,25 @@ CREATE TABLE IF NOT EXISTS shadow_signals (
 );
 CREATE INDEX IF NOT EXISTS idx_shadow_signals_series ON shadow_signals(series);
 
+-- Sharp-anchored sports fair odds (audit-67). Each row = a per-market-leg fair
+-- probability the odds prefetcher computed (de-vigged sharp consensus), with the
+-- market mid at fetch time. Lets us VALIDATE the strategy's PREMISE — is our
+-- sharp fair value actually predictive of settlement? — independent of whether
+-- we filled (the weather_forecasts pattern). One row per (ticker, as_of). Pruned
+-- with the other volatile tables. NO money path.
+CREATE TABLE IF NOT EXISTS sports_fair_odds (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    as_of TEXT NOT NULL,
+    venue TEXT NOT NULL DEFAULT 'kalshi',
+    market_ticker TEXT NOT NULL,
+    league TEXT,
+    fair_p_yes TEXT NOT NULL,
+    market_mid TEXT,
+    n_books INTEGER,
+    sharp_used INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_sports_fair_odds_ticker ON sports_fair_odds(market_ticker, as_of);
+
 -- Risk-rejected order intents (session-16 T49). When the risk manager
 -- rejects an order via ``risk.evaluate()`` the intent never reaches
 -- the DB ``orders`` table — leaving the funnel diagnostic with no
