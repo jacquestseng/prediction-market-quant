@@ -222,6 +222,23 @@ class FLBResidualStrategy(Strategy):
             self.FAVORITE_MIN_PRICE = favorite_min_price_override
         if favorite_max_price_override is not None:
             self.FAVORITE_MAX_PRICE = favorite_max_price_override
+        # Audit-66j (audit follow-up #9): mirror the band override onto the
+        # LONGSHOT band (and the cap-sizing midpoint) so the NO/fade side is
+        # sampled symmetrically. A NO-favorite in [FAV_MIN, FAV_MAX] implies
+        # yes_bid in [1-FAV_MAX, 1-FAV_MIN]; without this, the audit-66c
+        # flb_underconfident extension ([0.55,0.75]) kept the live longshot
+        # band [0.03,0.25], so its _is_flb_eligible watchlist filter never
+        # surfaced NO-favorites (yes_bid in [0.25,0.45]) — systematically
+        # dropping the entire fade side that DOMINATES FLB volume and
+        # invalidating the band-extension forward test. Live FLB passes no
+        # override → unchanged.
+        if (favorite_min_price_override is not None
+                or favorite_max_price_override is not None):
+            self.LONGSHOT_MIN_PRICE = Decimal("1") - self.FAVORITE_MAX_PRICE
+            self.LONGSHOT_MAX_PRICE = Decimal("1") - self.FAVORITE_MIN_PRICE
+            self._AVG_FAVORITE_PRICE_FOR_CAPS = (
+                (self.FAVORITE_MIN_PRICE + self.FAVORITE_MAX_PRICE) / Decimal("2")
+            )
         self._allowed_series_fn: Callable[[str], bool] = (
             allowed_series_fn or is_allowed_series
         )
