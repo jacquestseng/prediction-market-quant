@@ -486,16 +486,17 @@ class RiskManager:
     failure not normal variance. 10% trips on 2-loss day (~1x/month)).
     Override via KALSHI_DAILY_LOSS_PCT.
 
-    Persistent-retry suppression (row 20): tracks consecutive zero-fill
-    attempts per (module_id, market_ticker). A maker-only module that
-    posts and never fills three times in a row is structurally losing
-    the queue; the next attempt on that ticker is blocked for
-    PERSISTENT_RETRY_SUPPRESSION_MINUTES.
+    (Audit-67-followup-3: the persistent-zero-fill-retry suppression that used
+    to be described here was removed. Its increment hook was never wired — the
+    streak was only ever reset, never incremented, so the suppression branch in
+    evaluate() always returned False, i.e. it was dead/phantom. Wiring it would
+    have risked throttling FLB's legitimate patient maker quoting [not filling
+    is normal for a maker], and the runaway-placement case it nominally guarded
+    is already bounded by FLB's 30s per-ticker emit floor + the cap-reject
+    cooldown + the order-place retry backoff. Removed rather than wired.)
     """
 
     MAX_DAILY_LOSS_PCT = 0.10
-    PERSISTENT_RETRY_THRESHOLD = 3
-    PERSISTENT_RETRY_SUPPRESSION_MINUTES = 120
 
     # Per CLAUDE.md P5 (revised session 6): combined notional cap when
     # *different* module_ids hold positions on the same outcome across
@@ -557,8 +558,6 @@ class RiskManager:
         # Keeps that venue's switch tripped for the rest of the day even
         # if its MTM drawdown recovers; auto-clears at the next date.
         self._kill_switch_tripped_date: dict[str, str] = {}
-        # Persistent-retry tracking: (module_id, ticker) -> (streak, last_attempt_ts)
-        self._zero_fill_streak: dict[tuple[str, str], tuple[int, float]] = {}
         # Cross-venue outcome positions per CLAUDE.md P5 (revised). Keyed
         # by (outcome_id, venue, module_id) -> filled notional in USD.
         # Tracks REALIZED positions (post-fill) — pre-fill maker quotes
@@ -1387,112 +1386,6 @@ class RiskManager:
             return True
         return False
 
-    def record_zero_fill_attempt(self, module_id: str, ticker: str) -> None:
-        """Track a posted maker order that never filled. Increments
-        the consecutive-zero-fill streak for this (module, ticker).
-        A successful fill (record_fill) resets the streak.
-
-        Audit C2 fix: timestamps were previously ``time.monotonic()``
-        which resets to ~0 every process restart. Now uses absolute
-        wall-clock epoch via ``time.time()``.
-
-        Audit P2-23 fix: the STREAK COUNT was also process-local —
-        in-memory dict resets to {} on every restart so the streak
-        always restarted at 1. Now persisted to a small JSON sidecar
-        and hydrated lazily on first read.
-        """
-        import time as _time
-        key = (module_id, ticker)
-        if not getattr(self, "_zero_fill_hydrated", False):
-            self._hydrate_zero_fill_streak()
-            self._zero_fill_hydrated = True
-        prev = self._zero_fill_streak.get(key, (0, 0.0))
-        self._zero_fill_streak[key] = (prev[0] + 1, _time.time())
-        self._persist_zero_fill_streak()
-
-    def _hydrate_zero_fill_streak(self) -> None:
-        """Load persisted streak counts from sidecar JSON.
-
-        Audit-21 P4 / edge P0-13: pre-fix this swallowed
-        json.JSONDecodeError and continued with an empty dict —
-        fail-OPEN. A corrupted file silently reset every (module,
-        ticker) suppression to 0; a stuck-not-filling-market loop
-        re-engaged immediately (the original 120-min suppression's
-        intent was to give the operator time to notice). Now:
-        rename the corrupted file aside and start fresh — the
-        file's contents are observability data, not life-critical,
-        and a corruption event leaves an audit trail (.corrupt-<ts>)
-        instead of silently losing state.
-        """
-        from pathlib import Path as _P
-        import json as _json
-        from datetime import datetime as _dt, timezone as _tz
-        p = _P(__file__).resolve().parents[2] / "logs" / "zero_fill_streak.json"
-        if not p.exists():
-            return
-        try:
-            text = p.read_text(encoding="utf-8")
-            data = _json.loads(text)
-        except (OSError, _json.JSONDecodeError) as exc:
-            # Quarantine the file so we have an audit trail.
-            try:
-                ts = _dt.now(_tz.utc).strftime("%Y%m%dT%H%M%SZ")
-                p.rename(p.with_suffix(f".corrupt-{ts}"))
-                logger.warning(
-                    "zero_fill_streak_corrupt_quarantined",
-                    extra={"path": str(p), "error": str(exc)},
-                )
-            except Exception:
-                pass
-            return
-        try:
-            for entry in data.get("streaks", []):
-                key = (entry["module_id"], entry["ticker"])
-                self._zero_fill_streak[key] = (
-                    int(entry["streak"]), float(entry["last_ts"]),
-                )
-        except (KeyError, TypeError, ValueError):
-            # Schema mismatch (missing fields, wrong types) — same
-            # quarantine pattern; partial population is acceptable.
-            logger.warning("zero_fill_streak_schema_mismatch")
-
-    def _persist_zero_fill_streak(self) -> None:
-        """Atomic-write the streak dict to sidecar JSON."""
-        try:
-            from pathlib import Path as _P
-            import json as _json
-            p = _P(__file__).resolve().parents[2] / "logs" / "zero_fill_streak.json"
-            p.parent.mkdir(parents=True, exist_ok=True)
-            payload = {
-                "streaks": [
-                    {"module_id": mid, "ticker": tk,
-                     "streak": s, "last_ts": ts}
-                    for (mid, tk), (s, ts) in self._zero_fill_streak.items()
-                ],
-            }
-            tmp = p.with_suffix(".tmp")
-            tmp.write_text(_json.dumps(payload), encoding="utf-8")
-            tmp.replace(p)
-        except Exception:
-            pass
-
-    def is_persistent_retry_suppressed(self, module_id: str, ticker: str) -> bool:
-        import time as _time
-        if not getattr(self, "_zero_fill_hydrated", False):
-            self._hydrate_zero_fill_streak()
-            self._zero_fill_hydrated = True
-        key = (module_id, ticker)
-        streak, ts = self._zero_fill_streak.get(key, (0, 0.0))
-        if streak < self.PERSISTENT_RETRY_THRESHOLD:
-            return False
-        # Wall-clock age (audit C2). A negative age (clock skew or
-        # forward-in-time epoch) is treated as "not suppressed yet"
-        # to avoid permanent suppression on a clock anomaly.
-        age_min = (_time.time() - ts) / 60.0
-        if age_min < 0:
-            return False
-        return age_min < self.PERSISTENT_RETRY_SUPPRESSION_MINUTES
-
     # ---- decision API ------------------------------------------------
 
     _EXPOSURE_REFRESH_TTL = 5.0  # seconds — cap-check freshness ceiling
@@ -1926,13 +1819,10 @@ class RiskManager:
                 f"effective ${effective_module:.2f} > cap ${self.per_module_cap():.2f}"
             )
 
-        if self.is_persistent_retry_suppressed(module_id, order.market_ticker):
-            streak, _ = self._zero_fill_streak.get((module_id, order.market_ticker), (0, 0.0))
-            reasons.append(
-                f"persistent_retry_suppressed: {streak} consecutive zero-fill attempts "
-                f"on module={module_id} ticker={order.market_ticker} "
-                f"(blocked for {self.PERSISTENT_RETRY_SUPPRESSION_MINUTES}min)"
-            )
+        # Audit-67-followup-3: the persistent-zero-fill-retry suppression branch
+        # was removed here — it was dead (its increment hook was never wired, so
+        # it always returned False) and wiring it risked throttling FLB's
+        # legitimate patient maker quoting. See the class docstring.
 
         # P5 (revised session 6): cross-venue outcome lock. Only fires
         # when market.outcome_id is set (cross-venue overlap markets);
@@ -2415,9 +2305,6 @@ class RiskManager:
         # day's accumulated loss for the kill switch. Audit-56c: persist
         # the EXACT (venue, day) bucket just mutated, not re-derived today.
         self._persist_daily_pnl_today(venue, day=day)
-
-        # Reset the zero-fill streak — a fill happened
-        self._zero_fill_streak.pop((module_id, fill.market_ticker), None)
 
         logger.info(
             "fill_recorded",

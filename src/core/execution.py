@@ -703,11 +703,14 @@ class ExecutionLayer:
             # taker fills (e.g. FLB) left orders.status='submitted'
             # so prune_stale_paper_orders deleted the parent post 24h
             # later, surfacing as "fills > posts" on the dashboard.
+            # Audit-67-followup-3: route through update_order_status_on_fill
+            # so a PARTIAL fill leaves the row 'submitted' (resting remainder
+            # stays visible to cancel-replace + cap accounting). For a full
+            # fill (the common taker/paper case) it sets 'filled' as before.
             if fill.client_order_id:
                 try:
-                    db.update_order_status(
+                    db.update_order_status_on_fill(
                         client_order_id=fill.client_order_id,
-                        status="filled",
                     )
                 except Exception:
                     pass

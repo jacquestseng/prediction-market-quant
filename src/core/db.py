@@ -1318,6 +1318,107 @@ def update_order_status(
             pass
 
 
+def mark_orders_cancelled_by_kalshi_id(order_ids: list[str]) -> int:
+    """Mark local order rows 'cancelled' given their Kalshi order_ids.
+
+    Audit-67-followup-3: the news killswitch cancels resting orders on Kalshi by
+    order_id but previously did NOT mirror the local DB, so for up to 5 min
+    (until reconcile swept) smart cancel-replace still saw those rows as
+    'submitted' and issued redundant 404 cancels. Mirroring here keeps the local
+    book honest immediately. Only flips rows still 'submitted' (never resurrects
+    a 'filled' row). Returns the number of rows updated."""
+    ids = [str(o) for o in (order_ids or []) if o]
+    if not ids:
+        return 0
+    n = 0
+    with cursor() as c:
+        for oid in ids:
+            try:
+                c.execute(
+                    "UPDATE orders SET status = 'cancelled' "
+                    " WHERE kalshi_order_id = ? AND status = 'submitted'",
+                    (oid,),
+                )
+                n += c.rowcount if c.rowcount and c.rowcount > 0 else 0
+            except sqlite3.OperationalError:
+                pass
+    return n
+
+
+def update_order_status_on_fill(
+    *, client_order_id: str, kalshi_order_id: Optional[str] = None,
+) -> str:
+    """Mark an order 'filled' ONLY when its cumulative fills cover the ordered
+    quantity; otherwise leave it 'submitted' so the resting remainder stays
+    visible (audit-67-followup-3).
+
+    Background: maker GTC orders can PARTIALLY fill — a taker lifts part of the
+    resting size and the remainder keeps resting on Kalshi. The pre-fix fill
+    handler flipped status wholesale to 'filled' on the FIRST fill leg, so the
+    still-resting remainder vanished from every `status='submitted'` consumer:
+    smart cancel-replace (would stack a new order on top instead of cancelling
+    the remainder) and `_outstanding_order_notional` (stopped counting the
+    remainder toward the per-event/module cap). By keeping the row 'submitted'
+    until cumulative fills cover the order, those consumers automatically manage
+    the remainder correctly — no new status string, no other call-site changes.
+    The cap counts the FULL ordered qty while partially filled, which is
+    conservative (over-counts the already-filled slice, never under-counts → never
+    over-exposes) and self-corrects when the order completes or is cancelled.
+
+    Returns the status it set ('filled' or 'submitted'). Falls back to 'filled'
+    if the order row or its qty can't be read (so a fill is never silently lost
+    from order accounting — matches the pre-fix conservative default).
+    """
+    if not client_order_id:
+        return "filled"
+    with cursor() as c:
+        ordered = None
+        filled = 0.0
+        try:
+            c.execute(
+                "SELECT qty FROM orders WHERE client_order_id = ?",
+                (client_order_id,),
+            )
+            row = c.fetchone()
+            if row is not None and row["qty"] is not None:
+                ordered = float(row["qty"])
+            c.execute(
+                "SELECT COALESCE(SUM(qty), 0) AS f FROM fills "
+                " WHERE client_order_id = ?",
+                (client_order_id,),
+            )
+            frow = c.fetchone()
+            if frow is not None and frow["f"] is not None:
+                filled = float(frow["f"])
+        except sqlite3.OperationalError:
+            ordered = None
+        # Unknown ordered qty (missing row / race) → conservative 'filled'
+        # so the order is never left dangling 'submitted' forever on a
+        # bookkeeping gap. Tolerance covers fractional-contract rounding.
+        if ordered is None or ordered <= 0:
+            new_status = "filled"
+        elif filled + 1e-6 >= ordered:
+            new_status = "filled"
+        else:
+            new_status = "submitted"
+        try:
+            if kalshi_order_id is not None:
+                c.execute(
+                    "UPDATE orders SET status = ?, "
+                    " kalshi_order_id = COALESCE(kalshi_order_id, ?) "
+                    " WHERE client_order_id = ?",
+                    (new_status, kalshi_order_id, client_order_id),
+                )
+            else:
+                c.execute(
+                    "UPDATE orders SET status = ? WHERE client_order_id = ?",
+                    (new_status, client_order_id),
+                )
+        except sqlite3.OperationalError:
+            pass
+    return new_status
+
+
 def insert_order(
     *, order: Order, mode: str, status: str = "submitted",
     kalshi_order_id: Optional[str] = None, module_id: Optional[str] = None,
@@ -2037,6 +2138,8 @@ __all__ = [
     "insert_signal",
     "insert_order",
     "update_order_status",
+    "update_order_status_on_fill",
+    "mark_orders_cancelled_by_kalshi_id",
     "prune_old_signals",
     "prune_old_orders",
     "insert_heartbeat",

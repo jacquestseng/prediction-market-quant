@@ -253,6 +253,35 @@ def test_snapshot_resync_targets_per_ticker_sid_across_chunks(monkeypatch):
 # ---- Heartbeat watchdog ---------------------------------------------------
 
 
+def test_connect_uses_generous_ping_timeout(monkeypatch):
+    """Audit-67-followup-3: the library keepalive ping_timeout must be generous
+    (60s) so a pong delayed by network jitter / a busy loop during a book-update
+    burst doesn't drop a healthy connection (`1011 keepalive ping timeout`). The
+    app-level _heartbeat_watchdog (30s no-message) is the real death detector."""
+    if not os.environ.get("KALSHI_API_KEY_ID"):
+        pytest.skip("KALSHI_API_KEY_ID unset")
+    reset_settings_cache()
+    from src.data import kalshi_ws as _kws
+
+    captured = {}
+
+    class _FakeConn:
+        async def close(self):
+            pass
+
+    async def _fake_connect(url, **kwargs):
+        captured.update(kwargs)
+        return _FakeConn()
+
+    monkeypatch.setattr(_kws.websockets, "connect", _fake_connect)
+    ws = _kws.KalshiWS(tickers=["X"])
+
+    asyncio.run(ws.connect())
+    assert captured.get("ping_timeout") == 60
+    # ping_interval stays modest so genuine half-open sockets are still pinged.
+    assert captured.get("ping_interval") == 20
+
+
 def test_heartbeat_watchdog_closes_idle_socket(monkeypatch):
     """If no message arrives in HEARTBEAT_TIMEOUT_SECONDS, the watchdog
     closes the WS so the run loop reconnects."""

@@ -52,7 +52,9 @@ from src.core.config import (
 )
 from src.core import db
 from src.core.domain import Fill, Market, Order, OrderBookSnapshot, Signal
-from src.core.execution import ExecutionLayer, new_client_order_id
+from src.core.execution import (
+    ExecutionLayer, PrePlacementPriceMoved, new_client_order_id,
+)
 from src.core.kalshi_api import KalshiClient
 from src.core.logging import get_logger, install
 from src.core.risk_manager import RiskManager
@@ -1295,8 +1297,18 @@ class Runner:
             # live/demo modes (paper/backtest skip).
             if self.settings.mode in ("live", "demo"):
                 try:
+                    # Audit-67-followup-3: rolling-15s contracts_limit tuned
+                    # 1000 → 500. At FLB's size (per-event cap ~$19, per-ticker
+                    # 12 contracts, ~10 eligible markets) a legitimate burst is
+                    # well under ~120 contracts/15s, so 500 leaves ~4× headroom
+                    # and never false-trips (a false trip mass-cancels the whole
+                    # group), while 1000 was so high the server-side breaker —
+                    # the "last line of defense even if Python crashes"
+                    # (CLAUDE.md §E) — could never actually fire. 500 catches a
+                    # true runaway (thousands of contracts) that the Python-side
+                    # throttles somehow missed.
                     self._order_group_id = await self.client.create_order_group(
-                        contracts_limit=1000,
+                        contracts_limit=500,
                     )
                     logger.info(
                         "order_group_created",
@@ -1682,6 +1694,9 @@ class Runner:
         # where bias has time to compound. Scan the broader open-market
         # set for extreme-priced markets within 180 days (TUNED_MAX_TTR).
         flb_watch: list[Market] = []
+        # Audit-67-followup-3: bind uc_watch before the try so the subscribe-set
+        # union (below) is safe even if the FLB universe build raises.
+        uc_watch: list[Market] = []
         try:
             flb_candidates: list[Market] = []
             cursor = None
@@ -2020,7 +2035,16 @@ class Runner:
                 extra={"error": f"{type(exc).__name__}: {exc}"},
             )
         watch_tickers = {m.ticker for m in watch}
-        missing = position_tickers - watch_tickers
+        # Audit-67-followup-3: cold-fetch is now SYMMETRIC with the keep-set.
+        # Pre-fix only position-held tickers absent from the watch were
+        # cold-fetched into self._markets; an OUTSTANDING-ORDER-only ticker
+        # (resting maker quote, qty=0 position) that wasn't in the current
+        # watch could be in the subscribe set but absent from self._markets,
+        # so _on_book short-circuits (`market is None`) and smart cancel-replace
+        # can never fire on it — the exact zombie-resting-order class audit-44
+        # set out to close. Union outstanding-order tickers so _on_book always
+        # has a Market to dispatch the strategy against.
+        missing = (position_tickers | outstanding_order_tickers) - watch_tickers
         for t in missing:
             if t in self._markets:
                 # Already in memory (just not in this refresh's watch).
@@ -2178,12 +2202,18 @@ class Runner:
         # subscription set grew unboundedly across refresh cycles
         # (settled markets stayed subscribed, generating noise and
         # rate-limit pressure for hours after they closed).
+        # Audit-67-followup-3: include the flb_underconfident (paper) probe
+        # markets. Pre-fix uc_watch was written to self._markets but its tickers
+        # were never added to the subscribe set, so the paper module got ZERO
+        # book updates and its forward test never accrued. Paper-only load.
+        uc_tickers = {m.ticker for m in uc_watch}
         all_tickers = sorted(
             watch_tickers
             | position_tickers
             | outstanding_order_tickers
             | weather_tickers
             | sports_tickers
+            | uc_tickers
         )
         keep = set(all_tickers)
         prior = list(self.ws.tickers)
@@ -2194,17 +2224,47 @@ class Runner:
             except Exception:
                 logger.debug("ws_remove_tickers_failed", extra={"n": len(stale)})
         self.ws.add_tickers(all_tickers)
-        # Sanity guard: alert if subscription set exceeds 3× the target
-        # watchlist size — past audit history shows this is the early
-        # signal of a leak we missed (always larger than expected by
-        # session 30+ if some growth path slipped through).
-        target_size = max(50, len(all_tickers))
-        if len(self.ws.tickers) > 3 * target_size:
+        # Audit-67-followup-3: actually SEND a subscribe command for tickers
+        # added THIS cycle. Pre-fix _build_watchlist only mutated the in-memory
+        # ws.tickers list + registered mirror callbacks; the WS `subscribe` frame
+        # was sent ONLY at boot (_connect_ws) and on reconnect (_replay_
+        # subscriptions). So a market that newly rolled into the watchlist did
+        # not stream until the next reconnect — FLB couldn't quote it on a stable
+        # connection. We now incrementally subscribe the just-added tickers.
+        # Skipped when the socket isn't up yet (the startup _build_watchlist runs
+        # BEFORE _connect_ws, which does the full initial subscribe); reconnect's
+        # _replay_subscriptions still re-subscribes the whole set, so this is
+        # purely additive and idempotent (re-subscribing an existing ticker is
+        # harmless).
+        newly_added = sorted(set(all_tickers) - set(prior))
+        if newly_added and getattr(self.ws, "_ws", None) is not None:
+            try:
+                await self.ws.subscribe_orderbooks(
+                    newly_added, send_initial_snapshot=True,
+                )
+                logger.info(
+                    "ws_incremental_subscribe",
+                    extra={"n_new": len(newly_added)},
+                )
+            except Exception as exc:
+                logger.warning(
+                    "ws_incremental_subscribe_failed",
+                    extra={"n_new": len(newly_added),
+                           "error": f"{type(exc).__name__}: {exc}"},
+                )
+        # Sanity guard: alert if subscription set exceeds 3× the EXPECTED
+        # baseline (the configured LIP + FLB watchlist sizes) — past audit
+        # history shows this is the early signal of a leak we missed. Audit-67-
+        # followup-3: compare against the fixed baseline, NOT len(all_tickers)
+        # itself (the pre-fix guard divided the just-assigned set by itself, so
+        # the ratio could never exceed 3× — a no-op).
+        baseline = self.DEFAULT_WATCHLIST_SIZE + self.DEFAULT_FLB_WATCHLIST_SIZE
+        if len(self.ws.tickers) > 3 * baseline:
             logger.warning(
                 "ws_subscription_set_high_water",
                 extra={
                     "subscribed": len(self.ws.tickers),
-                    "target": target_size,
+                    "baseline": baseline,
                     "stale_dropped_this_cycle": len(stale),
                 },
             )
@@ -3183,11 +3243,16 @@ class Runner:
                         extra={"ticker": ticker},
                     )
             # Audit-21 P3 / perf P0-2: mark filled in orders table.
+            # Audit-67-followup-3: a maker GTC order can PARTIALLY fill; only
+            # flip to 'filled' once cumulative fills cover the ordered qty,
+            # otherwise leave it 'submitted' so smart cancel-replace + the
+            # outstanding-notional cap rollup keep managing the resting
+            # remainder (see db.update_order_status_on_fill). The fill row was
+            # just inserted above, so the cumulative SUM includes this leg.
             if client_order_id:
                 try:
-                    db.update_order_status(
+                    db.update_order_status_on_fill(
                         client_order_id=str(client_order_id),
-                        status="filled",
                         kalshi_order_id=str(order_id) if order_id else None,
                     )
                 except Exception:
@@ -3814,6 +3879,16 @@ class Runner:
             if "post only cross" in str(exc).lower():
                 logger.warning(
                     "quote_post_only_cross",
+                    extra={"ticker": qr.market_ticker},
+                )
+            elif isinstance(exc, PrePlacementPriceMoved):
+                # Audit-67-followup-3: also a BENIGN, expected guard — the cached
+                # book diverged ≥5¢ from the live snap between decision and
+                # placement, so execution.place aborted the order (no row, no
+                # fill). Like post-only-cross, log at WARNING without a stack so
+                # it doesn't read as a genuine failure / bury real ones.
+                logger.warning(
+                    "quote_preplacement_price_moved",
                     extra={"ticker": qr.market_ticker},
                 )
             else:

@@ -142,7 +142,7 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of audit-23.18 (2026-05-13):
 
 - **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq`. Polymarket added as second venue per revised P5.
-- **~57,000 LOC src + 22,000 LOC tests, 1008 tests (all passing, 0 skips) as of audit-67-followup-2** (sharp-anchored sports MM + premise-validation tooling + pre-game TTC floor). Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~60s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
+- **~57,000 LOC src + 22,000 LOC tests, 1017 tests (all passing, 0 skips) as of audit-67-followup-3** (order-lifecycle hardening: WS keepalive, incremental subscribe, partial-fill remainder, dead-code removal). Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~60s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
 - **Modules** (current optimized config — see `flb_config.py` + `lip_mm_config.py` for tuned constants):
   - **Module 0 lip_mm** — Kalshi-only market maker. Post-at-inside with AS-derived ceiling + skew floor (NOT canonical Avellaneda-Stoikov — see `lip_mm_canonical_form` memory). Cap=15 per market, hard ceiling 2×cap, aggregate 100. **Audit-23.15 EV gates**: two-sided rebate gate (single-sided fills back off to no-rebate score), cross-strike correlation guard (`event_position_fn`), annualized-return gate `MIN_LIP_ANNUALIZED_RETURN_PCT=2%`, realistic `LIP_QUALIFYING_FRACTION=0.65` discount on rebate accrual, hard horizon `MAX_HORIZON_DAYS=45`. Excluded series: sports player props (KXMLBHR/HIT/KS/etc), in-play (KXNHLFIRSTGOAL, KXNBASPREAD), intraday crypto/index, news-driven (KXLLM*, KXALBUMEQUIV), and all daily/weekly/monthly oil+gas (KXAAAGASD/M, KXWTID/M, KXBRENT*).
   - **Module 5 flb_residual** — favorite-longshot residual; **session-19 canonical form: always BUY the favorite side** (no SELL paths). Tuned: favorite band `[0.75, 0.97]`, longshot `[0.03, 0.25]` (audit-26 widened from [0.78, 0.97] / [0.01, 0.22]), max TTR 30d, Kelly 0.25, edge floor $0.003, min annualized EV 5%, min TTR 60min. Per-ticker cap 12, aggregate 200. **Audit-23.16**: per-Bürgi-band realised win rate tracking via `analytics.flb_band_breakdown` — surfaces band-specific underperformance before aggregate kill criterion trips. **Audit-59: STRUCTURE-based universe ALLOWLIST** (`ALLOWED_SERIES_PREFIXES`) — FLB trades a Kalshi series only if research-backed (binary politics + binary sports MATCH) AND not denylisted; the fix for the audit-58 −$40.64 out-of-scope-universe leak. See Section J + `notes/flb_universe_decision_2026-06-01.md`. **Audit-60/61: allowlist = the research-backed binary universe** (26 prefixes after audit-61's soccer removal) — verified binary head-to-head sports GAME/MATCH winners (KXNCAABBGAME [142 tickers, the big one], KXMLBGAME, KXIIHFGAME, KXNCAASBGAME, KXVBAGAME, KXGBLGAME, KXT20MATCH, KXATPDOUBLES, KXWTADOUBLES, KXCHESSMATCH, KXBOXING) + binary politics (KXHOUSERACE, D-vs-R). Each verified 2-leg-per-event. **Audit-61 REMOVED the 3-way soccer GAME series (KXCONMEBOLLIBGAME + KXINTLFRIENDLYGAME — audit-59 mislabels — and KXISLGAME, an audit-60 add): they are home/away/TIE markets, so a draw settles the "favorite" leg to 0 and the Bürgi binary residual is undefined — the exact multi-outcome leak the allowlist exists to close. Only re-add a soccer series after confirming a draw-free knockout 2-leg structure (`test_three_way_soccer_game_series_not_allowlisted` guards this).** Denylist still wins; KXWTAMATCH stays deliberately excluded. The allowlist is now ALSO applied at the runner watchlist stage (`_build_watchlist._is_flb_eligible`) so discovery slots aren't spent on markets `on_orderbook` would reject. **NOTE the real FLB volume ceiling is the per_module 25% cap on the ~$380 bankroll (~4–5 concurrent events), NOT the allowlist — raise bankroll to scale volume.**
@@ -479,6 +479,65 @@ MM earned $0 actual rebate at $100 bankroll" — not a test, but
 load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
+
+- **audit-67-followup-3 (2026-06-06)** — **Order-lifecycle deep audit + fixes**
+  (operator asked to audit placing/keeping/cancelling orders + market rescan and
+  fix everything found). 3 parallel read-only audits (placement / cancel-resting /
+  rescan-watchlist) + personal verification of every high-impact claim against the
+  live code & log. **Verdict: NO catastrophic-loss path** — mode gating (4 layers),
+  idempotent placement (client_order_id dedup), triple price/qty validation,
+  collateral-aware cap-with-overhang, post-only-cross preflight + server post_only,
+  sticky kill-switch, and the 3-throttle no-cancel-storm guarantee are all sound.
+  **1017 tests green; FLB strategy logic + backtest byte-identical.** Fixes shipped:
+  - **WS keepalive churn (the headline find, caught live):** the Kalshi WS was
+    dropping every 1-2 min with `1011 keepalive ping timeout` (14 reconnects/hr)
+    while 22k msgs/60s flowed — a pong delayed past the 20s `ping_timeout` killed a
+    healthy socket, forcing a full re-subscribe + snapshot churn. Raised
+    `ping_timeout` 20s → 60s (`kalshi_ws.connect`); the app-level 30s no-message
+    `_heartbeat_watchdog` remains the real death detector. Orders were never lost
+    (they rest server-side; reconnect replays subs), but the churn masked the next
+    bug and signals loop pressure.
+  - **Rescan never sent an incremental WS subscribe (coupled to the above):**
+    `_build_watchlist` only mutated the in-memory ticker list + registered mirror
+    callbacks; the `subscribe` frame was sent ONLY at boot/reconnect, so a market
+    newly rolled into the watchlist didn't stream until the next reconnect (FLB
+    couldn't quote it on a stable connection — invisible while the WS churned,
+    would have stalled once the churn was fixed). Now incrementally subscribes the
+    just-added tickers (`ws_incremental_subscribe`), guarded to skip before the
+    socket is up; reconnect replay stays the backstop.
+  - **Partial-fill remainder orphaned:** a maker GTC order that PARTIALLY filled
+    flipped wholesale to `status='filled'`, so its still-resting remainder vanished
+    from smart cancel-replace (would stack a new order on top) and from the
+    `_outstanding_order_notional` cap rollup (uncounted exposure). New
+    `db.update_order_status_on_fill` keeps the row `'submitted'` until cumulative
+    fills cover the ordered qty — every `status='submitted'` consumer then manages
+    the remainder correctly with no other call-site change (cap counts full qty
+    while partial = conservative/safe). Wired in the live WS fill path + the
+    execution fill path.
+  - **Dead persistent-zero-fill-retry suppression REMOVED** (`risk_manager`): its
+    increment hook was never called, so the streak only ever reset → the
+    `evaluate()` suppression branch always returned False (phantom defense). Wiring
+    it risked throttling FLB's legitimate patient maker quoting, and the runaway
+    case is already bounded; removed the constants, 4 methods, the evaluate branch,
+    and the record_fill reset (behavior-identical, no tests depended on it).
+  - **Cold-fetch symmetric with the keep-set:** an outstanding-order-only ticker
+    (resting quote, qty=0) absent from the current watch could be subscribed but
+    missing from `self._markets`, so `_on_book` short-circuits and smart-cancel
+    never fires on it (zombie-order class). Cold-fetch now unions outstanding-order
+    tickers, not just positions.
+  - **Minor:** order-group rolling `contracts_limit` 1000 → 500 (the server-side
+    breaker was too high to ever fire at FLB size; 500 = ~4× normal-burst headroom,
+    no false-trip risk); `PrePlacementPriceMoved` now logs WARNING not a full
+    traceback (benign guard, matches the post-only-cross treatment); news-killswitch
+    cancels now mirror local status (`db.mark_orders_cancelled_by_kalshi_id`) so
+    smart-cancel doesn't issue redundant 404s; `flb_underconfident` (paper) probe
+    markets are now actually subscribed (were written to `_markets` but never
+    streamed → its forward test never accrued); high-water subscription guard now
+    compares against a fixed baseline (LIP+FLB sizes) instead of itself (was a
+    no-op). Verified-latent, NOT changed: per-category cap "uncategorized" cold-
+    start bucket (self-corrects on first rollup; per_module binds first in
+    FLB-only). Drought watchdog enhancement deferred (mitigated by the incremental
+    subscribe). +17 regression tests.
 
 - **audit-67-followup-2 (2026-06-06)** — **Comprehensive sweep: the 3 concrete
   next-steps + hygiene + bug + big-picture audit.** Operator asked for all of it.

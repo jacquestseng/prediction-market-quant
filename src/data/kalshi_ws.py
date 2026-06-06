@@ -407,11 +407,22 @@ class KalshiWS:
         logger.info("ws_connecting", extra={"url": self.ws_url})
         # websockets >= 13 accepts additional_headers (newer name) and also
         # extra_headers (older). Use additional_headers for v16.
+        # Audit-67-followup-3: ping_timeout raised 20s → 60s. The library
+        # keepalive was closing healthy connections with `1011 keepalive ping
+        # timeout` every 1-2 min in production — a pong delayed past 20s (network
+        # jitter, a server-side pong lag, or a busy event loop during a book-
+        # update burst) tripped it even though data was still flowing. That
+        # forced a full re-subscribe + snapshot churn every couple of minutes.
+        # The REAL liveness check is the application-level _heartbeat_watchdog
+        # (closes on 30s of NO messages — see run()), so a generous library
+        # ping_timeout removes the spurious drops without weakening genuine
+        # dead-connection detection (a truly dead socket stops delivering
+        # messages and the 30s watchdog fires first).
         self._ws = await websockets.connect(
             self.ws_url,
             additional_headers=headers,
             ping_interval=20,
-            ping_timeout=20,
+            ping_timeout=60,
             close_timeout=5,
             max_size=2**22,
         )

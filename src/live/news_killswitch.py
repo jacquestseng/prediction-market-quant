@@ -367,6 +367,14 @@ class NewsKillswitch:
             return 0
         try:
             await self.client.batch_cancel_orders(ids)
+            # Audit-67-followup-3: mirror the cancel to the local orders table
+            # so smart cancel-replace doesn't keep seeing these as 'submitted'
+            # (issuing redundant 404 cancels) until the next reconcile sweep.
+            try:
+                from src.core import db as _db
+                _db.mark_orders_cancelled_by_kalshi_id(ids)
+            except Exception:
+                pass
             logger.info(
                 "killswitch_cancelled",
                 extra={"ticker": ticker, "n": len(ids)},
