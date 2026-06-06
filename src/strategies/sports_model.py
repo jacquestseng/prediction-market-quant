@@ -120,7 +120,15 @@ class SportsModelStrategy(Strategy):
         # Locked/crossed or no real two-sided book → skip.
         if yes_bid >= yes_ask or no_bid >= no_ask:
             return ()
-        if (yes_ask - yes_bid) > MAX_BOOK_SPREAD:
+        spread = yes_ask - yes_bid
+        if spread > MAX_BOOK_SPREAD:
+            return ()
+        # Too TIGHT to MAKE: a maker quote is posted at inside+1 tick, so on a
+        # 1-tick spread (inside+1 == the opposite side) it ALWAYS crosses and is
+        # post-only-rejected. Skip up front rather than emit a doomed signal that
+        # the runner's preflight discards (no fill possible, just churn + log
+        # noise). The maker edge requires a spread to live in.
+        if spread < 2 * MIN_TICK:
             return ()
         mid = (yes_bid + yes_ask) / Decimal(2)
 

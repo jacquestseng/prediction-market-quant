@@ -139,3 +139,11 @@ def test_registered_in_registry_paper_capable():
     assert man.venue_kind == "kalshi"
     assert man.default_capital_allocation == 0.05
     assert man.forward_test_gated is True  # cannot go live without the P6.c gate
+
+
+def test_skips_one_tick_market_too_tight_to_make():
+    # 1-tick spread (yes 0.54 bid / 0.55 ask): a maker quote at inside+1 always
+    # crosses → skip up front (no doomed signal). Model strongly favors NO here.
+    strat = SportsModelStrategy(prob_provider=_StubProvider({T: 0.20}))
+    sig = _run(strat, _snap(T, "0.54", "0.45"), _mkt(T, "KXWNBAGAME"))  # no_ask=0.46, no spread 1 tick
+    assert sig == []
