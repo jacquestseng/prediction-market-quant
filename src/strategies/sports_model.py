@@ -62,9 +62,12 @@ EDGE_FLOOR = Decimal("0.04")
 # swamp the maker edge.
 MIN_SIDE_PROB = Decimal("0.15")
 # Audit-67/#18 staleness gate: a fair prob older than this is NOT used (a stale
-# sharp line mid-game is worse than no line). 90 min covers a typical pre-game
-# refresh cadence; tighten for in-play.
-MAX_PROB_AGE_SECONDS = 90 * 60
+# sharp line is worse than none). Set to cover the provider's odds refetch
+# throttle (ODDS_REFETCH_MIN_SECONDS, default 6h) plus a margin — a pre-game
+# sharp line a few hours old is still a sound fair value for a maker held to
+# settlement; what we're guarding against is a line from a PRIOR day / a settled
+# game. We never trade in-play (where minutes matter).
+MAX_PROB_AGE_SECONDS = 7 * 3600
 # Skip pathologically wide books — the mid is a phantom there (mirrors
 # weather's MAX_BOOK_SPREAD). Not a money gate (maker-only + hold-to-settle
 # + caps already protect), a mid-reliability gate.
@@ -208,10 +211,11 @@ MANIFEST = StrategyManifest(
         "Sharp-anchored sports market-maker (audit-67) — the decoded Reddit "
         "strategy. Fair value = de-vigged SHARP bookmaker consensus (P3); makes "
         "a maker quote when Kalshi/PM diverges, harvesting the prediction-market "
-        "deviation + maker spread (+ LIP). MAJOR sports only (v1: WNBA). Pure "
-        "execution edge (does NOT out-forecast the sharp book) → reconciles the "
-        "niche-sports-forecasting rejection. PAPER until ODDS_API_KEY is set, the "
-        "prefetcher populates probs, AND the P6.c forward-test gate clears."
+        "deviation + maker spread (+ LIP). MLB/NFL/NBA/NHL/WNBA + ATP/WTA tennis "
+        "(2-way head-to-head; soccer/NPB/KBO deferred). Pure execution edge (does "
+        "NOT out-forecast the sharp book) → reconciles the niche-sports-forecasting "
+        "rejection. PAPER until ODDS_API_KEY is set, the prefetcher populates probs, "
+        "AND the P6.c forward-test gate clears."
     ),
     venue_kind="kalshi",
     default_capital_allocation=0.05,

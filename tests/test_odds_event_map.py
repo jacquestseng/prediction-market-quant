@@ -14,9 +14,35 @@ if PROJECT_ROOT not in sys.path:
 
 from src.data.odds.provider import OddsEvent, BookOdds
 from src.data.odds.event_map import (
-    parse_kalshi_event_date, match_event, league_for_ticker, _WNBA, _ATP,
-    _surname_code,
+    parse_kalshi_event_date, match_event, league_for_ticker, league_for_series,
+    _WNBA, _ATP, _MLB, _NFL, _NBA, _NHL, _surname_code,
 )
+
+
+def test_major_league_maps_have_expected_team_counts():
+    # Guards against a typo dropping/duplicating a team in the verified maps.
+    assert len(set(_MLB.aliases.values())) == 30
+    assert len(set(_NFL.aliases.values())) == 32
+    assert len(set(_NBA.aliases.values())) == 30
+    # NHL has two Utah spellings + two St Louis spellings → 32 distinct codes.
+    assert len(set(_NHL.aliases.values())) == 32
+
+
+def test_team_to_code_exact_and_normalised():
+    # Exact verified mappings.
+    assert _MLB.team_to_code("New York Yankees") == "NYY"
+    assert _MLB.team_to_code("New York Mets") == "NYM"      # distinct NY teams
+    assert _MLB.team_to_code("Athletics") == "ATH"
+    assert _NFL.team_to_code("Jacksonville Jaguars") == "JAC"
+    # Normalised fallback tolerates a trailing-space/case quirk, never invents.
+    assert _MLB.team_to_code("  los angeles dodgers ") == "LAD"
+    assert _MLB.team_to_code("Definitely Not A Team") is None  # safe-on-miss
+
+
+def test_no_false_cross_league_match():
+    # A real MLB-shaped match resolves only within MLB.
+    assert league_for_series("KXMLBGAME") is _MLB
+    assert _NFL.team_to_code("New York Yankees") is None  # MLB team not in NFL map
 
 
 def _odds_ev(home, away, commence="2026-06-01T23:30:00Z", eid="e"):
@@ -33,7 +59,8 @@ def test_parse_kalshi_event_date():
 
 def test_league_for_ticker():
     assert league_for_ticker("KXWNBAGAME-26JUN01SEADAL-SEA") is _WNBA
-    assert league_for_ticker("KXNBAGAME-x-y") is None   # not configured
+    # Soccer GAME series stay DEFERRED (3-way draw → not 2-way de-viggable).
+    assert league_for_ticker("KXEPLGAME-x-y") is None
 
 
 def test_match_event_happy_path():
@@ -71,6 +98,28 @@ def test_no_match_on_far_date():
     assert match_event(kalshi_codes=frozenset({"SEA", "DAL"}),
                        kalshi_date=date(2026, 6, 1), odds_events=odds,
                        cfg=_WNBA) is None
+
+
+def test_series_predecessor_not_matched():
+    # Multi-game series: Kalshi event is TODAY (06-02); the only odds event is
+    # YESTERDAY's game (06-01) of the same matchup. Odds earlier than Kalshi is a
+    # DIFFERENT (earlier) game, never a timezone artifact → must NOT match.
+    odds = [_odds_ev("Seattle Storm", "Dallas Wings", "2026-06-01T23:30:00Z")]
+    assert match_event(kalshi_codes=frozenset({"SEA", "DAL"}),
+                       kalshi_date=date(2026, 6, 2), odds_events=odds,
+                       cfg=_WNBA) is None
+
+
+def test_series_closest_day_wins():
+    # Both today's and tomorrow's games of a series are listed; a Kalshi event
+    # for tomorrow picks TOMORROW's odds (dist 0), not today's (would be -1).
+    odds = [
+        _odds_ev("Seattle Storm", "Dallas Wings", "2026-06-02T23:30:00Z", eid="d2"),
+        _odds_ev("Seattle Storm", "Dallas Wings", "2026-06-03T23:30:00Z", eid="d3"),
+    ]
+    m = match_event(kalshi_codes=frozenset({"SEA", "DAL"}),
+                    kalshi_date=date(2026, 6, 3), odds_events=odds, cfg=_WNBA)
+    assert m is not None and m.event_id == "d3"
 
 
 def test_team_to_code_dict():

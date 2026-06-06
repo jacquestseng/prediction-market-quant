@@ -480,6 +480,47 @@ load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
 
+- **audit-67-followup (2026-06-06)** — **Sports UNIVERSE fix + Odds-API budget
+  guard + honest edge confidence.** Operator caught that "Kalshi/PM should list
+  much more sports" — they were RIGHT and my earlier "Kalshi doesn't list major
+  leagues" was FLATLY WRONG (the FLB allowlist already had KXMLBGAME). **1000
+  tests green; FLB live + backtest untouched; sports_model PAPER.** Full audit:
+  `notes/sharp_sports_universe_audit_2026-06-06.md`.
+  - **Root cause (the mistake class):** the prefetcher read `market_mids`
+    (SUBSCRIBED-only, dominated by one 163k-row esports series) + the config had
+    only WNBA+tennis. Paging all markets to "discover" is ALSO broken (starved by
+    the esports series). The RIGHT discovery is **`GET /series?category=Sports`** →
+    **2,139 sports series** incl. KXMLBGAME (38 live events), KXNBAGAME, KXNHLGAME,
+    KXNFLGAME, 49 basketball / 87 soccer / 17 tennis. Lesson encoded in event_map.
+  - **FIX 1 — runner sports universe probe** (mirrors the weather probe): each
+    modeled series → `GET /markets?series_ticker=X` → subscribe near-dated games →
+    WS books → `market_mids` → prefetcher SEES them. VERIFIED LIVE:
+    `sports_universe_probed n_tickers=76`; 76 MLB markets subscribed; probs.json
+    populated with 36 MLB legs (sharp fair values summing to 1.0/game).
+  - **FIX 2 — league config expanded** to the mappable 2-WAY leagues: **MLB + NFL
+    (all 30/32 codes CROSS-VERIFIED both ways vs live Odds-API names AND live
+    Kalshi codes), NBA + NHL (canonical, live-verified NYK/SAS/CAR/VGK)** + WNBA +
+    ATP/WTA. Soccer (3-way draw) + NPB/KBO (code-verify) DEFERRED with reasons.
+  - **FIX 3 — Odds-API rate limiting WORKED AROUND** (free tier ~500/mo; old code
+    enforced nothing → would exhaust in days). Persistent restart-safe guard
+    (`data/odds/odds_state.json` + per-sport cache): **RESERVE** (`ODDS_MIN_REMAINING`
+    50 → stop+CRITICAL, never overage), **per-sport THROTTLE** (`ODDS_REFETCH_MIN_SECONDS`
+    6h → serve cache between), **/sports CACHE** (6h), **LOOKAHEAD** (`ODDS_LOOKAHEAD_HOURS`
+    30h → out-of-season leagues cost 0). VERIFIED: re-prefetch spent 0 new credits.
+  - **FIX 4 — event-mapping series false-match** (subtle correctness): the ±1-day
+    window over-matched multi-game SERIES (30 "matches" on a 15-game slate —
+    tomorrow's game grabbing today's odds). Now **ASYMMETRIC** (odds date may be
+    same-day or +1 UTC-boundary, NEVER earlier = a different earlier game) +
+    nearest-date uniqueness. Dropped 30→18. +regression tests.
+  - **Edge confidence (honest): LOW-MODERATE (~30-45%)** that the CLEAN universe
+    clears costs net after adverse selection. More confident the machinery is right
+    than the edge exists. Liquid markets are efficient (WNBA 2.1¢); the edge is in
+    less-liquid/new-listing moments; the Reddit user's VOLUME likely needs the
+    integrity-toxic ITF/Challenger tennis we EXCLUDE. Falsifiable PAPER test.
+  - **Watch-list:** adverse-selection monitoring, settlement-rule alignment per
+    league (postponed/suspended/retirement), doubleheaders, premise validation
+    (`sports_fair_odds`) BEFORE CLV. Next breadth: soccer 3-way support; NPB/KBO.
+
 - **audit-67 (2026-06-06)** — Built the **sharp-anchored sports market-maker**
   (the decoded operator-supplied Reddit strategy). **991 passing; FLB +
   live-money paths untouched; sports_model PAPER.** Fair value = DE-VIGGED SHARP

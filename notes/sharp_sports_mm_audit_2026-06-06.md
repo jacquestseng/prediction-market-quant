@@ -1,5 +1,13 @@
 # Sharp-anchored sports MM — full audit (2026-06-06, audit-67)
 
+> **CORRECTION (same day):** the "why only WNBA / Kalshi is the bottleneck / major
+> US leagues not listed" conclusion in this note was WRONG. Kalshi lists 2,139
+> sports series incl. KXMLBGAME (38 live), KXNBAGAME, KXNHLGAME, KXNFLGAME. The
+> real cause was reading `market_mids` (subscribed-only) + a WNBA-only config.
+> FIXED — see `notes/sharp_sports_universe_audit_2026-06-06.md` (MLB/NFL/NBA/NHL
+> added, runner sports probe, Odds-API budget guard). Keep this note for the
+> decode/thesis; trust the universe note for the universe facts.
+
 Audit of the built strategy across strategy / config / optimization / build /
 thesis, the "why only WNBA" answer, the edge-vs-Reddit comparison, and the backlog.
 

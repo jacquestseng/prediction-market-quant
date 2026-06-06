@@ -22,10 +22,18 @@ thread).
 from __future__ import annotations
 
 import json
+import os
 from collections import defaultdict
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, "") or default)
+    except (TypeError, ValueError):
+        return default
 
 from src.core import db
 from src.core.logging import get_logger
@@ -104,15 +112,19 @@ def prefetch_sports_probs(
     unmatched_examples: list[str] = []
 
     today = datetime.now(timezone.utc).date()
+    # CREDIT-CONSCIOUS lookahead (the operator's "don't exhaust credits"): only
+    # spend a credit on a league with a game inside this window. Far-future
+    # listings (e.g. NFL in June) are NOT fetched until they're imminent, which
+    # is what keeps the per-day credit count near the free-tier budget. The
+    # provider ALSO throttles + reserve-guards every call (defence in depth).
+    lookahead_days = max(1, int(_env_float("ODDS_LOOKAHEAD_HOURS", 30) // 24) or 1)
+    horizon = today + timedelta(days=lookahead_days)
     for cfg in LEAGUES:
         kalshi_events = _kalshi_events_for(cfg.kalshi_series)
-        # CREDIT-CONSCIOUS (the operator's "don't exhaust credits"): only keep
-        # UPCOMING events (today or future) and spend an odds credit only if some
-        # remain. Past/settled games never need odds — this caps usage to the
-        # leagues with games imminent (most of the day = 0 calls).
         kalshi_events = {
             e: legs for e, legs in kalshi_events.items()
             if (parse_kalshi_event_date(e) or date(1970, 1, 1)) >= today
+            and (parse_kalshi_event_date(e) or date(2999, 1, 1)) <= horizon
         }
         if not kalshi_events:
             continue
@@ -149,6 +161,13 @@ def prefetch_sports_probs(
             if fp is None:
                 continue
             matched += 1
+            # Stamp as_of with the REAL odds fetch time (provider cache), not
+            # now() — so the strategy's staleness gate is honest even when the
+            # provider served throttled/cached odds.
+            as_of = now
+            getter = getattr(odds_provider, "fetched_at", None)
+            if callable(getter):
+                as_of = getter(m.sport_key) or now
             for code, (ticker, mid) in legs.items():
                 if cfg.team_to_code(m.home_team) == code:
                     p_yes = fp.p_home
@@ -157,7 +176,7 @@ def prefetch_sports_probs(
                 else:
                     continue
                 probs[ticker] = {
-                    "p_yes": round(p_yes, 4), "as_of": now,
+                    "p_yes": round(p_yes, 4), "as_of": as_of,
                     "league": cfg.kalshi_series, "n_books": fp.n_books,
                     "sharp": fp.sharp_used,
                 }

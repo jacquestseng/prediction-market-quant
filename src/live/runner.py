@@ -2126,9 +2126,52 @@ class Runner:
                 extra={"error": f"{type(exc).__name__}: {exc}"},
             )
 
+        # Audit-67-followup: sports_model universe probe. Like weather, the
+        # head-to-head sports GAME/MATCH series (KXMLBGAME, KXNFLGAME, ...) are
+        # neither LIP-eligible nor FLB-allowlisted, so neither the LIP nor FLB
+        # scan subscribes them — and the sharp-odds prefetcher reads market_mids
+        # (subscribed only), so WITHOUT this probe the strategy never saw them
+        # (the "why only WNBA" bug: only WNBA happened to be reachable). We probe
+        # each modeled series by EXACT series_ticker (Kalshi's filter is
+        # exact-match) and subscribe its open, near-dated game markets.
+        sports_tickers: set[str] = set()
+        try:
+            if "sports_model" not in self._disabled_modules:
+                from src.strategies.sports_model import MODELED_SERIES
+                for series_prefix in MODELED_SERIES:
+                    try:
+                        markets_s, _ = await self.client.get_markets(
+                            status="open", limit=200, series_ticker=series_prefix,
+                        )
+                    except Exception:
+                        continue
+                    for m_obj in (markets_s or []):
+                        if not m_obj or not m_obj.ticker:
+                            continue
+                        # Near-dated only (settles within a week) so we don't
+                        # subscribe far-future fall listings (NFL in June).
+                        if m_obj.close_time is not None:
+                            dt = m_obj.close_time - now
+                            if dt < min_horizon or dt > timedelta(days=7):
+                                continue
+                        self._markets[m_obj.ticker] = m_obj
+                        sports_tickers.add(m_obj.ticker)
+                if sports_tickers:
+                    logger.info(
+                        "sports_universe_probed",
+                        extra={"n_series": len(MODELED_SERIES),
+                               "n_tickers": len(sports_tickers)},
+                    )
+        except Exception as exc:
+            logger.warning(
+                "sports_universe_probe_failed",
+                extra={"error": f"{type(exc).__name__}: {exc}"},
+            )
+
         # Final subscribe set = watchlist + position-held tickers
         # + tickers with resting orders (audit-44)
         # + weather_ensemble series probe (audit-50).
+        # + sports_model series probe (audit-67-followup).
         # Audit-22 C1: also DROP stale tickers — anything currently
         # subscribed that's neither in the new watchlist nor backing an
         # open position. Pre-fix add_tickers was append-only so the
@@ -2140,6 +2183,7 @@ class Runner:
             | position_tickers
             | outstanding_order_tickers
             | weather_tickers
+            | sports_tickers
         )
         keep = set(all_tickers)
         prior = list(self.ws.tickers)

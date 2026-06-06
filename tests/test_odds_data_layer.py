@@ -137,3 +137,42 @@ def test_consensus_clamp_and_min_books():
     assert fp is not None and fp.p_home == 0.98   # humility clamp
     # min_books gate
     assert consensus_fair(ev, min_books=5) is None
+
+
+# ---- budget / throttle guard (audit-67-followup) ----
+
+def test_provider_reserve_guard_blocks_when_low(tmp_path, monkeypatch):
+    """Once remaining ≤ reserve, get_events spends NO network call — it serves
+    the on-disk cache only (degrade to no-trade, never to overage)."""
+    monkeypatch.setenv("ODDS_API_KEY", "x")
+    monkeypatch.setenv("ODDS_MIN_REMAINING", "50")
+    prov = TheOddsAPIProvider()
+    # Redirect persistent state + cache into tmp.
+    prov.STATE_PATH = tmp_path / "state.json"
+    prov.CACHE_DIR = tmp_path / "cache"
+    prov._state = {"remaining": 10, "last_fetch": {}, "updated": None}  # below reserve
+    # No cache file → empty, but crucially NO network attempt (would raise w/o net).
+    assert prov.get_events("baseball_mlb") == []
+    assert prov._budget_ok() is False
+
+
+def test_provider_throttle_serves_cache(tmp_path, monkeypatch):
+    """Within the refetch window the provider serves cached events, no network."""
+    from datetime import datetime, timezone
+    monkeypatch.setenv("ODDS_API_KEY", "x")
+    monkeypatch.setenv("ODDS_REFETCH_MIN_SECONDS", "99999")
+    prov = TheOddsAPIProvider()
+    prov.STATE_PATH = tmp_path / "state.json"
+    prov.CACHE_DIR = tmp_path / "cache"
+    prov._state = {"remaining": 400, "last_fetch": {}, "updated": None}
+    fresh = datetime.now(timezone.utc).isoformat()
+    payload = [{"id": "e1", "sport_key": "baseball_mlb",
+                "commence_time": "2026-06-08T23:00:00Z",
+                "home_team": "Milwaukee Brewers", "away_team": "Athletics",
+                "bookmakers": [{"key": "pinnacle", "markets": [{"key": "h2h",
+                  "outcomes": [{"name": "Milwaukee Brewers", "price": 1.5},
+                               {"name": "Athletics", "price": 2.5}]}]}]}]
+    prov._write_cache("baseball_mlb", fresh, payload)
+    evs = prov.get_events("baseball_mlb")   # throttled → cache, no network
+    assert len(evs) == 1 and evs[0].home_team == "Milwaukee Brewers"
+    assert prov.fetched_at("baseball_mlb") == fresh
