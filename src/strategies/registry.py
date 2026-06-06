@@ -76,10 +76,11 @@ ALL_MANIFESTS: tuple[StrategyManifest, ...] = (
     FLB_RESIDUAL_MANIFEST,
     FLB_UNDERCONFIDENT_MANIFEST,
     WEATHER_ENSEMBLE_MANIFEST,
-    # Audit-66j B1: sports-outcome modeling engine (model-vs-market maker,
-    # Elo / chess first). Paper-gated via logs/module_modes.json; emits
-    # nothing until its per-ticker probs file is populated by a vetted
-    # source. Orthogonal to FLB (model-based vs model-free); FLB untouched.
+    # Audit-67: sports_model RE-TARGETED to the sharp-anchored sports MM (the
+    # decoded Reddit strategy) — fair value = de-vigged sharp consensus, maker
+    # quote on Kalshi/PM divergence, MAJOR sports (v1 WNBA). Re-enabled (was
+    # parked audit-66j chess); paper via module_modes; emits nothing until the
+    # odds prefetcher populates probs (ODDS_API_KEY). Orthogonal to FLB.
     SPORTS_MODEL_MANIFEST,
     MANIFEST_LEAD_LAG,
     MANIFEST_RETAIL_FADE,

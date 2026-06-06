@@ -501,19 +501,26 @@ def cmd_shadow_sweep(args) -> int:
 
 
 def cmd_sports_prefetch(args) -> int:
-    """Build the sports_model chess probs file from live events + ratings."""
-    from src.live.sports_prefetcher import prefetch_chess_probs, RATINGS_PATH
-    s = prefetch_chess_probs()
-    print(f"chess prefetch: events_seen={s['events_seen']} "
-          f"two_leg={s['two_leg_events']} rated_players={s['rated_players']} "
-          f"→ probs_written={s['probs_written']}")
-    unrated = s.get("unrated_codes", [])
-    if unrated:
-        print(f"  ACTIVATION CHECKLIST — {len(unrated)} live player code(s) need a "
-              f"rating in {RATINGS_PATH}:")
-        print(f"    {', '.join(unrated)}")
-        print("    Resolve each from the market title + a FIDE/Elo source, add "
-              "{\"<code>\": <elo>}, re-run. sports_model emits nothing until probs exist.")
+    """Build the sports_model fair-odds probs from live Kalshi events + sharp
+    bookmaker odds (audit-67). Read-only; needs ODDS_API_KEY in .env.master.
+    The runner also runs this on a loop."""
+    from src.live.sports_odds_prefetcher import (
+        prefetch_sports_probs, make_default_odds_provider,
+    )
+    prov = make_default_odds_provider()
+    has_key = getattr(prov, "has_key", True)
+    s = prefetch_sports_probs(odds_provider=prov)
+    print(f"sports odds prefetch: matched_events={s['matched_events']} "
+          f"unmatched={s['unmatched_events']} → probs_written={s['probs_written']}")
+    if not has_key:
+        print("  NOTE: no ODDS_API_KEY — add it to .env.master "
+              "(`addkey ODDS_API_KEY <key>`); sports_model emits nothing until "
+              "odds exist.")
+    if s.get("unmatched_examples"):
+        print("  UNMATCHED Kalshi events (verify/extend the alias maps in "
+              "src/data/odds/event_map.py from these real codes):")
+        for ex in s["unmatched_examples"]:
+            print(f"    {ex}")
     return 0
 
 

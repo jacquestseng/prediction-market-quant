@@ -812,6 +812,11 @@ class Runner:
     # trading watchlist. 30min × the 5-min price_history throttle = ~1 row/
     # market/sweep; 7-day retention bounds the size. Decoupled from trading.
     UNIVERSE_SWEEP_SECONDS = 30 * 60
+    # Audit-67: sharp-odds prefetch cadence for sports_model. 90 min is credit-
+    # conscious (the operator-flagged "don't exhaust external API credits"):
+    # 1 credit per league per refresh, and ONLY when matchable Kalshi games
+    # exist → ~16 calls/day/league, within The Odds API free tier (500/mo).
+    SPORTS_ODDS_REFRESH_SECONDS = 90 * 60
     # Audit-23.13: 60s → 15s → 10s. User reported the dashboard
     # lagging behind the Kalshi app on price updates. Combined with
     # /now refresh dropping 10s → 5s, end-to-end mid lag is now
@@ -1359,6 +1364,9 @@ class Runner:
                 ),
                 _supervised_loop(
                     "universe_sweep", self._universe_sweep_loop(),
+                ),
+                _supervised_loop(
+                    "sports_odds_prefetch", self._sports_odds_prefetch_loop(),
                 ),
             ]
             # Audit-50.2: weather_ensemble background prefetcher. Keeps
@@ -5371,6 +5379,37 @@ class Runner:
                 except Exception as exc:
                     logger.warning("universe_sweep_pm_failed",
                                    extra={"error": str(exc)})
+
+    async def _sports_odds_prefetch_loop(self) -> None:
+        """Audit-67: keep sports_model's fair-odds cache fresh. Pulls sharp
+        bookmaker odds, de-vigs the consensus, matches each live Kalshi sports
+        event, writes per-ticker fair P(yes) → probs.json. Credit-conscious:
+        only spends an API credit when a league has matchable Kalshi games, and
+        []-graceful with no ODDS_API_KEY (so it's a safe no-op until the operator
+        adds one). Offloaded to a thread (network + DB writes) so the event loop
+        stays responsive. Skipped entirely if sports_model is disabled."""
+        while not self._stop.is_set():
+            await asyncio.sleep(self.SPORTS_ODDS_REFRESH_SECONDS)
+            try:
+                from src.core.kill_criteria import load_disabled_modules
+                if "sports_model" in (load_disabled_modules() or {}):
+                    continue
+            except Exception:
+                pass
+            try:
+                from src.live.sports_odds_prefetcher import (
+                    prefetch_sports_probs, make_default_odds_provider,
+                )
+                prov = make_default_odds_provider()
+                s = await asyncio.get_event_loop().run_in_executor(
+                    None, lambda: prefetch_sports_probs(odds_provider=prov))
+                logger.info("sports_odds_prefetch_loop", extra={
+                    "matched": s.get("matched_events"),
+                    "unmatched": s.get("unmatched_events"),
+                    "probs": s.get("probs_written")})
+            except Exception as exc:
+                logger.warning("sports_odds_prefetch_failed",
+                               extra={"error": str(exc)})
 
     async def _flb_refresh_loop(self) -> None:
         """Re-scan the FLB watchlist hourly so settling-soon markets

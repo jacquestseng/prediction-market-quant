@@ -1,39 +1,31 @@
-"""Sports-outcome modeling engine (audit-66j B1) — a model-vs-market maker.
+"""Sharp-anchored sports market-maker (audit-67) — a model-vs-market maker whose
+"model" is the DE-VIGGED SHARP BOOKMAKER CONSENSUS.
 
-ORTHOGONAL to FLB. FLB is model-FREE: it harvests the favorite-longshot
-*bias* (buy the favorite, regardless of its true probability). This engine
-is model-BASED: it computes an INDEPENDENT win probability for a head-to-head
-market and makes a maker quote when the market price diverges from it — the
-"trust a sharp estimate as fair value" play (CLAUDE.md P3: "Sports: trust
-Pinnacle de-vig as fair value"). The two edges are uncorrelated; both can
-quote the same event, bounded by the per-event cap.
+ORTHOGONAL to FLB. FLB is model-FREE (harvests the favorite-longshot *bias*).
+This engine is model-BASED: the fair value is the sharp-consensus de-vigged
+probability (CLAUDE.md P3: "Sports: trust Pinnacle de-vig as fair value"), and it
+makes a maker quote when the Kalshi/PM price DIVERGES from it. This is the
+decoded operator-supplied Reddit strategy (notes/sharp_anchored_sports_mm_
+analysis_2026-06-06.md): use the sharp book as ground truth and harvest the
+prediction-market's deviation + the maker spread (+ LIP rebate) from uninformed
+retail flow. It does NOT try to out-forecast the sharp book — pure P1 EXECUTION
+edge. This RECONCILES the audit-66j niche-sports-FORECASTING rejection (which
+killed building your OWN model to beat the market on toxic niche sports); here we
+play MAJOR sports (clean flow) and USE the sharp consensus.
 
-First model: **Elo** (the canonical, best-validated head-to-head model; chess
-is its native domain), so v1 trades **KXCHESSMATCH** only. The probability is
-supplied per-ticker by a cache-only provider (`src/data/sports_model_probs.py`)
-— the same "strategy reads cache, a prefetcher fills it" architecture as
-weather. Until that probs file is populated by a vetted source, the strategy
-emits NOTHING (safe no-op). It is PAPER-gated from day one (manifest +
-logs/module_modes.json) and must clear the forward-test gate (P6.c: ≥30 settled
-paper fills with positive CLV) before it could ever go live.
+Pipeline: `src/data/odds/` (de-vig + provider + consensus) →
+`src/live/sports_odds_prefetcher.py` (match each Kalshi event to the odds event,
+write per-ticker fair P(yes) → probs.json with a freshness stamp) → THIS strategy
+reads the cache-only provider on the hot path (the weather pattern). Emits NOTHING
+until the prefetcher populates probs (needs ODDS_API_KEY). PAPER from day one;
+must clear the P6.c forward-test gate before live.
 
-Maker-only, hold-to-settlement, post-at-inside — the same execution posture
-as FLB/weather. NO taker paths.
-
-⚠️ PARKED (audit-66j systems audit, follow-up #6). The model-vs-market
-ARCHITECTURE here is sound and reusable, but its first TARGET — niche binary-
-sports outcome modeling — directly contradicts the project's own vetted
-rejection in notes/STRATEGY_STATUS.md (committed 2026-06-03): "any liquid niche
-line is already a de-vigged sharp-consensus mirror (beating it is the unsolved
-problem); where it's soft it's soft because of insider/match-fixing asymmetry
-running AGAINST an outsider model... Do NOT build." Chess does not escape that
-dilemma (liquid top-boards are efficiently priced; soft/obscure events are thin
-+ manipulable), and KXCHESSMATCH already OVERLAPS FLB's allowlist. So the
-manifest is default_enabled=False and NO FIDE/ratings feed is being built. The
-code is kept — clean, tested, paper-gated — as the seam for a FUTURE
-model-vs-market target that is genuinely model-beatable AND non-overlapping with
-FLB (none identified yet). Re-evaluate the TARGET before reactivating; the
-architecture needs no change. See notes/decisions.md (2026-06-05).
+WHY the simple gates select the right band (research): the edge lives in the
+medium-liquidity TAIL — NOT the liquid head (Kalshi often tracks/beats the sharp
+line there → edge≈0 → the EDGE_FLOOR naturally skips it) and NOT the too-thin
+tail (wide spread eats the edge → MAX_BOOK_SPREAD skips it). The STALENESS gate
+(a stale sharp line mid-game is worse than none) + maker-only + hold-to-settle +
+per-event cap complete the defenses. NO taker paths.
 """
 from __future__ import annotations
 
@@ -43,15 +35,29 @@ from typing import Iterable, Optional
 from src.core.domain import Market, OrderBookSnapshot, Signal
 from src.strategies.base import Strategy
 
-# Series this engine is allowed to model. Start with chess (Elo's native
-# domain, structurally a clean 2-player binary). Extend ONLY to head-to-head
-# series with a validated model + a populated probs file.
-MODELED_SERIES: tuple[str, ...] = ("KXCHESSMATCH",)
+
+def _modeled_series() -> tuple[str, ...]:
+    """Single source of truth — the configured sharp-odds leagues
+    (src/data/odds/event_map.LEAGUES). Add a league there → traded here."""
+    try:
+        from src.data.odds.event_map import LEAGUES
+        return tuple(cfg.kalshi_series for cfg in LEAGUES)
+    except Exception:
+        return ()
+
+
+MODELED_SERIES: tuple[str, ...] = _modeled_series()
 
 MIN_TICK = Decimal("0.01")
-# Edge floor (YES-axis): the model must beat the market mid by this much
-# before a maker quote is worth posting (covers maker risk + model error).
+# Edge floor (YES-axis): fair value must beat the market mid by this much before
+# a maker quote is worth posting (covers maker risk + adverse selection). 5% is
+# above the ~2-3% sharp-vs-market noise; tunable down once the forward test
+# confirms the edge (the maker also earns the spread + LIP on top).
 EDGE_FLOOR = Decimal("0.05")
+# Audit-67/#18 staleness gate: a fair prob older than this is NOT used (a stale
+# sharp line mid-game is worse than no line). 90 min covers a typical pre-game
+# refresh cadence; tighten for in-play.
+MAX_PROB_AGE_SECONDS = 90 * 60
 # Skip pathologically wide books — the mid is a phantom there (mirrors
 # weather's MAX_BOOK_SPREAD). Not a money gate (maker-only + hold-to-settle
 # + caps already protect), a mid-reliability gate.
@@ -86,9 +92,14 @@ class SportsModelStrategy(Strategy):
     ) -> Iterable[Signal]:
         if not self._is_modeled(market.ticker):
             return ()
-        # Model view for THIS market's YES leg. None → no view → no-op.
+        # Fair view for THIS market's YES leg — FRESH only (audit-67/#18
+        # staleness gate). None → no/stale view → no-op (safe).
         try:
-            p_yes = self._provider.prob_yes(market.ticker)
+            if hasattr(self._provider, "prob_yes_fresh"):
+                p_yes = self._provider.prob_yes_fresh(
+                    market.ticker, max_age_seconds=MAX_PROB_AGE_SECONDS)
+            else:
+                p_yes = self._provider.prob_yes(market.ticker)
         except Exception:
             p_yes = None
         if p_yes is None:
@@ -186,23 +197,24 @@ from src.core.strategy_manifest import StrategyManifest  # noqa: E402
 MANIFEST = StrategyManifest(
     module_id="sports_model",
     description=(
-        "Sports-outcome modeling engine — model-vs-market maker (audit-66j). "
-        "Computes an independent head-to-head win probability (Elo first; "
-        "chess KXCHESSMATCH only) and makes a maker quote when the market "
-        "diverges. Orthogonal to FLB (model-based vs model-free). PAPER until "
-        "the per-ticker probs file is populated by a vetted source AND the "
-        "forward-test gate clears."
+        "Sharp-anchored sports market-maker (audit-67) — the decoded Reddit "
+        "strategy. Fair value = de-vigged SHARP bookmaker consensus (P3); makes "
+        "a maker quote when Kalshi/PM diverges, harvesting the prediction-market "
+        "deviation + maker spread (+ LIP). MAJOR sports only (v1: WNBA). Pure "
+        "execution edge (does NOT out-forecast the sharp book) → reconciles the "
+        "niche-sports-forecasting rejection. PAPER until ODDS_API_KEY is set, the "
+        "prefetcher populates probs, AND the P6.c forward-test gate clears."
     ),
     venue_kind="kalshi",
     default_capital_allocation=0.05,
-    # Audit-66j (audit follow-up #6): PARKED — default_enabled=False. The
-    # model-vs-market architecture is sound but niche-sports modeling (chess)
-    # contradicts the vetted STRATEGY_STATUS.md rejection + overlaps FLB. Kept
-    # as a reusable seam for a future model-beatable, non-overlapping target;
-    # NOT pursued as chess. See the module docstring + notes/decisions.md.
-    default_enabled=False,
+    # Audit-67: RE-ENABLED (was parked audit-66j). The target is re-justified —
+    # sharp-anchored EXECUTION on major sports, not niche-sports forecasting (see
+    # notes/sharp_anchored_sports_mm_analysis_2026-06-06.md + STRATEGY_STATUS.md).
+    # Still PAPER via logs/module_modes.json + forward_test_gated; emits nothing
+    # until ODDS_API_KEY + the prefetcher populate probs.
+    default_enabled=True,
     backtest_supported=False,
-    kill_criterion_name=None,  # parked; add a criterion if ever reactivated
+    kill_criterion_name=None,  # add once it has a forward-test track record
     make=_make_sports_model,
 )
 

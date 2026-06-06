@@ -99,13 +99,17 @@ def _run(strat, snap, mkt):
     return list(asyncio.run(strat.on_orderbook(snap, mkt)))
 
 
-T = "KXCHESSMATCH-26JUN02AFIRGDOM-AFIR"
+# Audit-67: the strategy now targets the sharp-odds leagues (WNBA in v1), not
+# chess. The signal LOGIC tests below are unchanged in intent — only the ticker
+# (must be a MODELED_SERIES) changes. The stub provides prob_yes; the strategy
+# falls back to it when prob_yes_fresh is absent.
+T = "KXWNBAGAME-26JUN07SEADAL-SEA"
 
 
 def test_model_yes_underpriced_buys_yes_maker():
     # book mid 0.55; model p_yes 0.80 → YES underpriced by 0.25 → BUY YES @ bid+1
     strat = SportsModelStrategy(prob_provider=_StubProvider({T: 0.80}))
-    sig = _run(strat, _snap(T, "0.54", "0.44"), _mkt(T, "KXCHESSMATCH"))
+    sig = _run(strat, _snap(T, "0.54", "0.44"), _mkt(T, "KXWNBAGAME"))
     assert len(sig) == 1
     assert sig[0].side == "yes" and sig[0].action == "buy"
     assert sig[0].fair_value == Decimal("0.55")  # 0.54 bid + 1 tick
@@ -114,7 +118,7 @@ def test_model_yes_underpriced_buys_yes_maker():
 def test_model_yes_overpriced_buys_no_maker():
     # same book (mid 0.55); model p_yes 0.20 → NO favorite underpriced → BUY NO
     strat = SportsModelStrategy(prob_provider=_StubProvider({T: 0.20}))
-    sig = _run(strat, _snap(T, "0.54", "0.44"), _mkt(T, "KXCHESSMATCH"))
+    sig = _run(strat, _snap(T, "0.54", "0.44"), _mkt(T, "KXWNBAGAME"))
     assert len(sig) == 1
     assert sig[0].side == "no" and sig[0].action == "buy"
     assert sig[0].fair_value == Decimal("0.45")  # 0.44 no_bid + 1 tick
@@ -123,13 +127,13 @@ def test_model_yes_overpriced_buys_no_maker():
 def test_does_not_back_model_longshot():
     # model p_yes 0.30 underpriced vs mid 0.10, BUT 0.30 < 0.5 → don't back longshot
     strat = SportsModelStrategy(prob_provider=_StubProvider({T: 0.30}))
-    sig = _run(strat, _snap(T, "0.09", "0.89"), _mkt(T, "KXCHESSMATCH"))
+    sig = _run(strat, _snap(T, "0.09", "0.89"), _mkt(T, "KXWNBAGAME"))
     assert sig == []
 
 
 def test_no_signal_without_model_view():
     strat = SportsModelStrategy(prob_provider=_StubProvider({}))  # empty → None
-    sig = _run(strat, _snap(T, "0.54", "0.44"), _mkt(T, "KXCHESSMATCH"))
+    sig = _run(strat, _snap(T, "0.54", "0.44"), _mkt(T, "KXWNBAGAME"))
     assert sig == []
 
 
@@ -144,7 +148,7 @@ def test_no_signal_on_unmodeled_series():
 def test_no_signal_when_edge_below_floor():
     # model 0.57 vs mid 0.55 → 0.02 edge < 0.05 floor
     strat = SportsModelStrategy(prob_provider=_StubProvider({T: 0.57}))
-    sig = _run(strat, _snap(T, "0.54", "0.44"), _mkt(T, "KXCHESSMATCH"))
+    sig = _run(strat, _snap(T, "0.54", "0.44"), _mkt(T, "KXWNBAGAME"))
     assert sig == []
 
 

@@ -481,3 +481,21 @@ reactivation; the architecture needs no change. Lesson logged: reconcile a new
 strategy against STRATEGY_STATUS.md BEFORE building. The next build is A3-PM
 (verified-binary PM sports for FLB-on-PM forward-test volume) and the observe-only
 universe broadening the shadow-promotion pipeline depends on — NOT the chess feed.
+
+## 2026-06-06 — sharp-anchored sports MM BUILT (audit-67), re-targets sports_model
+DECISION: build the decoded Reddit strategy (Pinnacle-de-vig sharp consensus as
+fair value → maker on Kalshi/PM divergence) by RE-TARGETING the parked sports_model
+architecture from chess/Elo to sharp-odds MAJOR sports. Justified: it's EXECUTION
+(P1) using the sharp book, not FORECASTING niche sports (the rejected thing) —
+notes/sharp_anchored_sports_mm_analysis_2026-06-06.md. Built in 4 tested layers
+(src/data/odds/{devig,provider,fair_value,event_map} → src/live/sports_odds_prefetcher
+→ re-targeted src/strategies/sports_model). v1 = WNBA (only clean/major/in-season/
+mappable Kalshi head-to-head right now; major US pro game-winners not currently
+listed; tennis lower-tier/integrity-risk; NCAA custom codes). Event mapping is
+SAFE-ON-MISS (alias/date mismatch → no trade, not a bad trade). LIVE-VALIDATED:
+ODDS_API_KEY already present; matched real WNBA WSH@ATL (sharp ATL 0.801 vs market
+0.78). Re-enabled (default_enabled=True) but PAPER (module_modes) + forward_test_gated.
+Removed the superseded chess prefetcher (src/live/sports_prefetcher.py + test).
+Runner runs the odds prefetch every 90 min (credit-conscious). NEXT: let the paper
+forward-test accrue; verify the 6 best-guess WNBA codes; extend leagues as they list;
+relax REQUIRE_MODEL_FAVORITE + tune EDGE_FLOOR after the edge is confirmed; add PM.
