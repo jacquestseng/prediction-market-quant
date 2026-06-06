@@ -1,29 +1,20 @@
-"""Per-ticker model-probability provider for the sports-outcome modeling
-engine (audit-66j B1).
+"""Per-ticker fair-probability provider for the sharp-anchored sports MM
+(`sports_model`). Audit-66j (provider) → audit-67 (re-targeted to sharp odds).
 
-The `sports_model` strategy is model-AGNOSTIC: it consumes a per-ticker
-P(YES wins) from a provider and trades the maker edge vs the market. WHERE
-that probability comes from (Elo, a sharp-book de-vig per CLAUDE.md P3, a
-stats model) lives HERE, off the strategy hot path — exactly the weather
-pattern (the prefetcher computes the forecast; the strategy reads cache).
+The strategy is source-AGNOSTIC: it consumes a per-ticker P(YES wins) from this
+cache-only provider and trades the maker edge vs the market. WHERE that
+probability comes from — the de-vigged sharp bookmaker consensus — lives in
+`src/data/odds/` + `src/live/sports_odds_prefetcher.py`, off the hot path (the
+weather/prefetcher pattern). This file is just the cache reader:
 
-v1 ships:
-  - `elo_win_prob` — the canonical Elo win-probability math (Elo 1978),
-    the first and best-validated head-to-head model (chess is its native
-    domain). Pure + unit-tested.
-  - `FileModelProbProvider` — a cache-only file reader (`data/sports_model/
-    probs.json` = {market_ticker: p_yes}). Returns None when a ticker is
-    absent so the strategy safely no-ops. No network on the hot path.
-  - `build_chess_probs_from_ratings` — offline helper that turns a
-    {player_code: elo} ratings map + the live (event → 2 player legs)
-    structure into a {ticker: p_yes} file. This is the seam a future
-    chess prefetcher (FIDE feed → ratings → probs) plugs into; kept out
-    of the strategy so a fragile name-resolution step can never block or
-    mis-fire a live order path.
+  - `FileModelProbProvider` — reads `data/sports_model/probs.json`. Supports
+    {ticker: p_yes} AND {ticker: {p_yes, as_of}} (freshness). `prob_yes` (bare)
+    + `prob_yes_fresh(max_age)` (audit-67 staleness gate). Humility clamp
+    [0.02, 0.98]. Returns None when absent so the strategy safely no-ops.
 
-DISCIPLINE: a model probability must be validated against REALIZED
-settlement before it earns live capital (the forward-test gate). Until the
-probs file is populated by a vetted source, the strategy emits nothing.
+DISCIPLINE: a fair probability must be validated against REALIZED settlement
+before it earns live capital (the P6.c forward-test gate). Until the prefetcher
+populates probs (needs ODDS_API_KEY), the strategy emits nothing.
 """
 from __future__ import annotations
 
@@ -34,26 +25,6 @@ from typing import Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PROBS_PATH = PROJECT_ROOT / "data" / "sports_model" / "probs.json"
-
-
-def elo_win_prob(rating_a: float, rating_b: float) -> float:
-    """P(player A beats player B) under the Elo model (Elo 1978).
-
-        P(A) = 1 / (1 + 10**((Rb - Ra) / 400))
-
-    The canonical head-to-head win-probability formula and the native
-    model for chess. Symmetric: elo_win_prob(b, a) == 1 - elo_win_prob(a, b).
-    Returns a probability in (0, 1).
-
-    DRAW-BLIND (audit follow-up #17): this assumes a DECISIVE settlement (no
-    draw) — valid for KXCHESSMATCH tiebreak-resolved 2-leg markets, NOT for a
-    single classical game or any draw-possible head-to-head. The
-    `build_chess_probs_from_ratings` len(legs)==2 guard rejects 3-way TIE
-    markets, but NOT a 2-leg market whose event can still draw. Extending
-    MODELED_SERIES to a draw-possible series requires a draw-adjusted Elo —
-    mirror the audit-61 "verify draw-free 2-leg structure before adding" rule.
-    """
-    return 1.0 / (1.0 + 10.0 ** ((rating_b - rating_a) / 400.0))
 
 
 class ModelProbProvider(ABC):
@@ -148,41 +119,13 @@ class FileModelProbProvider(ModelProbProvider):
         return self._clamped(p)
 
 
-def build_chess_probs_from_ratings(
-    *, events_to_legs: dict[str, dict[str, str]],
-    ratings: dict[str, float],
-) -> dict[str, float]:
-    """Offline builder: turn {event_ticker: {leg_code: full_market_ticker}}
-    + {player_code: elo} into {market_ticker: p_yes} via Elo.
-
-    For a 2-leg event {A: tickerA, B: tickerB}, tickerA's YES settles iff
-    player A wins, so p_yes(tickerA) = elo_win_prob(elo_A, elo_B). Events
-    that aren't exactly 2-leg, or where either player's rating is missing,
-    are skipped (no fabricated probabilities). The seam a chess prefetcher
-    plugs into; NOT called on the strategy hot path.
-    """
-    out: dict[str, float] = {}
-    for _event, legs in events_to_legs.items():
-        if len(legs) != 2:
-            continue
-        (code_a, tkr_a), (code_b, tkr_b) = list(legs.items())
-        ra, rb = ratings.get(code_a), ratings.get(code_b)
-        if ra is None or rb is None:
-            continue
-        out[tkr_a] = elo_win_prob(ra, rb)
-        out[tkr_b] = elo_win_prob(rb, ra)
-    return out
-
-
 def make_default_provider() -> ModelProbProvider:
     return FileModelProbProvider()
 
 
 __all__ = [
-    "elo_win_prob",
     "ModelProbProvider",
     "FileModelProbProvider",
-    "build_chess_probs_from_ratings",
     "make_default_provider",
     "DEFAULT_PROBS_PATH",
 ]

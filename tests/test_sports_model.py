@@ -19,51 +19,23 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from src.core.domain import Market, OrderBookSnapshot
-from src.data.sports_model_probs import (
-    elo_win_prob, FileModelProbProvider, build_chess_probs_from_ratings,
-)
+from src.data.sports_model_probs import FileModelProbProvider
 from src.strategies.sports_model import SportsModelStrategy
-
-
-# ---- Elo math ----
-
-def test_elo_win_prob_math():
-    assert abs(elo_win_prob(1500, 1500) - 0.5) < 1e-9       # equal → 50%
-    # +400 Elo → ~90.9% (the canonical Elo benchmark)
-    assert abs(elo_win_prob(1900, 1500) - 0.9090909) < 1e-4
-    # symmetric
-    assert abs(elo_win_prob(1700, 1500) + elo_win_prob(1500, 1700) - 1.0) < 1e-9
 
 
 def test_file_prob_provider(tmp_path):
     p = tmp_path / "probs.json"
     prov = FileModelProbProvider(path=p)
-    assert prov.prob_yes("KXCHESSMATCH-X-A") is None       # no file → None
+    assert prov.prob_yes("KXWNBAGAME-X-A") is None         # no file → None
     p.write_text(json.dumps({
-        "KXCHESSMATCH-X-A": 0.73,
-        "KXCHESSMATCH-X-B": 1.5,    # out of range → clamped to ceil
+        "KXWNBAGAME-X-A": 0.73,
+        "KXWNBAGAME-X-B": 1.5,      # out of range → clamped to ceil
         "bad": "nope",              # unparseable → dropped
     }), encoding="utf-8")
-    assert abs(prov.prob_yes("KXCHESSMATCH-X-A") - 0.73) < 1e-9
-    assert prov.prob_yes("KXCHESSMATCH-X-B") == FileModelProbProvider.PROB_CEIL
+    assert abs(prov.prob_yes("KXWNBAGAME-X-A") - 0.73) < 1e-9
+    assert prov.prob_yes("KXWNBAGAME-X-B") == FileModelProbProvider.PROB_CEIL
     assert prov.prob_yes("bad") is None
     assert prov.prob_yes("absent") is None
-
-
-def test_build_chess_probs_from_ratings():
-    events = {
-        "EVT1": {"AAA": "KXCHESSMATCH-EVT1-AAA", "BBB": "KXCHESSMATCH-EVT1-BBB"},
-        "EVT2": {"CCC": "KXCHESSMATCH-EVT2-CCC", "DDD": "KXCHESSMATCH-EVT2-DDD"},
-        "EVT3-3way": {"E": "t1", "F": "t2", "G": "t3"},  # not 2-leg → skipped
-    }
-    ratings = {"AAA": 1900, "BBB": 1500, "CCC": 1600}  # DDD missing
-    out = build_chess_probs_from_ratings(events_to_legs=events, ratings=ratings)
-    # EVT1 both rated → both legs present, complementary
-    assert abs(out["KXCHESSMATCH-EVT1-AAA"] - 0.9090909) < 1e-4
-    assert abs(out["KXCHESSMATCH-EVT1-AAA"] + out["KXCHESSMATCH-EVT1-BBB"] - 1.0) < 1e-9
-    # EVT2 missing a rating → skipped; EVT3 not 2-leg → skipped
-    assert not any(k.startswith("KXCHESSMATCH-EVT2") for k in out)
-    assert "t1" not in out
 
 
 # ---- Strategy signal logic ----

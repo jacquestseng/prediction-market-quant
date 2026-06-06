@@ -506,16 +506,30 @@ load-bearing for any LIP-related work).
     Logs unmatched events (the alias-map discovery loop).
   - **Strategy** — `sports_model` RE-TARGETED (chess→sharp odds) + RE-ENABLED
     (was parked audit-66j); MODELED_SERIES from the league config; `prob_yes_fresh`
-    90-min staleness gate; EDGE_FLOOR 5¢ + MAX_BOOK_SPREAD select the
-    medium-liquidity TAIL (the liquid head ≈ sharp → no edge; the thin tail →
-    spread eats it). Runner runs the prefetch every 90 min (credit-conscious).
-  - **LIVE-VALIDATED end-to-end**: `ODDS_API_KEY` already present; the prefetch
-    matched a real WNBA WSH@ATL — sharp **ATL 0.801** (2 sharp books) vs market
-    **0.78** = 2.1¢ (below the 5¢ floor → correctly no-trade; the head market is
-    efficient, the edge is the tail). Removed the superseded chess prefetcher.
-  - NEXT: let the paper forward-test accrue; verify the 6 best-guess WNBA codes;
-    extend leagues as they list; tune EDGE_FLOOR / relax REQUIRE_MODEL_FAVORITE
-    after the edge is confirmed; add PM. `pmq restart` loads it.
+    90-min staleness gate; **BIDIRECTIONAL** (back either underpriced side, skip
+    deep longshots `MIN_SIDE_PROB=0.15`); EDGE_FLOOR **4¢** + MAX_BOOK_SPREAD
+    select the medium-liquidity TAIL (the liquid head ≈ sharp → no edge; the thin
+    tail → spread eats it). Runner runs the prefetch every 90 min.
+  - **LIVE-VALIDATED end-to-end**: `ODDS_API_KEY` present; the prefetch matched a
+    real WNBA WSH@ATL — sharp **ATL 0.801** (2 sharp books) vs market **0.78** =
+    2.1¢ (below the 4¢ floor → correctly no-trade; the head market is efficient,
+    the edge is the tail). Removed the superseded chess prefetcher + dead Elo code.
+  - **AUDIT FOLLOW-ONS (the "why only WNBA" answer + scope fix)**: the full
+    12k-market sweep shows **Kalshi is the bottleneck, not the odds** — it doesn't
+    list MLB/NBA/NHL/NFL game-winners; PM's 2-leg events are mostly POLITICS;
+    Kalshi's real head-to-head universe is **TENNIS** (~1,900 mkts) + thin clean
+    WNBA/NCAA/boxing. **Added ATP/WTA MAIN tennis** via an AUTO-MAPPER (Kalshi
+    code = first-3-of-surname, VERIFIED Cobolli→COB / Zverev→ZVE) — The Odds API's
+    per-tournament keys (`active_sport_keys`) auto-EXCLUDE the integrity-risk
+    ITF/Challenger tiers (the toxic volume we won't take). **CREDIT-CONSCIOUS**:
+    odds are fetched only for a league with an UPCOMING game (date ≥ today) →
+    most of the day = 0 calls (the operator's "don't exhaust credits"). Edge vs
+    the Reddit user: SAME sharp-anchored maker edge on the CLEAN subset — narrower
+    (no integrity-toxic lower tiers), safer (safe-on-miss + freshness + LIP).
+    Audit: `notes/sharp_sports_mm_audit_2026-06-06.md`. **993 passing.**
+  - NEXT: let the paper forward-test accrue; read the `sports_fair_odds` premise
+    validation; verify the 6 best-guess WNBA codes; tune EDGE_FLOOR after CLV;
+    add PM. Do NOT add ITF/Challenger (integrity). `pmq restart` loads it.
 
 - **audit-66j (2026-06-05)** — FLB health review + kill-criteria allowed-universe
   fix + benign-rejection log hygiene, then a multi-part build session.

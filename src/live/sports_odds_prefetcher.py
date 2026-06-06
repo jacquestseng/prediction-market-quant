@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -103,10 +103,19 @@ def prefetch_sports_probs(
     matched = unmatched = 0
     unmatched_examples: list[str] = []
 
+    today = datetime.now(timezone.utc).date()
     for cfg in LEAGUES:
         kalshi_events = _kalshi_events_for(cfg.kalshi_series)
+        # CREDIT-CONSCIOUS (the operator's "don't exhaust credits"): only keep
+        # UPCOMING events (today or future) and spend an odds credit only if some
+        # remain. Past/settled games never need odds — this caps usage to the
+        # leagues with games imminent (most of the day = 0 calls).
+        kalshi_events = {
+            e: legs for e, legs in kalshi_events.items()
+            if (parse_kalshi_event_date(e) or date(1970, 1, 1)) >= today
+        }
         if not kalshi_events:
-            continue  # no Kalshi games → spend NO odds credit (credit-conscious)
+            continue
         # Resolve the odds sport keys: explicit, plus dynamic tournament
         # discovery for tennis (the keys are per-tournament).
         sport_keys = list(cfg.sport_keys)
