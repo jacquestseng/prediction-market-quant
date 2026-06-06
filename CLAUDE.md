@@ -481,8 +481,29 @@ load-bearing for any LIP-related work).
 ### Recent audits (most recent first)
 
 - **audit-66j (2026-06-05)** — FLB health review + kill-criteria allowed-universe
-  fix + benign-rejection log hygiene. **940 passing** (+2 regression); FLB
-  backtest byte-identical; FLB stays live, weather paper. No money-path change.
+  fix + benign-rejection log hygiene, then a multi-part build session.
+  **959 passing**; FLB backtest byte-identical throughout; FLB live, weather
+  paper. The session also shipped (all committed, FLB money-path untouched):
+  - **D2** — FLB health metrics (Sortino/hit/ann-ret) now computed on the
+    ALLOWLISTED universe across ALL surfaces (`metrics_io.restrict_to_health_universe`
+    at the 5 compute_metrics sites: STATE.md, dashboard /strategies + /performance,
+    daily+weekly reports) — killed the −110974% ann-ret artifact (now hit 0.89);
+    money/equity surfaces stay full-history.
+  - **A3** — FLB allowlist consistency audit (`notes/flb_allowlist_audit_2026-06-05.md`):
+    verified every series against live market_mids leg structure + a leg-sum
+    classifier. SOUND. Mention markets = INDEPENDENT binaries (sum>>1, not the
+    soccer leak). KXHOUSERACE has rare 3-way races but KEPT (band self-protects +
+    research; `notes/decisions.md`). NO clean thin-sports adds available now.
+  - **B1** — `sports_model` engine (PAPER): model-vs-market maker (Elo/chess),
+    orthogonal to FLB. `src/strategies/sports_model.py` + `src/data/sports_model_probs.py`
+    + `src/live/sports_prefetcher.py` (`pmq sports-prefetch`). Emits nothing until
+    `data/sports_model/chess_ratings.json` is populated. Wired via audit-24 P3.
+  - **Decay + segmentation tooling:** `pmq flb-health` (per-series CLV + weekly
+    decay slope — FLB STABLE/UP, edge in thin sports, KXBOXING flagged NEG) +
+    `pmq flb-shadow` (segments FLB's real fills by universe/domain/TTR/band with
+    market-clustered significance + a Bonferroni-style promotion screen — 0
+    candidates). `src/research/{flb_shadow,price_dynamics}.py`.
+  - Plan of record: `notes/NEXT_STEPS_2026-06-05.md` (4+ threads).
   - **FLB is healthy on its real universe.** Statistical review of 191 settled
     live fills: the headline −$33.68 / −3.02 Sortino is ENTIRELY the now-excluded
     historical leak (−$96.86 on golf/spot-ladder/3-way-soccer/WTA series the

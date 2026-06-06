@@ -448,3 +448,20 @@ RE-ENABLE CRITERIA: a VALIDATED calibration breakthrough (a settlement-aligned
 datum like ASOS DSM/CF6 + NBM anchor that yields a non-flat reliability curve and
 positive settled CLV over ≥10 days). Not before. Cross-venue/lip_mm stay disabled
 as-is. FLB live + flb_underconfident paper untouched.
+
+## 2026-06-05 — KXHOUSERACE kept live (audit-66j A3)
+DECISION: KEEP KXHOUSERACE on the FLB live allowlist (operator delegated the
+call). Data: FLB has **0 fills / 0 orders** on it (never actually traded — sparse,
+mostly Nov-settling), so no direct evidence. Kept on RESEARCH + STRUCTURE:
+(1) Le 2026 makes politics FLB's STRONGEST domain — D-vs-R favorites are the
+canonical favorite-longshot, the highest-confidence prior in the thesis;
+(2) the audit-66j finding that a few races are 3-way (D/R/third-party, e.g. CA06
+D 0.93 / 5% third) is immaterial — the [0.75,0.97] band self-protects (a leg
+reaches 0.75+ only when the race is effectively binary; a genuinely-contested
+3-way never enters) and the third party (~5%) is negligible vs a soccer draw's
+structural ~25%; (3) per-event cap bounds any loss. Demoting would drop FLB's
+only live politics exposure on zero contrary evidence against the strongest prior.
+EXCLUSION TRIGGER (the "test it" the operator asked for): it is tracked in
+`pmq flb-shadow` / `flb-health`; EXCLUDE if net-negative over >=8 settled
+KXHOUSERACE markets, or if a third-party House win against a >=0.75 favorite
+ever occurs. Until then it stays live + monitored.
