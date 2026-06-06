@@ -66,7 +66,14 @@ def test_prefetch_assigns_correct_per_leg_fair_prob(tmp_path):
     fp = FileModelProbProvider(path=probs_path)
     assert abs(fp.prob_yes(_SEA) - 0.625) < 1e-3
     assert abs(fp.prob_yes_fresh(_SEA, max_age_seconds=3600) - 0.625) < 1e-3
-    assert fp.prob_yes_fresh(_SEA, max_age_seconds=0) is None   # stale gate fires
+
+    # Staleness gate (deterministic: an explicitly-old as_of, not now()).
+    probs_path.write_text(json.dumps({
+        _SEA: {"p_yes": 0.625, "as_of": "2020-01-01T00:00:00+00:00"}}),
+        encoding="utf-8")
+    stale = FileModelProbProvider(path=probs_path)
+    assert stale.prob_yes_fresh(_SEA, max_age_seconds=3600) is None
+    assert abs(stale.prob_yes(_SEA) - 0.625) < 1e-3   # non-fresh accessor still reads
 
     # Audit table populated.
     with db.cursor() as c:
