@@ -14,7 +14,8 @@ if PROJECT_ROOT not in sys.path:
 
 from src.data.odds.provider import OddsEvent, BookOdds
 from src.data.odds.event_map import (
-    parse_kalshi_event_date, match_event, code_to_team, league_for_ticker, _WNBA,
+    parse_kalshi_event_date, match_event, league_for_ticker, _WNBA, _ATP,
+    _surname_code,
 )
 
 
@@ -72,6 +73,38 @@ def test_no_match_on_far_date():
                        cfg=_WNBA) is None
 
 
-def test_code_to_team_reverse():
-    assert code_to_team("SEA", _WNBA) == "Seattle Storm"
-    assert code_to_team("ZZZ", _WNBA) is None
+def test_team_to_code_dict():
+    assert _WNBA.team_to_code("Seattle Storm") == "SEA"
+    assert _WNBA.team_to_code("Unknown") is None
+
+
+# ---- tennis auto-mapper (surname-first-3) ----
+
+def test_surname_code_rule():
+    assert _surname_code("Flavio Cobolli") == "COB"     # VERIFIED real case
+    assert _surname_code("Alexander Zverev") == "ZVE"
+    assert _surname_code("Carlos Alcaraz") == "ALC"
+    assert _surname_code("X") is None                   # too short
+
+
+def _atp_ev(home, away, commence="2026-06-07T11:00:00Z", eid="t"):
+    return OddsEvent(event_id=eid, sport_key="tennis_atp_french_open",
+                     commence_time=commence, home_team=home, away_team=away,
+                     books=(BookOdds("pinnacle", {home: 1.4, away: 3.0}),))
+
+
+def test_tennis_auto_mapper_match():
+    odds = [_atp_ev("Flavio Cobolli", "Alexander Zverev")]
+    m = match_event(kalshi_codes=frozenset({"COB", "ZVE"}),
+                    kalshi_date=date(2026, 6, 7), odds_events=odds, cfg=_ATP)
+    assert m is not None and m.home_team == "Flavio Cobolli"
+    assert _ATP.team_to_code(m.home_team) == "COB"
+
+
+def test_match_event_ambiguous_returns_none():
+    # Two odds events resolve to the SAME codes+date → ambiguous → skip (safe).
+    odds = [_atp_ev("Flavio Cobolli", "Alexander Zverev", eid="a"),
+            _atp_ev("Flavio Cobb", "Alex Zverev", eid="b")]  # both → {COB,ZVE}
+    assert match_event(kalshi_codes=frozenset({"COB", "ZVE"}),
+                       kalshi_date=date(2026, 6, 7), odds_events=odds,
+                       cfg=_ATP) is None

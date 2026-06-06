@@ -56,6 +56,13 @@ class OddsProvider(ABC):
         """Upcoming events for a sport with their per-book h2h decimal odds."""
         raise NotImplementedError
 
+    def active_sport_keys(self, prefix: str) -> list[str]:
+        """Active sport keys starting with ``prefix`` — for dynamic tournament
+        discovery (tennis: 'tennis_atp_' → the in-progress tournaments). Default
+        returns [] (a provider that can't enumerate just relies on explicit
+        sport_keys)."""
+        return []
+
 
 def _parse_event_payload(ev: dict) -> Optional[OddsEvent]:
     """Parse one The-Odds-API-shaped event dict → OddsEvent. Tolerant: skips
@@ -106,18 +113,24 @@ class FileOddsProvider(OddsProvider):
     def __init__(self, path: Path) -> None:
         self._path = Path(path)
 
-    def get_events(self, sport_key: str) -> list[OddsEvent]:
+    def _load(self) -> dict:
         try:
             raw = json.loads(self._path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            return []
-        payloads = raw.get(sport_key) if isinstance(raw, dict) else raw
+            return {}
+        return raw if isinstance(raw, dict) else {"_": raw}
+
+    def get_events(self, sport_key: str) -> list[OddsEvent]:
+        payloads = self._load().get(sport_key)
         out = []
         for ev in payloads or []:
             parsed = _parse_event_payload(ev)
             if parsed is not None:
                 out.append(parsed)
         return out
+
+    def active_sport_keys(self, prefix: str) -> list[str]:
+        return [k for k in self._load() if k.startswith(prefix)]
 
 
 class TheOddsAPIProvider(OddsProvider):
@@ -137,6 +150,22 @@ class TheOddsAPIProvider(OddsProvider):
     @property
     def has_key(self) -> bool:
         return bool(self._key)
+
+    def active_sport_keys(self, prefix: str) -> list[str]:
+        """List active sport keys (1 credit). Used for tennis tournament
+        discovery (the keys are per-tournament)."""
+        if not self._key:
+            return []
+        import httpx
+        try:
+            with httpx.Client(timeout=self._timeout) as c:
+                r = c.get(f"{self.BASE}/sports", params={"apiKey": self._key})
+            if r.status_code != 200:
+                return []
+            return [s["key"] for s in r.json()
+                    if s.get("active") and str(s.get("key", "")).startswith(prefix)]
+        except Exception:
+            return []
 
     def get_events(self, sport_key: str) -> list[OddsEvent]:
         if not self._key:

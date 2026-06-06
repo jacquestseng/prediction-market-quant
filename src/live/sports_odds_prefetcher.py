@@ -30,7 +30,7 @@ from typing import Optional
 from src.core import db
 from src.core.logging import get_logger
 from src.data.odds.event_map import (
-    LEAGUES, parse_kalshi_event_date, match_event, code_to_team,
+    LEAGUES, parse_kalshi_event_date, match_event,
 )
 from src.data.odds.fair_value import consensus_fair
 from src.data.odds.provider import OddsProvider
@@ -106,13 +106,22 @@ def prefetch_sports_probs(
     for cfg in LEAGUES:
         kalshi_events = _kalshi_events_for(cfg.kalshi_series)
         if not kalshi_events:
-            continue
-        try:
-            odds_events = odds_provider.get_events(cfg.odds_sport_key)
-        except Exception as exc:
-            logger.warning("sports_prefetch_odds_failed",
-                           extra={"sport": cfg.odds_sport_key, "error": str(exc)})
-            odds_events = []
+            continue  # no Kalshi games → spend NO odds credit (credit-conscious)
+        # Resolve the odds sport keys: explicit, plus dynamic tournament
+        # discovery for tennis (the keys are per-tournament).
+        sport_keys = list(cfg.sport_keys)
+        if cfg.sport_key_prefix:
+            try:
+                sport_keys += odds_provider.active_sport_keys(cfg.sport_key_prefix)
+            except Exception:
+                pass
+        odds_events = []
+        for sk in sport_keys:
+            try:
+                odds_events += odds_provider.get_events(sk)
+            except Exception as exc:
+                logger.warning("sports_prefetch_odds_failed",
+                               extra={"sport": sk, "error": str(exc)})
         if not odds_events:
             continue
         for event, legs in kalshi_events.items():
@@ -132,10 +141,9 @@ def prefetch_sports_probs(
                 continue
             matched += 1
             for code, (ticker, mid) in legs.items():
-                team = code_to_team(code, cfg)
-                if team == m.home_team:
+                if cfg.team_to_code(m.home_team) == code:
                     p_yes = fp.p_home
-                elif team == m.away_team:
+                elif cfg.team_to_code(m.away_team) == code:
                     p_yes = fp.p_away
                 else:
                     continue

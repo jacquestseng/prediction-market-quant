@@ -124,10 +124,18 @@ def test_model_yes_overpriced_buys_no_maker():
     assert sig[0].fair_value == Decimal("0.45")  # 0.44 no_bid + 1 tick
 
 
-def test_does_not_back_model_longshot():
-    # model p_yes 0.30 underpriced vs mid 0.10, BUT 0.30 < 0.5 → don't back longshot
+def test_backs_underpriced_longshot_above_floor():
+    # Audit-67 bidirectional: model p_yes 0.30 underpriced vs mid 0.10 → BUY YES
+    # (0.30 >= MIN_SIDE_PROB 0.15). Captures both-side mispricing.
     strat = SportsModelStrategy(prob_provider=_StubProvider({T: 0.30}))
-    sig = _run(strat, _snap(T, "0.09", "0.89"), _mkt(T, "KXWNBAGAME"))
+    sig = _run(strat, _snap(T, "0.09", "0.85"), _mkt(T, "KXWNBAGAME"))
+    assert len(sig) == 1 and sig[0].side == "yes"
+
+
+def test_skips_deep_longshot():
+    # model p_yes 0.10 < MIN_SIDE_PROB 0.15 → skip even though underpriced.
+    strat = SportsModelStrategy(prob_provider=_StubProvider({T: 0.10}))
+    sig = _run(strat, _snap(T, "0.03", "0.95"), _mkt(T, "KXWNBAGAME"))
     assert sig == []
 
 
@@ -138,10 +146,10 @@ def test_no_signal_without_model_view():
 
 
 def test_no_signal_on_unmodeled_series():
-    # ATP is FLB's, not modeled here
-    t = "KXATPMATCH-26JUN-ABC"
+    # KXNCAABBGAME is not in the league config (deferred) → not modeled here.
+    t = "KXNCAABBGAME-26JUN-ABC"
     strat = SportsModelStrategy(prob_provider=_StubProvider({t: 0.90}))
-    sig = _run(strat, _snap(t, "0.54", "0.44"), _mkt(t, "KXATPMATCH"))
+    sig = _run(strat, _snap(t, "0.54", "0.44"), _mkt(t, "KXNCAABBGAME"))
     assert sig == []
 
 

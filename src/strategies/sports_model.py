@@ -49,11 +49,18 @@ def _modeled_series() -> tuple[str, ...]:
 MODELED_SERIES: tuple[str, ...] = _modeled_series()
 
 MIN_TICK = Decimal("0.01")
-# Edge floor (YES-axis): fair value must beat the market mid by this much before
-# a maker quote is worth posting (covers maker risk + adverse selection). 5% is
-# above the ~2-3% sharp-vs-market noise; tunable down once the forward test
-# confirms the edge (the maker also earns the spread + LIP on top).
-EDGE_FLOOR = Decimal("0.05")
+# Edge floor (YES-axis): fair value must beat the market MID by this much before
+# a maker quote is worth posting. The ACTUAL fill-edge is larger — we post at
+# bid+1, so on fill the edge is (fair − quote) ≈ (fair − mid) + ½·spread — AND
+# the maker earns the spread + the LIP rebate (credited automatically by the
+# runner's credit_maker_fill_lip_shadow on every maker fill, P4). So 4¢ on the
+# mid clears the research's 2-3% sharp-vs-market signal with adverse-selection
+# margin. First-tunable once the forward test reports CLV.
+EDGE_FLOOR = Decimal("0.04")
+# Audit-67: bidirectional — back either underpriced side, but skip DEEP longshots
+# (the bought side's fair prob below this) where outcome variance + tick rounding
+# swamp the maker edge.
+MIN_SIDE_PROB = Decimal("0.15")
 # Audit-67/#18 staleness gate: a fair prob older than this is NOT used (a stale
 # sharp line mid-game is worse than no line). 90 min covers a typical pre-game
 # refresh cadence; tighten for in-play.
@@ -62,10 +69,6 @@ MAX_PROB_AGE_SECONDS = 90 * 60
 # weather's MAX_BOOK_SPREAD). Not a money gate (maker-only + hold-to-settle
 # + caps already protect), a mid-reliability gate.
 MAX_BOOK_SPREAD = Decimal("0.20")
-# Only back the side the MODEL favors (model prob >= 0.5 on the bought side).
-# Backing a model-LONGSHOT is exactly where model error is most punishing;
-# the favorite-longshot bias is already FLB's job. Conservative by design.
-REQUIRE_MODEL_FAVORITE = True
 
 
 class SportsModelStrategy(Strategy):
@@ -134,8 +137,13 @@ class SportsModelStrategy(Strategy):
         else:
             return ()
 
-        # Only back the side the model favors (see REQUIRE_MODEL_FAVORITE).
-        if REQUIRE_MODEL_FAVORITE and p_side < Decimal("0.5"):
+        # Audit-67: BIDIRECTIONAL (back either underpriced side) — the
+        # sharp-anchored value-bet edge is symmetric, and unlike a chess-Elo
+        # MODEL the sharp consensus is reliable on BOTH sides. Requiring the
+        # favorite would forfeit half the opportunity. We only skip DEEP
+        # longshots (p_side < MIN_SIDE_PROB) where outcome variance dominates
+        # the maker edge and near-tick rounding distorts the quote.
+        if p_side < MIN_SIDE_PROB:
             return ()
 
         # Maker quote at inside + 1 tick (post-only; never crosses), exactly
