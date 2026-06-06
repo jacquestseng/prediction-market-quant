@@ -1629,6 +1629,19 @@ def upsert_market_mid(
                     ),
                 )
                 _price_hist_last_append[_ph_key] = _ph_now
+            # Audit-66j (audit follow-up #22): bound the in-memory throttle
+            # cache for a long-running (VPS) process — the subscribed universe
+            # rotates over days, so distinct (ticker,venue) keys accumulate.
+            # Evict stale entries (older than the interval, so re-adding them
+            # writes a fresh row anyway) only when the dict grows large; O(n)
+            # but rare, no behaviour change to the throttle itself.
+            if len(_price_hist_last_append) > 5000:
+                _stale = [
+                    k for k, v in _price_hist_last_append.items()
+                    if _ph_now - v >= _PRICE_HISTORY_MIN_INTERVAL_S
+                ]
+                for k in _stale:
+                    del _price_hist_last_append[k]
         except Exception:
             pass
 
