@@ -77,6 +77,41 @@ The lever is *more binary opportunities*, not bankroll. Sub-steps:
   + MANIFEST + one registry line + `pmq set-module-mode <name> paper` BEFORE
   restart. Validate ≥30 settled paper + positive CLV before any promotion.
   Its own focused turn — do NOT rush onto the live path.
+- ✅ **B1 prefetcher SHIPPED** (`src/live/sports_prefetcher.py` + `pmq sports-prefetch`):
+  builds the chess probs file from live `market_mids` events + a ratings file
+  (Elo). Live run finds 6 chess events (4 two-leg); writes empty until
+  `data/sports_model/chess_ratings.json` is populated (keyed by Kalshi leg
+  codes). REMAINING: (a) operator drops a ratings file OR (b) build the FIDE-
+  feed + market-title→player-name resolution upgrade (behind the same
+  `write_probs` seam), then (c) wire `prefetch_chess_probs` into the supervisor
+  loop so it refreshes automatically (the weather-prefetcher pattern).
+
+## Thread A2 — Shadow forward-test (observe broadly, trade narrowly) [NEW]
+
+Operator question: should FLB *observe/test* all-or-most markets without trading
+them, segment by volume/TTR/category, and promote what proves out (significance)?
+**Yes — but with the right mechanism.** Findings:
+
+- ✅ **Segmentation tool SHIPPED** — `pmq flb-shadow` (`src/research/flb_shadow.py`):
+  segments FLB's REAL settled fills (allowlisted + excluded universe) by
+  universe/domain/TTR/band with MARKET-CLUSTERED significance + a conservative
+  (n≥8, |t|≥3, Bonferroni-style) promotion screen. Current read: allowlisted
+  +$0.073/ct (t=1.81) vs excluded −$0.169 (t=−1.99); underpowered hypotheses
+  (longer-TTR 1-7d > same-day; bands <0.85 > 0.85-0.95); **0 promotable series**
+  (consistent with A3 — the data doesn't support adding one yet).
+- ⛔ **Why we can't just mine more now:** we only have PRICE data for markets we
+  OBSERVED (subscribed). The non-allowlisted settled set we have is ~weather
+  (irrelevant to FLB). **To discover NEVER-traded profitable markets you must
+  broaden OBSERVATION** — and that's safe because trading stays gated separately.
+- 🧭 **The forward build (data-collection):** broaden the observe-only universe
+  (FLB's money gate `on_orderbook` already REJECTS non-allowlisted markets, so
+  observing more never makes it trade more — the price_history + market_mids
+  collectors just record more), let `price_history` accrue, then run the
+  segmentation offline over the wider set. Add volume/category once market
+  metadata is captured. CAVEAT to bake in: settlement-based shadow CLV is
+  OPTIMISTIC (assumes the maker fills; ignores adverse selection) — it's a
+  SCREEN, validated in real paper before any allowlist promotion. Two-stage
+  pipeline: broad shadow screen → paper validation → allowlist.
 
 ## Thread C — Mine the new price-history data
 
