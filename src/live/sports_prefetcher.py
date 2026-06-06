@@ -114,7 +114,7 @@ def prefetch_chess_probs(
         "unrated_codes": unrated,
     }
     logger.info("sports_prefetch_chess", extra=summary)
-    if ratings and n_two_leg and not probs:
+    if ratings and two_leg and not probs:
         logger.warning(
             "sports_prefetch_no_probs",
             extra={"hint": "ratings present but no event had BOTH legs rated — "
