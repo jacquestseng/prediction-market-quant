@@ -104,8 +104,9 @@ class VenueClient(ABC):
 
     @abstractmethod
     async def get_balance(self) -> Decimal:
-        """Account balance in USD. For Polymarket this is USDC on Polygon
-        belonging to the wallet; for Kalshi it's cash."""
+        """Account balance in USD. For Polymarket.US this is USD buying
+        power (fiat, CFTC DCM — NO wallet/USDC/crypto); for Kalshi it's
+        cash. (audit-66j #21: corrected the stale 'USDC on Polygon' text.)"""
 
     # ---- internal helpers for subclasses ----
 

@@ -32,8 +32,6 @@ Re-run on a schedule (the supervisor wires it; `pmq shadow-sweep` runs it now).
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from decimal import Decimal
-from typing import Optional
 
 from src.core import db
 from src.strategies.flb_config import (

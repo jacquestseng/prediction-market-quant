@@ -33,8 +33,6 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
-from typing import Optional
 
 from src.core import db
 from src.strategies.flb_config import is_allowed_series, is_excluded_series

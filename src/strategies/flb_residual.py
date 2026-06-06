@@ -590,8 +590,10 @@ class FLBResidualStrategy(Strategy):
         # = $0.64 and got filled by someone selling into the falling
         # knife. A live-snap spread check rejects the market BEFORE
         # the quote is computed. Tier ceiling is TIER_MAX_SPREAD_CENTS
-        # (uniform 3¢) per BDW p.27 maker-return math.
-        from src.strategies.flb_config import TIER_MAX_SPREAD_CENTS
+        # (2¢/3¢/4¢ tier-differentiated per audit-26) per BDW p.27
+        # maker-return math. (audit-66j #21: corrected the stale "uniform 3¢"
+        # comment + dropped the redundant in-function import — TIER_MAX_SPREAD_CENTS
+        # is already module-level imported at the top of the file.)
         # Audit-30 P12: use effective deadline (early-close aware).
         deadline = self._effective_deadline(market)
         if deadline is not None:
