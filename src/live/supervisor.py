@@ -634,19 +634,24 @@ async def _run_daily_snapshot_block(loop: asyncio.AbstractEventLoop, today: date
         # raw path rows age out). Read-only / no orders — records what FLB
         # WOULD have considered over the broad observed universe, for the
         # discovery segmentation (`pmq flb-shadow --source shadow`).
+        # Audit-66j: materialize PER VENUE (parallel systems) — the broad
+        # universe sweep records both kalshi + polymarket price_history, so
+        # both feed the shadow forward-test independently.
         try:
             from src.research.shadow_collector import materialize_shadow_signals
-            sh = await asyncio.wait_for(
-                loop.run_in_executor(None, materialize_shadow_signals),
-                timeout=60.0,
-            )
-            print(
-                f"[supervisor] shadow forward-test: "
-                f"{sh.get('shadow_entries', 0)} in-band entries "
-                f"({sh.get('new_entries_written', 0)} new) over "
-                f"{sh.get('markets_scanned', 0)} markets",
-                flush=True,
-            )
+            for _venue in ("kalshi", "polymarket"):
+                sh = await asyncio.wait_for(
+                    loop.run_in_executor(
+                        None, lambda v=_venue: materialize_shadow_signals(venue=v)),
+                    timeout=60.0,
+                )
+                print(
+                    f"[supervisor] shadow forward-test [{_venue}]: "
+                    f"{sh.get('shadow_entries', 0)} in-band entries "
+                    f"({sh.get('new_entries_written', 0)} new) over "
+                    f"{sh.get('markets_scanned', 0)} markets",
+                    flush=True,
+                )
         except asyncio.TimeoutError:
             print("[supervisor] shadow forward-test exceeded 60s", flush=True)
         except Exception as exc:
