@@ -2905,8 +2905,10 @@ def _per_module_metrics(
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
     try:
         from src.core.metrics import compute_metrics, _daily_pnl_series
-        from src.core.metrics_io import fills_dataframe
+        from src.core.metrics_io import fills_dataframe, restrict_to_health_universe
         df = fills_dataframe(module_id=module_id, since=cutoff, mode=mode)
+        # Audit-66j D2: FLB health metrics on its allowlisted universe only.
+        df = restrict_to_health_universe(df, module_id)
         if df is None or len(df) == 0:
             return None
         m = compute_metrics(df, module_id=module_id, bankroll_usd=1000.0)

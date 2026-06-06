@@ -7622,10 +7622,12 @@ def _page_strategies(_query: dict | None = None) -> str:
         body += f'<div class="grid grid-cols-1 md:grid-cols-3 gap-3 mb-5">{cards}</div>'
 
     # Per-module metric cards (Sortino, hit-rate, ann return)
-    body += '<div class="section-title">Per-module metrics <span class="caption">last 14d</span></div>'
+    body += ('<div class="section-title">Per-module metrics '
+             '<span class="caption">last 14d · flb_residual on its current '
+             'allowlisted universe (matches kill criteria + readiness)</span></div>')
     cutoff = datetime.now(timezone.utc) - timedelta(days=14)
     from src.core.metrics import compute_metrics
-    from src.core.metrics_io import fills_dataframe
+    from src.core.metrics_io import fills_dataframe, restrict_to_health_universe
     from src.core.module_modes import effective_mode_for_module as _eff_mode_for
     from src.core.config import get_settings as _get_settings
     # Audit-56: resolve each module's EFFECTIVE mode so its metrics are
@@ -7670,6 +7672,8 @@ def _page_strategies(_query: dict | None = None) -> str:
             df = fills_dataframe(module_id=mid, since=cutoff, mode=_mid_mode)
         except Exception:
             df = None
+        # Audit-66j D2: FLB health metrics on its allowlisted universe only.
+        df = restrict_to_health_universe(df, mid)
         if df is None or len(df) == 0:
             body += '<div class="surface p-3 text-gray-500 text-sm">no fills yet</div></div>'
             continue

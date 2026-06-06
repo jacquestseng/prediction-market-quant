@@ -172,4 +172,36 @@ def fills_dataframe(
     return _enrich_with_settlement(df)
 
 
-__all__ = ["fills_dataframe"]
+def restrict_to_health_universe(df, module_id: Optional[str]):
+    """Restrict a fills DataFrame to the universe a strategy CURRENTLY
+    trades, for its risk-adjusted HEALTH metrics only (audit-66j D2).
+
+    For ``flb_residual`` this drops every fill outside the current
+    allowlisted universe (``is_allowed_series and not is_excluded_series``),
+    so the per-module Sortino / Sharpe / hit-rate / ann-return / max-DD the
+    operator sees on STATE.md, the dashboard, and the daily/weekly reports
+    reflect the universe FLB trades TODAY — not the now-excluded audit-58/61
+    leak-market history (which is what produced the alarming −110974% ann-ret
+    and −3.02 Sortino artifacts on a strategy that is +$63 / 89% on its real
+    universe). Same scope as the audit-64 forward-test gate and the audit-66j
+    kill criteria, so all three health surfaces agree.
+
+    NO-OP for every other module (returns ``df`` unchanged) and for an empty
+    / column-less frame. This is a HEALTH-metric filter ONLY — money / equity
+    surfaces (realised P&L, the equity curve, /positions, the report P&L
+    rollups) read full history via ``src.core.pnl.realised_pnl_per_fill`` and
+    must NOT call this, so real-money totals stay honest.
+    """
+    if module_id != "flb_residual":
+        return df
+    if df is None or len(df) == 0 or "market_ticker" not in getattr(df, "columns", []):
+        return df
+    from src.strategies.flb_config import is_allowed_series, is_excluded_series
+
+    def _allowed(t) -> bool:
+        return bool(t) and is_allowed_series(t) and not is_excluded_series(t)
+
+    return df[df["market_ticker"].apply(_allowed)]
+
+
+__all__ = ["fills_dataframe", "restrict_to_health_universe"]

@@ -75,3 +75,25 @@ def test_flb_decay_report_none_when_no_allowlisted_fills():
     _seed(ticker="KXPGATOUR-26Y-W", action="buy", side="yes",
           price="0.10", settled_yes=True)
     assert flb_decay_report(mode="live", days=3650) is None
+
+
+def test_restrict_to_health_universe():
+    """Audit-66j D2: the health-metric df filter drops non-allowlisted FLB
+    fills, is a no-op for other modules, and safe on empty/None."""
+    import pandas as pd
+    from src.core.metrics_io import restrict_to_health_universe
+
+    df = pd.DataFrame({
+        "market_ticker": ["KXNCAABBGAME-26X-A", "KXPGATOUR-26X-A",
+                          "KXATPMATCH-26X-A", "KXWTAMATCH-26X-A"],
+        "qty": [1, 1, 1, 1],
+    })
+    # FLB: only the two allowlisted series survive.
+    out = restrict_to_health_universe(df, "flb_residual")
+    assert set(out["market_ticker"]) == {"KXNCAABBGAME-26X-A", "KXATPMATCH-26X-A"}
+    # Other module: untouched (would otherwise wrongly filter weather etc.).
+    out2 = restrict_to_health_universe(df, "weather_ensemble")
+    assert len(out2) == 4
+    # Empty / None safe.
+    assert restrict_to_health_universe(pd.DataFrame(), "flb_residual") is not None
+    assert restrict_to_health_universe(None, "flb_residual") is None

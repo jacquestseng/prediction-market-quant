@@ -33,7 +33,7 @@ from src.core import db
 from src.core.config import LOGS_PAPER_DIR
 from src.core.kill_criteria import run_all_checks
 from src.core.metrics import compute_metrics
-from src.core.metrics_io import fills_dataframe
+from src.core.metrics_io import fills_dataframe, restrict_to_health_universe
 
 STATE_PATH = PROJECT_ROOT / "STATE.md"
 HEALTH_PATH = PROJECT_ROOT / "health.json"
@@ -310,6 +310,10 @@ def _module_metrics(*, days: int = 30) -> dict[str, dict]:
             df = fills_dataframe(module_id=mid, since=cutoff, mode=_mid_mode)
         except Exception:
             continue
+        # Audit-66j D2: FLB health metrics on its CURRENT allowlisted
+        # universe only (no-op for other modules) so the Sortino/hit/ann
+        # columns match the kill criteria + forward-test gate.
+        df = restrict_to_health_universe(df, mid)
         if df is None or df.empty:
             out[mid] = {"n_fills": 0}
             continue
@@ -641,23 +645,20 @@ def render() -> str:
         "not a fault state._"
     )
     lines.append("")
-    # Audit-66j clarity: the per-module Sortino / Hit-rate / Ann-ret
-    # columns above are FULL-HISTORY over every fill, so for flb_residual
-    # they still carry the now-excluded audit-58/61 leak-market losses
-    # (golf / spot-ladders / 3-way soccer / WTA) the allowlist closed —
-    # which is why the headline can read negative while the strategy is
-    # net-positive on the universe it trades today. The KILL decision and
-    # the forward-test edge are judged on the CURRENT allowlisted universe
-    # (kill_criteria.check_flb_residual + `pmq readiness`), not these
-    # full-history columns. See the "Kill criteria" line below for the
-    # authoritative health verdict.
+    # Audit-66j D2: the per-module Sortino / Hit-rate / Ann-ret columns for
+    # flb_residual are computed over its CURRENT allowlisted universe (via
+    # restrict_to_health_universe) — consistent with the kill criteria
+    # (kill_criteria.check_flb_residual) and the forward-test gate
+    # (`pmq readiness`), so all three health surfaces agree. The now-excluded
+    # audit-58/61 leak-market history is dropped from these HEALTH metrics.
+    # Real-money totals (equity, realised P&L, /positions) remain full-history
+    # on their own pages — see `pmq flb-health` for the per-series decay read.
     lines.append(
-        "_Note: the `flb_residual` Sortino / Hit-rate / Ann-ret columns are "
-        "**full-history** (they still include the now-excluded leak-market "
-        "losses the allowlist closed). The **kill decision** below and the "
-        "allowed-universe forward edge (`pmq readiness`) are judged only on "
-        "the universe FLB trades today — that is the authoritative health "
-        "signal._"
+        "_Note: `flb_residual` Sortino / Hit-rate / Ann-ret are computed on "
+        "its **current allowlisted universe** (matching the kill criteria + "
+        "`pmq readiness`); now-excluded leak-market history is dropped from "
+        "these health metrics. Real-money totals stay full-history on the "
+        "equity/positions pages. Per-series decay: `pmq flb-health`._"
     )
     lines.append("")
 
