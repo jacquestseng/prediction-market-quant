@@ -393,6 +393,68 @@ def cmd_flb_health(args) -> int:
     return 0
 
 
+def cmd_flb_shadow(args) -> int:
+    """FLB segmentation + significance analysis (audit-66j). Read-only.
+
+    Segments FLB's REAL settled fills (allowlisted + the excluded universe it
+    traded historically) by universe / domain / time-to-resolution / favorite
+    band, with MARKET-CLUSTERED significance, and flags any non-allowlisted
+    series that clears a conservative (Bonferroni-style) bar as a promotion
+    candidate. See src/research/flb_shadow.py for the limits (selection +
+    multiple-comparison + maker-optimism)."""
+    from src.research.flb_shadow import segment_analysis
+    r = segment_analysis(mode=args.mode, days=args.days)
+    if args.json:
+        print(json.dumps(r, indent=2, default=str))
+        return 0
+    if not r or r.get("n_fills", 0) == 0:
+        print(f"no settled FLB fills in the last {args.days}d (mode={args.mode})")
+        return 0
+    print("=" * 70)
+    print(f"  FLB segmentation | mode={r['mode']} | {r['n_fills']} settled fills "
+          f"| last {r['window_days']}d")
+    print(f"  significance bar: n_markets >= {r['min_markets_for_signif']} "
+          f"AND |t| >= {r['promote_t_stat_bar']} (multiple-comparison corrected)")
+    print("=" * 70)
+    for label, key in [("BY UNIVERSE", "by_universe"), ("BY DOMAIN", "by_domain"),
+                       ("BY TIME-TO-RESOLUTION", "by_ttr"), ("BY FAVORITE BAND", "by_band")]:
+        print(f"\n  {label}:")
+        print(f"    {'segment':18s} {'nmkt':>4} {'clv/ct':>8} {'mkt_win':>7} "
+              f"{'t':>6} {'net$':>9}")
+        for s in r[key]:
+            if s.get("n_markets", 0) == 0:
+                continue
+            flag = "  *SIG" if s.get("significant") else ""
+            print(f"    {s['segment']:18s} {s['n_markets']:4d} "
+                  f"{s.get('mean_clv_per_contract', 0):+8.4f} "
+                  f"{s.get('market_win_rate', 0):7.2f} {s.get('t_stat', 0):+6.2f} "
+                  f"{s['total_clv_dollars']:+9.2f}{flag}")
+    promo = r.get("promotion_candidates", [])
+    print(f"\n  PROMOTION CANDIDATES (non-allowlisted, significant +): {len(promo)}")
+    for s in promo:
+        print(f"    {s['segment']}  nmkt={s['n_markets']} "
+              f"clv/ct={s['mean_clv_per_contract']:+.4f} t={s['t_stat']}")
+    if not promo:
+        print("    (none clear the bar — the current data doesn't support adding a series)")
+    print("=" * 70)
+    return 0
+
+
+def cmd_sports_prefetch(args) -> int:
+    """Build the sports_model chess probs file from live events + ratings."""
+    from src.live.sports_prefetcher import prefetch_chess_probs, RATINGS_PATH
+    s = prefetch_chess_probs()
+    print(f"chess prefetch: events_seen={s['events_seen']} "
+          f"two_leg={s['two_leg_events']} rated_players={s['rated_players']} "
+          f"→ probs_written={s['probs_written']}")
+    if s["rated_players"] == 0:
+        print(f"  NOTE: no ratings yet. Populate {RATINGS_PATH} as "
+              f"{{\"<leg_code>\": <elo>}} (codes from the chess market tickers; "
+              f"titles show the player names) → re-run. sports_model emits "
+              f"nothing until probs exist.")
+    return 0
+
+
 def cmd_ingest_settlements(args) -> int:
     from src.core.settlements import ingest_settlements_once_sync
     n = ingest_settlements_once_sync()
@@ -1418,6 +1480,20 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--mode", default="live")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_flb_health)
+
+    sp = sub.add_parser(
+        "flb-shadow",
+        help="FLB segmentation + significance (universe/domain/TTR/band) + promotion candidates",
+    )
+    sp.add_argument("--days", type=int, default=180)
+    sp.add_argument("--mode", default="live")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_flb_shadow)
+
+    sub.add_parser(
+        "sports-prefetch",
+        help="build sports_model chess probs from live events + data/sports_model/chess_ratings.json",
+    ).set_defaults(func=cmd_sports_prefetch)
 
     sub.add_parser(
         "ingest-settlements",
