@@ -23,6 +23,7 @@ parallel-systems architecture (docs/VENUE_ARCHITECTURE.md). READ-ONLY: no orders
 """
 from __future__ import annotations
 
+import asyncio
 from decimal import Decimal
 from typing import Optional
 
@@ -49,35 +50,50 @@ def _mid_of(yes_bid: Optional[Decimal], yes_ask: Optional[Decimal],
     return last_price
 
 
-def _record(market, venue: str) -> bool:
-    """Record one market's price snapshot to price_history (+ market_mids).
-    Returns True if a price was stored. Best-effort; never raises."""
+def _row_for(market, venue: str):
+    """Extract a (ticker, yb, ya, lp, mid, exp) tuple, or None if no price.
+    Pure — does NO DB work (so the fetch loop never blocks the event loop)."""
     try:
         yb = getattr(market, "yes_bid", None)
         ya = getattr(market, "yes_ask", None)
         lp = getattr(market, "last_price", None)
         mid = _mid_of(yb, ya, lp)
         if mid is None:
-            return False
-        db.upsert_market_mid(
-            market_ticker=market.ticker, venue=venue,
-            yes_bid=yb, yes_ask=ya, mid=mid, last_price=lp,
-            expires_ts=(market.expiration_time.isoformat()
-                        if getattr(market, "expiration_time", None) else None),
-        )
-        return True
+            return None
+        exp = getattr(market, "expiration_time", None)
+        return (market.ticker, yb, ya, lp, mid,
+                exp.isoformat() if exp is not None else None)
     except Exception:
-        return False
+        return None
+
+
+def _write_rows(rows, venue: str) -> int:
+    """SYNCHRONOUS bulk write of collected rows to price_history (via the
+    throttled upsert_market_mid writer). Run in a thread executor by the async
+    callers so the event loop is NEVER blocked by the thousands of SQLite
+    writes a broad sweep produces (operational soundness — keeps FLB's order
+    path responsive during a sweep). Best-effort per row."""
+    n = 0
+    for ticker, yb, ya, lp, mid, exp in rows:
+        try:
+            db.upsert_market_mid(
+                market_ticker=ticker, venue=venue,
+                yes_bid=yb, yes_ask=ya, mid=mid, last_price=lp, expires_ts=exp,
+            )
+            n += 1
+        except Exception:
+            continue
+    return n
 
 
 async def sweep_kalshi(client, *, max_pages: int = DEFAULT_MAX_PAGES,
                        status: str = "open") -> dict:
     """Page the full active Kalshi market list (REST, un-hydrated) and record
     each price to price_history. Returns a summary."""
-    recorded = 0
     seen = 0
     pages = 0
     cursor = None
+    rows: list = []
     while pages < max_pages:
         try:
             markets, cursor = await client.get_markets(
@@ -89,10 +105,14 @@ async def sweep_kalshi(client, *, max_pages: int = DEFAULT_MAX_PAGES,
         pages += 1
         for m in markets:
             seen += 1
-            if _record(m, "kalshi"):
-                recorded += 1
+            r = _row_for(m, "kalshi")
+            if r is not None:
+                rows.append(r)
         if not cursor:
             break
+    # Offload the bulk DB write to a thread so the event loop stays responsive.
+    recorded = await asyncio.get_event_loop().run_in_executor(
+        None, _write_rows, rows, "kalshi")
     summary = {"venue": "kalshi", "pages": pages,
                "markets_seen": seen, "prices_recorded": recorded}
     logger.info("universe_sweep_kalshi", extra=summary)
@@ -104,8 +124,8 @@ async def sweep_polymarket(pm_client, *,
     """Sweep Polymarket.US broadly: the default list + every category slug,
     de-duplicated by ticker. PM's gateway list is category-filtered rather
     than cursor-paged, so iterating categories is how we maximise coverage."""
-    recorded = 0
     seen_tickers: set[str] = set()
+    rows: list = []
     try:
         batches = [await pm_client.list_markets(limit=500, status="open")]
     except Exception as exc:
@@ -122,8 +142,11 @@ async def sweep_polymarket(pm_client, *,
             if m.ticker in seen_tickers:
                 continue
             seen_tickers.add(m.ticker)
-            if _record(m, "polymarket"):
-                recorded += 1
+            r = _row_for(m, "polymarket")
+            if r is not None:
+                rows.append(r)
+    recorded = await asyncio.get_event_loop().run_in_executor(
+        None, _write_rows, rows, "polymarket")
     summary = {"venue": "polymarket", "markets_seen": len(seen_tickers),
                "prices_recorded": recorded}
     logger.info("universe_sweep_polymarket", extra=summary)
