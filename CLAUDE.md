@@ -480,6 +480,43 @@ load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
 
+- **audit-67 (2026-06-06)** — Built the **sharp-anchored sports market-maker**
+  (the decoded operator-supplied Reddit strategy). **991 passing; FLB +
+  live-money paths untouched; sports_model PAPER.** Fair value = DE-VIGGED SHARP
+  bookmaker consensus (P3); make a maker quote when Kalshi/PM diverges —
+  harvesting the prediction-market deviation + maker spread (+ LIP) from
+  uninformed retail flow. Pure P1 EXECUTION (does NOT out-forecast the sharp
+  book) → RECONCILES the audit-66j niche-sports-FORECASTING rejection (major
+  sports, clean flow). Decode + research: `notes/sharp_anchored_sports_mm_
+  analysis_2026-06-06.md`. Built in 4 tested layers:
+  - **Data** `src/data/odds/` — `devig.py` (2-way multiplicative de-vig),
+    `provider.py` (OddsProvider ABC + FileOddsProvider + TheOddsAPIProvider,
+    `ODDS_API_KEY`-gated, []-graceful), `fair_value.py` (sharp-consensus median +
+    [0.02,0.98] clamp).
+  - **Event mapping** `src/data/odds/event_map.py` — THE MOAT. Match each Kalshi
+    head-to-head event (2 leg codes + date) to the odds event by both-team alias
+    set-equality + ±1-day window. **SAFE-ON-MISS** (alias/date mismatch → no
+    trade, never a bad trade). League config DERIVED from the full 12k-market
+    sweep; **v1 = WNBA** (the only clean/major/in-season/mappable Kalshi
+    head-to-head now — MLB/NBA/NFL/NHL game-winners not currently listed; tennis
+    lower-tier/integrity-risk; NCAA custom codes).
+  - **Prefetcher** `src/live/sports_odds_prefetcher.py` — odds → de-vig consensus
+    → match → per-ticker fair P(yes) → probs.json (with `as_of` freshness) +
+    `sports_fair_odds` audit table (validates the PREMISE independent of fills).
+    Logs unmatched events (the alias-map discovery loop).
+  - **Strategy** — `sports_model` RE-TARGETED (chess→sharp odds) + RE-ENABLED
+    (was parked audit-66j); MODELED_SERIES from the league config; `prob_yes_fresh`
+    90-min staleness gate; EDGE_FLOOR 5¢ + MAX_BOOK_SPREAD select the
+    medium-liquidity TAIL (the liquid head ≈ sharp → no edge; the thin tail →
+    spread eats it). Runner runs the prefetch every 90 min (credit-conscious).
+  - **LIVE-VALIDATED end-to-end**: `ODDS_API_KEY` already present; the prefetch
+    matched a real WNBA WSH@ATL — sharp **ATL 0.801** (2 sharp books) vs market
+    **0.78** = 2.1¢ (below the 5¢ floor → correctly no-trade; the head market is
+    efficient, the edge is the tail). Removed the superseded chess prefetcher.
+  - NEXT: let the paper forward-test accrue; verify the 6 best-guess WNBA codes;
+    extend leagues as they list; tune EDGE_FLOOR / relax REQUIRE_MODEL_FAVORITE
+    after the edge is confirmed; add PM. `pmq restart` loads it.
+
 - **audit-66j (2026-06-05)** — FLB health review + kill-criteria allowed-universe
   fix + benign-rejection log hygiene, then a multi-part build session.
   **959 passing**; FLB backtest byte-identical throughout; FLB live, weather
