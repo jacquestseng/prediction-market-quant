@@ -34,6 +34,7 @@ from src.strategies.lip_market_maker import MANIFEST as LIP_MM_MANIFEST
 from src.strategies.flb_residual import MANIFEST as FLB_RESIDUAL_MANIFEST
 from src.strategies.flb_residual import MANIFEST_UNDERCONFIDENT as FLB_UNDERCONFIDENT_MANIFEST
 from src.strategies.weather_ensemble import MANIFEST as WEATHER_ENSEMBLE_MANIFEST
+from src.strategies.sports_model import MANIFEST as SPORTS_MODEL_MANIFEST
 from src.strategies.cross_venue import (
     MANIFEST_LEAD_LAG,
     MANIFEST_RETAIL_FADE,
@@ -75,6 +76,11 @@ ALL_MANIFESTS: tuple[StrategyManifest, ...] = (
     FLB_RESIDUAL_MANIFEST,
     FLB_UNDERCONFIDENT_MANIFEST,
     WEATHER_ENSEMBLE_MANIFEST,
+    # Audit-66j B1: sports-outcome modeling engine (model-vs-market maker,
+    # Elo / chess first). Paper-gated via logs/module_modes.json; emits
+    # nothing until its per-ticker probs file is populated by a vetted
+    # source. Orthogonal to FLB (model-based vs model-free); FLB untouched.
+    SPORTS_MODEL_MANIFEST,
     MANIFEST_LEAD_LAG,
     MANIFEST_RETAIL_FADE,
     MANIFEST_CALIBRATION_RESIDUAL,

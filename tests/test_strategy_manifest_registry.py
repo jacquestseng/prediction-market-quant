@@ -32,7 +32,8 @@ def test_registry_lists_all_strategies():
     0 signals ever; Σ yes_ask < 1 structurally never holds on Kalshi.
     Audit-66c added flb_underconfident (Module 5b, PAPER) — the Le
     band-extension testing under-priced mid-range politics favorites.
-    The set is now 7."""
+    Audit-66j B1 added sports_model (PAPER) — the model-vs-market maker
+    (Elo / chess first), orthogonal to FLB. The set is now 8."""
     from src.strategies.registry import ALL_MANIFESTS
     ids = [m.module_id for m in ALL_MANIFESTS]
     assert set(ids) == {
@@ -40,6 +41,7 @@ def test_registry_lists_all_strategies():
         "flb_residual",
         "flb_underconfident",  # Audit-66c (PAPER) — Le band-extension
         "weather_ensemble",    # Audit-50
+        "sports_model",        # Audit-66j B1 (PAPER) — model-vs-market maker
         "cross_venue_lead_lag",
         "cross_venue_retail_fade",
         "cross_venue_calibration_residual",
