@@ -806,6 +806,12 @@ class Runner:
     # minutes, not days. 30min cadence balances adaptation speed
     # against noise; lower is fine if rate limits permit.
     PM_REFRESH_SECONDS = 30 * 60
+    # Audit-66j A2/#15: broad OBSERVE-ONLY universe sweep cadence. Pages the
+    # FULL market list per venue (REST, un-hydrated) → price_history, so the
+    # shadow forward-test + price_dynamics see a MUCH wider universe than the
+    # trading watchlist. 30min × the 5-min price_history throttle = ~1 row/
+    # market/sweep; 7-day retention bounds the size. Decoupled from trading.
+    UNIVERSE_SWEEP_SECONDS = 30 * 60
     # Audit-23.13: 60s → 15s → 10s. User reported the dashboard
     # lagging behind the Kalshi app on price updates. Combined with
     # /now refresh dropping 10s → 5s, end-to-end mid lag is now
@@ -1350,6 +1356,9 @@ class Runner:
                 ),
                 _supervised_loop(
                     "news_killswitch", self._news_killswitch_loop(),
+                ),
+                _supervised_loop(
+                    "universe_sweep", self._universe_sweep_loop(),
                 ),
             ]
             # Audit-50.2: weather_ensemble background prefetcher. Keeps
@@ -5333,6 +5342,35 @@ class Runner:
                 )
             except Exception as exc:
                 logger.warning("lip_refresh_failed", extra={"error": str(exc)})
+
+    async def _universe_sweep_loop(self) -> None:
+        """Audit-66j A2/#15: broad OBSERVE-ONLY universe sweep. Periodically
+        pages the FULL active market list per venue (REST, un-hydrated) and
+        records each price to price_history — so the shadow forward-test +
+        price_dynamics research see a MUCH wider universe than the trading
+        watchlist (which selects only ~10 tradeable markets). READ-ONLY: no
+        orders, no subscriptions, decoupled from the trading path. Per-venue
+        + parallel (Kalshi and PM swept independently on their own clients).
+
+        First sweep runs after one full interval so startup isn't slowed.
+        """
+        while not self._stop.is_set():
+            await asyncio.sleep(self.UNIVERSE_SWEEP_SECONDS)
+            from src.research.universe_sweep import sweep_kalshi, sweep_polymarket
+            try:
+                k = await sweep_kalshi(self.client)
+                logger.info("universe_sweep_done", extra=k)
+            except Exception as exc:
+                logger.warning("universe_sweep_kalshi_failed",
+                               extra={"error": str(exc)})
+            pm = getattr(self, "pm_client", None)
+            if pm is not None:
+                try:
+                    p = await sweep_polymarket(pm)
+                    logger.info("universe_sweep_done", extra=p)
+                except Exception as exc:
+                    logger.warning("universe_sweep_pm_failed",
+                                   extra={"error": str(exc)})
 
     async def _flb_refresh_loop(self) -> None:
         """Re-scan the FLB watchlist hourly so settling-soon markets

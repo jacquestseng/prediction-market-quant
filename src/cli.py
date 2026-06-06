@@ -441,6 +441,49 @@ def cmd_flb_shadow(args) -> int:
     return 0
 
 
+def cmd_universe_sweep(args) -> int:
+    """Broad OBSERVE-ONLY universe sweep (read-only → price_history). Pages the
+    full active market list per venue and records prices so the shadow
+    forward-test + price_dynamics see a wide universe. No orders; runs in any
+    mode. The runner also runs this every 30 min automatically."""
+    from src.core.config import load_settings
+    from src.research.universe_sweep import sweep_kalshi, sweep_polymarket
+
+    async def _go():
+        settings = load_settings()
+        try:
+            from src.core.kalshi_api import KalshiClient
+            kc = KalshiClient(settings=settings)
+            await kc.aopen()
+            try:
+                ks = await sweep_kalshi(kc, max_pages=args.max_pages)
+                print(f"  kalshi: recorded {ks['prices_recorded']} prices over "
+                      f"{ks['pages']} pages ({ks['markets_seen']} markets seen)")
+            finally:
+                await kc.aclose()
+        except Exception as exc:
+            print(f"  kalshi sweep FAILED: {type(exc).__name__}: {exc}")
+        if not args.kalshi_only:
+            try:
+                from src.core.venues.polymarket import PolymarketClient
+                pm = PolymarketClient(settings=settings)
+                await pm.aopen()
+                try:
+                    ps = await sweep_polymarket(pm)
+                    print(f"  polymarket: recorded {ps['prices_recorded']} prices "
+                          f"({ps['markets_seen']} markets seen)")
+                finally:
+                    await pm.aclose()
+            except Exception as exc:
+                print(f"  polymarket sweep skipped/FAILED: "
+                      f"{type(exc).__name__}: {exc}")
+
+    print("broad observe-only universe sweep (read-only → price_history):")
+    asyncio.run(_go())
+    print("  → feeds `pmq shadow-sweep` + `python -m src.research.price_dynamics`")
+    return 0
+
+
 def cmd_shadow_sweep(args) -> int:
     """Materialize hypothetical FLB entries over the broad observed universe
     (price_history) into shadow_signals. Read-only forward-test data
@@ -1509,6 +1552,14 @@ def build_parser() -> argparse.ArgumentParser:
                     help="'fills'=real traded; 'shadow'=hypothetical broad universe")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_flb_shadow)
+
+    sp = sub.add_parser(
+        "universe-sweep",
+        help="broad observe-only price sweep (both venues) → price_history (feeds the shadow forward-test)",
+    )
+    sp.add_argument("--max-pages", type=int, default=60)
+    sp.add_argument("--kalshi-only", action="store_true")
+    sp.set_defaults(func=cmd_universe_sweep)
 
     sub.add_parser(
         "shadow-sweep",
