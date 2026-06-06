@@ -37,8 +37,18 @@ Domain = Literal[
     "politics", "sports", "macro", "crypto", "weather", "entertainment", "other"
 ]
 
+# Audit-67-followup-4 (clarity, NOT a behavior change): these α values are added
+# inside the CENTS-SPACE Bürgi regression (y_cents = α + α_domain + (1+ψ)·P_cents),
+# so +0.15 here shifts the win-rate by 0.15 CENTS ≈ 0.0015 in probability — it is
+# INTENTIONALLY ~3 orders of magnitude smaller than Le's actual +0.151 LOGIT-space
+# intercept (which lives, correctly transformed, in flb_config.LE_POLITICS_INTERCEPT
+# + the separate flb_underconfident paper module). The sign is what matters on the
+# live path: a small upward nudge to politics favorites (buy-the-favorite is +EV),
+# kept deliberately de-rated so the live FLB book stays conservative. Do NOT "scale
+# this up" to Le's full effect without converting to logit space (a real behavior
+# change on the live book).
 LE_DOMAIN_ALPHA: dict[Domain, float] = {
-    "politics": +0.15,        # favorite compression — buy the favorite is +EV
+    "politics": +0.15,        # favorite compression — buy favorite +EV (cents-space; see note above)
     "sports": 0.0,
     "macro": 0.0,
     "crypto": 0.0,

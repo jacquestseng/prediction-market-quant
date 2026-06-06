@@ -721,9 +721,25 @@ def write_state() -> Path:
     new content, never a half-written state.
     """
     text = render()
-    tmp = STATE_PATH.with_suffix(".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(STATE_PATH)
+    # Audit-67-followup-4: per-writer-unique temp path. Two supervisor loops
+    # (_emit_health + _operator_artifact_loop) can both call write_state from
+    # separate executor threads; a SHARED ".tmp" path let one writer's
+    # write_text clobber the other's before its rename, risking a momentarily
+    # garbled STATE.md. A pid+thread-scoped temp name makes each writer's
+    # write+rename independent (the final rename stays atomic).
+    import os as _os
+    import threading as _threading
+    tmp = STATE_PATH.with_suffix(f".{_os.getpid()}.{_threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(STATE_PATH)
+    finally:
+        # If replace() didn't consume it (error path), don't leave the temp.
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
     return STATE_PATH
 
 

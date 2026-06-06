@@ -58,6 +58,19 @@ def _backfill_missing_fills(rest_fills: list[dict]) -> int:
     Returns count of new rows inserted.
     """
     from decimal import ROUND_HALF_UP as _RHU
+    # Audit-67-followup-4: stamp the venue's EFFECTIVE mode, not a hardcoded
+    # 'live'. Kalshi REST fills carry the KALSHI_MODE; under demo they must be
+    # 'demo' so the demo-mode position view (list_positions(mode_filter=...))
+    # doesn't mix a backfilled-as-live row with the WS-stamped 'demo' rows.
+    # (Live, the real-money path, is unchanged.) Falls back to 'live' for any
+    # unexpected mode since backfill only runs in a live/demo reconcile loop.
+    try:
+        from src.core.config import get_settings as _gs
+        _bf_mode = _gs().mode
+        if _bf_mode not in ("live", "demo"):
+            _bf_mode = "live"
+    except Exception:
+        _bf_mode = "live"
     n_new = 0
     for f in rest_fills:
         trade_id = f.get("trade_id") or f.get("fill_id")
@@ -140,7 +153,7 @@ def _backfill_missing_fills(rest_fills: list[dict]) -> int:
                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         ts,
-                        "live",
+                        _bf_mode,
                         module_id,
                         ticker,
                         user_side,
@@ -523,7 +536,13 @@ async def reconcile_positions(
             continue
         # Audit-24 P13: skip settled markets — Kalshi clears positions
         # post-settlement, bot's fill-sum doesn't, drift is by design.
-        if t in settled_tickers:
+        # Audit-67-followup-4: ONLY suppress when the venue has actually
+        # cleared the position (k == 0) — the exact by-design case. A "settled"
+        # ticker (which can include a premature/correctable WS `determined`
+        # row) where the venue STILL shows a non-zero position (k != 0) is a
+        # real anomaly, not by-design, and must NOT be silently suppressed
+        # (closes the false-negative drift window from the data-ingestion audit).
+        if t in settled_tickers and k == 0:
             settled_skipped.append(t)
             continue
         # Manual-only: bot has no fill history on this ticker, the only

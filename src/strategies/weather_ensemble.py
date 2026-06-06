@@ -260,9 +260,10 @@ gives ingest lag tolerance. DESIGN CHOICE."""
 
 
 MIN_MEMBERS_FOR_TRADE: int = 20
-"""Refuse to trade on tiny ensembles. We accept either GEFS (31) or
-ECMWF (51) standalone, plus their composite (82). 20 is the safety
-floor for the binomial CI on a single-member tail probability."""
+"""Refuse to trade on tiny ensembles. The production source is the 4-model
+grand ensemble (GEFS 31 + ECMWF 51 + ICON 40 + GEM 21 = 143 members, audit-51);
+20 is the safety floor for the binomial CI on a single-member tail probability,
+so a degraded fetch (one model missing) still has enough members to trade."""
 
 
 # ---- Ticker parsing -------------------------------------------------------

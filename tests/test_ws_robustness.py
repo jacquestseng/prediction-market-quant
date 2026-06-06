@@ -250,6 +250,57 @@ def test_snapshot_resync_targets_per_ticker_sid_across_chunks(monkeypatch):
     assert by_sid == {10: {"A"}, 20: {"B", "C"}}
 
 
+def test_gap_resyncs_all_tickers_on_sid_and_holds_suppression(monkeypatch):
+    """Audit-67-followup-4: a gap is per-SID, and one sid can carry up to 500
+    tickers (audit-60 chunking). On a gap the dispatch must (a) resync ALL
+    tickers on the gapped sid (not just the trigger) and (b) keep the sid's
+    callback suppression until EVERY one has been re-snapshotted — not clear it
+    on the first ticker's snapshot (which would un-suppress still-stale siblings)."""
+    if not os.environ.get("KALSHI_API_KEY_ID"):
+        pytest.skip("KALSHI_API_KEY_ID unset")
+    reset_settings_cache()
+    from src.data.kalshi_ws import KalshiWS
+
+    ws = KalshiWS(tickers=["A", "B"])
+
+    resynced: list[list[str]] = []
+
+    async def _fake_resync(tickers):
+        resynced.append(list(tickers))
+
+    monkeypatch.setattr(ws, "request_snapshot_resync", _fake_resync)
+    # Isolate the dispatch bookkeeping from book-body validation.
+    monkeypatch.setattr(ws.mirror, "apply_delta", lambda body, sid=None: body.get("market_ticker"))
+    monkeypatch.setattr(ws.mirror, "apply_snapshot", lambda body, sid=None: body.get("market_ticker"))
+
+    # Both A and B live on sid 1; establish the seq baseline.
+    ws.mirror._ticker_sid = {"A": 1, "B": 1}
+    ws.mirror._last_seq[1] = 5
+
+    async def _go():
+        # Gap on A (seq jumps 5 -> 8) — sid 1 gaps.
+        await ws._dispatch({"type": "orderbook_delta", "sid": 1, "seq": 8,
+                            "msg": {"market_ticker": "A"}})
+        # Let the create_task(resync) run.
+        await asyncio.sleep(0)
+        # Both tickers on sid 1 are now suppressed + scheduled for resync.
+        assert 1 in ws.mirror._gap_detected
+        assert ws.mirror._pending_snapshot.get(1) == {"A", "B"}
+        assert resynced and set(resynced[0]) == {"A", "B"}
+        # A's snapshot arrives — sid stays suppressed (B still stale).
+        await ws._dispatch({"type": "orderbook_snapshot", "sid": 1, "seq": 9,
+                            "msg": {"market_ticker": "A"}})
+        assert 1 in ws.mirror._gap_detected
+        assert ws.mirror._pending_snapshot.get(1) == {"B"}
+        # B's snapshot arrives — now fully resynced, suppression clears.
+        await ws._dispatch({"type": "orderbook_snapshot", "sid": 1, "seq": 10,
+                            "msg": {"market_ticker": "B"}})
+        assert 1 not in ws.mirror._gap_detected
+        assert 1 not in ws.mirror._pending_snapshot
+
+    asyncio.run(_go())
+
+
 # ---- Heartbeat watchdog ---------------------------------------------------
 
 

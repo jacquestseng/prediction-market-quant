@@ -110,6 +110,13 @@ class OrderbookMirror:
         # tracked back to its subscription).
         self._ticker_sid: dict[str, int] = {}
         self._gap_detected: set[int] = set()
+        # Audit-67-followup-4: when a sid (subscription) gaps, ALL tickers on
+        # that sid are stale (seq is per-sid, and audit-60 chunks up to 500
+        # tickers per sid). Track which tickers on a gapped sid still need a
+        # resync snapshot; only clear the sid's suppression once EVERY one has
+        # been re-snapshotted — otherwise the first ticker's snapshot would
+        # un-suppress the whole sid while the others are still stale.
+        self._pending_snapshot: dict[int, set[str]] = {}
         self._callbacks: dict[str, list[Callable[[OrderBookSnapshot], Awaitable[None] | None]]] = (
             defaultdict(list)
         )
@@ -151,6 +158,7 @@ class OrderbookMirror:
         self._last_seq.clear()
         self._ticker_sid.clear()
         self._gap_detected.clear()
+        self._pending_snapshot.clear()
 
     # ---- mutation -----------------------------------------------------
 
@@ -726,8 +734,24 @@ class KalshiWS:
         if t == "orderbook_snapshot":
             # snapshot resets the seq series for this sid
             if sid is not None and seq is not None:
-                self.mirror._last_seq[int(sid)] = int(seq)
-                self.mirror._gap_detected.discard(int(sid))
+                isid = int(sid)
+                self.mirror._last_seq[isid] = int(seq)
+                # Audit-67-followup-4: clear the sid's gap suppression only once
+                # EVERY ticker that was stale on this sid has been re-snapshotted
+                # (not on the first one). If this sid had a tracked pending set,
+                # remove this ticker from it and keep suppressing until empty.
+                snap_ticker = body.get("market_ticker")
+                pending = self.mirror._pending_snapshot.get(isid)
+                if pending is not None:
+                    if snap_ticker:
+                        pending.discard(snap_ticker)
+                    if not pending:
+                        self.mirror._pending_snapshot.pop(isid, None)
+                        self.mirror._gap_detected.discard(isid)
+                else:
+                    # No tracked pending set (standalone/initial snapshot) —
+                    # original behaviour: clear the sid gap flag.
+                    self.mirror._gap_detected.discard(isid)
             # Audit P0-14: pass sid so the ticker→sid map gets populated
             # and _notify's resync-suppression actually fires.
             ticker = self.mirror.apply_snapshot(
@@ -741,12 +765,24 @@ class KalshiWS:
             if sid is not None and seq is not None:
                 in_order = self.mirror.check_seq(int(sid), int(seq))
                 if not in_order:
-                    # Gap detected — request a fresh snapshot for the
-                    # affected ticker. The next snapshot will resync seq.
-                    ticker = body.get("market_ticker")
-                    if ticker:
+                    # Gap detected — Kalshi's seq is per-SID, and one sid can
+                    # cover up to MAX_TICKERS_PER_SUBSCRIBE tickers (audit-60
+                    # chunking), so a gap means EVERY ticker on this sid is
+                    # potentially stale. Audit-67-followup-4: resync ALL of
+                    # them (not just the triggering ticker) and hold the sid's
+                    # callback suppression until each has been re-snapshotted.
+                    isid = int(sid)
+                    sid_tickers = [
+                        tk for tk, s in self.mirror._ticker_sid.items()
+                        if s == isid
+                    ]
+                    trigger = body.get("market_ticker")
+                    if trigger and trigger not in sid_tickers:
+                        sid_tickers.append(trigger)
+                    if sid_tickers:
+                        self.mirror._pending_snapshot[isid] = set(sid_tickers)
                         asyncio.create_task(
-                            self.request_snapshot_resync([ticker])
+                            self.request_snapshot_resync(sid_tickers)
                         )
             ticker = self.mirror.apply_delta(
                 body, sid=int(sid) if sid is not None else None,

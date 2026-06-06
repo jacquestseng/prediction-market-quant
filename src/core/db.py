@@ -1450,8 +1450,23 @@ def insert_order(
                     json.dumps(raw or {}),
                 ),
             )
-        except sqlite3.IntegrityError:
-            pass
+        except sqlite3.IntegrityError as e:
+            # Audit-67-followup-4: swallow ONLY the idempotent re-insert of the
+            # same order (client_order_id is a uuid4-based unique id, so the only
+            # expected collision is uq_orders_client_id). Any OTHER integrity
+            # failure (a future NOT-NULL/CHECK) would silently DROP a real order
+            # — degrading the cap rollup + reconcile baseline — so log it loudly
+            # and re-raise, mirroring insert_fill's handling.
+            msg = str(e).lower()
+            if "uq_orders_client_id" in msg or "unique" in msg:
+                return
+            from src.core.logging import get_logger as _gl
+            _gl(__name__).error(
+                "insert_order_integrity_error",
+                extra={"ticker": order.market_ticker,
+                       "client_order_id": order.client_order_id, "err": str(e)},
+            )
+            raise
 
 
 def insert_heartbeat(
@@ -1684,86 +1699,155 @@ def upsert_market_mid(
     now = _ts_now()
     ts_value = ts or now
     with cursor() as c:
-        c.execute(
-            """INSERT INTO market_mids
-               (market_ticker, venue, yes_bid, yes_ask, mid, expires_ts,
-                last_price, ts, ingested_ts, raw_json)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(market_ticker, venue) DO UPDATE SET
-                   yes_bid = excluded.yes_bid,
-                   yes_ask = excluded.yes_ask,
-                   mid = excluded.mid,
-                   expires_ts = excluded.expires_ts,
-                   -- Preserve last_price across updates that don't carry
-                   -- a fresh trade tick (book updates fire more often
-                   -- than trade prints).
-                   last_price = COALESCE(excluded.last_price, last_price),
-                   ts = excluded.ts,
-                   ingested_ts = excluded.ingested_ts,
-                   raw_json = excluded.raw_json""",
-            (
-                market_ticker,
-                venue,
-                None if yes_bid is None else str(yes_bid),
-                None if yes_ask is None else str(yes_ask),
-                None if mid is None else str(mid),
-                expires_ts,
-                None if last_price is None else str(last_price),
-                ts_value,
-                now,
-                json.dumps(raw or {}),
-            ),
+        _upsert_market_mid_row(
+            c, market_ticker=market_ticker, venue=venue,
+            yes_bid=yes_bid, yes_ask=yes_ask, mid=mid, expires_ts=expires_ts,
+            last_price=last_price, ts_value=ts_value, now=now, raw=raw,
         )
-        # audit-66e: ALSO append to the append-only price_history (same
-        # transaction). market_mids keeps only the latest snapshot; this
-        # accumulates the PRICE PATH so price-dynamics edges (momentum,
-        # reversal, mean-reversion, pairs/correlation, volatility) become
-        # testable. Best-effort: a failure here must never break the MTM
-        # upsert above, so it's swallowed (research data, not money path).
-        #
-        # audit-66g THROTTLE: upsert_market_mid is called ~every 5s/market
-        # (MTM refresh), which appended ~494k rows/h and bloated the DB
-        # 46MB -> 782MB in 6h. Minutes-hours price-dynamics research does
-        # NOT need 5s granularity — throttle to one row per market per
-        # _PRICE_HISTORY_MIN_INTERVAL_S via an in-memory last-append cache
-        # (resets on restart; ~universe-size dict; no per-call DB query).
+
+
+def _upsert_market_mid_row(
+    c, *, market_ticker, venue, yes_bid, yes_ask, mid, expires_ts,
+    last_price, ts_value, now, raw,
+) -> None:
+    """Execute ONE market_mids upsert (+ throttled price_history append) on the
+    given cursor. Shared by `upsert_market_mid` (single, own transaction) and
+    `upsert_market_mids_batch` (many rows, one transaction). Extracted in
+    audit-67-followup-4 so the batch path reuses the exact same SQL."""
+    c.execute(
+        """INSERT INTO market_mids
+           (market_ticker, venue, yes_bid, yes_ask, mid, expires_ts,
+            last_price, ts, ingested_ts, raw_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(market_ticker, venue) DO UPDATE SET
+               yes_bid = excluded.yes_bid,
+               yes_ask = excluded.yes_ask,
+               mid = excluded.mid,
+               expires_ts = excluded.expires_ts,
+               -- Preserve last_price across updates that don't carry
+               -- a fresh trade tick (book updates fire more often
+               -- than trade prints).
+               last_price = COALESCE(excluded.last_price, last_price),
+               ts = excluded.ts,
+               ingested_ts = excluded.ingested_ts,
+               raw_json = excluded.raw_json""",
+        (
+            market_ticker,
+            venue,
+            None if yes_bid is None else str(yes_bid),
+            None if yes_ask is None else str(yes_ask),
+            None if mid is None else str(mid),
+            expires_ts,
+            None if last_price is None else str(last_price),
+            ts_value,
+            now,
+            json.dumps(raw or {}),
+        ),
+    )
+    # audit-66e: ALSO append to the append-only price_history (same
+    # transaction). market_mids keeps only the latest snapshot; this
+    # accumulates the PRICE PATH so price-dynamics edges (momentum,
+    # reversal, mean-reversion, pairs/correlation, volatility) become
+    # testable. Best-effort: a failure here must never break the MTM
+    # upsert above, so it's swallowed (research data, not money path).
+    #
+    # audit-66g THROTTLE: upsert_market_mid is called ~every 5s/market
+    # (MTM refresh), which appended ~494k rows/h and bloated the DB
+    # 46MB -> 782MB in 6h. Minutes-hours price-dynamics research does
+    # NOT need 5s granularity — throttle to one row per market per
+    # _PRICE_HISTORY_MIN_INTERVAL_S via an in-memory last-append cache
+    # (resets on restart; ~universe-size dict; no per-call DB query).
+    try:
+        _ph_key = (market_ticker, venue)
+        _ph_now = time.monotonic()
+        if (
+            _ph_now - _price_hist_last_append.get(_ph_key, 0.0)
+            >= _PRICE_HISTORY_MIN_INTERVAL_S
+        ):
+            c.execute(
+                """INSERT INTO price_history
+                   (ts, venue, market_ticker, yes_bid, yes_ask, mid, last_price)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    ts_value,
+                    venue,
+                    market_ticker,
+                    None if yes_bid is None else str(yes_bid),
+                    None if yes_ask is None else str(yes_ask),
+                    None if mid is None else str(mid),
+                    None if last_price is None else str(last_price),
+                ),
+            )
+            _price_hist_last_append[_ph_key] = _ph_now
+        # Audit-66j (audit follow-up #22): bound the in-memory throttle
+        # cache for a long-running (VPS) process — the subscribed universe
+        # rotates over days, so distinct (ticker,venue) keys accumulate.
+        # Evict stale entries (older than the interval, so re-adding them
+        # writes a fresh row anyway) only when the dict grows large; O(n)
+        # but rare, no behaviour change to the throttle itself.
+        if len(_price_hist_last_append) > 5000:
+            _stale = [
+                k for k, v in _price_hist_last_append.items()
+                if _ph_now - v >= _PRICE_HISTORY_MIN_INTERVAL_S
+            ]
+            for k in _stale:
+                del _price_hist_last_append[k]
+    except Exception:
+        pass
+
+
+def upsert_market_mids_batch(rows: list) -> int:
+    """Batch-upsert many market mids in ONE transaction (audit-67-followup-4).
+
+    The runner's mids-persist cycle previously called `upsert_market_mid` once
+    per market — each an autocommit write — for the WHOLE subscribed universe
+    (~100s of markets) every 5s, SYNCHRONOUSLY ON THE ASYNCIO EVENT LOOP. That
+    blocked the loop (and thus the websockets keepalive ping/pong) long enough to
+    drop the connection with `1011 keepalive ping timeout`, and hammered the WAL
+    with N fsyncs/cycle. The runner now (a) offloads this to a thread executor
+    and (b) calls THIS batch fn so N markets cost ~1 fsync (single BEGIN/COMMIT)
+    instead of N.
+
+    Each row is a dict of `upsert_market_mid` kwargs (market_ticker required).
+    Per-row errors are isolated (one bad market never drops the batch); a fatal
+    error rolls back. Returns the number of rows written."""
+    if not rows:
+        return 0
+    now = _ts_now()
+    n = 0
+    with cursor() as c:
+        c.execute("BEGIN")
         try:
-            _ph_key = (market_ticker, venue)
-            _ph_now = time.monotonic()
-            if (
-                _ph_now - _price_hist_last_append.get(_ph_key, 0.0)
-                >= _PRICE_HISTORY_MIN_INTERVAL_S
-            ):
-                c.execute(
-                    """INSERT INTO price_history
-                       (ts, venue, market_ticker, yes_bid, yes_ask, mid, last_price)
-                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        ts_value,
-                        venue,
-                        market_ticker,
-                        None if yes_bid is None else str(yes_bid),
-                        None if yes_ask is None else str(yes_ask),
-                        None if mid is None else str(mid),
-                        None if last_price is None else str(last_price),
-                    ),
-                )
-                _price_hist_last_append[_ph_key] = _ph_now
-            # Audit-66j (audit follow-up #22): bound the in-memory throttle
-            # cache for a long-running (VPS) process — the subscribed universe
-            # rotates over days, so distinct (ticker,venue) keys accumulate.
-            # Evict stale entries (older than the interval, so re-adding them
-            # writes a fresh row anyway) only when the dict grows large; O(n)
-            # but rare, no behaviour change to the throttle itself.
-            if len(_price_hist_last_append) > 5000:
-                _stale = [
-                    k for k, v in _price_hist_last_append.items()
-                    if _ph_now - v >= _PRICE_HISTORY_MIN_INTERVAL_S
-                ]
-                for k in _stale:
-                    del _price_hist_last_append[k]
+            for r in rows:
+                try:
+                    _upsert_market_mid_row(
+                        c,
+                        market_ticker=r["market_ticker"],
+                        venue=r.get("venue", "kalshi") or "kalshi",
+                        yes_bid=r.get("yes_bid"),
+                        yes_ask=r.get("yes_ask"),
+                        mid=r.get("mid"),
+                        expires_ts=r.get("expires_ts"),
+                        last_price=r.get("last_price"),
+                        ts_value=r.get("ts") or now,
+                        now=now,
+                        raw=r.get("raw"),
+                    )
+                    n += 1
+                except Exception:
+                    # Isolate a single bad row; keep the batch going. A failed
+                    # statement under autocommit+explicit-BEGIN does NOT abort
+                    # the open transaction, so the COMMIT below still persists
+                    # the good rows.
+                    pass
+            c.execute("COMMIT")
         except Exception:
-            pass
+            try:
+                c.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+    return n
 
 
 # audit-66g: price_history write throttle. upsert_market_mid fires ~every 5s
@@ -2151,6 +2235,7 @@ __all__ = [
     "upsert_lip_estimate",
     "upsert_market_resolution",
     "upsert_market_mid",
+    "upsert_market_mids_batch",
     "prune_old_price_history",
     "load_price_path",
     "insert_risk_block",

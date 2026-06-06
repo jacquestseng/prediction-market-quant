@@ -751,7 +751,7 @@ async def _run_daily_snapshot_block(loop: asyncio.AbstractEventLoop, today: date
             # Pre-fix the alert fired at file_mb > 100 even when used
             # was 26 MB and the rest was reclaimable freelist — falsely
             # implying prune was stalling.
-            from src.core.db import db_size_stats, compact_db
+            from src.core.db import db_size_stats
             stats = db_size_stats()
             used_mb = stats.get("used_mb", 0.0)
             file_mb = stats.get("file_mb", 0.0)
@@ -761,26 +761,26 @@ async def _run_daily_snapshot_block(loop: asyncio.AbstractEventLoop, today: date
                 f"used={used_mb:.1f} MB freelist={freelist_pct:.0f}%",
                 flush=True,
             )
-            # Auto-VACUUM when freelist > 50% AND file > 50 MB. Keeps
-            # the file from growing unboundedly across weeks of normal
-            # prune cycles without burning the EXCLUSIVE lock daily.
-            if freelist_pct > 50.0 and file_mb > 50.0:
+            # Audit-67-followup-4: do NOT attempt an in-runner VACUUM. VACUUM
+            # needs an EXCLUSIVE lock, but the runner process is actively
+            # writing the same SQLite file, so the attempt always hit
+            # SQLITE_BUSY after the 10s busy_timeout and failed — a daily futile
+            # attempt that logged a scary "db vacuum failed". Instead surface the
+            # high-freelist condition to the operator; the correct reclaim is a
+            # manual `pmq stop && pmq db-compact` (the audit-63 guards now permit
+            # it only when the supervisor is down). Bloat is bounded by the
+            # 7-day prune retention.
+            if freelist_pct > 50.0 and file_mb > 200.0:
                 try:
-                    vac = await asyncio.wait_for(
-                        loop.run_in_executor(None, compact_db),
-                        timeout=60.0,
+                    alerts.warn(
+                        "db_freelist_high",
+                        f"pmq.sqlite freelist {freelist_pct:.0f}% on a "
+                        f"{file_mb:.1f} MB file. In-runner VACUUM can't run "
+                        f"(runner holds the DB lock). Reclaim with: "
+                        f"`pmq stop && pmq db-compact && pmq start`.",
                     )
-                    print(
-                        f"[supervisor] db vacuum: "
-                        f"reclaimed {vac.get('reclaimed_mb', 0):.1f} MB "
-                        f"({vac.get('before_mb', 0):.1f} → "
-                        f"{vac.get('after_mb', 0):.1f})",
-                        flush=True,
-                    )
-                except asyncio.TimeoutError:
-                    print("[supervisor] db vacuum exceeded 60s", flush=True)
-                except Exception as exc:
-                    print(f"[supervisor] db vacuum failed: {exc}", flush=True)
+                except Exception:
+                    pass
             # Real warning: USED data exceeds threshold. Prune retention
             # too generous OR write rate too high. Signals/market_mids
             # retention dials are the lever (7d each).

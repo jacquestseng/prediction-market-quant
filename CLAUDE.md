@@ -142,7 +142,7 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of audit-23.18 (2026-05-13):
 
 - **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq`. Polymarket added as second venue per revised P5.
-- **~57,000 LOC src + 22,000 LOC tests, 1017 tests (all passing, 0 skips) as of audit-67-followup-3** (order-lifecycle hardening: WS keepalive, incremental subscribe, partial-fill remainder, dead-code removal). Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~60s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
+- **~57,000 LOC src + 22,000 LOC tests, 1024 tests (all passing, 0 skips) as of audit-67-followup-4** (project-wide subsystem audit: event-loop offload [the real WS root cause], WS gap resync, reconcile/db/state hardening). Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~60s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
 - **Modules** (current optimized config — see `flb_config.py` + `lip_mm_config.py` for tuned constants):
   - **Module 0 lip_mm** — Kalshi-only market maker. Post-at-inside with AS-derived ceiling + skew floor (NOT canonical Avellaneda-Stoikov — see `lip_mm_canonical_form` memory). Cap=15 per market, hard ceiling 2×cap, aggregate 100. **Audit-23.15 EV gates**: two-sided rebate gate (single-sided fills back off to no-rebate score), cross-strike correlation guard (`event_position_fn`), annualized-return gate `MIN_LIP_ANNUALIZED_RETURN_PCT=2%`, realistic `LIP_QUALIFYING_FRACTION=0.65` discount on rebate accrual, hard horizon `MAX_HORIZON_DAYS=45`. Excluded series: sports player props (KXMLBHR/HIT/KS/etc), in-play (KXNHLFIRSTGOAL, KXNBASPREAD), intraday crypto/index, news-driven (KXLLM*, KXALBUMEQUIV), and all daily/weekly/monthly oil+gas (KXAAAGASD/M, KXWTID/M, KXBRENT*).
   - **Module 5 flb_residual** — favorite-longshot residual; **session-19 canonical form: always BUY the favorite side** (no SELL paths). Tuned: favorite band `[0.75, 0.97]`, longshot `[0.03, 0.25]` (audit-26 widened from [0.78, 0.97] / [0.01, 0.22]), max TTR 30d, Kelly 0.25, edge floor $0.003, min annualized EV 5%, min TTR 60min. Per-ticker cap 12, aggregate 200. **Audit-23.16**: per-Bürgi-band realised win rate tracking via `analytics.flb_band_breakdown` — surfaces band-specific underperformance before aggregate kill criterion trips. **Audit-59: STRUCTURE-based universe ALLOWLIST** (`ALLOWED_SERIES_PREFIXES`) — FLB trades a Kalshi series only if research-backed (binary politics + binary sports MATCH) AND not denylisted; the fix for the audit-58 −$40.64 out-of-scope-universe leak. See Section J + `notes/flb_universe_decision_2026-06-01.md`. **Audit-60/61: allowlist = the research-backed binary universe** (26 prefixes after audit-61's soccer removal) — verified binary head-to-head sports GAME/MATCH winners (KXNCAABBGAME [142 tickers, the big one], KXMLBGAME, KXIIHFGAME, KXNCAASBGAME, KXVBAGAME, KXGBLGAME, KXT20MATCH, KXATPDOUBLES, KXWTADOUBLES, KXCHESSMATCH, KXBOXING) + binary politics (KXHOUSERACE, D-vs-R). Each verified 2-leg-per-event. **Audit-61 REMOVED the 3-way soccer GAME series (KXCONMEBOLLIBGAME + KXINTLFRIENDLYGAME — audit-59 mislabels — and KXISLGAME, an audit-60 add): they are home/away/TIE markets, so a draw settles the "favorite" leg to 0 and the Bürgi binary residual is undefined — the exact multi-outcome leak the allowlist exists to close. Only re-add a soccer series after confirming a draw-free knockout 2-leg structure (`test_three_way_soccer_game_series_not_allowlisted` guards this).** Denylist still wins; KXWTAMATCH stays deliberately excluded. The allowlist is now ALSO applied at the runner watchlist stage (`_build_watchlist._is_flb_eligible`) so discovery slots aren't spent on markets `on_orderbook` would reject. **NOTE the real FLB volume ceiling is the per_module 25% cap on the ~$380 bankroll (~4–5 concurrent events), NOT the allowlist — raise bankroll to scale volume.**
@@ -479,6 +479,52 @@ MM earned $0 actual rebate at $100 bankroll" — not a test, but
 load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
+
+- **audit-67-followup-4 (2026-06-06)** — **Project-wide subsystem audit** (same
+  rigor as the order-lifecycle pass, applied to every other domain: money math,
+  risk/caps/kill-switch/mode-discipline, data ingestion, strategy math,
+  persistence, live-ops, PM/cross-venue). 7 parallel read-only audits + personal
+  verification of the HIGH findings. **Verdict: the project is sound — ZERO
+  CRITICAL/HIGH real-money bugs** (mode gating, P&L single-source, cap math,
+  kill-switch, forward-test gate, fee/Kelly math, FLB allowlist, migrations,
+  process safety all verified correct). Fixes shipped (P0+P1+P2; FLB strategy
+  logic + backtest byte-identical; 1024 tests green):
+  - **P0 — event-loop starvation = the REAL root cause of the WS churn** (the
+    audit-67-followup-3 `ping_timeout` bump only masked it). `_persist_market_mids_now`
+    did synchronous SQLite writes for the WHOLE subscribed universe (~100s of
+    markets) ON the asyncio loop every 5s, blocking the websockets keepalive →
+    `1011` drops. Now (a) offloaded to a thread executor (`run_in_executor`) and
+    (b) batched into ONE transaction via new `db.upsert_market_mids_batch` (N
+    fsyncs/cycle → ~1; extracted `_upsert_market_mid_row` so single + batch share
+    SQL). Thread-local DB connections (audit-35) make the executor safe.
+  - **P0 — WS sequence-gap resync granularity** (`kalshi_ws._dispatch`): seq is
+    per-SID and audit-60 chunks up to 500 tickers/sid, but a gap resynced only the
+    TRIGGERING ticker and cleared the whole sid's suppression on the FIRST
+    snapshot → sibling tickers served a silently-stale book. Now resyncs ALL
+    tickers on the gapped sid and holds suppression (new `_pending_snapshot` set)
+    until every one is re-snapshotted.
+  - **P1:** reconcile now suppresses settled-ticker drift ONLY when the venue has
+    actually cleared the position (`k == 0`) — a premature/correctable WS
+    `determined` row where the venue still holds a position no longer masks a real
+    drift; `insert_order` swallows only the idempotent unique-collision and
+    re-raises any other IntegrityError (mirrors `insert_fill`); `_backfill_missing_fills`
+    stamps the venue's effective mode not a hardcoded `'live'` (demo correctness);
+    `write_state` uses a per-writer-unique temp path (kills the two-heartbeat-loop
+    STATE.md temp race).
+  - **P2 (doc/label, no behavior change):** clarified the Le politics α is
+    intentionally cents-space de-rated vs Le's logit intercept (sign is what
+    matters on the live path); removed the futile in-runner auto-VACUUM (can't get
+    an exclusive lock under the live runner → daily "vacuum failed" noise) in
+    favor of an operator WARNING to run `pmq db-compact` manually; fixed the
+    weather ensemble member-count docstring (82→143). (Left the vendored Kalshi
+    fee-formula doc mirror unedited — `fees.py` already uses the correct centicent
+    rounding; the mirror reflects upstream.) +7 regression tests.
+  - **Documented, NOT changed (verified latent / pre-PM-live):** per-venue caps
+    still Kalshi-equity-keyed under the KALSHI=paper+PM=live combo (warned at the
+    gate); KXHOUSERACE occasional 3-way (band-self-protected, monitor);
+    metrics ann-return cost basis side-axis (future short-strategy only); PM
+    pre-live checklist (cancel-all re-raise test, PM fill-backfill in reconcile,
+    maker-role inference) — all captured for when PM goes live.
 
 - **audit-67-followup-3 (2026-06-06)** — **Order-lifecycle deep audit + fixes**
   (operator asked to audit placing/keeping/cancelling orders + market rescan and

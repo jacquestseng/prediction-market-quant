@@ -5113,7 +5113,7 @@ class Runner:
             snapshot = list(dict(self._markets).items())
         except Exception:
             return 0
-        n = 0
+        rows: list[dict] = []
         for ticker, market in snapshot:
             try:
                 yes_bid = getattr(market, "yes_bid", None)
@@ -5135,23 +5135,31 @@ class Runner:
                     or getattr(market, "expiration_time", None)
                 )
                 expires_ts = expires_dt.isoformat() if expires_dt else None
-                db.upsert_market_mid(
-                    market_ticker=ticker,
-                    venue=getattr(market, "venue", "kalshi") or "kalshi",
-                    yes_bid=yes_bid,
-                    yes_ask=yes_ask,
-                    mid=mid,
-                    expires_ts=expires_ts,
-                    last_price=getattr(market, "last_price", None),
-                )
-                n += 1
+                rows.append({
+                    "market_ticker": ticker,
+                    "venue": getattr(market, "venue", "kalshi") or "kalshi",
+                    "yes_bid": yes_bid,
+                    "yes_ask": yes_ask,
+                    "mid": mid,
+                    "expires_ts": expires_ts,
+                    "last_price": getattr(market, "last_price", None),
+                })
             except Exception as exc:
                 logger.debug(
                     "market_mid_persist_failed",
                     extra={"ticker": ticker,
                            "error": f"{type(exc).__name__}: {exc}"},
                 )
-        return n
+        # Audit-67-followup-4: ONE batched transaction (was N autocommit
+        # writes). Combined with the run_in_executor offload at the call
+        # sites, this removes the synchronous DB I/O that was blocking the
+        # event loop + WS keepalive (the real root cause of the 1011 churn
+        # the ping_timeout bump only masked) and cuts N fsyncs/cycle to ~1.
+        try:
+            return db.upsert_market_mids_batch(rows)
+        except Exception:
+            logger.exception("market_mids_batch_failed")
+            return 0
 
     async def _assert_clock_within_drift(self) -> None:
         """Audit P0-29: ensure local clock isn't drifted past the
@@ -5421,7 +5429,12 @@ class Runner:
         """
         # Cold-start: capture whatever the books-mirror has populated
         # in the few seconds since _connect_ws fired.
-        n0 = self._persist_market_mids_now()
+        # Audit-67-followup-4: run OFF the event loop. _persist_market_mids_now
+        # does synchronous SQLite writes for the whole subscribed universe; on
+        # the loop that blocked the WS keepalive (1011 churn). Thread-local DB
+        # connections (audit-35) make the executor thread safe.
+        n0 = await asyncio.get_event_loop().run_in_executor(
+            None, self._persist_market_mids_now)
         if n0:
             logger.info("market_mids_initial_snapshot", extra={"n_rows": n0})
         # Audit 2026-05-08: prior version using `await wait_for(_stop.wait(), timeout=60)`
@@ -5441,7 +5454,10 @@ class Runner:
             if self._stop.is_set():
                 return
             try:
-                n = self._persist_market_mids_now()
+                # Audit-67-followup-4: offload the synchronous batch write off
+                # the event loop (see cold-start note above).
+                n = await asyncio.get_event_loop().run_in_executor(
+                    None, self._persist_market_mids_now)
                 cycles += 1
                 if cycles % 10 == 0:
                     logger.info(
