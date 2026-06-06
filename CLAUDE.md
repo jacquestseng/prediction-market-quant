@@ -176,7 +176,7 @@ Python venv lives at `venv/` (Windows). Install deps:
 pip install -r requirements.txt
 ```
 
-Test command: `venv/Scripts/python.exe -m pytest tests/ -q` (907 tests; ~60s on a typical Windows dev box). pytest is installed in the venv. There is no lint or build step — keep it that way unless ruff catches a real bug class. `conftest.py` redirects `db.DB_PATH` to a per-session tmp file so tests never touch `db/pmq.sqlite`. The `_clean_volatile_tables` autouse fixture truncates ALL tables (enumerated from `sqlite_master`, not a hand-list) between tests so a record_fill in one test doesn't pollute another.
+Test command: `venv/Scripts/python.exe -m pytest tests/ -q` (1024 tests; ~60s on a typical Windows dev box). pytest is installed in the venv. There is no lint or build step — keep it that way unless ruff catches a real bug class. `conftest.py` redirects `db.DB_PATH` to a per-session tmp file so tests never touch `db/pmq.sqlite`. The `_clean_volatile_tables` autouse fixture truncates ALL tables (enumerated from `sqlite_master`, not a hand-list) between tests so a record_fill in one test doesn't pollute another.
 
 `research/datasets/becker/` is a separately-managed third-party project (uv + Make based) with its own `pyproject.toml`, `Makefile`, and `data/` cache. Treat it as a vendored dataset/tool, not part of this project's build. Its commands (`uv sync`, `make setup`, `make index`, `make analyze`) only apply inside that subdirectory.
 

@@ -1,8 +1,8 @@
 # ROADMAP — prediction-market-quant
 
-**Last updated**: 2026-06-03 (audit-65a — post 14-sweep edge validation + adversarial confirmation)
+**Last updated**: 2026-06-06 (audit-67-followup-4 — project-wide subsystem audit; strategic verdict unchanged)
 **Owner**: jacquestseng
-**Runtime**: bot RUNNING. KALSHI_MODE=live (FLB only), POLYMARKET_MODE=paper. ~912 tests pass.
+**Runtime**: bot RUNNING. KALSHI_MODE=live (FLB only), POLYMARKET_MODE=paper. 1024 tests pass.
 
 > This roadmap was **rewritten 2026-06-03**. The prior version's strategic plan
 > (weather as top pick, Yang PM-US longshot, cross-venue unblock, VPS, $5k→$1-4k/mo
