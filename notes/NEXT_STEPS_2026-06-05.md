@@ -1,5 +1,21 @@
 # Next steps — plan of record (2026-06-05, audit-66j+)
 
+> **PROGRESS (2026-06-05 session 2):** operator said "do all of these, simpler
+> first, very carefully." Done + committed: **D2** (FLB health metrics →
+> allowlisted universe on ALL surfaces; killed the −110974% artifact), **A3**
+> (allowlist consistency audit — verified sound; mention markets = independent
+> binaries; KXHOUSERACE 3-way kept on band-filter reasoning + comment fixed;
+> **NO clean thin-sports adds available now** — all candidates fail the
+> research-backed-binary bar; record in `notes/flb_allowlist_audit_2026-06-05.md`),
+> **B1** (sports-outcome modeling engine SHIPPED, paper — `sports_model`, Elo/chess,
+> orthogonal to FLB, emits nothing until a probs file is populated). Also the
+> trades-check (FLB buying boxing/ITF favorites — correct, reconcile clean) +
+> FLB decay monitor (`pmq flb-health`, no decay). 953 passing; FLB backtest
+> byte-identical throughout. **Remaining: PM expansion (A3-PM), the B1 chess
+> prefetcher, future-cadence Kalshi sports adds (in-season), VPS.** The live
+> runner (PID 39612) is on pre-session-2 code — a `pmq restart` loads D2/A3/B1.
+
+
 Operator directive: *"make a plan to do all of these and start where you can.
 be careful but thorough."* The four threads below are sequenced by
 **risk × value × readiness**. Real-money (FLB-live) changes get max care;
