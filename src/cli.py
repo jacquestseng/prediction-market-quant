@@ -403,7 +403,7 @@ def cmd_flb_shadow(args) -> int:
     candidate. See src/research/flb_shadow.py for the limits (selection +
     multiple-comparison + maker-optimism)."""
     from src.research.flb_shadow import segment_analysis
-    r = segment_analysis(mode=args.mode, days=args.days)
+    r = segment_analysis(mode=args.mode, days=args.days, source=args.source)
     if args.json:
         print(json.dumps(r, indent=2, default=str))
         return 0
@@ -411,8 +411,9 @@ def cmd_flb_shadow(args) -> int:
         print(f"no settled FLB fills in the last {args.days}d (mode={args.mode})")
         return 0
     print("=" * 70)
-    print(f"  FLB segmentation | mode={r['mode']} | {r['n_fills']} settled fills "
-          f"| last {r['window_days']}d")
+    _src = "REAL fills" if r.get("source") == "fills" else "SHADOW (hypothetical, broad universe)"
+    print(f"  FLB segmentation | source={_src} | mode={r['mode']} | "
+          f"{r['n_fills']} settled obs | last {r['window_days']}d")
     print(f"  significance bar: n_markets >= {r['min_markets_for_signif']} "
           f"AND |t| >= {r['promote_t_stat_bar']} (multiple-comparison corrected)")
     print("=" * 70)
@@ -437,6 +438,21 @@ def cmd_flb_shadow(args) -> int:
     if not promo:
         print("    (none clear the bar — the current data doesn't support adding a series)")
     print("=" * 70)
+    return 0
+
+
+def cmd_shadow_sweep(args) -> int:
+    """Materialize hypothetical FLB entries over the broad observed universe
+    (price_history) into shadow_signals. Read-only forward-test data
+    collection — no orders. Re-run periodically; the supervisor also runs it."""
+    from src.research.shadow_collector import materialize_shadow_signals, shadow_clv_rows
+    s = materialize_shadow_signals()
+    settled = len(shadow_clv_rows())
+    print(f"shadow-sweep: scanned {s['markets_scanned']} markets, "
+          f"{s['shadow_entries']} in band [{s['band'][0]},{s['band'][1]}] "
+          f"({s['new_entries_written']} new), {settled} settled so far.")
+    print("  → segment with `pmq flb-shadow --source shadow` (needs settlements "
+          "to accrue; the screen is OPTIMISTIC — validate in paper before promoting).")
     return 0
 
 
@@ -1487,8 +1503,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sp.add_argument("--days", type=int, default=180)
     sp.add_argument("--mode", default="live")
+    sp.add_argument("--source", choices=["fills", "shadow"], default="fills",
+                    help="'fills'=real traded; 'shadow'=hypothetical broad universe")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_flb_shadow)
+
+    sub.add_parser(
+        "shadow-sweep",
+        help="materialize hypothetical FLB entries over the broad observed universe (shadow forward-test)",
+    ).set_defaults(func=cmd_shadow_sweep)
 
     sub.add_parser(
         "sports-prefetch",

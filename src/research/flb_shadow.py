@@ -115,9 +115,8 @@ def _stats(per_market_clv: list[float]) -> dict:
     }
 
 
-def segment_analysis(*, mode: str = "live", days: int = 180) -> dict:
-    """Segment FLB's settled fills (allowed + excluded universe) and test
-    each segment for a significant per-contract CLV edge."""
+def _records_from_fills(mode: str, days: int) -> list[dict]:
+    """Per-FILL CLV records from FLB's real settled fills (allowed + excluded)."""
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     where = ["f.module_id = 'flb_residual'", "r.settlement_value_cents IS NOT NULL",
              "f.ts >= ?"]
@@ -125,26 +124,17 @@ def segment_analysis(*, mode: str = "live", days: int = 180) -> dict:
     if mode:
         where.append("f.mode = ?")
         params.append(mode)
-    try:
-        with db.cursor() as c:
-            c.execute(
-                "SELECT f.ts, f.fill_price, f.qty, f.action, f.side, "
-                "       f.market_ticker, r.settlement_value_cents, "
-                "       COALESCE(r.settled_ts, f.ts) AS settle_ts "
-                "  FROM fills f JOIN market_resolutions r "
-                "    ON r.market_ticker = f.market_ticker "
-                " WHERE " + " AND ".join(where) + " LIMIT 100000",
-                params,
-            )
-            rows = [dict(r) for r in c.fetchall()]
-    except Exception:
-        return {"n_fills": 0}
-    if not rows:
-        return {"n_fills": 0}
-
-    # Per-(dimension, segment) -> per-market CLV/contract accumulators.
-    dims: dict[str, dict] = {d: defaultdict(lambda: defaultdict(lambda: [0.0, 0]))
-                             for d in ("universe", "domain", "ttr", "band", "series")}
+    with db.cursor() as c:
+        c.execute(
+            "SELECT f.ts, f.fill_price, f.qty, f.action, f.side, f.market_ticker, "
+            "       r.settlement_value_cents, COALESCE(r.settled_ts, f.ts) AS settle_ts "
+            "  FROM fills f JOIN market_resolutions r "
+            "    ON r.market_ticker = f.market_ticker "
+            " WHERE " + " AND ".join(where) + " LIMIT 100000",
+            params,
+        )
+        rows = [dict(r) for r in c.fetchall()]
+    out = []
     for r in rows:
         try:
             fill_px = float(r["fill_price"]); qty = int(r["qty"])
@@ -155,18 +145,58 @@ def segment_analysis(*, mode: str = "live", days: int = 180) -> dict:
         yes_eq_fill = fill_px if side == "yes" else (1.0 - fill_px)
         yes_eq_action = action if side == "yes" else ("sell" if action == "buy" else "buy")
         edge_per = (payout - yes_eq_fill) if yes_eq_action == "buy" else (yes_eq_fill - payout)
+        out.append({"ticker": t, "clv": edge_per, "qty": qty,
+                    "fill_ts": r["ts"], "settle_ts": r["settle_ts"],
+                    "fav_price": yes_eq_fill})
+    return out
+
+
+def _records_from_shadow() -> list[dict]:
+    """Per-MARKET CLV records from the materialized shadow entries (the broad
+    observe-only universe). One record per market; qty=1 (a price edge)."""
+    from src.research.shadow_collector import shadow_clv_rows
+    out = []
+    for r in shadow_clv_rows():
+        out.append({"ticker": r["market_ticker"], "clv": r["clv"], "qty": 1,
+                    "fill_ts": r["entry_ts"], "settle_ts": r["settle_ts"],
+                    "fav_price": r["entry_price"]})
+    return out
+
+
+def segment_analysis(*, mode: str = "live", days: int = 180,
+                     source: str = "fills") -> dict:
+    """Segment FLB activity and test each segment for a significant per-contract
+    CLV edge. ``source='fills'`` = FLB's REAL settled fills (what it traded);
+    ``source='shadow'`` = the materialized hypothetical entries over the BROAD
+    observed universe (what it WOULD have considered — the discovery screen)."""
+    if source == "shadow":
+        records = _records_from_shadow()
+    else:
+        try:
+            records = _records_from_fills(mode, days)
+        except Exception:
+            return {"n_fills": 0}
+    if not records:
+        return {"n_fills": 0, "source": source}
+
+    # Per-(dimension, segment) -> per-market CLV/contract accumulators.
+    dims: dict[str, dict] = {d: defaultdict(lambda: defaultdict(lambda: [0.0, 0]))
+                             for d in ("universe", "domain", "ttr", "band", "series")}
+    for r in records:
+        t = r["ticker"]; qty = r["qty"]; edge_per = r["clv"]
         series = t.split("-")[0]
         seg_keys = {
             "universe": "allowlisted" if _allowed(t) else "excluded/other",
             "domain": _domain(series),
-            "ttr": _ttr_bucket(r["ts"], r["settle_ts"]),
-            "band": _band(yes_eq_fill),
+            "ttr": _ttr_bucket(r["fill_ts"], r["settle_ts"]),
+            "band": _band(r["fav_price"]),
             "series": series,
         }
         for dim, seg in seg_keys.items():
             acc = dims[dim][seg][t]  # [clv$, qty] for this market
             acc[0] += edge_per * qty
             acc[1] += qty
+    rows = records  # for the n_fills count below
 
     def _finish(dim_map: dict) -> list[dict]:
         out = []
@@ -192,7 +222,8 @@ def segment_analysis(*, mode: str = "live", days: int = 180) -> dict:
         and s.get("t_stat", 0) >= PROMOTE_T_STAT
     ]
     return {
-        "mode": mode, "window_days": days, "n_fills": len(rows),
+        "mode": mode, "window_days": days, "source": source,
+        "n_fills": len(rows),
         "min_markets_for_signif": MIN_MARKETS_FOR_SIGNIF,
         "promote_t_stat_bar": PROMOTE_T_STAT,
         "by_universe": result["universe"],

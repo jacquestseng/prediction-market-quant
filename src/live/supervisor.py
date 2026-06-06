@@ -629,6 +629,29 @@ async def _run_daily_snapshot_block(loop: asyncio.AbstractEventLoop, today: date
         except Exception as exc:
             print(f"[supervisor] daily_pnl rollup failed: {exc}", flush=True)
 
+        # Audit-66j A2: materialize the shadow forward-test BEFORE the
+        # price_history prune below (so it captures band-entries before the
+        # raw path rows age out). Read-only / no orders — records what FLB
+        # WOULD have considered over the broad observed universe, for the
+        # discovery segmentation (`pmq flb-shadow --source shadow`).
+        try:
+            from src.research.shadow_collector import materialize_shadow_signals
+            sh = await asyncio.wait_for(
+                loop.run_in_executor(None, materialize_shadow_signals),
+                timeout=60.0,
+            )
+            print(
+                f"[supervisor] shadow forward-test: "
+                f"{sh.get('shadow_entries', 0)} in-band entries "
+                f"({sh.get('new_entries_written', 0)} new) over "
+                f"{sh.get('markets_scanned', 0)} markets",
+                flush=True,
+            )
+        except asyncio.TimeoutError:
+            print("[supervisor] shadow forward-test exceeded 60s", flush=True)
+        except Exception as exc:
+            print(f"[supervisor] shadow forward-test failed: {exc}", flush=True)
+
         try:
             from src.core.db import (
                 prune_old_signals, prune_old_orders,

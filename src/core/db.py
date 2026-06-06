@@ -212,6 +212,28 @@ CREATE INDEX IF NOT EXISTS idx_price_history_ticker_ts
     ON price_history(market_ticker, venue, ts);
 CREATE INDEX IF NOT EXISTS idx_price_history_ts ON price_history(ts);
 
+-- Shadow forward-test (audit-66j A2). Materialized HYPOTHETICAL FLB
+-- favorite-longshot entries over the BROAD observed universe (every market
+-- in price_history, not just the allowlist), replayed offline by
+-- src/research/shadow_collector.py. One row per market = the first time its
+-- favorite entered FLB's [0.75,0.97] band (mimicking FLB's first maker fill).
+-- NO orders, NO capital — this is observe-only data for the segmentation +
+-- promotion screen (pmq flb-shadow --source shadow). Joined to
+-- market_resolutions for the shadow settlement CLV. Decoupling observation
+-- from trading: trading stays gated by the allowlist; this just records what
+-- FLB WOULD have considered, to discover never-traded profitable segments.
+CREATE TABLE IF NOT EXISTS shadow_signals (
+    market_ticker TEXT NOT NULL,
+    venue TEXT NOT NULL DEFAULT 'kalshi',
+    series TEXT,
+    favorite_side TEXT NOT NULL,     -- 'yes' | 'no' (the side priced >= 0.5)
+    entry_price TEXT NOT NULL,       -- the favorite's price at first band-entry
+    entry_ts TEXT NOT NULL,
+    last_seen_ts TEXT,
+    PRIMARY KEY (market_ticker, venue)
+);
+CREATE INDEX IF NOT EXISTS idx_shadow_signals_series ON shadow_signals(series);
+
 -- Risk-rejected order intents (session-16 T49). When the risk manager
 -- rejects an order via ``risk.evaluate()`` the intent never reaches
 -- the DB ``orders`` table — leaving the funnel diagnostic with no
