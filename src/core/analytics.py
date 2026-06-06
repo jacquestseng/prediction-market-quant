@@ -1796,7 +1796,224 @@ def weather_cache_status() -> dict:
     }
 
 
+# ---- Sports model: premise validation + adverse selection (audit-67-followup) --
+#
+# The audit-67-followup decision (notes/sharp_sports_universe_audit_2026-06-06.md
+# §4.6): "Premise validation FIRST, fills second — read `sports_fair_odds`: is our
+# de-vigged fair value actually PREDICTIVE of settlement (calibration)? If the
+# sharp consensus doesn't predict Kalshi settlement, the whole thesis is void —
+# check this BEFORE reading any CLV." These functions are that read.
+
+
+def sports_premise_validation(days: Optional[int] = None) -> dict:
+    """Is the de-vigged sharp fair value (sports_fair_odds.fair_p_yes) actually
+    predictive of Kalshi settlement — and does it BEAT the market mid?
+
+    The strategy's whole thesis (P3: trust the sharp de-vig as fair value) is
+    only sound if the sharp consensus is a MORE accurate predictor of settlement
+    than the Kalshi market price. We measure that with the Brier score:
+      • Brier(fair) = mean( (fair_p_yes − outcome)^2 )   — sharp consensus error
+      • Brier(mid)  = mean( (market_mid − outcome)^2 )   — market error
+    If Brier(fair) < Brier(mid) the sharp line is the better forecast → there is
+    a real mispricing to harvest. If they're equal, the market already tracks the
+    sharp line (the "liquid head is efficient" worry) and the clean universe is
+    too efficient to pay. This is the gating read; CLV is downstream of it.
+
+    Uses the LATEST pre-settlement snapshot per resolved ticker. Returns a small
+    JSON-friendly dict. n_settled==0 → still accruing (games haven't resolved)."""
+    where = ""
+    params: list = []
+    if days is not None:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=int(days))).isoformat()
+        where = "AND s.as_of >= ?"
+        params.append(cutoff)
+    # Latest snapshot per ticker that has a binary settlement.
+    sql = f"""
+        SELECT s.market_ticker, s.league, s.fair_p_yes, s.market_mid,
+               s.n_books, s.sharp_used, r.market_result
+        FROM sports_fair_odds s
+        JOIN market_resolutions r ON s.market_ticker = r.market_ticker
+        JOIN (
+            SELECT market_ticker, MAX(as_of) AS max_as_of
+            FROM sports_fair_odds GROUP BY market_ticker
+        ) latest
+          ON s.market_ticker = latest.market_ticker AND s.as_of = latest.max_as_of
+        WHERE r.market_result IN ('yes', 'no') {where}
+    """
+    try:
+        with db.cursor() as c:
+            c.execute(sql, params)
+            rows = c.fetchall()
+    except Exception:
+        rows = []
+
+    per_league: dict[str, dict] = defaultdict(
+        lambda: {"n": 0, "sse_fair": 0.0, "sse_mid": 0.0, "fair_better": 0})
+    n = 0
+    sse_fair = sse_mid = 0.0
+    fair_better = 0
+    sum_signed = 0.0  # mean(fair − outcome): >0 = fair over-predicts YES
+    for r in rows:
+        fair = _as_float(r["fair_p_yes"])
+        mid = _as_float(r["market_mid"])
+        if fair is None or mid is None:
+            continue
+        outcome = 1.0 if r["market_result"] == "yes" else 0.0
+        ef = (fair - outcome) ** 2
+        em = (mid - outcome) ** 2
+        n += 1
+        sse_fair += ef
+        sse_mid += em
+        sum_signed += (fair - outcome)
+        better = ef < em
+        if better:
+            fair_better += 1
+        lg = r["league"] or "?"
+        pl = per_league[lg]
+        pl["n"] += 1
+        pl["sse_fair"] += ef
+        pl["sse_mid"] += em
+        pl["fair_better"] += 1 if better else 0
+
+    brier_fair = round(sse_fair / n, 4) if n else None
+    brier_mid = round(sse_mid / n, 4) if n else None
+    leagues = []
+    for lg, pl in sorted(per_league.items()):
+        ln = pl["n"]
+        leagues.append({
+            "league": lg, "n": ln,
+            "brier_fair": round(pl["sse_fair"] / ln, 4) if ln else None,
+            "brier_mid": round(pl["sse_mid"] / ln, 4) if ln else None,
+            "fair_better_pct": round(100.0 * pl["fair_better"] / ln, 1) if ln else None,
+        })
+    # Verdict: the sharp line must be a better forecast than the market for the
+    # thesis to hold. Require a real sample before claiming either way.
+    if n < 20:
+        verdict = "ACCRUING"
+    elif brier_fair is not None and brier_mid is not None and brier_fair < brier_mid:
+        verdict = "SHARP_BEATS_MARKET"
+    else:
+        verdict = "MARKET_EFFICIENT"
+    return {
+        "n_settled": n,
+        "brier_fair": brier_fair,
+        "brier_mid": brier_mid,
+        "fair_minus_mid_brier": (
+            round(brier_fair - brier_mid, 4)
+            if brier_fair is not None and brier_mid is not None else None),
+        "fair_better_pct": round(100.0 * fair_better / n, 1) if n else None,
+        "mean_fair_calibration": round(sum_signed / n, 4) if n else None,
+        "per_league": leagues,
+        "verdict": verdict,
+    }
+
+
+def sports_premise_accrual() -> dict:
+    """Current accrual state of the premise data — how much sharp-vs-market
+    evidence has been logged, and how much has resolved. Cheap status read."""
+    try:
+        with db.cursor() as c:
+            c.execute(
+                "SELECT COUNT(*) AS n, COUNT(DISTINCT market_ticker) AS m, "
+                "COUNT(DISTINCT league) AS lg, MIN(as_of) AS first, MAX(as_of) AS last "
+                "FROM sports_fair_odds")
+            row = c.fetchone()
+            c.execute(
+                "SELECT COUNT(DISTINCT s.market_ticker) AS r FROM sports_fair_odds s "
+                "JOIN market_resolutions rr ON s.market_ticker = rr.market_ticker "
+                "WHERE rr.market_result IN ('yes','no')")
+            resolved = c.fetchone()["r"]
+    except Exception:
+        return {"snapshots": 0, "markets": 0, "leagues": 0, "resolved": 0,
+                "first": None, "last": None}
+    return {
+        "snapshots": row["n"] or 0,
+        "markets": row["m"] or 0,
+        "leagues": row["lg"] or 0,
+        "resolved": resolved or 0,
+        "first": row["first"],
+        "last": row["last"],
+    }
+
+
+def sports_model_adverse_selection(days: Optional[int] = None,
+                                   horizon_minutes: int = 5) -> dict:
+    """Paper-aware adverse-selection proxy for sports_model fills.
+
+    The live RiskManager adverse tracker DELIBERATELY excludes simulated/paper
+    fills (risk_manager.record_fill, audit-30 P13) so paper dynamics never
+    pollute the live widen_spread signal. sports_model is paper, so it needs its
+    own diagnostic. We reconstruct the same measure — (fill_price − mid a few
+    minutes later), signed so POSITIVE = the mid moved AGAINST our fill (we got
+    picked off) — from the append-only `price_history` table (audit-66e).
+
+    A persistently positive mean is the maker's core enemy: fills clustering just
+    before the line moves against us. It is the signal that the pre-game TTC
+    floor (or the EDGE_FLOOR) needs to widen. n==0 → no sports fills yet."""
+    where = ""
+    params: list = []
+    if days is not None:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=int(days))).isoformat()
+        where = "AND f.fill_time >= ?"
+        params.append(cutoff)
+    sql = f"""
+        SELECT f.market_ticker, f.side, f.fill_price, f.fill_time, f.venue
+        FROM fills f
+        WHERE f.module_id = 'sports_model' {where}
+        ORDER BY f.fill_time
+    """
+    try:
+        with db.cursor() as c:
+            c.execute(sql, params)
+            fills = c.fetchall()
+    except Exception:
+        fills = []
+    realised: list[float] = []
+    n_no_mid = 0
+    for f in fills:
+        fp = _as_float(f["fill_price"])
+        if fp is None or not f["fill_time"]:
+            continue
+        try:
+            ft = datetime.fromisoformat(f["fill_time"])
+        except (TypeError, ValueError):
+            continue
+        target = (ft + timedelta(minutes=horizon_minutes)).isoformat()
+        # First mid at/after fill+horizon for this ticker.
+        try:
+            with db.cursor() as c2:
+                c2.execute(
+                    "SELECT mid FROM price_history WHERE market_ticker = ? "
+                    "AND ts >= ? ORDER BY ts LIMIT 1",
+                    (f["market_ticker"], target))
+                mrow = c2.fetchone()
+        except Exception:
+            mrow = None
+        mid = _as_float(mrow["mid"]) if mrow else None
+        if mid is None:
+            n_no_mid += 1
+            continue
+        # Same sign convention as AdverseSelectionTracker.settle_realised.
+        adv = (fp - mid) if f["side"] == "yes" else (mid - fp)
+        realised.append(adv)
+    n = len(realised)
+    mean_adv = round(sum(realised) / n, 4) if n else None
+    return {
+        "n_fills": len(fills),
+        "n_measured": n,
+        "n_no_mid": n_no_mid,
+        "mean_adverse_per_contract": mean_adv,
+        "interpretation": (
+            "no sports fills yet" if not fills
+            else "POSITIVE = picked off (widen gates)" if (mean_adv or 0) > 0.005
+            else "benign" if mean_adv is not None else "no mid history to measure"),
+    }
+
+
 __all__ = [
+    "sports_premise_validation",
+    "sports_premise_accrual",
+    "sports_model_adverse_selection",
     "flb_band_breakdown",
     "category_breakdown",
     "fee_type_breakdown",

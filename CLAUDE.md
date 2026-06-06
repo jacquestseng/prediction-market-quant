@@ -142,7 +142,7 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of audit-23.18 (2026-05-13):
 
 - **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq`. Polymarket added as second venue per revised P5.
-- **~57,000 LOC src + 22,000 LOC tests, 906 tests (all passing, 0 skips) as of audit-65** (audit-65 project-wide cleanup; the dead `/universe` dashboard page + cmd were removed). Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~60s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
+- **~57,000 LOC src + 22,000 LOC tests, 1008 tests (all passing, 0 skips) as of audit-67-followup-2** (sharp-anchored sports MM + premise-validation tooling + pre-game TTC floor). Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~60s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
 - **Modules** (current optimized config — see `flb_config.py` + `lip_mm_config.py` for tuned constants):
   - **Module 0 lip_mm** — Kalshi-only market maker. Post-at-inside with AS-derived ceiling + skew floor (NOT canonical Avellaneda-Stoikov — see `lip_mm_canonical_form` memory). Cap=15 per market, hard ceiling 2×cap, aggregate 100. **Audit-23.15 EV gates**: two-sided rebate gate (single-sided fills back off to no-rebate score), cross-strike correlation guard (`event_position_fn`), annualized-return gate `MIN_LIP_ANNUALIZED_RETURN_PCT=2%`, realistic `LIP_QUALIFYING_FRACTION=0.65` discount on rebate accrual, hard horizon `MAX_HORIZON_DAYS=45`. Excluded series: sports player props (KXMLBHR/HIT/KS/etc), in-play (KXNHLFIRSTGOAL, KXNBASPREAD), intraday crypto/index, news-driven (KXLLM*, KXALBUMEQUIV), and all daily/weekly/monthly oil+gas (KXAAAGASD/M, KXWTID/M, KXBRENT*).
   - **Module 5 flb_residual** — favorite-longshot residual; **session-19 canonical form: always BUY the favorite side** (no SELL paths). Tuned: favorite band `[0.75, 0.97]`, longshot `[0.03, 0.25]` (audit-26 widened from [0.78, 0.97] / [0.01, 0.22]), max TTR 30d, Kelly 0.25, edge floor $0.003, min annualized EV 5%, min TTR 60min. Per-ticker cap 12, aggregate 200. **Audit-23.16**: per-Bürgi-band realised win rate tracking via `analytics.flb_band_breakdown` — surfaces band-specific underperformance before aggregate kill criterion trips. **Audit-59: STRUCTURE-based universe ALLOWLIST** (`ALLOWED_SERIES_PREFIXES`) — FLB trades a Kalshi series only if research-backed (binary politics + binary sports MATCH) AND not denylisted; the fix for the audit-58 −$40.64 out-of-scope-universe leak. See Section J + `notes/flb_universe_decision_2026-06-01.md`. **Audit-60/61: allowlist = the research-backed binary universe** (26 prefixes after audit-61's soccer removal) — verified binary head-to-head sports GAME/MATCH winners (KXNCAABBGAME [142 tickers, the big one], KXMLBGAME, KXIIHFGAME, KXNCAASBGAME, KXVBAGAME, KXGBLGAME, KXT20MATCH, KXATPDOUBLES, KXWTADOUBLES, KXCHESSMATCH, KXBOXING) + binary politics (KXHOUSERACE, D-vs-R). Each verified 2-leg-per-event. **Audit-61 REMOVED the 3-way soccer GAME series (KXCONMEBOLLIBGAME + KXINTLFRIENDLYGAME — audit-59 mislabels — and KXISLGAME, an audit-60 add): they are home/away/TIE markets, so a draw settles the "favorite" leg to 0 and the Bürgi binary residual is undefined — the exact multi-outcome leak the allowlist exists to close. Only re-add a soccer series after confirming a draw-free knockout 2-leg structure (`test_three_way_soccer_game_series_not_allowlisted` guards this).** Denylist still wins; KXWTAMATCH stays deliberately excluded. The allowlist is now ALSO applied at the runner watchlist stage (`_build_watchlist._is_flb_eligible`) so discovery slots aren't spent on markets `on_orderbook` would reject. **NOTE the real FLB volume ceiling is the per_module 25% cap on the ~$380 bankroll (~4–5 concurrent events), NOT the allowlist — raise bankroll to scale volume.**
@@ -479,6 +479,42 @@ MM earned $0 actual rebate at $100 bankroll" — not a test, but
 load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
+
+- **audit-67-followup-2 (2026-06-06)** — **Comprehensive sweep: the 3 concrete
+  next-steps + hygiene + bug + big-picture audit.** Operator asked for all of it.
+  3 parallel read-only audit agents (bug / hygiene / strategic) → ZERO money-path
+  bugs; FLB live untouched; 1008 tests green; branch merged to `main`.
+  - **Bug audit verdict:** `sports_model` is paper-locked three ways and cannot
+    touch real money (effective-mode gate + venue write-gate + maker-only). No
+    CRITICAL/HIGH. Actionable (all paper, pre-promotion): a missing pre-game TTC
+    floor, no adverse-selection visibility on paper fills, decimal-odds≥100 parse
+    edge (unreachable).
+  - **SHIPPED — sports premise validation** (the gating read; the audit's #1
+    sports item: *read the premise BEFORE any CLV*). `pmq sports-premise` +
+    `analytics.sports_premise_validation/sports_premise_accrual/
+    sports_model_adverse_selection`: joins `sports_fair_odds` → `market_resolutions`,
+    computes Brier(sharp fair) vs Brier(market mid) → verdict ACCRUING /
+    SHARP_BEATS_MARKET / MARKET_EFFICIENT. Early live signal leans efficient
+    (divergence 1.7¢ MLB / 2.1¢ WNBA < 4¢ floor); 0 settled so far → ACCRUING.
+  - **SHIPPED — pre-game TTC floor** on `sports_model`
+    (`SPORTS_MODEL_MIN_TTC_MINUTES`, default 60, env-overridable): skip a market
+    closing within the floor (the tip-off adverse-selection scramble). Modest so
+    the paper forward test still accrues fills; fail-OPEN on missing close_time.
+  - **SHIPPED — paper-aware adverse-selection proxy.** The live adverse tracker
+    deliberately excludes simulated fills (risk_manager:2234, audit-30 P13), so
+    sports_model gets its own diagnostic reconstructing (fill − mid+5min) from the
+    append-only `price_history`. 0 sports fills yet. +7 regression tests.
+  - **Hygiene:** archived 4 superseded forensic notes → `notes/archive/2026-06/`
+    (root 29→25); freed 12.5 MB stale logs (`supervisor.out.log.1` + `_sup_fg.*`);
+    Section B test count → 1008; fixed stale `sports-prefetch` CLI help (chess →
+    sharp odds); trimmed the auto-memory index (was over its size limit).
+  - **Big-picture (unchanged, confirmed):** only `flb_residual` trades live;
+    positive on the allowlisted universe but unproven (z=1.30) and decaying. No
+    credible scalable solo edge on 2026 evidence — prove-or-bury FLB to n≥100
+    (race vs decay), cheaply disprove sports via the premise read, de-risk
+    (KXBOXING is the only negative allowlisted series, −$0.51 / 0-of-6 — watch
+    past n≈12-15), don't scale capital. Pre-PM-live: verify the audit-66j #1
+    WS-misroute fix is live before flipping POLYMARKET_MODE.
 
 - **audit-67-followup (2026-06-06)** — **Sports UNIVERSE fix + Odds-API budget
   guard + honest edge confidence.** Operator caught that "Kalshi/PM should list

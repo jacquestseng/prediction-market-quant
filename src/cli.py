@@ -524,6 +524,50 @@ def cmd_sports_prefetch(args) -> int:
     return 0
 
 
+def cmd_sports_premise(args) -> int:
+    """sports_model PREMISE validation (audit-67-followup): is the de-vigged
+    sharp fair value actually predictive of Kalshi settlement, and does it BEAT
+    the market mid? Read this BEFORE any CLV — if the sharp consensus doesn't
+    beat the market, the clean universe is too efficient to pay and the thesis
+    is void. Also reports accrual state + the paper adverse-selection proxy."""
+    from src.core.analytics import (
+        sports_premise_validation, sports_premise_accrual,
+        sports_model_adverse_selection,
+    )
+    days = getattr(args, "days", None)
+    acc = sports_premise_accrual()
+    print("SPORTS MODEL — premise validation")
+    print(f"  accrual: {acc['snapshots']} snapshots over {acc['markets']} markets "
+          f"/ {acc['leagues']} leagues; {acc['resolved']} resolved")
+    print(f"  span: {acc['first']} → {acc['last']}")
+    v = sports_premise_validation(days=days)
+    print(f"\n  PREMISE (n_settled={v['n_settled']}): {v['verdict']}")
+    if v["n_settled"]:
+        bf, bm = v["brier_fair"], v["brier_mid"]
+        print(f"    Brier(sharp fair) = {bf}   Brier(market mid) = {bm}   "
+              f"(lower = better forecast)")
+        print(f"    sharp beats market: {v['fair_better_pct']}% of markets   "
+              f"calibration(mean fair−outcome) = {v['mean_fair_calibration']}")
+        if v["per_league"]:
+            print("    per league:")
+            for lg in v["per_league"]:
+                print(f"      {lg['league']:<20} n={lg['n']:<4} "
+                      f"Brier_fair={lg['brier_fair']} Brier_mid={lg['brier_mid']} "
+                      f"sharp_better={lg['fair_better_pct']}%")
+        if v["verdict"] == "MARKET_EFFICIENT":
+            print("    → the market already tracks the sharp line on the settled "
+                  "subset; the clean universe is efficient. Honest verdict per "
+                  "the audit: stop unless a thin tradeable tail shows edge.")
+    else:
+        print("    no settled sports markets yet — games haven't resolved. "
+              "Re-run after the matched events settle.")
+    adv = sports_model_adverse_selection(days=days)
+    print(f"\n  ADVERSE SELECTION (paper): {adv['n_fills']} fills, "
+          f"{adv['n_measured']} measured → mean ${adv['mean_adverse_per_contract']}/ct "
+          f"— {adv['interpretation']}")
+    return 0
+
+
 def cmd_ingest_settlements(args) -> int:
     from src.core.settlements import ingest_settlements_once_sync
     n = ingest_settlements_once_sync()
@@ -1576,8 +1620,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser(
         "sports-prefetch",
-        help="build sports_model chess probs from live events + data/sports_model/chess_ratings.json",
+        help="build sports_model fair-odds probs from live Kalshi events + sharp bookmaker odds (audit-67)",
     ).set_defaults(func=cmd_sports_prefetch)
+
+    sp_premise = sub.add_parser(
+        "sports-premise",
+        help="sports_model premise validation: is the sharp de-vig predictive of settlement + beating the market? (read before CLV)",
+    )
+    sp_premise.add_argument("--days", type=int, default=None,
+                            help="restrict to the last N days of snapshots")
+    sp_premise.set_defaults(func=cmd_sports_premise)
 
     sub.add_parser(
         "ingest-settlements",

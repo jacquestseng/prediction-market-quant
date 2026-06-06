@@ -147,3 +147,37 @@ def test_skips_one_tick_market_too_tight_to_make():
     strat = SportsModelStrategy(prob_provider=_StubProvider({T: 0.20}))
     sig = _run(strat, _snap(T, "0.54", "0.45"), _mkt(T, "KXWNBAGAME"))  # no_ask=0.46, no spread 1 tick
     assert sig == []
+
+
+def _mkt_close(ticker, series, close_dt):
+    import dataclasses
+    return dataclasses.replace(_mkt(ticker, series), close_time=close_dt)
+
+
+def test_skips_market_inside_pregame_ttc_floor(monkeypatch):
+    # Audit-67-followup: a market closing in 10 min is inside the 60-min pre-game
+    # TTC floor → skip (the tip-off scramble adverse window). Without the floor
+    # this same book (mid 0.55, model 0.80) would BUY YES.
+    from datetime import timedelta
+    strat = SportsModelStrategy(prob_provider=_StubProvider({T: 0.80}))
+    soon = datetime.now(timezone.utc) + timedelta(minutes=10)
+    sig = _run(strat, _snap(T, "0.54", "0.44"), _mkt_close(T, "KXWNBAGAME", soon))
+    assert sig == []
+
+
+def test_trades_outside_pregame_ttc_floor():
+    # Same book/model but the market closes in 6 hours (well outside the floor)
+    # → the floor does not block → BUY YES as normal.
+    from datetime import timedelta
+    strat = SportsModelStrategy(prob_provider=_StubProvider({T: 0.80}))
+    later = datetime.now(timezone.utc) + timedelta(hours=6)
+    sig = _run(strat, _snap(T, "0.54", "0.44"), _mkt_close(T, "KXWNBAGAME", later))
+    assert len(sig) == 1 and sig[0].side == "yes"
+
+
+def test_ttc_floor_fails_open_on_missing_close_time():
+    # close_time None (the common _mkt) → fail-OPEN (preserve forward-test
+    # volume); the staleness gate + maker-only remain the defenses.
+    strat = SportsModelStrategy(prob_provider=_StubProvider({T: 0.80}))
+    sig = _run(strat, _snap(T, "0.54", "0.44"), _mkt(T, "KXWNBAGAME"))
+    assert len(sig) == 1

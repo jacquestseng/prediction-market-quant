@@ -29,6 +29,8 @@ per-event cap complete the defenses. NO taker paths.
 """
 from __future__ import annotations
 
+import os
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Iterable, Optional
 
@@ -72,6 +74,23 @@ MAX_PROB_AGE_SECONDS = 7 * 3600
 # weather's MAX_BOOK_SPREAD). Not a money gate (maker-only + hold-to-settle
 # + caps already protect), a mid-reliability gate.
 MAX_BOOK_SPREAD = Decimal("0.20")
+# Audit-67-followup (bug-audit #2): pre-game TIME-TO-CLOSE floor. FLB
+# deliberately enforces a 12h Sports min-TTC to stay out of the toxic
+# info-arrival window before a match (lineups, scratches, sharp positioning
+# that crosses a resting maker quote adversely). sports_model previously had
+# only the 7h *odds*-staleness gate, not a floor on the MARKET — it would post
+# a maker quote minutes before tip-off, exactly where adverse selection is
+# worst. This floor skips a market that closes within MIN_TTC of now. Modest by
+# default (60 min) so the paper forward test still ACCRUES fills to measure (a
+# 12h floor would starve the test); the adverse-selection diagnostic
+# (`pmq sports-premise`) will reveal if 60 min is too tight, then tune up.
+# Fail-OPEN on a missing close_time (don't starve the test; the staleness gate
+# + maker-only + hold-to-settle remain). Env-overridable.
+def _min_ttc_minutes() -> float:
+    try:
+        return float(os.environ.get("SPORTS_MODEL_MIN_TTC_MINUTES", "") or 60.0)
+    except (TypeError, ValueError):
+        return 60.0
 
 
 class SportsModelStrategy(Strategy):
@@ -110,6 +129,21 @@ class SportsModelStrategy(Strategy):
             p_yes = None
         if p_yes is None:
             return ()
+
+        # Pre-game time-to-close floor (adverse-selection hardening). Skip a
+        # market resolving imminently — that's the tip-off scramble where a
+        # resting maker quote gets picked off on news the sharp line has
+        # already absorbed but our cached prob hasn't. Fail-OPEN if close_time
+        # is missing (preserve forward-test volume).
+        close_t = getattr(market, "close_time", None)
+        if close_t is not None:
+            try:
+                now = datetime.now(timezone.utc)
+                ttc_minutes = (close_t - now).total_seconds() / 60.0
+                if ttc_minutes < _min_ttc_minutes():
+                    return ()
+            except (TypeError, ValueError):
+                pass
 
         yes_bid = snap.best_yes_bid
         no_bid = snap.best_no_bid
