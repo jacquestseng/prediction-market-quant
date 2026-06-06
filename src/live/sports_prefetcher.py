@@ -97,14 +97,21 @@ def prefetch_chess_probs(
         return {"written": 0, "reason": "chess not in MODELED_SERIES"}
     events = build_events_to_legs(CHESS_SERIES)
     ratings = load_ratings(ratings_path)
-    n_two_leg = sum(1 for legs in events.values() if len(legs) == 2)
+    two_leg = {e: legs for e, legs in events.items() if len(legs) == 2}
     probs = build_chess_probs_from_ratings(events_to_legs=events, ratings=ratings)
     write_probs(probs, probs_path)
+    # The exact codes in live 2-leg events that lack a rating — the operator's
+    # activation checklist (resolve each code's player from the market title +
+    # a FIDE/Elo source, add to chess_ratings.json, re-run).
+    unrated = sorted({
+        leg for legs in two_leg.values() for leg in legs if leg not in ratings
+    })
     summary = {
         "events_seen": len(events),
-        "two_leg_events": n_two_leg,
+        "two_leg_events": len(two_leg),
         "rated_players": len(ratings),
         "probs_written": len(probs),
+        "unrated_codes": unrated,
     }
     logger.info("sports_prefetch_chess", extra=summary)
     if ratings and n_two_leg and not probs:

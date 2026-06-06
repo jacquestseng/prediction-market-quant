@@ -463,11 +463,13 @@ def cmd_sports_prefetch(args) -> int:
     print(f"chess prefetch: events_seen={s['events_seen']} "
           f"two_leg={s['two_leg_events']} rated_players={s['rated_players']} "
           f"→ probs_written={s['probs_written']}")
-    if s["rated_players"] == 0:
-        print(f"  NOTE: no ratings yet. Populate {RATINGS_PATH} as "
-              f"{{\"<leg_code>\": <elo>}} (codes from the chess market tickers; "
-              f"titles show the player names) → re-run. sports_model emits "
-              f"nothing until probs exist.")
+    unrated = s.get("unrated_codes", [])
+    if unrated:
+        print(f"  ACTIVATION CHECKLIST — {len(unrated)} live player code(s) need a "
+              f"rating in {RATINGS_PATH}:")
+        print(f"    {', '.join(unrated)}")
+        print("    Resolve each from the market title + a FIDE/Elo source, add "
+              "{\"<code>\": <elo>}, re-run. sports_model emits nothing until probs exist.")
     return 0
 
 
