@@ -189,3 +189,60 @@ def _async_append(lst, m):
     async def _go():
         lst.append(m)
     return _go()
+
+
+# ---- Audit-66j #1: _dispatch routing (the bug the direct-handler tests missed) ----
+
+def test_dispatch_routes_private_order_update_to_fill_callback():
+    """REGRESSION: subscription_type=1 means MARKET_DATA on the public WS but
+    ORDER on the private WS. Routing on the int alone sent private ORDER
+    updates into _handle_market_data → they never reached _handle_order_update
+    → risk.record_fill, silently starving the kill switch. Feed an order
+    update through _dispatch(endpoint='private') and assert the fill fires."""
+    ws = _make_ws()
+    received: list[dict] = []
+    ws.on_fill(lambda m: _async_append(received, m))
+    # Seed snapshot via _dispatch (NOT _handle_order_update directly).
+    _run(ws._dispatch({
+        "subscription_type": SUB_ORDER,  # == 1, collides with MARKET_DATA
+        "order_subscription_snapshot": {
+            "orders": [{"id": "ord-D", "marketSlug": "z", "side": "buy",
+                        "filledQuantity": 0, "quantity": 100,
+                        "averagePrice": "0.55"}],
+            "eof": True,
+        },
+    }, endpoint="private"))
+    assert received == []  # snapshot suppressed, but reached the order handler
+    # An update with a fill delta MUST now emit through _dispatch.
+    _run(ws._dispatch({
+        "subscription_type": SUB_ORDER,
+        "order_subscription_update": {
+            "orders": [{"id": "ord-D", "marketSlug": "z", "side": "buy",
+                        "filledQuantity": 100, "quantity": 100,
+                        "averagePrice": "0.55"}],
+        },
+    }, endpoint="private"))
+    assert len(received) == 1, "private ORDER update must reach the fill callback"
+
+
+def test_dispatch_public_type1_is_market_data_not_order():
+    """The same int (1) on the PUBLIC endpoint must route to market_data —
+    and the payload key disambiguates it regardless."""
+    ws = _make_ws()
+    received: list[dict] = []
+    ws.on_fill(lambda m: _async_append(received, m))
+    _run(ws._dispatch({
+        "subscription_type": 1,
+        "market_data_subscription_snapshot": {"markets": []},
+    }, endpoint="public"))
+    assert received == []  # routed to market_data, no fill emitted
+
+
+def test_payload_kind_overrides_wrong_int():
+    """Payload-key routing is authoritative even if the int is wrong/missing."""
+    from src.data.ws.polymarket import _payload_kind
+    assert _payload_kind({"order_subscription_update": {}}) == "order"
+    assert _payload_kind({"position_subscription_snapshot": {}}) == "position"
+    assert _payload_kind({"trade_subscription_update": {}}) == "trade"
+    assert _payload_kind({"market_data_lite_subscription_update": {}}) == "market_data"
+    assert _payload_kind({"heartbeat": {}}) is None
