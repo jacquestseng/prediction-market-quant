@@ -504,6 +504,29 @@ load-bearing for any LIP-related work).
     market-clustered significance + a Bonferroni-style promotion screen — 0
     candidates). `src/research/{flb_shadow,price_dynamics}.py`.
   - Plan of record: `notes/NEXT_STEPS_2026-06-05.md` (4+ threads).
+  - **Systems audit (15-agent workflow): ZERO live-money bugs.** FLB rigorously
+    correct + defended. 22-item punch-list; 14 applied (surface-consistency,
+    #9 flb_underconfident NO-side band, #11 kill-check ISO-week align, #6
+    **sports_model PARKED** — built against the vetted niche-sports rejection,
+    durability/polish/tests). Full record `notes/systems_audit_2026-06-05.md`.
+  - **PM + data-engineering wave (parallel systems):**
+    - **#1 PM private-WS misroute FIXED** — colliding subscription_type ints
+      sent private ORDER updates to _handle_market_data → never reached
+      risk.record_fill (kill-switch starvation). Now routes by unambiguous
+      payload key + endpoint flag. Pre-PM-live blocker cleared. +3 tests.
+    - **Broad observe-only universe sweep** (`src/research/universe_sweep.py`,
+      `pmq universe-sweep`, runner 30-min loop): pages the FULL market list per
+      venue (REST, un-hydrated) → price_history, so the shadow forward-test +
+      price_dynamics see ~2800+ markets (was ~700). Per-venue + parallel; DB
+      writes offloaded to a thread (event loop stays responsive). Shadow
+      materialized per venue.
+    - **PM parallel-systems scaffold** `docs/VENUE_ARCHITECTURE.md` (shared-vs-
+      separate map + PM-to-parity path). A3-PM: verified PM's binary universe is
+      already handled by the SOUND runtime per-event classifier
+      (`pm_binary_event_tickers`); no series-prefix add (PM series mix
+      binary+multi-outcome).
+    - **Cross-venue DECISION:** Modules 7/8/9 kept DISABLED + DEFERRED (not on
+      the parallel-systems path); unwired `run_cross_venue.py` harness archived.
   - **FLB is healthy on its real universe.** Statistical review of 191 settled
     live fills: the headline −$33.68 / −3.02 Sortino is ENTIRELY the now-excluded
     historical leak (−$96.86 on golf/spot-ladder/3-way-soccer/WTA series the
