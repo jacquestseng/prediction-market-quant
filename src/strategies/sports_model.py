@@ -19,6 +19,21 @@ paper fills with positive CLV) before it could ever go live.
 
 Maker-only, hold-to-settlement, post-at-inside — the same execution posture
 as FLB/weather. NO taker paths.
+
+⚠️ PARKED (audit-66j systems audit, follow-up #6). The model-vs-market
+ARCHITECTURE here is sound and reusable, but its first TARGET — niche binary-
+sports outcome modeling — directly contradicts the project's own vetted
+rejection in notes/STRATEGY_STATUS.md (committed 2026-06-03): "any liquid niche
+line is already a de-vigged sharp-consensus mirror (beating it is the unsolved
+problem); where it's soft it's soft because of insider/match-fixing asymmetry
+running AGAINST an outsider model... Do NOT build." Chess does not escape that
+dilemma (liquid top-boards are efficiently priced; soft/obscure events are thin
++ manipulable), and KXCHESSMATCH already OVERLAPS FLB's allowlist. So the
+manifest is default_enabled=False and NO FIDE/ratings feed is being built. The
+code is kept — clean, tested, paper-gated — as the seam for a FUTURE
+model-vs-market target that is genuinely model-beatable AND non-overlapping with
+FLB (none identified yet). Re-evaluate the TARGET before reactivating; the
+architecture needs no change. See notes/decisions.md (2026-06-05).
 """
 from __future__ import annotations
 
@@ -180,9 +195,14 @@ MANIFEST = StrategyManifest(
     ),
     venue_kind="kalshi",
     default_capital_allocation=0.05,
-    default_enabled=True,
+    # Audit-66j (audit follow-up #6): PARKED — default_enabled=False. The
+    # model-vs-market architecture is sound but niche-sports modeling (chess)
+    # contradicts the vetted STRATEGY_STATUS.md rejection + overlaps FLB. Kept
+    # as a reusable seam for a future model-beatable, non-overlapping target;
+    # NOT pursued as chess. See the module docstring + notes/decisions.md.
+    default_enabled=False,
     backtest_supported=False,
-    kill_criterion_name=None,  # brand-new paper module; add once it has a track record
+    kill_criterion_name=None,  # parked; add a criterion if ever reactivated
     make=_make_sports_model,
 )
 

@@ -465,3 +465,19 @@ EXCLUSION TRIGGER (the "test it" the operator asked for): it is tracked in
 `pmq flb-shadow` / `flb-health`; EXCLUDE if net-negative over >=8 settled
 KXHOUSERACE markets, or if a third-party House win against a >=0.75 favorite
 ever occurs. Until then it stays live + monitored.
+
+## 2026-06-05 — sports_model PARKED (audit-66j systems audit #6)
+DECISION: park the `sports_model` engine (default_enabled=False, no FIDE/ratings
+feed). It was BUILT this session (model-vs-market maker, chess Elo) at the
+operator's request, but the 15-agent systems audit caught that niche binary-sports
+outcome modeling was already REJECTED in STRATEGY_STATUS.md (committed 2026-06-03):
+liquid niche lines are de-vigged sharp-consensus mirrors (unbeatable); soft lines
+are soft due to insider/match-fixing asymmetry against an outsider model. Chess
+doesn't escape this (efficient top-boards / thin-manipulable obscure events) and
+KXCHESSMATCH overlaps FLB's allowlist. The model-vs-market ARCHITECTURE is sound,
+clean, tested, paper-gated — KEPT as a reusable seam for a future model-beatable,
+non-overlapping target (none identified). RE-EVALUATE THE TARGET before any
+reactivation; the architecture needs no change. Lesson logged: reconcile a new
+strategy against STRATEGY_STATUS.md BEFORE building. The next build is A3-PM
+(verified-binary PM sports for FLB-on-PM forward-test volume) and the observe-only
+universe broadening the shadow-promotion pipeline depends on — NOT the chess feed.

@@ -46,9 +46,16 @@ function pmq {
             $existingPid = $null
             if (Test-Path $pidFile) {
                 $stored = (Get-Content $pidFile -Raw -ErrorAction SilentlyContinue).Trim()
-                if ($stored -match '^\d+$') {
-                    $proc = Get-Process -Id ([int]$stored) -ErrorAction SilentlyContinue
-                    if ($proc) { $existingPid = $stored }
+                # Audit-66j (audit follow-up #8): the lockfile is `pid:create_time`
+                # since audit-58 — parse the pid prefix (mirror scripts/pmq +
+                # singleton_lock._read_holder) instead of requiring a bare-integer
+                # file, which always failed under the new format and silently lost
+                # this PID-file liveness leg (the Win32_Process scan still catches a
+                # double-supervisor, so impact is degraded redundancy only).
+                if ($stored -match '^(\d+)') {
+                    $pidNum = [int]$Matches[1]
+                    $proc = Get-Process -Id $pidNum -ErrorAction SilentlyContinue
+                    if ($proc) { $existingPid = "$pidNum" }
                 }
             }
             $sv = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object $matchSup
