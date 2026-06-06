@@ -268,12 +268,29 @@ def _kill_criteria_summary() -> list[dict]:
 # `ALL_MANIFESTS` registry import fails — `_module_status()` reads the live
 # registry first. Kept hand-synced with the registry as a defensive constant;
 # the registry is the source of truth (don't add a module here alone).
-_REPORTED_MODULES = (
-    "lip_mm", "flb_residual",
-    "weather_ensemble",  # Audit-50
-    "cross_venue_lead_lag", "cross_venue_retail_fade",
-    "cross_venue_calibration_residual",
-)
+# Audit-66j (audit follow-up #5): drive the reported set from the REGISTRY so
+# new modules (audit-66c flb_underconfident, audit-66j sports_model, and any
+# future strategy) appear on STATE.md automatically instead of silently missing
+# until someone edits this literal tuple. Mirrors the audit-36 registry-driven
+# fix already used by _module_status. Falls back to the legacy literal if the
+# registry can't be imported (keeps STATE.md rendering during a partial build).
+def _compute_reported_modules() -> tuple[str, ...]:
+    try:
+        from src.strategies.registry import all_module_ids
+        ids = all_module_ids()
+        if ids:
+            return ids
+    except Exception:
+        pass
+    return (
+        "lip_mm", "flb_residual",
+        "weather_ensemble",
+        "cross_venue_lead_lag", "cross_venue_retail_fade",
+        "cross_venue_calibration_residual",
+    )
+
+
+_REPORTED_MODULES = _compute_reported_modules()
 # Cross-venue modules are disabled by design until outcome_mappings.yaml
 # is populated (Stage 2 deferred per DESIGN_DECISIONS.md D7-5). Module-
 # level constant (audit-36) so it's reachable from _module_status too.

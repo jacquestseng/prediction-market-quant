@@ -877,7 +877,13 @@ def per_module_risk_metrics(
     modules = sorted(set(df["module_id"].dropna()))
     for mod in modules:
         sub = df[df["module_id"] == mod].copy()
-        if len(sub) == 0:
+        # Audit-66j (audit follow-up #4): the one per-module HEALTH surface the
+        # D2 pass missed — restrict flb_residual to its CURRENT allowlisted
+        # universe (NO-OP for other modules) so this /analyze Sortino/Sharpe/
+        # hit-rate table matches the kill criteria + readiness, not the
+        # now-excluded leak history (the -3.02 Sortino / -110974% ann-ret class).
+        sub = metrics_io.restrict_to_health_universe(sub, mod)
+        if sub is None or len(sub) == 0:
             continue
         try:
             result = _metrics.compute_metrics(

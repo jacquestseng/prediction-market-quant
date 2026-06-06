@@ -1479,7 +1479,12 @@ MANIFEST = StrategyManifest(
     ),
     venue_kind="kalshi",
     default_capital_allocation=0.05,
-    default_enabled=True,
+    # Audit-66j (audit follow-up #16): default_enabled=False makes the
+    # audit-66h CUT durable IN CODE — a lost/reset logs/disabled_modules.json
+    # can't silently re-enable a module the operator decided has no edge
+    # (forecast-only commodity, flat reliability curve; see notes/decisions.md).
+    # Re-enable requires a validated calibration breakthrough + flipping this.
+    default_enabled=False,
     backtest_supported=True,
     kill_criterion_name="check_weather_ensemble",
     make=_make_weather_ensemble,

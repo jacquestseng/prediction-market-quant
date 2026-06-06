@@ -844,7 +844,9 @@ def test_strategy_dedups_repeated_quotes(monkeypatch):
 def test_manifest_fields():
     assert MANIFEST.module_id == "weather_ensemble"
     assert MANIFEST.venue_kind == "kalshi"
-    assert MANIFEST.default_enabled is True
+    # Audit-66j (audit follow-up #16): default_enabled=False makes the audit-66h
+    # CUT durable in code (a lost disabled_modules.json can't re-enable it).
+    assert MANIFEST.default_enabled is False
     assert MANIFEST.backtest_supported is True
     assert MANIFEST.kill_criterion_name == "check_weather_ensemble"
     assert MANIFEST.forward_test_gated is True   # required for promotion

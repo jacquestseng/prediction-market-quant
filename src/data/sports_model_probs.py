@@ -44,6 +44,14 @@ def elo_win_prob(rating_a: float, rating_b: float) -> float:
     The canonical head-to-head win-probability formula and the native
     model for chess. Symmetric: elo_win_prob(b, a) == 1 - elo_win_prob(a, b).
     Returns a probability in (0, 1).
+
+    DRAW-BLIND (audit follow-up #17): this assumes a DECISIVE settlement (no
+    draw) — valid for KXCHESSMATCH tiebreak-resolved 2-leg markets, NOT for a
+    single classical game or any draw-possible head-to-head. The
+    `build_chess_probs_from_ratings` len(legs)==2 guard rejects 3-way TIE
+    markets, but NOT a 2-leg market whose event can still draw. Extending
+    MODELED_SERIES to a draw-possible series requires a draw-adjusted Elo —
+    mirror the audit-61 "verify draw-free 2-leg structure before adding" rule.
     """
     return 1.0 / (1.0 + 10.0 ** ((rating_b - rating_a) / 400.0))
 

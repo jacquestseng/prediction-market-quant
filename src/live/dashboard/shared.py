@@ -2860,7 +2860,16 @@ def _gate_progress() -> dict:
         return out
     for mid in ("flb_residual", "lip_mm"):
         try:
-            s = _forward_test_summary(venue="kalshi", module_id=mid)
+            # Audit-66j (audit follow-up #3): for FLB show the CURRENT
+            # allowlisted-universe CLV (mirrors readiness_check), not the
+            # leak-contaminated full history — so the operator's landing-page
+            # gate pill agrees with `pmq readiness` instead of understating
+            # the true forward edge. Display-only; the runner's live gate is
+            # protected by its own n>=30 short-circuit.
+            s = _forward_test_summary(
+                venue="kalshi", module_id=mid,
+                allowed_series_only=(mid == "flb_residual"),
+            )
             metric = s.get("metric", "clv")
             if metric == "maker_net_edge":
                 n = int(s.get("n_round_trips") or 0)

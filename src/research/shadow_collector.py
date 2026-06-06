@@ -139,8 +139,15 @@ def shadow_clv_rows(*, venue: str = "kalshi") -> list[dict]:
             sv = int(r["settlement_value_cents"])
         except (TypeError, ValueError):
             continue
+        # Audit-66j (audit follow-up #13): price the CLV continuously off the
+        # payout (mirrors flb_shadow._records_from_fills) so a void/partial
+        # settlement (sv=50) costs the same in both code paths — instead of
+        # binarizing it as a near-full favorite loss. favorite_won stays a
+        # boolean for display only.
+        payout = sv / 100.0                       # ∈ {0, 0.5, 1}
+        fav_payout = payout if r["favorite_side"] == "yes" else (1.0 - payout)
+        clv = fav_payout - entry
         fav_won = (sv == 100) if r["favorite_side"] == "yes" else (sv == 0)
-        clv = (1.0 if fav_won else 0.0) - entry
         out.append({
             "market_ticker": r["market_ticker"], "series": r["series"],
             "favorite_side": r["favorite_side"], "entry_price": entry,
