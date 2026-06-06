@@ -1177,10 +1177,21 @@ ALLOWED_SERIES_PREFIXES: tuple[str, ...] = (
     "KXTRUMPTIME",          # [binary] single Trump-event market
     "KXVOTEHUBTRUMPUPDOWN",  # [binary] approval up/down event
     "KXNBAAPOLOGY",         # [binary] mention-style single event
-    "KXHOUSERACE",          # [binary] US House district race — D vs R, a
-                            # clean 2-way election outcome. Le's STRONGEST
-                            # FLB domain (politics); the canonical binary
-                            # favorite. (audit-60 verified 2-leg D/R events.)
+    "KXHOUSERACE",          # [binary-effective] US House district race — Le's
+                            # STRONGEST FLB domain (politics). MOST events are
+                            # 2-leg D-vs-R, but audit-66j found a few are 3-way
+                            # (a third-party/independent leg, e.g. CA06:
+                            # D 0.93 / R 0.01 / KKIL 0.05). UNLIKE the removed
+                            # soccer GAME series (draw is a STRUCTURAL ~15-28%
+                            # outcome that breaks the binary even at a 0.78
+                            # favorite), a US third-party is immaterial (~5%) and
+                            # — critically — the FLB [0.75, 0.97] favorite band
+                            # is SELF-PROTECTING here: a leg only reaches 0.75+
+                            # when the race is EFFECTIVELY binary (one dominant
+                            # candidate), so a genuinely-contested 3-way never
+                            # enters. Kept on that reasoning (not a silent
+                            # 2-way assumption). Re-audit if third-party House
+                            # wins stop being rare.
     # --- Sports: BINARY head-to-head MATCH / GAME winner ONLY (Bürgi
     #     favorite-longshot is binary). NOT outrights/fields/props/
     #     spreads/totals/in-play (those stay denied). ---
