@@ -32,7 +32,9 @@ from typing import Optional
 from src.core.strategy_manifest import StrategyManifest
 from src.strategies.lip_market_maker import MANIFEST as LIP_MM_MANIFEST
 from src.strategies.flb_residual import MANIFEST as FLB_RESIDUAL_MANIFEST
+from src.strategies.flb_residual import MANIFEST_UNDERCONFIDENT as FLB_UNDERCONFIDENT_MANIFEST
 from src.strategies.weather_ensemble import MANIFEST as WEATHER_ENSEMBLE_MANIFEST
+from src.strategies.sports_model import MANIFEST as SPORTS_MODEL_MANIFEST
 from src.strategies.cross_venue import (
     MANIFEST_LEAD_LAG,
     MANIFEST_RETAIL_FADE,
@@ -72,7 +74,14 @@ from src.strategies.cross_venue import (
 ALL_MANIFESTS: tuple[StrategyManifest, ...] = (
     LIP_MM_MANIFEST,
     FLB_RESIDUAL_MANIFEST,
+    FLB_UNDERCONFIDENT_MANIFEST,
     WEATHER_ENSEMBLE_MANIFEST,
+    # Audit-67: sports_model RE-TARGETED to the sharp-anchored sports MM (the
+    # decoded Reddit strategy) — fair value = de-vigged sharp consensus, maker
+    # quote on Kalshi/PM divergence, MAJOR sports (v1 WNBA). Re-enabled (was
+    # parked audit-66j chess); paper via module_modes; emits nothing until the
+    # odds prefetcher populates probs (ODDS_API_KEY). Orthogonal to FLB.
+    SPORTS_MODEL_MANIFEST,
     MANIFEST_LEAD_LAG,
     MANIFEST_RETAIL_FADE,
     MANIFEST_CALIBRATION_RESIDUAL,

@@ -439,17 +439,86 @@ WEATHER_MAX_MARKET_MID: _Decimal = _Decimal("0.90")
 # ---- T+0 nowcasting (audit-52) --------------------------------------------
 #
 # For a market settling on the CURRENT station-local day, fold the realized
-# observed daily extreme (NWS api.weather.gov) into the ensemble as a hard
-# monotone bound: realized daily-max >= observed-high-so-far. This is the
-# top un-captured edge (ROADMAP §4.1) — once the observed high passes the
-# strike the "high >= strike" contract is settled-certain. See
-# src/data/nws_observations.py for the rationale + fail-OPEN semantics.
-ENABLE_T0_NOWCAST: bool = True
+# observed daily extreme into the ensemble as a monotone bound: realized
+# daily-max >= observed-high-so-far.
+#
+# DISABLED by default (audit-65a, post-validation). The IDEA is sound (the daily
+# high can't fall below what's realized) but the IMPLEMENTATION reads the wrong
+# quantity: `nws_observations.fetch_observed_extreme` takes max() of *momentary
+# hourly METAR* temperatures, whereas Kalshi settles on the *2-minute-averaged*
+# official NWS daily max (CLI/CF6). These are different numbers, and the obs is
+# NOISY BOTH WAYS vs the settling value: across 23 settled same-day markets the
+# momentary obs minus the settled band-center had MEDIAN −1.1°F but a ±6°F spread
+# (hourly sampling usually UNDERstates the peak, but a momentary spike can
+# OVERstate the averaged max by up to +2.5°F). A constant haircut can't fix a
+# noisy-both-ways estimator (a 2.5°F haircut destroys ALL signal); and on the
+# high-confidence subset the spike contamination made 0/178 "determined" cases
+# settle the determined way (see notes/nowcast_taker_basis_risk_2026-06-02.md).
+# Secondary issue: the obs window uses IANA-tz (local DAYLIGHT time) midnight,
+# but settlement uses local STANDARD time — a 1-hour shift (matters most for
+# lows). For an UNPROVEN strategy whose job is to honestly measure the CALIBRATED
+# FORECAST edge, a noisy misaligned input is a confound — so the forward test now
+# runs on the pure ensemble posterior. Mechanism + prefetch preserved.
+#
+# Re-enable ONLY after the obs reads the SETTLEMENT-ALIGNED daily max (ASOS DSM /
+# CF6 2-min-average, or spike-robust ASOS 5-min sampling) with an explicit LST
+# window — same prerequisite as the nowcast TAKER (ENABLE_NOWCAST_TAKER).
+ENABLE_T0_NOWCAST: bool = False
 
 # Observed-obs cache staleness: a same-day observed extreme is a MONOTONE
 # bound so a slightly stale obs is still valid (just less tight); this only
 # guards against a long-dead prefetcher serving hours-old data near the peak.
 NOWCAST_OBS_MAX_AGE_HOURS: float = 6.0
+
+
+# ---- Nowcast-certain TAKER escalation (audit-65a) -------------------------
+#
+# P1 says: be a MAKER by default; take ONLY when
+#   estimated_edge − spread − adverse_selection − fees > margin.
+# The nowcast-certain case is the textbook (and arguably only) place that
+# inequality holds overwhelmingly: the observed temp has ALREADY crossed the
+# strike, so the outcome is determined (realized physics, not a forecast).
+# There is no adverse selection against us — WE are the informed party picking
+# off a stale maker quote the market hasn't repriced (the inverse of the
+# losing-taker pattern: makers lose to informed takers, and here we ARE that
+# informed taker). The Kalshi taker fee is 0.07·p·(1−p), which is TINY at the
+# extreme prices these trades live at (~0.6¢/ct at p=0.90), so a determined-
+# outcome edge of ~8–13¢ beats it ~11–14×.
+#
+# DISCIPLINE: only escalate when the determined-outcome edge AFTER the taker
+# fee clears NOWCAST_TAKER_MIN_NET_EDGE — i.e. the market is GENUINELY stale,
+# not already repriced to certainty. If the gate fails we fall back to the
+# patient maker quote (never a marginal cross). The MIN_NET_EDGE also absorbs
+# residual settlement-source risk (the posterior is clamped to 0.98, not 1.0,
+# precisely because the NWS integer settlement can differ from the real-time
+# obs). Weather is PAPER-overridden, so these takers route through the paper
+# simulator — this builds + validates the mechanism with zero real-money risk.
+# DISABLED by default (audit-65a, post-build validation). EMPIRICAL FINDING:
+# the "nowcast-certain" premise is FALSE on this system's data. On 178 genuinely
+# determined cases (rigorous monotone-bound logic, not just post>=0.98), 0/178
+# settled the determined way — because the real-time observation feed runs
+# ~2°F HOTTER than the settling NWS Daily Climate Report (median overstatement
+# 2.0°F). Settlement is the next-day CLI/CF6 product (2-min-averaged, integer-
+# rounded, LOCAL-STANDARD-TIME window, revisable DOWN) — NOT the api.weather.gov
+# real-time temp the nowcast folds in. So "obs crossed the strike" does NOT
+# imply "settles YES": the certainty is an illusion created by an obs source
+# that diverges from the settlement source, and the divergence is largest
+# exactly at the strike (where any edge lives). External research agrees: the
+# easy repricings are taken by seconds-latency bots (a 30-min solo is exit
+# liquidity), and the marginal ones are basis risk, not edge.
+#
+# To EVER re-enable, the obs pipeline must read the SETTLEMENT-ALIGNED datum
+# (ASOS DSM / CF6) with an explicit LST-window check, gate on a >=2°F margin
+# past the strike, cap certainty near 0.96 (the prelim can revise down), and
+# PASS a basis-risk backtest (obs-at-decision vs final CLI, bucketed by margin)
+# first. The mechanism below is preserved behind this flag but is OFF until
+# that work is done. See notes/nowcast_taker_basis_risk_2026-06-02.md.
+ENABLE_NOWCAST_TAKER: bool = False
+
+# Minimum net edge (after the taker fee) required to cross the spread on a
+# nowcast-certain trade. 5¢ clears the ~0.3–1.1¢ taker fee, but per the finding
+# above the real gate is the obs/settlement basis risk, which this does NOT fix.
+NOWCAST_TAKER_MIN_NET_EDGE: _Decimal = _Decimal("0.05")
 
 
 # ---- Station-bias policy (audit-51) ---------------------------------------
@@ -712,6 +781,8 @@ __all__ = [
     "WEATHER_MAX_MARKET_MID",
     "ENABLE_T0_NOWCAST",
     "NOWCAST_OBS_MAX_AGE_HOURS",
+    "ENABLE_NOWCAST_TAKER",
+    "NOWCAST_TAKER_MIN_NET_EDGE",
     "LE_WEATHER_SLOPE_SHORT_HORIZON",
     "LE_CONFIDENCE_BOOST",
     "LE_CONFIDENCE_PENALTY",

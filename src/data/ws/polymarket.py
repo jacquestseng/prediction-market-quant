@@ -74,6 +74,25 @@ SUB_ORDER = 1
 SUB_POSITION = 3
 SUB_ACCOUNT_BALANCE = 4
 
+
+def _payload_kind(msg: dict):
+    """Unambiguous PM WS message kind from the payload key prefix —
+    independent of the colliding ``subscription_type`` int (audit-66j #1).
+    Returns 'market_data'|'trade'|'order'|'position'|'balance' or None."""
+    for k in msg:
+        if k.startswith("order_subscription_"):
+            return "order"
+        if k.startswith("position_subscription_"):
+            return "position"
+        if k.startswith("account_balance_subscription_"):
+            return "balance"
+        if k.startswith("trade_subscription_"):
+            return "trade"
+        if (k.startswith("market_data_subscription_")
+                or k.startswith("market_data_lite_subscription_")):
+            return "market_data"
+    return None
+
 # REST mid sanity-check parameters. Polymarket.US WS does NOT expose
 # sequence numbers (unlike Kalshi's `seq`/`sid`), so a missed update
 # is silent. We compensate by polling the REST orderbook every
@@ -346,8 +365,18 @@ class PolymarketWS:
 
     # ---- consume ----
 
-    async def _dispatch(self, msg: dict) -> None:
+    async def _dispatch(self, msg: dict, *, endpoint: str = "public") -> None:
         """Fan out a parsed WS message to the appropriate callbacks.
+
+        ``endpoint`` is 'public' (the markets WS — market_data + trade) or
+        'private' (the user WS — order + position + balance). Audit-66j #1:
+        the ``subscription_type`` INTS COLLIDE across the two endpoints
+        (1 = MARKET_DATA *or* ORDER; 3 = TRADE *or* POSITION), so routing on
+        the int alone misrouted private ORDER updates (type=1) into
+        _handle_market_data — they NEVER reached _handle_order_update →
+        risk.record_fill, silently STARVING the kill switch on live PM fills.
+        We now route by the UNAMBIGUOUS payload key first, falling back to
+        (endpoint, int) only if no recognised key is present.
 
         Polymarket.US response shape per overview.md:
             {
@@ -384,31 +413,43 @@ class PolymarketWS:
                 extra={"rid": rid, "subscription_type": sub_type},
             )
 
-        # MARKET_DATA — full book or BBO. Look for any field ending in
-        # _snapshot or _update.
-        if sub_type in (SUB_MARKET_DATA, SUB_MARKET_DATA_LITE):
+        # ---- PRIMARY: route by the unambiguous payload key (audit-66j #1) ----
+        kind = _payload_kind(msg)
+        if kind is None:
+            # Fallback: disambiguate the colliding int by the endpoint the
+            # message arrived on (private carries order/position/balance only).
+            if endpoint == "private":
+                kind = {SUB_ORDER: "order", SUB_POSITION: "position",
+                        SUB_ACCOUNT_BALANCE: "balance"}.get(sub_type)
+            else:
+                kind = {SUB_MARKET_DATA: "market_data",
+                        SUB_MARKET_DATA_LITE: "market_data",
+                        SUB_TRADE: "trade"}.get(sub_type)
+
+        if kind == "market_data":
             await self._handle_market_data(msg)
             return
-        if sub_type == SUB_TRADE:
+        if kind == "trade":
             await self._handle_trade(msg)
             return
-        # Private channels (only relevant on the private WS)
-        if sub_type == SUB_ORDER:
+        if kind == "order":
             await self._handle_order_update(msg)
             return
-        if sub_type == SUB_POSITION:
-            # Position updates are informational; the runner relies on
-            # ORDER deltas + risk.record_fill for capital tracking.
-            # Logged at DEBUG so the operator can grep for them if a
-            # reconciliation drifts.
+        if kind == "position":
+            # Informational; the runner relies on ORDER deltas +
+            # risk.record_fill for capital tracking.
             logger.debug("pmus_position_update", extra={"msg_keys": list(msg.keys())})
             return
-        if sub_type == SUB_ACCOUNT_BALANCE:
+        if kind == "balance":
             logger.debug("pmus_balance_update", extra={"msg_keys": list(msg.keys())})
             return
 
         # Unknown — log and continue
-        logger.debug("pmus_ws_unknown_msg", extra={"sub_type": sub_type})
+        logger.debug(
+            "pmus_ws_unknown_msg",
+            extra={"sub_type": sub_type, "endpoint": endpoint,
+                   "msg_keys": list(msg.keys())},
+        )
 
     async def _handle_market_data(self, msg: dict) -> None:
         """Convert a MARKET_DATA payload into our internal
@@ -741,7 +782,7 @@ class PolymarketWS:
             except json.JSONDecodeError:
                 logger.warning("pmus_ws_bad_json", extra={"raw": str(raw)[:200]})
                 continue
-            await self._dispatch(msg)
+            await self._dispatch(msg, endpoint="public")
 
     async def run_private(self) -> None:
         """Audit-22 B1: consume loop for /v1/ws/private.
@@ -832,7 +873,7 @@ class PolymarketWS:
                     "pmus_private_ws_bad_json", extra={"raw": str(raw)[:200]},
                 )
                 continue
-            await self._dispatch(msg)
+            await self._dispatch(msg, endpoint="private")
 
     async def close(self) -> None:
         self._stop.set()

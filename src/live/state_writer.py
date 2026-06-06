@@ -33,7 +33,7 @@ from src.core import db
 from src.core.config import LOGS_PAPER_DIR
 from src.core.kill_criteria import run_all_checks
 from src.core.metrics import compute_metrics
-from src.core.metrics_io import fills_dataframe
+from src.core.metrics_io import fills_dataframe, restrict_to_health_universe
 
 STATE_PATH = PROJECT_ROOT / "STATE.md"
 HEALTH_PATH = PROJECT_ROOT / "health.json"
@@ -268,12 +268,29 @@ def _kill_criteria_summary() -> list[dict]:
 # `ALL_MANIFESTS` registry import fails — `_module_status()` reads the live
 # registry first. Kept hand-synced with the registry as a defensive constant;
 # the registry is the source of truth (don't add a module here alone).
-_REPORTED_MODULES = (
-    "lip_mm", "flb_residual",
-    "weather_ensemble",  # Audit-50
-    "cross_venue_lead_lag", "cross_venue_retail_fade",
-    "cross_venue_calibration_residual",
-)
+# Audit-66j (audit follow-up #5): drive the reported set from the REGISTRY so
+# new modules (audit-66c flb_underconfident, audit-66j sports_model, and any
+# future strategy) appear on STATE.md automatically instead of silently missing
+# until someone edits this literal tuple. Mirrors the audit-36 registry-driven
+# fix already used by _module_status. Falls back to the legacy literal if the
+# registry can't be imported (keeps STATE.md rendering during a partial build).
+def _compute_reported_modules() -> tuple[str, ...]:
+    try:
+        from src.strategies.registry import all_module_ids
+        ids = all_module_ids()
+        if ids:
+            return ids
+    except Exception:
+        pass
+    return (
+        "lip_mm", "flb_residual",
+        "weather_ensemble",
+        "cross_venue_lead_lag", "cross_venue_retail_fade",
+        "cross_venue_calibration_residual",
+    )
+
+
+_REPORTED_MODULES = _compute_reported_modules()
 # Cross-venue modules are disabled by design until outcome_mappings.yaml
 # is populated (Stage 2 deferred per DESIGN_DECISIONS.md D7-5). Module-
 # level constant (audit-36) so it's reachable from _module_status too.
@@ -310,6 +327,10 @@ def _module_metrics(*, days: int = 30) -> dict[str, dict]:
             df = fills_dataframe(module_id=mid, since=cutoff, mode=_mid_mode)
         except Exception:
             continue
+        # Audit-66j D2: FLB health metrics on its CURRENT allowlisted
+        # universe only (no-op for other modules) so the Sortino/hit/ann
+        # columns match the kill criteria + forward-test gate.
+        df = restrict_to_health_universe(df, mid)
         if df is None or df.empty:
             out[mid] = {"n_fills": 0}
             continue
@@ -639,6 +660,22 @@ def render() -> str:
         "disabled until `config/outcome_mappings.yaml` has populated "
         "entries — see `DESIGN_DECISIONS.md` D7-5. This is by design, "
         "not a fault state._"
+    )
+    lines.append("")
+    # Audit-66j D2: the per-module Sortino / Hit-rate / Ann-ret columns for
+    # flb_residual are computed over its CURRENT allowlisted universe (via
+    # restrict_to_health_universe) — consistent with the kill criteria
+    # (kill_criteria.check_flb_residual) and the forward-test gate
+    # (`pmq readiness`), so all three health surfaces agree. The now-excluded
+    # audit-58/61 leak-market history is dropped from these HEALTH metrics.
+    # Real-money totals (equity, realised P&L, /positions) remain full-history
+    # on their own pages — see `pmq flb-health` for the per-series decay read.
+    lines.append(
+        "_Note: `flb_residual` Sortino / Hit-rate / Ann-ret are computed on "
+        "its **current allowlisted universe** (matching the kill criteria + "
+        "`pmq readiness`); now-excluded leak-market history is dropped from "
+        "these health metrics. Real-money totals stay full-history on the "
+        "equity/positions pages. Per-series decay: `pmq flb-health`._"
     )
     lines.append("")
 

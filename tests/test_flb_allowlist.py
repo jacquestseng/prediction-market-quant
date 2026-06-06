@@ -228,18 +228,141 @@ async def test_denylist_wins_over_allowlist(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_kalshi_allowlist_does_not_gate_polymarket():
-    """The Kalshi allowlist is scoped to venue=='kalshi'. A Polymarket
-    market (separate ticker namespace) must NOT be blocked by it."""
+    """The Kalshi allowlist is scoped to venue=='kalshi'. A PM market is
+    NOT subject to the KALSHI allowlist — it has its own PM allowlist
+    (audit-66). A non-Kalshi ticker that IS on the PM allowlist must emit
+    despite not being on the Kalshi list."""
     s = FLBResidualStrategy()
-    t = "pm-some-match-winner"  # non-KX, would be blocked if gated as Kalshi
-    # Sanity: this ticker is not on the Kalshi allowlist.
-    assert is_allowed_series(t) is False
+    t = "paccc-usho-midterms-2026-11-03-rep"  # PM-allowlisted (D-vs-R)
+    assert is_allowed_series(t) is False  # not on the KALSHI allowlist
     m = _market(t, category="politics", venue="polymarket")
-    # Universe stage: PM market is eligible despite not being allowlisted.
-    assert s._is_flb_eligible(m) is True
-    # Money gate: PM market still emits (allowlist not applied to PM).
     sigs = list(await s.on_orderbook(_favorite_snap(t), m))
-    assert len(sigs) >= 1, "PM market must not be gated by the Kalshi allowlist"
+    assert len(sigs) >= 1, "PM-allowlisted market must emit (Kalshi list N/A)"
+
+
+# ---- audit-66: Polymarket.US structural allowlist (FLB forward test) -----
+
+
+def test_pm_allowed_series_accepts_verified_binary():
+    from src.strategies.flb_config import is_pm_allowed_series
+    assert is_pm_allowed_series("paccc-usho-midterms-2026-11-03-dem") is True
+    assert is_pm_allowed_series("paccc-usse-midterms-2026-11-03-rep") is True
+
+
+def test_pm_allowed_series_rejects_multi_outcome_and_unknown():
+    """PM is fail-CLOSED: a PM slug not explicitly verified-binary is
+    rejected. The multi-outcome championship/primary/outright futures —
+    the exact multi-leg leak the allowlist exists to close — must NOT
+    pass."""
+    from src.strategies.flb_config import is_pm_allowed_series
+    for t in [
+        "tec-mlb-champ-2026-09-27-atl",        # 11-leg championship future
+        "tec-fifa-wc-2026-07-19-winner-bra",   # 9-leg outright
+        "tec-nba-finals-2026-06-21-mvp-vicwem",  # multi-candidate award
+        "enwc-ushrp-nj12-2026-06-23-dem",      # multi-candidate primary
+        "pm-some-match-winner",                # unknown / unverified
+        "KXTRUMPMENTION-26MAY-FOO",            # a Kalshi series is not PM-allowed
+    ]:
+        assert is_pm_allowed_series(t) is False, f"{t} must NOT be PM-allowlisted"
+
+
+@pytest.mark.asyncio
+async def test_flb_skips_non_allowlisted_polymarket_market():
+    """audit-66 money gate: a PM market NOT on the PM allowlist (a
+    multi-outcome championship leg) must emit ZERO signals even in the
+    favorite band — closing the PM analogue of the Kalshi −$40 leak."""
+    s = FLBResidualStrategy()
+    t = "tec-mlb-champ-2026-09-27-atl"  # multi-outcome future, favorite band
+    m = _market(t, category="sports", venue="polymarket")
+    sigs = list(await s.on_orderbook(_favorite_snap(t), m))
+    assert sigs == [], "non-PM-allowlisted PM market must not emit"
+
+
+# ---- audit-66: PM runtime binary-event classifier ------------------------
+
+
+def _pm_mkt(ticker: str, yes_ask: float):
+    return Market(
+        ticker=ticker, event_ticker=ticker, series_ticker=ticker, status="active",
+        yes_bid=Decimal(str(yes_ask)) - Decimal("0.01"), yes_ask=Decimal(str(yes_ask)),
+        no_bid=Decimal("1") - Decimal(str(yes_ask)), no_ask=Decimal("1") - Decimal(str(yes_ask)) + Decimal("0.01"),
+        last_price=Decimal(str(yes_ask)), volume=10_000, open_interest=100,
+        fee_type="quadratic", lip_eligible=False, category="sports",
+        expiration_time=datetime.now(timezone.utc) + timedelta(days=10),
+        venue="polymarket", raw={},
+    )
+
+
+def test_pm_binary_event_classifier():
+    from src.strategies.flb_config import pm_binary_event_tickers
+    markets = [
+        # genuine binary: 2 legs, no draw, sum ≈ 1 (NBA finals down to 2)
+        _pm_mkt("tec-nba-champ-2026-07-01-ny", 0.47),
+        _pm_mkt("tec-nba-champ-2026-07-01-sa", 0.55),
+        # multi-outcome field: many longshot legs, NOT binary
+        _pm_mkt("tec-mlb-champ-2026-09-27-atl", 0.13),
+        _pm_mkt("tec-mlb-champ-2026-09-27-lad", 0.40),
+        _pm_mkt("tec-mlb-champ-2026-09-27-nyy", 0.13),
+        # soccer 3-way shown as 2 legs incl a DRAW leg → must be rejected
+        _pm_mkt("atc-fifawc-cze-rsa-2026-06-18-rsa", 0.55),
+        _pm_mkt("atc-fifawc-cze-rsa-2026-06-18-draw", 0.28),
+        # partial multi-outcome that happens to show 2 longshot legs whose
+        # YES sum ≪ 1 → the sum-to-1 gate rejects it
+        _pm_mkt("tec-fifa-wc-2026-07-19-winner-bra", 0.18),
+        _pm_mkt("tec-fifa-wc-2026-07-19-winner-arg", 0.16),
+    ]
+    binary = pm_binary_event_tickers(markets)
+    assert "tec-nba-champ-2026-07-01-ny" in binary
+    assert "tec-nba-champ-2026-07-01-sa" in binary
+    assert not any(t.startswith("tec-mlb-champ") for t in binary), "multi-outcome field excluded"
+    assert not any("draw" in t or t.endswith("-rsa") for t in binary), "soccer/draw excluded"
+    assert not any(t.startswith("tec-fifa-wc") for t in binary), "sum≪1 partial field excluded"
+
+
+@pytest.mark.asyncio
+async def test_flb_emits_on_runtime_binary_pm_market():
+    """audit-66: a PM market NOT on the static allowlist but classified as a
+    runtime binary event (via pm_binary_ticker_fn) reaches the edge gate and
+    emits — this is the finals/2-way volume the forward test needs. (Category
+    politics isolates the GATE from Le's domain-edge: the point under test is
+    that runtime classification opens the PM universe gate, identical to the
+    static-allowlist path.)"""
+    t = "tec-nba-champ-2026-07-01-sa"
+    s = FLBResidualStrategy(pm_binary_ticker_fn=lambda x: x == t)
+    from src.strategies.flb_config import is_pm_allowed_series
+    assert is_pm_allowed_series(t) is False  # not on the static allowlist
+    assert s._pm_eligible(t) is True, "runtime classifier must open the gate"
+    m = _market(t, category="politics", venue="polymarket")
+    sigs = list(await s.on_orderbook(_favorite_snap(t), m))
+    assert len(sigs) >= 1, "runtime-binary PM market must reach the edge gate + emit"
+
+
+@pytest.mark.asyncio
+async def test_flb_skips_runtime_nonbinary_pm_market():
+    """A PM market the classifier did NOT mark binary (and not on the static
+    allowlist) stays rejected even with the fn wired."""
+    s = FLBResidualStrategy(pm_binary_ticker_fn=lambda x: False)
+    t = "tec-mlb-champ-2026-09-27-atl"
+    m = _market(t, category="sports", venue="polymarket")
+    sigs = list(await s.on_orderbook(_favorite_snap(t), m))
+    assert sigs == [], "unclassified multi-outcome PM market must not emit"
+
+
+def test_world_media_event_series_added():
+    """audit-66: the proven maker-NO harvest extended into more binary
+    World/Media/politics event series (siblings of KXTRUMPMENTION/
+    KXNBAAPOLOGY). Entertainment stays out (Le opposite-bias)."""
+    for t in [
+        "KXPERSONMENTION-26MAY31-2028",
+        "KXTRUMPAPOLOGY-26-JUL01",
+        "KXTRUMPKENNEDYNAME-26-26JUL01",
+        "KXMURKOWSKIENDORSE-26NOV03-MPEL",
+        "KXPLATNERDROPOUT-26",
+    ]:
+        assert is_allowed_series(t) is True, f"{t} must be allowlisted"
+        assert is_excluded_series(t) is False
+    # multi-outcome time-bucket ladder stays OUT
+    assert is_allowed_series("KXEVENTTIMES-26-TIM-11") is False
 
 
 # ---- universe-stage tests -----------------------------------------------
@@ -250,5 +373,20 @@ def test_is_flb_eligible_requires_allowlist_for_kalshi():
     allowed = _market("KXATPMATCH-26JUN-FAV", category="sports")
     blocked = _market("KXSOMENEWSERIES-26JUN-FAV", category="sports")
     # favorite band on the NO side via yes_bid=0.05 → eligible if allowlisted
+    assert s._is_flb_eligible(allowed) is True
+    assert s._is_flb_eligible(blocked) is False
+
+
+def test_is_flb_eligible_requires_pm_allowlist_for_polymarket():
+    """audit-66: the universe stage mirrors the PM money gate so PM
+    subscription slots aren't spent on markets the money gate rejects."""
+    s = FLBResidualStrategy()
+    allowed = _market(
+        "paccc-usho-midterms-2026-11-03-rep", category="politics",
+        venue="polymarket",
+    )
+    blocked = _market(
+        "tec-mlb-champ-2026-09-27-atl", category="sports", venue="polymarket",
+    )
     assert s._is_flb_eligible(allowed) is True
     assert s._is_flb_eligible(blocked) is False

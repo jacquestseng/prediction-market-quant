@@ -385,10 +385,14 @@ def test_obs_cache_write_read_roundtrip(monkeypatch, tmp_path):
     ) is None
 
 
-def test_nowcast_forces_certain_yes_when_obs_passes_strike(monkeypatch):
-    """Audit-52: on a T+0 market, an observed high already past the strike
-    makes the posterior settled-certain (clamped 0.98) regardless of a
-    COOL ensemble — the strategy flips to BUY YES."""
+def test_nowcast_fold_off_by_default_on_by_flag(monkeypatch):
+    """Audit-65a: the T+0 nowcast FOLD is DISABLED by default — the obs source
+    (momentary hourly METAR max) is misaligned with the 2-min-averaged NWS daily
+    max that settles, and is noisy both ways vs it (see weather_config). Pins:
+    (a) default OFF → the cool ensemble alone → BUY NO (obs ignored); (b)
+    explicitly enabled → the observed high (80°F) folds in → posterior clamps
+    certain → BUY YES (patient maker; the nowcast TAKER stays off)."""
+    import src.strategies.weather_ensemble as we
     from src.data import nws_station_bias as nb
     nb.reset_cache_for_tests()
     monkeypatch.setattr(nb, "BIAS_FILE_PATH",
@@ -396,36 +400,88 @@ def test_nowcast_forces_certain_yes_when_obs_passes_strike(monkeypatch):
     import src.data.nws_observations as no
     now = datetime(2026, 5, 29, 20, 0, tzinfo=UTC)  # 16:00 EDT, local 5/29
 
-    def fake_read(*, station, variable, local_date, now=None,
-                  max_age_hours=6.0):
+    def fake_read(*, station, variable, local_date, now=None, max_age_hours=6.0):
         return no.ObservedExtreme(
             station=station, local_date=local_date, variable=variable,
             value_f=80.0, n_obs=10, as_of=now or datetime.now(UTC),
         )
     monkeypatch.setattr(no, "read_cached_observed", fake_read)
-    # COOL ensemble — without nowcast P(≥75)≈0 → would BUY NO.
-    prov = MockEnsembleProvider(mean=60.0, stdev=3.0, n_members=82,
-                                issued_at=now)
-    strat = WeatherEnsembleStrategy(provider=prov, now_fn=lambda: now)
-    # valid_date 2026-05-29 == station-local today; tight book; far TTR.
+    prov = MockEnsembleProvider(mean=60.0, stdev=3.0, n_members=82, issued_at=now)
     m = _make_market(yes_bid="0.40", no_bid="0.52", close_in_hours=31)
     snap = _make_snap(yes_bid="0.40", no_bid="0.52")
-    sigs = list(asyncio.run(strat.on_orderbook(snap, m)))
-    assert len(sigs) == 1 and sigs[0].side == "yes"
-    # fair_value is the maker quote (yes_bid 0.40 + 1¢); the certainty is
-    # in the posterior, surfaced via the rationale.
-    assert sigs[0].fair_value == Decimal("0.41")
-    assert "post=0.9800" in sigs[0].rationale
-    assert "nowcast_obs=80.0" in sigs[0].rationale
+
+    # (a) default OFF → cool ensemble (mean 60, P(>=75)~0) → BUY NO, obs ignored.
+    off = list(asyncio.run(
+        we.WeatherEnsembleStrategy(provider=prov, now_fn=lambda: now)
+        .on_orderbook(snap, m)))
+    assert len(off) == 1 and off[0].side == "no"
+    assert "nowcast_obs" not in off[0].rationale
+
+    # (b) enabled → fold applies → BUY YES (patient maker; taker still off).
+    monkeypatch.setattr(we, "ENABLE_T0_NOWCAST", True)
+    on = list(asyncio.run(
+        we.WeatherEnsembleStrategy(provider=prov, now_fn=lambda: now)
+        .on_orderbook(snap, m)))
+    assert len(on) == 1 and on[0].side == "yes"
+    assert on[0].fair_value == Decimal("0.41") and on[0].urgency == "maker_only"
+    assert "TAKER" not in on[0].rationale
+    assert "post=0.9800" in on[0].rationale
+    assert "nowcast_obs=80.0" in on[0].rationale
 
 
-def test_nowcast_ignored_for_future_day_market(monkeypatch):
-    """Audit-52: nowcast applies ONLY to the current station-local day.
-    A future-day market ignores observations (mean-60 ensemble → BUY NO)."""
+def test_nowcast_taker_off_by_default_fires_only_when_enabled(monkeypatch):
+    """Audit-65a: with the fold ENABLED, the nowcast-certain TAKER is still OFF
+    by default (obs/settlement basis risk: 0/178 determined cases settled the
+    determined way). Pins (a) taker off → patient maker, (b) taker on → crosses
+    to the ask with urgency 'high' (taker IOC) — the mechanism is preserved and
+    correct for if a future operator does the basis-risk work and re-enables."""
+    import src.strategies.weather_ensemble as we
     from src.data import nws_station_bias as nb
     nb.reset_cache_for_tests()
     monkeypatch.setattr(nb, "BIAS_FILE_PATH",
                         nb.BIAS_FILE_PATH.parent / "missing.json")
+    import src.data.nws_observations as no
+    now = datetime(2026, 5, 29, 20, 0, tzinfo=UTC)
+
+    def fake_read(*, station, variable, local_date, now=None, max_age_hours=6.0):
+        return no.ObservedExtreme(
+            station=station, local_date=local_date, variable=variable,
+            value_f=80.0, n_obs=10, as_of=now or datetime.now(UTC),
+        )
+    monkeypatch.setattr(no, "read_cached_observed", fake_read)
+    # Fold ON (so nowcast_certain can arise); taker independently gated below.
+    monkeypatch.setattr(we, "ENABLE_T0_NOWCAST", True)
+    prov = MockEnsembleProvider(mean=60.0, stdev=3.0, n_members=82, issued_at=now)
+    m = _make_market(yes_bid="0.40", no_bid="0.52", close_in_hours=31)
+    snap = _make_snap(yes_bid="0.40", no_bid="0.52")
+
+    # (a) taker OFF by default → patient maker.
+    off = list(asyncio.run(
+        we.WeatherEnsembleStrategy(provider=prov, now_fn=lambda: now)
+        .on_orderbook(snap, m)))
+    assert off[0].urgency == "maker_only" and off[0].fair_value == Decimal("0.41")
+
+    # (b) taker explicitly enabled → mechanism crosses to the ask as a taker IOC.
+    monkeypatch.setattr(we, "ENABLE_NOWCAST_TAKER", True)
+    on = list(asyncio.run(
+        we.WeatherEnsembleStrategy(provider=prov, now_fn=lambda: now)
+        .on_orderbook(snap, m)))
+    assert on[0].urgency == "high"                 # taker IOC
+    assert on[0].fair_value == Decimal("0.48")     # cross to yes_ask
+    assert "TAKER" in on[0].rationale
+
+
+def test_nowcast_ignored_for_future_day_market(monkeypatch):
+    """Audit-52: nowcast applies ONLY to the current station-local day.
+    A future-day market ignores observations (mean-60 ensemble → BUY NO).
+    Audit-65a: fold ENABLED here so this exercises the future-day GUARD, not
+    the (now-default-off) ENABLE_T0_NOWCAST flag."""
+    import src.strategies.weather_ensemble as we
+    from src.data import nws_station_bias as nb
+    nb.reset_cache_for_tests()
+    monkeypatch.setattr(nb, "BIAS_FILE_PATH",
+                        nb.BIAS_FILE_PATH.parent / "missing.json")
+    monkeypatch.setattr(we, "ENABLE_T0_NOWCAST", True)
     import src.data.nws_observations as no
 
     def fake_read(*, station, variable, local_date, now=None,
@@ -437,7 +493,7 @@ def test_nowcast_ignored_for_future_day_market(monkeypatch):
     monkeypatch.setattr(no, "read_cached_observed", fake_read)
     prov = MockEnsembleProvider(mean=60.0, stdev=3.0, n_members=82,
                                 issued_at=NOW)
-    strat = WeatherEnsembleStrategy(provider=prov, now_fn=_now_fn)
+    strat = we.WeatherEnsembleStrategy(provider=prov, now_fn=_now_fn)
     # now=5/28 16:00 (NOW), market valid 5/29 → future day → no nowcast.
     m = _make_market()  # KXHIGHNY-26MAY29-T75, valid 2026-05-29
     snap = _make_snap()
@@ -788,7 +844,9 @@ def test_strategy_dedups_repeated_quotes(monkeypatch):
 def test_manifest_fields():
     assert MANIFEST.module_id == "weather_ensemble"
     assert MANIFEST.venue_kind == "kalshi"
-    assert MANIFEST.default_enabled is True
+    # Audit-66j (audit follow-up #16): default_enabled=False makes the audit-66h
+    # CUT durable in code (a lost disabled_modules.json can't re-enable it).
+    assert MANIFEST.default_enabled is False
     assert MANIFEST.backtest_supported is True
     assert MANIFEST.kill_criterion_name == "check_weather_ensemble"
     assert MANIFEST.forward_test_gated is True   # required for promotion
@@ -974,6 +1032,65 @@ def test_weather_analytics_forward_test_progress(monkeypatch):
     assert "gate_passes" in out
     assert "min_fills_for_promotion" in out
     assert out["gate_passes"] is False  # empty DB → not passing
+
+
+def _seed_weather_no_fill(idx, *, fill_price, outcome_yes, day):
+    """Seed one settled paper BUY-NO weather fill. ~97% of real weather
+    fills are buy-NO (fade-the-extreme), so the analytics CLV math MUST get
+    the NO conversion right."""
+    from datetime import date, datetime, timezone
+    from decimal import Decimal
+    from src.core import db
+    from src.core.domain import Fill
+    ts = datetime(2026, 5, day, 12, 0, tzinfo=timezone.utc).isoformat()
+    ticker = f"KXHIGHTNY-CLVBUG-{idx}"
+    f = Fill(
+        market_ticker=ticker, side="no", action="buy", quantity=1,
+        fill_price=Decimal(str(fill_price)), fee=Decimal("0"),
+        fill_time=datetime.fromisoformat(ts), simulated=True,
+        client_order_id=f"clvbug-{idx}", venue="kalshi",
+    )
+    db.insert_fill(fill=f, mode="paper", module_id="weather_ensemble",
+                   trade_id=f"clvbug-tid-{idx}")
+    db.upsert_market_resolution(
+        market_ticker=ticker,
+        market_result=("yes" if outcome_yes else "no"),
+        settlement_value_cents=(100 if outcome_yes else 0),
+        settled_ts=ts, source="rest_settlements",
+    )
+
+
+def test_weather_clv_sign_matches_realised_pnl_buy_no():
+    """Audit-65a regression: the weather forward-test CLV (settlement-based,
+    i.e. realised P&L per contract) MUST agree in sign with total realised
+    P&L. The prior buggy SQL scored a buy-NO as ``fill - payout`` instead of
+    ``(1 - fill) - payout``, INVERTING the winner/loser weighting on cheap
+    NO buys and flipping the aggregate sign (reported -$0.097 while realised
+    P&L was +$38.93). Two cheap buy-NO fills — one NO-winner, one NO-loser —
+    are net profitable; the metric must read positive."""
+    from src.core import analytics as _A
+    from src.core.pnl import realised_pnl_per_fill
+    from decimal import Decimal
+    # A: buy NO @ 0.20, settles NO → win, realised +0.80/ct
+    _seed_weather_no_fill(1, fill_price=0.20, outcome_yes=False, day=10)
+    # B: buy NO @ 0.20, settles YES → loss, realised -0.20/ct
+    _seed_weather_no_fill(2, fill_price=0.20, outcome_yes=True, day=11)
+    # Canonical realised P&L (the ground truth the metric must track).
+    pnl_a = realised_pnl_per_fill(action="buy", side="no", qty=1,
+                                  fill_price=Decimal("0.20"), fee=Decimal("0"),
+                                  settlement_value_cents=0)
+    pnl_b = realised_pnl_per_fill(action="buy", side="no", qty=1,
+                                  fill_price=Decimal("0.20"), fee=Decimal("0"),
+                                  settlement_value_cents=100)
+    assert float(pnl_a) > 0 and float(pnl_b) < 0
+    total_realised = float(pnl_a + pnl_b)
+    assert total_realised > 0  # net profitable
+    out = _A.weather_forward_test_progress(mode="paper")
+    assert out["n_settled_fills"] == 2
+    # The bug reported this NEGATIVE; correct is +0.30/ct (qty-weighted).
+    assert out["avg_clv_per_contract"] > 0
+    # Sign agreement with realised P&L is the invariant.
+    assert (out["avg_clv_per_contract"] > 0) == (total_realised > 0)
 
 
 def test_open_meteo_parse_payload():

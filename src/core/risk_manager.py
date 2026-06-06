@@ -175,6 +175,10 @@ class AdverseSelectionTracker:
                 "ts": r.ts.isoformat(),
                 "realised": (None if r.realised is None else str(r.realised)),
                 "venue": getattr(r, "venue", "kalshi"),
+                # Audit-66j (audit follow-up #14): persist the ticker too —
+                # settle_adverse_realised() needs it for the mid lookup, so
+                # without it a restored window could never settle realised AS.
+                "ticker": getattr(r, "ticker", ""),
             }
             for r in self.history
         ]
@@ -246,6 +250,7 @@ class AdverseSelectionTracker:
                     realised=(None if r.get("realised") is None
                               else Decimal(str(r["realised"]))),
                     venue=str(r.get("venue") or "kalshi"),
+                    ticker=str(r.get("ticker") or ""),  # audit follow-up #14
                 )
             except (KeyError, TypeError, ValueError):
                 continue

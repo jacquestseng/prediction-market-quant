@@ -31,7 +31,7 @@ from src.core import db
 from src.core.config import LOGS_PAPER_DIR
 from src.core.kill_criteria import run_all_checks
 from src.core.metrics import compute_metrics
-from src.core.metrics_io import fills_dataframe
+from src.core.metrics_io import fills_dataframe, restrict_to_health_universe
 
 
 REPORTS_DIR = PROJECT_ROOT / "reports" / "weekly"
@@ -196,6 +196,8 @@ def _format(week_end: date) -> str:
             df = fills_dataframe(module_id=mid, since=week_start_dt, mode=_mid_mode)
         except Exception:
             df = None
+        # Audit-66j D2: FLB health metrics on its allowlisted universe only.
+        df = restrict_to_health_universe(df, mid)
         if df is None or df.empty:
             lines.append(f"| {mid} | — | — | — | — | — | 0 |")
             continue

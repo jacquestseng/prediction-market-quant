@@ -142,7 +142,7 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of audit-23.18 (2026-05-13):
 
 - **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq`. Polymarket added as second venue per revised P5.
-- **~57,000 LOC src + 22,000 LOC tests, 906 tests (all passing, 0 skips) as of audit-65** (audit-65 project-wide cleanup; the dead `/universe` dashboard page + cmd were removed). Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~60s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
+- **~57,000 LOC src + 22,000 LOC tests, 1008 tests (all passing, 0 skips) as of audit-67-followup-2** (sharp-anchored sports MM + premise-validation tooling + pre-game TTC floor). Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~60s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
 - **Modules** (current optimized config — see `flb_config.py` + `lip_mm_config.py` for tuned constants):
   - **Module 0 lip_mm** — Kalshi-only market maker. Post-at-inside with AS-derived ceiling + skew floor (NOT canonical Avellaneda-Stoikov — see `lip_mm_canonical_form` memory). Cap=15 per market, hard ceiling 2×cap, aggregate 100. **Audit-23.15 EV gates**: two-sided rebate gate (single-sided fills back off to no-rebate score), cross-strike correlation guard (`event_position_fn`), annualized-return gate `MIN_LIP_ANNUALIZED_RETURN_PCT=2%`, realistic `LIP_QUALIFYING_FRACTION=0.65` discount on rebate accrual, hard horizon `MAX_HORIZON_DAYS=45`. Excluded series: sports player props (KXMLBHR/HIT/KS/etc), in-play (KXNHLFIRSTGOAL, KXNBASPREAD), intraday crypto/index, news-driven (KXLLM*, KXALBUMEQUIV), and all daily/weekly/monthly oil+gas (KXAAAGASD/M, KXWTID/M, KXBRENT*).
   - **Module 5 flb_residual** — favorite-longshot residual; **session-19 canonical form: always BUY the favorite side** (no SELL paths). Tuned: favorite band `[0.75, 0.97]`, longshot `[0.03, 0.25]` (audit-26 widened from [0.78, 0.97] / [0.01, 0.22]), max TTR 30d, Kelly 0.25, edge floor $0.003, min annualized EV 5%, min TTR 60min. Per-ticker cap 12, aggregate 200. **Audit-23.16**: per-Bürgi-band realised win rate tracking via `analytics.flb_band_breakdown` — surfaces band-specific underperformance before aggregate kill criterion trips. **Audit-59: STRUCTURE-based universe ALLOWLIST** (`ALLOWED_SERIES_PREFIXES`) — FLB trades a Kalshi series only if research-backed (binary politics + binary sports MATCH) AND not denylisted; the fix for the audit-58 −$40.64 out-of-scope-universe leak. See Section J + `notes/flb_universe_decision_2026-06-01.md`. **Audit-60/61: allowlist = the research-backed binary universe** (26 prefixes after audit-61's soccer removal) — verified binary head-to-head sports GAME/MATCH winners (KXNCAABBGAME [142 tickers, the big one], KXMLBGAME, KXIIHFGAME, KXNCAASBGAME, KXVBAGAME, KXGBLGAME, KXT20MATCH, KXATPDOUBLES, KXWTADOUBLES, KXCHESSMATCH, KXBOXING) + binary politics (KXHOUSERACE, D-vs-R). Each verified 2-leg-per-event. **Audit-61 REMOVED the 3-way soccer GAME series (KXCONMEBOLLIBGAME + KXINTLFRIENDLYGAME — audit-59 mislabels — and KXISLGAME, an audit-60 add): they are home/away/TIE markets, so a draw settles the "favorite" leg to 0 and the Bürgi binary residual is undefined — the exact multi-outcome leak the allowlist exists to close. Only re-add a soccer series after confirming a draw-free knockout 2-leg structure (`test_three_way_soccer_game_series_not_allowlisted` guards this).** Denylist still wins; KXWTAMATCH stays deliberately excluded. The allowlist is now ALSO applied at the runner watchlist stage (`_build_watchlist._is_flb_eligible`) so discovery slots aren't spent on markets `on_orderbook` would reject. **NOTE the real FLB volume ceiling is the per_module 25% cap on the ~$380 bankroll (~4–5 concurrent events), NOT the allowlist — raise bankroll to scale volume.**
@@ -381,6 +381,11 @@ signal, the SignalAggregator's zero-capital filter drops it
   audit-58 −$40.64 universe leak (6 out-of-scope outlier markets).
   Forward-test gate uses live evidence
   (n ≥ 30 settled with positive avg CLV per active module).
+  **Audit-66j: the KILL criteria (`check_flb_residual`) also judge FLB on
+  this allowlisted universe only** (was full-history → leak settlements
+  could false-auto-disable a strategy that is +$63/89% on its real
+  universe). Allowed-universe forward edge: +$0.146/ct over 105 settled
+  (`pmq readiness`); full-history −$0.04/ct is the leak drag.
   `PMQ_FORWARD_TEST_GATE_OVERRIDE` unset.
 - **lip_mm**: DISABLED + module_modes override to `paper` (audit-24
   P3 staging pattern preserves paper routing if re-enabled).
@@ -388,10 +393,25 @@ signal, the SignalAggregator's zero-capital filter drops it
   path; paper-gated audit-58, deleted per operator instruction).
 - **cross_venue_***: disabled (awaiting outcome_mappings.yaml).
 - **triangular_arb**: REMOVED audit-64 (0 signals ever; structural dead-end).
-- **weather_ensemble**: ACTIVE in paper (module_modes override).
-  Forward-testing — 318 paper fills, 0 settled, gate 0/30 as of
-  audit-56c; first settled CLV due ≈2026-05-31. Promote on ≥30
-  settled paper fills + positive CLV.
+- **weather_ensemble**: **DISABLED (cut audit-66h)** — forward test was
+  1147 settled paper fills net −$32.80 / 50% win / CLV −$0.0099/ct with a
+  FLAT reliability curve (near-zero discriminating power → isotonic can't
+  help); confirmed the commodity verdict. Code preserved; re-enable only on
+  a validated calibration breakthrough (non-flat reliability + positive CLV
+  ≥10 settlement days). History below kept for context —
+  **Audit-65a: was FORECAST-ONLY** — the T+0 nowcast fold AND the
+  nowcast taker are both DISABLED (`ENABLE_T0_NOWCAST=False`,
+  `ENABLE_NOWCAST_TAKER=False`): the obs source (momentary hourly METAR
+  max) is misaligned + noisy-both-ways vs the 2-min-averaged settling
+  max and was contaminating posteriors. The forward test now runs on the
+  pure EMOS-calibrated ensemble. Forward-testing — as of audit-65a: 500
+  settled paper fills, settlement-based avg CLV **+$0.0283/ct** but only
+  **3 of the required 10 settlement days** so the gate is correctly
+  BLOCKED on the correlated-day gate. ~97% of those fills predate the
+  06-02 EMOS calibration + the nowcast disable, so the historical CLV is
+  contaminated. Promote on ≥30 settled fills + positive CLV + ≥10
+  settlement days (and a clean post-disable sample). Re-add nowcast only
+  with a settlement-aligned datum (ASOS DSM/CF6 + LST window).
 - **POLYMARKET_MODE=paper.** PM-live gated on `PMQ_PM_B1_READY=1`
   ack + same per-venue forward-test (P6.c). Risk envelope is now
   per-venue (audit-56c) so PM-live no longer blends with Kalshi.
@@ -459,6 +479,313 @@ MM earned $0 actual rebate at $100 bankroll" — not a test, but
 load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
+
+- **audit-67-followup-2 (2026-06-06)** — **Comprehensive sweep: the 3 concrete
+  next-steps + hygiene + bug + big-picture audit.** Operator asked for all of it.
+  3 parallel read-only audit agents (bug / hygiene / strategic) → ZERO money-path
+  bugs; FLB live untouched; 1008 tests green; branch merged to `main`.
+  - **Bug audit verdict:** `sports_model` is paper-locked three ways and cannot
+    touch real money (effective-mode gate + venue write-gate + maker-only). No
+    CRITICAL/HIGH. Actionable (all paper, pre-promotion): a missing pre-game TTC
+    floor, no adverse-selection visibility on paper fills, decimal-odds≥100 parse
+    edge (unreachable).
+  - **SHIPPED — sports premise validation** (the gating read; the audit's #1
+    sports item: *read the premise BEFORE any CLV*). `pmq sports-premise` +
+    `analytics.sports_premise_validation/sports_premise_accrual/
+    sports_model_adverse_selection`: joins `sports_fair_odds` → `market_resolutions`,
+    computes Brier(sharp fair) vs Brier(market mid) → verdict ACCRUING /
+    SHARP_BEATS_MARKET / MARKET_EFFICIENT. Early live signal leans efficient
+    (divergence 1.7¢ MLB / 2.1¢ WNBA < 4¢ floor); 0 settled so far → ACCRUING.
+  - **SHIPPED — pre-game TTC floor** on `sports_model`
+    (`SPORTS_MODEL_MIN_TTC_MINUTES`, default 60, env-overridable): skip a market
+    closing within the floor (the tip-off adverse-selection scramble). Modest so
+    the paper forward test still accrues fills; fail-OPEN on missing close_time.
+  - **SHIPPED — paper-aware adverse-selection proxy.** The live adverse tracker
+    deliberately excludes simulated fills (risk_manager:2234, audit-30 P13), so
+    sports_model gets its own diagnostic reconstructing (fill − mid+5min) from the
+    append-only `price_history`. 0 sports fills yet. +7 regression tests.
+  - **Hygiene:** archived 4 superseded forensic notes → `notes/archive/2026-06/`
+    (root 29→25); freed 12.5 MB stale logs (`supervisor.out.log.1` + `_sup_fg.*`);
+    Section B test count → 1008; fixed stale `sports-prefetch` CLI help (chess →
+    sharp odds); trimmed the auto-memory index (was over its size limit).
+  - **Big-picture (unchanged, confirmed):** only `flb_residual` trades live;
+    positive on the allowlisted universe but unproven (z=1.30) and decaying. No
+    credible scalable solo edge on 2026 evidence — prove-or-bury FLB to n≥100
+    (race vs decay), cheaply disprove sports via the premise read, de-risk
+    (KXBOXING is the only negative allowlisted series, −$0.51 / 0-of-6 — watch
+    past n≈12-15), don't scale capital. Pre-PM-live: verify the audit-66j #1
+    WS-misroute fix is live before flipping POLYMARKET_MODE.
+
+- **audit-67-followup (2026-06-06)** — **Sports UNIVERSE fix + Odds-API budget
+  guard + honest edge confidence.** Operator caught that "Kalshi/PM should list
+  much more sports" — they were RIGHT and my earlier "Kalshi doesn't list major
+  leagues" was FLATLY WRONG (the FLB allowlist already had KXMLBGAME). **1000
+  tests green; FLB live + backtest untouched; sports_model PAPER.** Full audit:
+  `notes/sharp_sports_universe_audit_2026-06-06.md`.
+  - **Root cause (the mistake class):** the prefetcher read `market_mids`
+    (SUBSCRIBED-only, dominated by one 163k-row esports series) + the config had
+    only WNBA+tennis. Paging all markets to "discover" is ALSO broken (starved by
+    the esports series). The RIGHT discovery is **`GET /series?category=Sports`** →
+    **2,139 sports series** incl. KXMLBGAME (38 live events), KXNBAGAME, KXNHLGAME,
+    KXNFLGAME, 49 basketball / 87 soccer / 17 tennis. Lesson encoded in event_map.
+  - **FIX 1 — runner sports universe probe** (mirrors the weather probe): each
+    modeled series → `GET /markets?series_ticker=X` → subscribe near-dated games →
+    WS books → `market_mids` → prefetcher SEES them. VERIFIED LIVE:
+    `sports_universe_probed n_tickers=76`; 76 MLB markets subscribed; probs.json
+    populated with 36 MLB legs (sharp fair values summing to 1.0/game).
+  - **FIX 2 — league config expanded** to the mappable 2-WAY leagues: **MLB + NFL
+    (all 30/32 codes CROSS-VERIFIED both ways vs live Odds-API names AND live
+    Kalshi codes), NBA + NHL (canonical, live-verified NYK/SAS/CAR/VGK)** + WNBA +
+    ATP/WTA. Soccer (3-way draw) + NPB/KBO (code-verify) DEFERRED with reasons.
+  - **FIX 3 — Odds-API rate limiting WORKED AROUND** (free tier ~500/mo; old code
+    enforced nothing → would exhaust in days). Persistent restart-safe guard
+    (`data/odds/odds_state.json` + per-sport cache): **RESERVE** (`ODDS_MIN_REMAINING`
+    50 → stop+CRITICAL, never overage), **per-sport THROTTLE** (`ODDS_REFETCH_MIN_SECONDS`
+    6h → serve cache between), **/sports CACHE** (6h), **LOOKAHEAD** (`ODDS_LOOKAHEAD_HOURS`
+    30h → out-of-season leagues cost 0). VERIFIED: re-prefetch spent 0 new credits.
+  - **FIX 4 — event-mapping series false-match** (subtle correctness): the ±1-day
+    window over-matched multi-game SERIES (30 "matches" on a 15-game slate —
+    tomorrow's game grabbing today's odds). Now **ASYMMETRIC** (odds date may be
+    same-day or +1 UTC-boundary, NEVER earlier = a different earlier game) +
+    nearest-date uniqueness. Dropped 30→18. +regression tests.
+  - **Edge confidence (honest): LOW-MODERATE (~30-45%)** that the CLEAN universe
+    clears costs net after adverse selection. More confident the machinery is right
+    than the edge exists. Liquid markets are efficient (WNBA 2.1¢); the edge is in
+    less-liquid/new-listing moments; the Reddit user's VOLUME likely needs the
+    integrity-toxic ITF/Challenger tennis we EXCLUDE. Falsifiable PAPER test.
+  - **Watch-list:** adverse-selection monitoring, settlement-rule alignment per
+    league (postponed/suspended/retirement), doubleheaders, premise validation
+    (`sports_fair_odds`) BEFORE CLV. Next breadth: soccer 3-way support; NPB/KBO.
+
+- **audit-67 (2026-06-06)** — Built the **sharp-anchored sports market-maker**
+  (the decoded operator-supplied Reddit strategy). **991 passing; FLB +
+  live-money paths untouched; sports_model PAPER.** Fair value = DE-VIGGED SHARP
+  bookmaker consensus (P3); make a maker quote when Kalshi/PM diverges —
+  harvesting the prediction-market deviation + maker spread (+ LIP) from
+  uninformed retail flow. Pure P1 EXECUTION (does NOT out-forecast the sharp
+  book) → RECONCILES the audit-66j niche-sports-FORECASTING rejection (major
+  sports, clean flow). Decode + research: `notes/sharp_anchored_sports_mm_
+  analysis_2026-06-06.md`. Built in 4 tested layers:
+  - **Data** `src/data/odds/` — `devig.py` (2-way multiplicative de-vig),
+    `provider.py` (OddsProvider ABC + FileOddsProvider + TheOddsAPIProvider,
+    `ODDS_API_KEY`-gated, []-graceful), `fair_value.py` (sharp-consensus median +
+    [0.02,0.98] clamp).
+  - **Event mapping** `src/data/odds/event_map.py` — THE MOAT. Match each Kalshi
+    head-to-head event (2 leg codes + date) to the odds event by both-team alias
+    set-equality + ±1-day window. **SAFE-ON-MISS** (alias/date mismatch → no
+    trade, never a bad trade). League config DERIVED from the full 12k-market
+    sweep; **v1 = WNBA** (the only clean/major/in-season/mappable Kalshi
+    head-to-head now — MLB/NBA/NFL/NHL game-winners not currently listed; tennis
+    lower-tier/integrity-risk; NCAA custom codes).
+  - **Prefetcher** `src/live/sports_odds_prefetcher.py` — odds → de-vig consensus
+    → match → per-ticker fair P(yes) → probs.json (with `as_of` freshness) +
+    `sports_fair_odds` audit table (validates the PREMISE independent of fills).
+    Logs unmatched events (the alias-map discovery loop).
+  - **Strategy** — `sports_model` RE-TARGETED (chess→sharp odds) + RE-ENABLED
+    (was parked audit-66j); MODELED_SERIES from the league config; `prob_yes_fresh`
+    90-min staleness gate; **BIDIRECTIONAL** (back either underpriced side, skip
+    deep longshots `MIN_SIDE_PROB=0.15`); EDGE_FLOOR **4¢** + MAX_BOOK_SPREAD
+    select the medium-liquidity TAIL (the liquid head ≈ sharp → no edge; the thin
+    tail → spread eats it). Runner runs the prefetch every 90 min.
+  - **LIVE-VALIDATED end-to-end**: `ODDS_API_KEY` present; the prefetch matched a
+    real WNBA WSH@ATL — sharp **ATL 0.801** (2 sharp books) vs market **0.78** =
+    2.1¢ (below the 4¢ floor → correctly no-trade; the head market is efficient,
+    the edge is the tail). Removed the superseded chess prefetcher + dead Elo code.
+  - **AUDIT FOLLOW-ONS (the "why only WNBA" answer + scope fix)**: the full
+    12k-market sweep shows **Kalshi is the bottleneck, not the odds** — it doesn't
+    list MLB/NBA/NHL/NFL game-winners; PM's 2-leg events are mostly POLITICS;
+    Kalshi's real head-to-head universe is **TENNIS** (~1,900 mkts) + thin clean
+    WNBA/NCAA/boxing. **Added ATP/WTA MAIN tennis** via an AUTO-MAPPER (Kalshi
+    code = first-3-of-surname, VERIFIED Cobolli→COB / Zverev→ZVE) — The Odds API's
+    per-tournament keys (`active_sport_keys`) auto-EXCLUDE the integrity-risk
+    ITF/Challenger tiers (the toxic volume we won't take). **CREDIT-CONSCIOUS**:
+    odds are fetched only for a league with an UPCOMING game (date ≥ today) →
+    most of the day = 0 calls (the operator's "don't exhaust credits"). Edge vs
+    the Reddit user: SAME sharp-anchored maker edge on the CLEAN subset — narrower
+    (no integrity-toxic lower tiers), safer (safe-on-miss + freshness + LIP).
+    Audit: `notes/sharp_sports_mm_audit_2026-06-06.md`. **993 passing.**
+  - NEXT: let the paper forward-test accrue; read the `sports_fair_odds` premise
+    validation; verify the 6 best-guess WNBA codes; tune EDGE_FLOOR after CLV;
+    add PM. Do NOT add ITF/Challenger (integrity). `pmq restart` loads it.
+
+- **audit-66j (2026-06-05)** — FLB health review + kill-criteria allowed-universe
+  fix + benign-rejection log hygiene, then a multi-part build session.
+  **959 passing**; FLB backtest byte-identical throughout; FLB live, weather
+  paper. The session also shipped (all committed, FLB money-path untouched):
+  - **D2** — FLB health metrics (Sortino/hit/ann-ret) now computed on the
+    ALLOWLISTED universe across ALL surfaces (`metrics_io.restrict_to_health_universe`
+    at the 5 compute_metrics sites: STATE.md, dashboard /strategies + /performance,
+    daily+weekly reports) — killed the −110974% ann-ret artifact (now hit 0.89);
+    money/equity surfaces stay full-history.
+  - **A3** — FLB allowlist consistency audit (`notes/flb_allowlist_audit_2026-06-05.md`):
+    verified every series against live market_mids leg structure + a leg-sum
+    classifier. SOUND. Mention markets = INDEPENDENT binaries (sum>>1, not the
+    soccer leak). KXHOUSERACE has rare 3-way races but KEPT (band self-protects +
+    research; `notes/decisions.md`). NO clean thin-sports adds available now.
+  - **B1** — `sports_model` engine (PAPER): model-vs-market maker (Elo/chess),
+    orthogonal to FLB. `src/strategies/sports_model.py` + `src/data/sports_model_probs.py`
+    + `src/live/sports_prefetcher.py` (`pmq sports-prefetch`). Emits nothing until
+    `data/sports_model/chess_ratings.json` is populated. Wired via audit-24 P3.
+  - **Decay + segmentation tooling:** `pmq flb-health` (per-series CLV + weekly
+    decay slope — FLB STABLE/UP, edge in thin sports, KXBOXING flagged NEG) +
+    `pmq flb-shadow` (segments FLB's real fills by universe/domain/TTR/band with
+    market-clustered significance + a Bonferroni-style promotion screen — 0
+    candidates). `src/research/{flb_shadow,price_dynamics}.py`.
+  - Plan of record: `notes/NEXT_STEPS_2026-06-05.md` (4+ threads).
+  - **Systems audit (15-agent workflow): ZERO live-money bugs.** FLB rigorously
+    correct + defended. 22-item punch-list; 14 applied (surface-consistency,
+    #9 flb_underconfident NO-side band, #11 kill-check ISO-week align, #6
+    **sports_model PARKED** — built against the vetted niche-sports rejection,
+    durability/polish/tests). Full record `notes/systems_audit_2026-06-05.md`.
+  - **PM + data-engineering wave (parallel systems):**
+    - **#1 PM private-WS misroute FIXED** — colliding subscription_type ints
+      sent private ORDER updates to _handle_market_data → never reached
+      risk.record_fill (kill-switch starvation). Now routes by unambiguous
+      payload key + endpoint flag. Pre-PM-live blocker cleared. +3 tests.
+    - **Broad observe-only universe sweep** (`src/research/universe_sweep.py`,
+      `pmq universe-sweep`, runner 30-min loop): pages the FULL market list per
+      venue (REST, un-hydrated) → price_history, so the shadow forward-test +
+      price_dynamics see ~2800+ markets (was ~700). Per-venue + parallel; DB
+      writes offloaded to a thread (event loop stays responsive). Shadow
+      materialized per venue.
+    - **PM parallel-systems scaffold** `docs/VENUE_ARCHITECTURE.md` (shared-vs-
+      separate map + PM-to-parity path). A3-PM: verified PM's binary universe is
+      already handled by the SOUND runtime per-event classifier
+      (`pm_binary_event_tickers`); no series-prefix add (PM series mix
+      binary+multi-outcome).
+    - **Cross-venue DECISION:** Modules 7/8/9 kept DISABLED + DEFERRED (not on
+      the parallel-systems path); unwired `run_cross_venue.py` harness archived.
+  - **FLB is healthy on its real universe.** Statistical review of 191 settled
+    live fills: the headline −$33.68 / −3.02 Sortino is ENTIRELY the now-excluded
+    historical leak (−$96.86 on golf/spot-ladder/3-way-soccer/WTA series the
+    allowlist closed). On the **current allowlisted universe**: **+$63.18 / 89%
+    fill-win / 45-of-50 markets profitable (sign-test p≈4e-9) / net-per-market
+    t=4.24**, positive EVERY week and strongest in the last two (W22 +$21.81,
+    W23 +$22.14). The allowlist HOLDS in production: 0 leak fills since 06-01
+    (the 3 `allowed=False` open positions are pre-allowlist legacy settling out).
+  - **CRITICAL-class latent fix: kill-criteria now judges FLB on its CURRENT
+    allowlisted universe** (`kill_criteria.check_flb_residual`), mirroring the
+    audit-64 forward-test-gate fix. Pre-66j the weekly Sortino/hit/ann-return
+    summed EVERY fill, so leak-market settlements registered triple-breach weeks
+    (ann −1045% / −528%) — non-consecutive today (so no kill YET) but a 3-week
+    cluster of leak settlements could **false-auto-disable the live alpha**.
+    Threaded an optional `ticker_filter` predicate through
+    `db_rollup.realised_by_day` + the three `_weekly_*` helpers (default `None`
+    → byte-identical for lip_mm/weather/every other caller); `check_flb_residual`
+    passes FLB's allowlist predicate to all three legs + the per-band target
+    query. Verified on the live DB: FLB distance 2 (1/3 breach) → **3 (0/3)**;
+    every allowed-universe week is positive. +2 regression tests (leak losses
+    must NOT breach; allowlisted losses alongside leak STILL breach — proving the
+    filter isn't a blanket off-switch). Also fixed a test-seeder `trade_id`
+    collision the companion test exposed.
+  - **#2 display clarity:** added a STATE.md footnote — the per-module
+    Sortino/Hit/Ann columns are FULL-HISTORY (still carry the leak losses) while
+    the kill decision + `pmq readiness` forward edge are the allowed-universe
+    authoritative health signal. (A full allowed-universe health-metric pass
+    across the dashboard/reports is deferred — a partial filter would create
+    operator-surface divergence; the standing "minimize live-monitor churn"
+    decision applies.)
+  - **#3 log hygiene:** `'post only cross'` (the benign maker-protection
+    rejection — cached book moved vs live book between preflight and Kalshi's
+    match; no bad fill) was re-logged in the runner as a full ERROR traceback
+    even though execution.place already categorised + DB-marked + DEBUG-logged
+    it. Now logged at WARNING (`quote_post_only_cross`) without a stack; every
+    other place-failure keeps the full traceback.
+  - **Ops verified sound:** 940 tests green, `pmq readiness` GO (allowed-universe
+    CLV +$0.1461/ct), `pmq killcheck` 0 breached, reconcile drift=0, all caps
+    respected, real balance ~$455. NOTE: the **live runner (PID 10968, 22.5h)
+    is on pre-66j code — a `pmq restart` is needed for the kill-criteria + log
+    changes to take effect in-process** (no urgency: FLB is not being
+    auto-disabled; the supervisor re-evaluates on restart).
+  - **flb_underconfident (paper, Module 5b):** too early — 10 settled fills, all
+    one day / two KXTRUMPMENTION markets (26 of 39 ct in one loser). Watch the
+    mention-market scope (the toxic-class concern) + concentration; needs ≥30
+    settled + positive CLV before any promotion.
+
+- **audit-65a-taker (2026-06-02)** — Built the **nowcast-certain weather TAKER**,
+  then **DISABLED it on validation** (the operator's skepticism was right).
+  `weather_ensemble` + `weather_config`; 912 passing; weather PAPER; FLB untouched.
+  `ENABLE_NOWCAST_TAKER=False`.
+  - **The premise FAILED empirically.** Thesis: once the observed high crosses the
+    strike the outcome is "determined," so a taker IOC picks off a stale quote and
+    beats the fee. Validation on the project's OWN data: of **178 genuinely-
+    determined cases** (rigorous monotone-bound logic, not just post>=0.98),
+    **0/178 settled the determined way** — because the real-time obs feed runs
+    **~2°F HOTTER than the settling NWS Daily Climate Report** (median overstatement
+    2.0°F across 97 between-band cases). Kalshi settles on the next-day CLI/CF6
+    (2-min-averaged, integer-rounded, LOCAL-STANDARD-TIME window, revisable DOWN) —
+    NOT the `api.weather.gov` real-time temp the nowcast folds in. So "obs crossed
+    the strike" ≠ "settles that way"; the certainty is an illusion, largest exactly
+    at the strike. (The fee math was fine — it beat the taker fee ~11–14×; the fee
+    was never the problem, the basis risk was.)
+  - **External research agrees**: easy repricings are taken by seconds-latency bots
+    (a 30-min solo is "exit liquidity"; a documented builder went 0/32); marginal
+    cases are basis risk, not edge. Determined-but-not-repriced is a latency game
+    solos lose (sports in-play, settlement-lag, stale-quote picking) — the durable
+    solo lane is the patient MAKER (FLB), not the fast informed TAKER.
+  - Mechanism preserved behind the flag + tested (fires correctly when explicitly
+    enabled). Re-enable ONLY after: read the settlement-aligned datum (ASOS DSM/CF6
+    + explicit LST window), debias the ~2°F obs bias, gate ≥2°F margin past strike,
+    cap certainty ~0.96, and PASS a basis-risk backtest. Full finding:
+    `notes/nowcast_taker_basis_risk_2026-06-02.md`.
+  - **Follow-up: the nowcast MAKER fold is ALSO now DISABLED** (`ENABLE_T0_NOWCAST
+    =False`). A fuller characterization (momentary-obs minus settled-band-center
+    over 23 same-day markets) showed the obs is **noisy BOTH ways** vs the settling
+    max — median −1.1°F, mean −3.5°F, stdev 5.7°F — because `fetch_observed_extreme`
+    reads `max(momentary hourly METAR)`, not the 2-min-averaged official daily max
+    that settles (+ an IANA-tz/local-daylight vs local-STANDARD-time window shift).
+    A constant haircut can't fix a noisy-both-ways estimator (2.5°F haircut → 0/23
+    signal retained). For an unproven strategy whose job is to measure the
+    CALIBRATED-FORECAST edge, the misaligned obs is a confound — so weather's
+    forward test now runs on the **pure EMOS-calibrated ensemble posterior**.
+    Mechanism + prefetch preserved; re-enable with the same settlement-aligned-
+    datum prerequisite. 912 passing.
+
+- **audit-65a (2026-06-02)** — FLB health check + weather metric-correctness
+  bug fix. **907 passing** (+1 regression). FLB + weather stay as-is (FLB live,
+  weather paper); the fix is display/gate-honesty only — no strategy-logic or
+  money-path change.
+  - **FLB verified working as intended.** Post-restart every signal is on an
+    allowlisted binary series (KXATPCHALLENGERMATCH/KXWNBAGAME, side=no =
+    buy-the-favorite); the single recent trade checks out. Realised P&L split:
+    **allowed-universe +$43.64 / 95 settled fills** (16 of 18 series positive)
+    vs **−$96.86 on the now-blocked leaked universe** → −$53 total is entirely
+    historical leak. Matches `pmq readiness` allowed-universe CLV +$0.1379/ct.
+  - **WEATHER CLV BUG FIXED (operator-caught: "CLV can't be negative if net
+    realised is positive").** `analytics.weather_forward_test_progress` (the
+    `/weather` dashboard + `pmq weather-status` panel) scored a buy-NO fill's
+    settlement edge as `(payout − fill) × −1 = fill − payout` instead of the
+    correct `(1 − fill) − payout`. On cheap buy-NO fills (~97% of weather
+    volume) this INVERTS the winner/loser weighting and **flips the aggregate
+    sign** — it reported avg CLV **−$0.0972/ct** while the true settlement-based
+    per-contract edge is **+$0.0283/ct** (== sign of the +$38.93 realised P&L,
+    and == the canonical runner gate `_forward_test_summary`). The SAME file's
+    `weather_per_station_breakdown` already used the correct conversion — only
+    the headline gate-progress query was wrong. The REAL promotion gate (runner
+    `_forward_test_summary`) was always correct, so this was **display-only** —
+    but it actively understated the strategy's edge. Fix: correct the NO
+    conversion + switch `AVG(per-fill)` → qty-weighted `SUM/SUM` to match the
+    canonical gate. +regression test pinning CLV-sign == realised-P&L-sign on a
+    buy-NO winner/loser pair.
+  - **Gate-honesty follow-on:** with CLV now correctly positive, the panel
+    would have flipped to "PASSES" — but the runner still (correctly) BLOCKS
+    weather on the **settlement-day gate (3/10 days)**. Threaded
+    `n_settlement_days` / `min_settlement_days` into
+    `weather_forward_test_progress` + the CLI + dashboard so `gate_passes` and
+    the displayed verdict include the day gate. Weather now reads honestly:
+    `CLV +$0.0283 (passes) · Settlement days 3/10 (blocks) · Gate BLOCKED`.
+  - **Full bug-class sweep (no other instances):** audited EVERY
+    settlement-based P&L/CLV/edge site — analytics (`_yes_eq` helper),
+    runner `_forward_test_summary`, kill_criteria (via `realised_by_day`),
+    metrics_io vectorized flip, dashboard/shared, cli, FLB backtest
+    `_settle_pnl`, bayesian_calibration — ALL handle the NO side correctly.
+    The weather panel was the only defective site. Also re-verified the
+    weather math/ops end-to-end: EMOS dispersion calibration (mean-preserving),
+    posterior ½°F integer discretization, `[0.02,0.98]` humility clamp,
+    isotonic PAV (correct, strict NO-OP until 200 pairs — inactive), nowcast
+    fold, binary Kelly `edge/(1−p)`, paper maker-fill realism (fills require a
+    real public trade through the quote — not fantasy), and paper isolation
+    (all 860 weather fills `simulated=1 mode=paper`). All sound.
 
 - **audit-65 (2026-06-02)** — Project-wide cleanup/streamlining sweep (19-agent
   read-only workflow: assess every area → adversarially verify → vetted

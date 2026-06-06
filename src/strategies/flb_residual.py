@@ -57,6 +57,7 @@ from src.strategies.flb_config import (
     CATEGORY_MIN_TTR_MINUTES,
     edge_floor_for,
     is_allowed_series,
+    is_pm_allowed_series,
     is_excluded_series,
     lifecycle_multiplier,
     tier_from_ttc_hours,
@@ -187,6 +188,7 @@ class FLBResidualStrategy(Strategy):
         aggregate_position_fn: Optional[Callable[[], int]] = None,
         outstanding_qty_fn: Optional[Callable[[str], int]] = None,
         best_sibling_edge_fn: Optional[Callable[[str, str], Optional[float]]] = None,
+        pm_binary_ticker_fn: Optional[Callable[[str], bool]] = None,
         bankroll_fn: Optional[Callable[[], Decimal]] = None,
         # __init__ defaults are kept synced to the PRODUCTION caps in
         # `config.py` (audit-59 reverted audit-32's 5%/35% back to
@@ -200,9 +202,51 @@ class FLBResidualStrategy(Strategy):
         # guards the dataclass side.
         per_event_cap_pct: float = 0.05,
         per_module_cap_pct: float = 0.25,
+        # audit-66c: band + allowlist OVERRIDES for the Le band-extension
+        # paper module (`flb_underconfident`). Default None → the live FLB
+        # behaviour is byte-identical (uses the class FAVORITE_MIN/MAX +
+        # is_allowed_series). When set, this instance trades a different
+        # favorite band on a different (politics-only) allowlist.
+        favorite_min_price_override: Optional[Decimal] = None,
+        favorite_max_price_override: Optional[Decimal] = None,
+        allowed_series_fn: Optional[Callable[[str], bool]] = None,
+        use_le_domain_edge: bool = False,
     ) -> None:
         super().__init__(module_id=module_id, capital_allocation=capital_allocation)
         self.calibrator = calibrator or get_default_calibrator()
+        # audit-66c: instance band overrides (shadow the class attrs). None →
+        # live FLB band [0.75, 0.97] unchanged. is_allowed_series is the
+        # default Kalshi allowlist; the paper extension injects the
+        # politics-only is_underconfident_allowed_series.
+        if favorite_min_price_override is not None:
+            self.FAVORITE_MIN_PRICE = favorite_min_price_override
+        if favorite_max_price_override is not None:
+            self.FAVORITE_MAX_PRICE = favorite_max_price_override
+        # Audit-66j (audit follow-up #9): mirror the band override onto the
+        # LONGSHOT band (and the cap-sizing midpoint) so the NO/fade side is
+        # sampled symmetrically. A NO-favorite in [FAV_MIN, FAV_MAX] implies
+        # yes_bid in [1-FAV_MAX, 1-FAV_MIN]; without this, the audit-66c
+        # flb_underconfident extension ([0.55,0.75]) kept the live longshot
+        # band [0.03,0.25], so its _is_flb_eligible watchlist filter never
+        # surfaced NO-favorites (yes_bid in [0.25,0.45]) — systematically
+        # dropping the entire fade side that DOMINATES FLB volume and
+        # invalidating the band-extension forward test. Live FLB passes no
+        # override → unchanged.
+        if (favorite_min_price_override is not None
+                or favorite_max_price_override is not None):
+            self.LONGSHOT_MIN_PRICE = Decimal("1") - self.FAVORITE_MAX_PRICE
+            self.LONGSHOT_MAX_PRICE = Decimal("1") - self.FAVORITE_MIN_PRICE
+            self._AVG_FAVORITE_PRICE_FOR_CAPS = (
+                (self.FAVORITE_MIN_PRICE + self.FAVORITE_MAX_PRICE) / Decimal("2")
+            )
+        self._allowed_series_fn: Callable[[str], bool] = (
+            allowed_series_fn or is_allowed_series
+        )
+        # audit-66c: when True (the flb_underconfident paper module only), the
+        # favorite-side edge is computed from Le's politics calibration slope
+        # (which the generic calibrator under-applies at mid-range) instead of
+        # the Bürgi/Whelan CI-lower. Default False → live FLB byte-identical.
+        self._use_le_domain_edge = use_le_domain_edge
         self.kelly_fraction = kelly_fraction
         # Per-(ticker) last-quote memo for dedup — mirrors the LIP MM
         # pattern at lip_market_maker.py:468-475.
@@ -240,6 +284,10 @@ class FLBResidualStrategy(Strategy):
         # higher-edge strikes starved. Wired by the runner; tests
         # pass None to disable.
         self.best_sibling_edge_fn = best_sibling_edge_fn
+        # audit-66: runtime PM binary-event membership (set by the runner from
+        # the full PM market pull). A PM market is FLB-eligible iff it's on the
+        # static PM allowlist OR this returns True (genuine 2-outcome event).
+        self.pm_binary_ticker_fn = pm_binary_ticker_fn
         # Audit-24: bankroll-relative caps. When `bankroll_fn` is
         # wired (production), per-ticker and aggregate caps scale
         # with dynamic bankroll. When None (tests), fall back to the
@@ -321,6 +369,22 @@ class FLBResidualStrategy(Strategy):
     # Symmetry matters: yes_bid=0.02 means NO favorite is at 0.98, which
     # is above FAVORITE_MAX_PRICE=0.97 — structurally negative-EV per
     # Bürgi Table 4 (0.97-0.99 band has paper_wr=98%, breakeven at 0.98).
+    def _pm_eligible(self, ticker: str) -> bool:
+        """audit-66: True if a Polymarket.US slug may be traded by FLB —
+        either on the static PM allowlist (always-binary politics) or
+        classified as a genuine 2-outcome binary event at runtime
+        (finals / 2-way races) by the runner-wired `pm_binary_ticker_fn`.
+        Fail-CLOSED: if neither applies, the PM market is rejected."""
+        if is_pm_allowed_series(ticker):
+            return True
+        fn = self.pm_binary_ticker_fn
+        if fn is not None:
+            try:
+                return bool(fn(ticker))
+            except Exception:
+                return False
+        return False
+
     def _is_flb_eligible(self, m: Market) -> bool:
         if not self.domain_filter(m):
             return False
@@ -329,7 +393,16 @@ class FLBResidualStrategy(Strategy):
         # occupy a slot. Mirrors the on_orderbook money gate (which is the
         # authoritative belt, since the runner routes all subscribed books
         # to all strategies). PM unaffected (allowlist is Kalshi-specific).
-        if m.venue == "kalshi" and not is_allowed_series(m.ticker):
+        if m.venue == "kalshi" and not self._allowed_series_fn(m.ticker):
+            return False
+        # audit-66: PM structural universe control (Polymarket.US forward
+        # test). PM has its own slug namespace + many multi-outcome futures;
+        # gate FLB to the verified-binary PM universe (fail-closed) so an
+        # eligible PM market is a binary 2-outcome event, never a
+        # multi-outcome championship/primary leg. PM stays POLYMARKET_MODE
+        # =paper. Eligible = static allowlist (always-binary politics) OR the
+        # runtime binary-event classifier (finals / 2-way races).
+        if m.venue == "polymarket" and not self._pm_eligible(m.ticker):
             return False
         if m.status not in ("active", "open"):
             return False
@@ -454,9 +527,21 @@ class FLBResidualStrategy(Strategy):
         # ~L2722), so the watchlist filter alone is not a money gate —
         # weather tickers, held positions, and event-siblings all reach
         # here. Scoped to venue=='kalshi' because the allowlist is Kalshi
-        # series prefixes; FLB-on-PM keeps its own band-only universe.
-        # See notes/flb_universe_decision_2026-06-01.md.
-        if market.venue == "kalshi" and not is_allowed_series(market.ticker):
+        # series prefixes. See notes/flb_universe_decision_2026-06-01.md.
+        # (audit-66c: `_allowed_series_fn` is injectable so the paper
+        # `flb_underconfident` module can scope to the politics-only
+        # underconfident universe; defaults to is_allowed_series = live FLB.)
+        if market.venue == "kalshi" and not self._allowed_series_fn(market.ticker):
+            return ()
+        # audit-66: the symmetric PM money gate (authoritative). FLB-on-
+        # Polymarket forward testing — PM has its own slug namespace + many
+        # multi-outcome championship/primary futures. Without this, the
+        # band+favorite logic below would BUY-NO a championship longshot's
+        # complement on a 9-/11-leg field (a 0.13 leg → NO at 0.87, IN-band)
+        # — the multi-outcome leak the Kalshi allowlist exists to close.
+        # Eligible = static PM allowlist OR the runtime binary-event
+        # classifier. PM stays POLYMARKET_MODE=paper.
+        if market.venue == "polymarket" and not self._pm_eligible(market.ticker):
             return ()
         # Tier-aware filter chain (session-19 port from kalshi-flb's
         # scanner.py:316-449). Reject early on:
@@ -505,8 +590,10 @@ class FLBResidualStrategy(Strategy):
         # = $0.64 and got filled by someone selling into the falling
         # knife. A live-snap spread check rejects the market BEFORE
         # the quote is computed. Tier ceiling is TIER_MAX_SPREAD_CENTS
-        # (uniform 3¢) per BDW p.27 maker-return math.
-        from src.strategies.flb_config import TIER_MAX_SPREAD_CENTS
+        # (2¢/3¢/4¢ tier-differentiated per audit-26) per BDW p.27
+        # maker-return math. (audit-66j #21: corrected the stale "uniform 3¢"
+        # comment + dropped the redundant in-function import — TIER_MAX_SPREAD_CENTS
+        # is already module-level imported at the top of the file.)
         # Audit-30 P12: use effective deadline (early-close aware).
         deadline = self._effective_deadline(market)
         if deadline is not None:
@@ -598,6 +685,23 @@ class FLBResidualStrategy(Strategy):
             fav_edge_lo = (
                 Decimal("1") - Decimal(str(cal.win_rate_ci_upper_95))
             ) - fav_ask
+
+        # audit-66c: Le-domain edge override (flb_underconfident PAPER module
+        # ONLY — default False keeps live FLB byte-identical). The generic
+        # calibrator under-applies Le's politics underconfidence at mid-range
+        # (its edge_lo ≈ 0 / negative in [0.55, 0.74]); the band-extension
+        # exists precisely to test Le's stronger slope against settlement. Use
+        # the Le-slope TRUE prob of the favorite, HAIRCUT by LE_EDGE_HAIRCUT
+        # (half-believe Le until the forward test confirms). Replaces both the
+        # gate edge_lo AND the Kelly win-rate so sizing is consistent.
+        if self._use_le_domain_edge:
+            from src.strategies.flb_config import (
+                le_underconfident_true_prob, LE_EDGE_HAIRCUT,
+            )
+            le_true = le_underconfident_true_prob(float(fav_ask))
+            le_edge = (Decimal(str(le_true)) - fav_ask) * Decimal(str(LE_EDGE_HAIRCUT))
+            fav_edge_lo = le_edge
+            fav_true_wr = fav_ask + le_edge  # consistent with the haircut edge
 
         # Session-19: subtract per-contract maker fee BEFORE the edge
         # gate. On `quadratic` series (most markets) this is zero — no
@@ -1193,6 +1297,11 @@ def _make_flb_residual(runner: object) -> "FLBResidualStrategy":
         # whichever book updates first. Cached with 10s TTL — see
         # _flb_best_sibling_edge_cached.
         best_sibling_edge_fn=runner._flb_best_sibling_edge_cached,
+        # audit-66: runtime PM binary-event membership for FLB-on-Polymarket
+        # forward testing. The runner refreshes `_pm_binary_tickers` from the
+        # full PM market pull each `_build_pm_watchlist`; reading it via a
+        # closure keeps the money gate in lockstep with the watchlist set.
+        pm_binary_ticker_fn=lambda t: t in getattr(runner, "_pm_binary_tickers", frozenset()),
         bankroll_fn=runner.risk.dynamic_equity,
         # Audit-33: drop the stale-fallback defaults — read the dataclass
         # field directly so any future cap raise propagates without a
@@ -1202,6 +1311,48 @@ def _make_flb_residual(runner: object) -> "FLBResidualStrategy":
         # caps. Settings is a @dataclass — the field always exists.
         per_event_cap_pct=s.per_event_cap_pct,
         per_module_cap_pct=s.per_module_cap_pct,
+    )
+
+
+def _make_flb_underconfident(runner: object) -> "FLBResidualStrategy":
+    """audit-66c factory — the Le band-EXTENSION paper module.
+
+    Same proven FLBResidualStrategy machinery, configured to trade the
+    [0.55, 0.75) favorite band on the POLITICS/World underconfident-domain
+    allowlist ONLY — capturing the under-priced mid-range politics favorites
+    Le 2026 (slope 1.48, intercept +0.151) says exist and the live FLB band
+    ([0.75, 0.97]) skips. NON-OVERLAPPING with live FLB (which keeps
+    [0.75, 0.97]); politics-only (sports are well-calibrated per Le; weather/
+    entertainment are OVERconfident = opposite sign and excluded). PAPER-gated
+    via logs/module_modes.json (set by the audit-66c install step) so it
+    accrues forward-test data WITHOUT real money even under KALSHI_MODE=live;
+    promotion needs its own P6.c gate (n>=30 settled + positive CLV). The live
+    Bayesian calibrator supplies Le's α per market; the existing edge_lo +
+    annualized-EV gates still must clear. See
+    notes/edge_hunt_synthesis_2026-06-04.md.
+    """
+    from src.strategies.flb_config import (
+        UNDERCONFIDENT_FAVORITE_MIN_PRICE, UNDERCONFIDENT_FAVORITE_MAX_PRICE,
+        is_underconfident_allowed_series,
+    )
+    s = runner.settings
+    return FLBResidualStrategy(
+        module_id="flb_underconfident",
+        capital_allocation=0.05,
+        position_fn=runner.risk.positions.net_yes,
+        # module-scoped aggregate (uncached — low emit frequency on a small,
+        # politics-only paper book; keeps the hard-ceiling on ITS own book,
+        # not flb_residual's).
+        aggregate_position_fn=lambda: runner._module_aggregate_position("flb_underconfident"),
+        bankroll_fn=runner.risk.dynamic_equity,
+        per_event_cap_pct=s.per_event_cap_pct,
+        per_module_cap_pct=s.per_module_cap_pct,
+        # audit-66c band-extension overrides:
+        favorite_min_price_override=UNDERCONFIDENT_FAVORITE_MIN_PRICE,
+        favorite_max_price_override=UNDERCONFIDENT_FAVORITE_MAX_PRICE,
+        allowed_series_fn=is_underconfident_allowed_series,
+        use_le_domain_edge=True,  # the calibrator under-applies Le's politics
+                                  # slope at mid-range; the extension tests it.
     )
 
 
@@ -1220,5 +1371,27 @@ MANIFEST = StrategyManifest(
     backtest_supported=True,
     kill_criterion_name="check_flb_residual",
     make=_make_flb_residual,
+)
+
+
+# audit-66c: the Le band-extension paper module. Shares the FLB code; trades
+# the [0.55, 0.75) under-priced politics mid-range FLB skips. PAPER-gated.
+MANIFEST_UNDERCONFIDENT = StrategyManifest(
+    module_id="flb_underconfident",
+    description="Module 5b (audit-66c, PAPER) — Le band-extension. BUY "
+                "under-priced POLITICS/World favorites in [0.55, 0.75) — the "
+                "mid-range Le 2026 (slope 1.48) says is under-priced and the "
+                "live FLB band [0.75, 0.97] skips. Politics-only, paper-gated; "
+                "promotes on its own n>=30 settled + positive CLV.",
+    venue_kind="kalshi",
+    default_capital_allocation=0.05,
+    default_enabled=True,
+    backtest_supported=False,  # standard FLB band-replay can't model Le's
+                               # politics α below 0.70 (falls back to the
+                               # generic MZ win-rate) — the paper forward
+                               # test is the validator, not the backtest.
+    kill_criterion_name=None,  # paper experiment; forward-test gate guards
+                               # live promotion. No band-specific auto-kill yet.
+    make=_make_flb_underconfident,
 )
 

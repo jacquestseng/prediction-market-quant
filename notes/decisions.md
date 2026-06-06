@@ -431,3 +431,71 @@ strategies shows "mixed", violations stale. Root causes + fixes:
 - **Project cleanup** (audit-65): removed triangular/cme_macro doc-drift + dead
   code + orphan artifacts + the unused yfinance dependency chain. Sound build,
   zero FLB-path bugs. FLB byte-identical throughout audits 60–65.
+
+## 2026-06-04 — weather_ensemble CUT (audit-66h)
+DECISION: disable weather_ensemble (forecast-only). Was paper-active (highest-
+churn module: 9,528 emissions). Evidence over 1,147 settled paper fills / 4
+settlement days: realised **−$32.80**, **50% win**, **CLV −$0.0099/ct** — and the
+reliability curve is FLAT (~0.35–0.54 actual-YES regardless of prediction; 0.05-
+predictions realise 0.34, 0.95 realise 0.60) = near-zero discriminating power, so
+the isotonic recalibration (still NO-OP at 138/200 pairs) has no signal to remap.
+Confirms the standing "market beats our forecast (DM=4.17), forecast-only weather
+is a commodity" verdict — upgrades it from deprioritize to CUT. Day-by-day was
+wildly volatile (+$76.69 / −$46.53 / −$68.17 / +$5.21); the one positive day was
+the pre-calibration over-confident regime, i.e. the "edge" was a miscalibration
+artifact that vanished once calibration was fixed.
+RE-ENABLE CRITERIA: a VALIDATED calibration breakthrough (a settlement-aligned
+datum like ASOS DSM/CF6 + NBM anchor that yields a non-flat reliability curve and
+positive settled CLV over ≥10 days). Not before. Cross-venue/lip_mm stay disabled
+as-is. FLB live + flb_underconfident paper untouched.
+
+## 2026-06-05 — KXHOUSERACE kept live (audit-66j A3)
+DECISION: KEEP KXHOUSERACE on the FLB live allowlist (operator delegated the
+call). Data: FLB has **0 fills / 0 orders** on it (never actually traded — sparse,
+mostly Nov-settling), so no direct evidence. Kept on RESEARCH + STRUCTURE:
+(1) Le 2026 makes politics FLB's STRONGEST domain — D-vs-R favorites are the
+canonical favorite-longshot, the highest-confidence prior in the thesis;
+(2) the audit-66j finding that a few races are 3-way (D/R/third-party, e.g. CA06
+D 0.93 / 5% third) is immaterial — the [0.75,0.97] band self-protects (a leg
+reaches 0.75+ only when the race is effectively binary; a genuinely-contested
+3-way never enters) and the third party (~5%) is negligible vs a soccer draw's
+structural ~25%; (3) per-event cap bounds any loss. Demoting would drop FLB's
+only live politics exposure on zero contrary evidence against the strongest prior.
+EXCLUSION TRIGGER (the "test it" the operator asked for): it is tracked in
+`pmq flb-shadow` / `flb-health`; EXCLUDE if net-negative over >=8 settled
+KXHOUSERACE markets, or if a third-party House win against a >=0.75 favorite
+ever occurs. Until then it stays live + monitored.
+
+## 2026-06-05 — sports_model PARKED (audit-66j systems audit #6)
+DECISION: park the `sports_model` engine (default_enabled=False, no FIDE/ratings
+feed). It was BUILT this session (model-vs-market maker, chess Elo) at the
+operator's request, but the 15-agent systems audit caught that niche binary-sports
+outcome modeling was already REJECTED in STRATEGY_STATUS.md (committed 2026-06-03):
+liquid niche lines are de-vigged sharp-consensus mirrors (unbeatable); soft lines
+are soft due to insider/match-fixing asymmetry against an outsider model. Chess
+doesn't escape this (efficient top-boards / thin-manipulable obscure events) and
+KXCHESSMATCH overlaps FLB's allowlist. The model-vs-market ARCHITECTURE is sound,
+clean, tested, paper-gated — KEPT as a reusable seam for a future model-beatable,
+non-overlapping target (none identified). RE-EVALUATE THE TARGET before any
+reactivation; the architecture needs no change. Lesson logged: reconcile a new
+strategy against STRATEGY_STATUS.md BEFORE building. The next build is A3-PM
+(verified-binary PM sports for FLB-on-PM forward-test volume) and the observe-only
+universe broadening the shadow-promotion pipeline depends on — NOT the chess feed.
+
+## 2026-06-06 — sharp-anchored sports MM BUILT (audit-67), re-targets sports_model
+DECISION: build the decoded Reddit strategy (Pinnacle-de-vig sharp consensus as
+fair value → maker on Kalshi/PM divergence) by RE-TARGETING the parked sports_model
+architecture from chess/Elo to sharp-odds MAJOR sports. Justified: it's EXECUTION
+(P1) using the sharp book, not FORECASTING niche sports (the rejected thing) —
+notes/sharp_anchored_sports_mm_analysis_2026-06-06.md. Built in 4 tested layers
+(src/data/odds/{devig,provider,fair_value,event_map} → src/live/sports_odds_prefetcher
+→ re-targeted src/strategies/sports_model). v1 = WNBA (only clean/major/in-season/
+mappable Kalshi head-to-head right now; major US pro game-winners not currently
+listed; tennis lower-tier/integrity-risk; NCAA custom codes). Event mapping is
+SAFE-ON-MISS (alias/date mismatch → no trade, not a bad trade). LIVE-VALIDATED:
+ODDS_API_KEY already present; matched real WNBA WSH@ATL (sharp ATL 0.801 vs market
+0.78). Re-enabled (default_enabled=True) but PAPER (module_modes) + forward_test_gated.
+Removed the superseded chess prefetcher (src/live/sports_prefetcher.py + test).
+Runner runs the odds prefetch every 90 min (credit-conscious). NEXT: let the paper
+forward-test accrue; verify the 6 best-guess WNBA codes; extend leagues as they list;
+relax REQUIRE_MODEL_FAVORITE + tune EDGE_FLOOR after the edge is confirmed; add PM.

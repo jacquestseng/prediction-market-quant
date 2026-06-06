@@ -35,8 +35,15 @@ if PROJECT_ROOT not in sys.path:
 from src.core import db
 from src.core.domain import Fill
 from src.core.kill_criteria import check_flb_residual
+from src.strategies.flb_config import is_allowed_series
 
-_FLB_BAND_PREFIX = "FLBBAND"
+# Audit-66j: check_flb_residual now evaluates ONLY FLB's allowlisted
+# universe (is_allowed_series and not is_excluded_series), so the seeded
+# fills must live on a real allowlisted series or they are correctly
+# filtered out → "insufficient data" instead of exercising the band
+# threshold. KXNCAABBGAME (NCAA basketball game-winner, 2-leg binary) is
+# the largest allowlisted series — see flb_config.ALLOWED_SERIES_PREFIXES.
+_FLB_BAND_PREFIX = "KXNCAABBGAME"
 
 
 def _wipe_flb() -> None:
@@ -53,7 +60,7 @@ def _wipe_flb() -> None:
 def _seed_week_with_band(
     *, weeks_back: int, week_index: int,
     hit_rate: float, n_fills_per_day: int, fill_price: str,
-    daily_pnl: float = 1.0,
+    daily_pnl: float = 1.0, prefix: str = _FLB_BAND_PREFIX,
 ) -> None:
     """Seed real settled FLB fills for one ISO week at a given band price
     and hit rate.
@@ -82,7 +89,7 @@ def _seed_week_with_band(
             win = k < n_win
             ts = datetime.combine(d, datetime.min.time(), tzinfo=timezone.utc)
             ts = ts.replace(hour=12 + (k % 6), minute=k % 60)
-            ticker = (f"{_FLB_BAND_PREFIX}-{weeks_back}-{week_index}-"
+            ticker = (f"{prefix}-{weeks_back}-{week_index}-"
                       f"{day_offset}-{k}")
             f = Fill(
                 market_ticker=ticker, side="yes", action="buy", quantity=1,
@@ -92,7 +99,8 @@ def _seed_week_with_band(
             db.insert_fill(
                 fill=f, mode="paper", module_id="flb_residual",
                 fee_type="standard",
-                trade_id=f"flbband-{weeks_back}-{week_index}-{day_offset}-{k}",
+                trade_id=(f"flbband-{prefix}-{weeks_back}-{week_index}-"
+                          f"{day_offset}-{k}"),
             )
             db.upsert_market_resolution(
                 market_ticker=ticker,
@@ -183,3 +191,55 @@ def test_one_low_week_does_not_breach():
     )
     result = check_flb_residual()
     assert result.breached is False
+
+
+def test_excluded_universe_losses_do_not_breach():
+    """Audit-66j regression: the FLB kill criterion evaluates ONLY the
+    current allowlisted universe, so losses on now-excluded leak series
+    (the audit-58/61 golf / spot-ladder / WTA outliers FLB no longer
+    trades) must NOT drive an auto-disable.
+
+    Seed THREE weeks of clearly-breaching losses (hit 0.50, negative
+    P&L → Sortino<0 + ann<1%) but on a NON-allowlisted series
+    (KXPGATOUR — golf outright, one of the real leak losers). Pre-66j
+    this tripped a false breach; post-66j those fills are filtered out
+    → "insufficient data" → NOT breached.
+    """
+    _wipe_flb()
+    assert not is_allowed_series("KXPGATOUR-26-X"), "test premise: leak series"
+    for w in range(3):
+        _seed_week_with_band(
+            weeks_back=3, week_index=w,
+            hit_rate=0.50, n_fills_per_day=4, fill_price="0.75",
+            daily_pnl=-1.0, prefix="KXPGATOUR",
+        )
+    result = check_flb_residual()
+    assert result.breached is False, (
+        "leak-universe losses must not trip the FLB kill criterion "
+        f"(got distance={result.distance} reason={result.reason})"
+    )
+
+
+def test_allowlisted_losses_still_breach_alongside_leak():
+    """Audit-66j companion: the filter must not be a blanket off-switch.
+    With leak-series losses (ignored) AND allowlisted-series losses
+    (counted) in the SAME three weeks, the allowlisted losses still
+    drive the breach — proving the filter keeps the real signal while
+    dropping only the now-excluded universe."""
+    _wipe_flb()
+    for w in range(3):
+        # Ignored leak losses…
+        _seed_week_with_band(
+            weeks_back=3, week_index=w, hit_rate=0.10,
+            n_fills_per_day=4, fill_price="0.75", daily_pnl=-1.0,
+            prefix="KXPGATOUR",
+        )
+        # …plus real allowlisted-universe losses that SHOULD count.
+        _seed_week_with_band(
+            weeks_back=3, week_index=w, hit_rate=0.65,
+            n_fills_per_day=4, fill_price="0.75", daily_pnl=-1.0,
+            prefix=_FLB_BAND_PREFIX,
+        )
+    result = check_flb_residual()
+    assert result.breached is True
+    assert result.distance == 0

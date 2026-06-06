@@ -296,12 +296,33 @@ async def _check_clock_drift(*, want_live: bool) -> CheckResult:
             if not server_date:
                 return CheckResult("clock_drift", "WARN",
                                    "no Date header from Kalshi (skipping)")
+            # audit-66f: during the Thu 3-5 AM ET maintenance pause the
+            # /exchange/status response is cache-served with a FROZEN Date
+            # header → spurious drift that would FAIL the gate and block
+            # `pmq start`. The Date is unreliable then and the runner won't
+            # trade while paused, so downgrade to WARN (not FAIL) when the
+            # exchange reports a maintenance pause.
+            exchange_paused = False
+            try:
+                _b = r.json()
+                exchange_paused = not (
+                    bool(_b.get("trading_active", True))
+                    and bool(_b.get("exchange_active", True))
+                )
+            except Exception:
+                exchange_paused = False
             from email.utils import parsedate_to_datetime
             srv = parsedate_to_datetime(server_date)
             local = datetime.now(timezone.utc)
             drift = abs((srv - local).total_seconds())
             pm_live = os.environ.get("POLYMARKET_MODE") == "live"
             limit = 30 if pm_live else 300
+            if drift > limit and exchange_paused:
+                return CheckResult("clock_drift", "WARN",
+                                   f"drift {drift:.1f}s but exchange in "
+                                   f"MAINTENANCE pause (Date header cached/"
+                                   f"unreliable) — not gating; re-check after "
+                                   f"trading resumes")
             if drift > limit:
                 return CheckResult("clock_drift", "FAIL",
                                    f"drift {drift:.1f}s exceeds {limit}s "

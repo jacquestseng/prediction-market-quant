@@ -329,6 +329,119 @@ async def _check_health_freshness() -> None:
         pass
 
 
+async def _check_stuck_resting_orders() -> None:
+    """Audit-65a (P0 ops): detect LIVE maker orders that may be stranded on
+    the venue with no manager.
+
+    WHY this is supervisor-side: the runner's reconcile loop (every 5 min)
+    already cancels/cycles resting orders — but ONLY while the runner is
+    making progress. If the runner WEDGES (hung, `returncode is None`, so the
+    restart-on-failure path never fires), its reconcile freezes and any maker
+    order it left `submitted` on Kalshi/PM sits there unmanaged until
+    settlement. The supervisor is the one process that can still see that.
+
+    DESIGN CHOICE (low false-positive): FLB DELIBERATELY rests patient maker
+    quotes — queue position is alpha, so a long-resting order is NORMAL and a
+    naive age alert would be pure noise ([[order_lifecycle]]). So:
+      * CRITICAL only when there are resting LIVE orders AND health.json is
+        stale (runner wedged) — i.e. orders on the venue with no manager. This
+        is the genuinely dangerous, unambiguous condition.
+      * WARN (softer) when an order has rested far longer than any plausible
+        managed lifetime (`PMQ_STUCK_ORDER_WARN_HOURS`, default 12h) even with
+        a healthy runner — usually a stale local `submitted` row that never got
+        updated to filled/cancelled (verify with `pmq violations` / reconcile).
+
+    DB-only (the `orders` table), no network/auth from the supervisor, so it
+    can't interfere with the runner's rate budget. Resting == `status =
+    'submitted'` AND `mode IN ('live','demo')` (paper orders never leave the
+    simulator — `db.get_outstanding_order_tickers`). Sentinels make each
+    alert once-per-episode and auto-clear when the condition resolves."""
+    WARN_HOURS = float(os.environ.get("PMQ_STUCK_ORDER_WARN_HOURS", "12") or 12)
+    HEALTH_STALE_SECONDS = 600  # 10 min — same wedge bound as freshness check
+    crit_sentinel = LOGS_DIR / "_ORDERS_AT_RISK_ALERT_FIRED.tmp"
+    warn_sentinel = LOGS_DIR / "_STUCK_ORDER_ALERT_FIRED.tmp"
+    health_path = LOGS_DIR.parent / "health.json"
+
+    now = datetime.now(timezone.utc)
+    try:
+        from src.core import db
+        with db.cursor() as c:
+            c.execute(
+                "SELECT market_ticker, ts FROM orders "
+                "WHERE status = 'submitted' AND mode IN ('live','demo')"
+            )
+            rows = list(c.fetchall())
+    except Exception as exc:
+        print(f"[supervisor] stuck-order check DB error: {exc}", flush=True)
+        return
+
+    n_resting = len(rows)
+    oldest_h = 0.0
+    oldest_ticker = None
+    for r in rows:
+        try:
+            ots = datetime.fromisoformat(r["ts"])
+            if ots.tzinfo is None:
+                ots = ots.replace(tzinfo=timezone.utc)
+            age_h = (now - ots).total_seconds() / 3600.0
+            if age_h > oldest_h:
+                oldest_h, oldest_ticker = age_h, r["market_ticker"]
+        except (TypeError, ValueError):
+            continue
+
+    # --- CRITICAL: resting live orders + wedged runner = orders unmanaged ---
+    runner_wedged = False
+    try:
+        if health_path.exists():
+            runner_wedged = (
+                time.time() - health_path.stat().st_mtime
+            ) > HEALTH_STALE_SECONDS
+    except OSError:
+        runner_wedged = False
+    if n_resting > 0 and runner_wedged:
+        if not crit_sentinel.exists():
+            alerts.critical(
+                "orders_at_risk_runner_wedged",
+                f"{n_resting} LIVE resting order(s) on the venue while the "
+                f"runner appears WEDGED (health.json stale). They are "
+                f"UNMANAGED — reconcile/cancel-replace is frozen. Restart "
+                f"now: `pmq restart` (startup-repair cancels resting orders). "
+                f"Oldest: {oldest_ticker} ({oldest_h:.1f}h).",
+            )
+            try:
+                crit_sentinel.parent.mkdir(parents=True, exist_ok=True)
+                crit_sentinel.write_text(now.isoformat(), encoding="utf-8")
+            except OSError:
+                pass
+    elif crit_sentinel.exists():
+        try:
+            crit_sentinel.unlink()
+        except OSError:
+            pass
+
+    # --- WARN: an order resting far longer than any managed lifetime ---
+    if oldest_h >= WARN_HOURS:
+        if not warn_sentinel.exists():
+            alerts.warn(
+                "stuck_order_suspected",
+                f"Live maker order on {oldest_ticker} has rested "
+                f"{oldest_h:.1f}h (> {WARN_HOURS:.0f}h). Patient FLB quotes "
+                f"can rest, but this may be a stale local 'submitted' row "
+                f"whose fill/cancel was never reconciled. Verify with "
+                f"`pmq violations` and the reconcile log.",
+            )
+            try:
+                warn_sentinel.parent.mkdir(parents=True, exist_ok=True)
+                warn_sentinel.write_text(now.isoformat(), encoding="utf-8")
+            except OSError:
+                pass
+    elif warn_sentinel.exists():
+        try:
+            warn_sentinel.unlink()
+        except OSError:
+            pass
+
+
 async def _check_no_fills_drought() -> None:
     """Fire a single WARNING alert if the runner has been alive but
     produced zero fills in the last 6 hours during US business hours.
@@ -516,6 +629,34 @@ async def _run_daily_snapshot_block(loop: asyncio.AbstractEventLoop, today: date
         except Exception as exc:
             print(f"[supervisor] daily_pnl rollup failed: {exc}", flush=True)
 
+        # Audit-66j A2: materialize the shadow forward-test BEFORE the
+        # price_history prune below (so it captures band-entries before the
+        # raw path rows age out). Read-only / no orders — records what FLB
+        # WOULD have considered over the broad observed universe, for the
+        # discovery segmentation (`pmq flb-shadow --source shadow`).
+        # Audit-66j: materialize PER VENUE (parallel systems) — the broad
+        # universe sweep records both kalshi + polymarket price_history, so
+        # both feed the shadow forward-test independently.
+        try:
+            from src.research.shadow_collector import materialize_shadow_signals
+            for _venue in ("kalshi", "polymarket"):
+                sh = await asyncio.wait_for(
+                    loop.run_in_executor(
+                        None, lambda v=_venue: materialize_shadow_signals(venue=v)),
+                    timeout=60.0,
+                )
+                print(
+                    f"[supervisor] shadow forward-test [{_venue}]: "
+                    f"{sh.get('shadow_entries', 0)} in-band entries "
+                    f"({sh.get('new_entries_written', 0)} new) over "
+                    f"{sh.get('markets_scanned', 0)} markets",
+                    flush=True,
+                )
+        except asyncio.TimeoutError:
+            print("[supervisor] shadow forward-test exceeded 60s", flush=True)
+        except Exception as exc:
+            print(f"[supervisor] shadow forward-test failed: {exc}", flush=True)
+
         try:
             from src.core.db import (
                 prune_old_signals, prune_old_orders,
@@ -523,6 +664,7 @@ async def _run_daily_snapshot_block(loop: asyncio.AbstractEventLoop, today: date
                 prune_stale_paper_orders,
                 prune_old_heartbeats,
                 prune_old_market_mids,
+                prune_old_price_history,
                 prune_old_alerts,
             )
             # Audit-33 (2026-05-23): tightened from 30d → 7d. Signals
@@ -568,6 +710,16 @@ async def _run_daily_snapshot_block(loop: asyncio.AbstractEventLoop, today: date
             n_mids = await asyncio.wait_for(
                 loop.run_in_executor(
                     None, lambda: prune_old_market_mids(retention_days=7),
+                ),
+                timeout=60.0,
+            )
+            # audit-66e/g: prune the append-only price_history (research data
+            # for price-dynamics edges). 7d window — the writer is throttled
+            # to ~5-min snapshots (audit-66g) so 7d of paths is ample and the
+            # table stays bounded (~2M rows vs the 355M/30d unthrottled bloat).
+            await asyncio.wait_for(
+                loop.run_in_executor(
+                    None, lambda: prune_old_price_history(retention_days=7),
                 ),
                 timeout=60.0,
             )
@@ -913,6 +1065,17 @@ async def _runner_lifecycle() -> None:
                             _loop_x.run_in_executor(
                                 None,
                                 lambda: asyncio.run(_check_health_freshness()),
+                            ),
+                            timeout=10.0,
+                        )
+                        # Audit-65a (P0 ops): stranded-order watchdog. Fires
+                        # CRITICAL only when live orders rest while the runner
+                        # is wedged (the genuinely dangerous, unmanaged case);
+                        # a soft WARN for orders resting > PMQ_STUCK_ORDER_WARN_HOURS.
+                        await asyncio.wait_for(
+                            _loop_x.run_in_executor(
+                                None,
+                                lambda: asyncio.run(_check_stuck_resting_orders()),
                             ),
                             timeout=10.0,
                         )

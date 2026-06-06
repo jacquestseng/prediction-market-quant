@@ -806,6 +806,17 @@ class Runner:
     # minutes, not days. 30min cadence balances adaptation speed
     # against noise; lower is fine if rate limits permit.
     PM_REFRESH_SECONDS = 30 * 60
+    # Audit-66j A2/#15: broad OBSERVE-ONLY universe sweep cadence. Pages the
+    # FULL market list per venue (REST, un-hydrated) → price_history, so the
+    # shadow forward-test + price_dynamics see a MUCH wider universe than the
+    # trading watchlist. 30min × the 5-min price_history throttle = ~1 row/
+    # market/sweep; 7-day retention bounds the size. Decoupled from trading.
+    UNIVERSE_SWEEP_SECONDS = 30 * 60
+    # Audit-67: sharp-odds prefetch cadence for sports_model. 90 min is credit-
+    # conscious (the operator-flagged "don't exhaust external API credits"):
+    # 1 credit per league per refresh, and ONLY when matchable Kalshi games
+    # exist → ~16 calls/day/league, within The Odds API free tier (500/mo).
+    SPORTS_ODDS_REFRESH_SECONDS = 90 * 60
     # Audit-23.13: 60s → 15s → 10s. User reported the dashboard
     # lagging behind the Kalshi app on price updates. Combined with
     # /now refresh dropping 10s → 5s, end-to-end mid lag is now
@@ -976,6 +987,12 @@ class Runner:
         # ticker or Polymarket slug; both are unique within their venue
         # and we encode venue on the Market object itself).
         self._markets: dict[str, Market] = {}
+        # audit-66: PM tickers classified as genuine 2-outcome binary events
+        # (set each _build_pm_watchlist from the full PM pull). FLB-on-PM's
+        # money gate reads this via pm_binary_ticker_fn. Empty until the first
+        # PM watchlist build, so FLB-on-PM only trades the static politics
+        # allowlist until then (fail-safe).
+        self._pm_binary_tickers: set[str] = set()
         # Active LIP-eligible ticker set, refreshed every LIP_REFRESH_SECONDS
         self._lip_tickers: set[str] = set()
         # Per-market LIP incentive payload (period_reward cents,
@@ -1345,6 +1362,12 @@ class Runner:
                 _supervised_loop(
                     "news_killswitch", self._news_killswitch_loop(),
                 ),
+                _supervised_loop(
+                    "universe_sweep", self._universe_sweep_loop(),
+                ),
+                _supervised_loop(
+                    "sports_odds_prefetch", self._sports_odds_prefetch_loop(),
+                ),
             ]
             # Audit-50.2: weather_ensemble background prefetcher. Keeps
             # the data_cache/weather/ directory primed with fresh GFS+ECMWF
@@ -1702,6 +1725,10 @@ class Runner:
                 lifecycle_priority,
                 is_excluded_series,
                 is_allowed_series,
+                # audit-66c: underconfident band-extension (paper module) universe
+                UNDERCONFIDENT_FAVORITE_MIN_PRICE,
+                UNDERCONFIDENT_FAVORITE_MAX_PRICE,
+                is_underconfident_allowed_series,
             )
             flb_min_fav = TUNED_FAVORITE_MIN_PRICE
             flb_max_fav = TUNED_FAVORITE_MAX_PRICE
@@ -1846,12 +1873,69 @@ class Runner:
             )
             for m in flb_watch:
                 self._markets[m.ticker] = m
+
+            # audit-66c: SEPARATE underconfident-band pool for the PAPER
+            # `flb_underconfident` module (Le politics band-extension). Live
+            # FLB's band is [0.75, 0.97]; the mid-range [0.55, 0.75) politics
+            # favorites it skips would otherwise NEVER be subscribed, so the
+            # paper module would gather ZERO data. Subscribe them HERE, but
+            # APPENDED AFTER the live FLB watchlist + capped, so the live
+            # edge's slots are never displaced (subscription is read-only —
+            # live FLB's on_orderbook band gate ignores <0.75; only the paper
+            # module trades them). Politics-only, same spread/vol/horizon
+            # operational gates as live FLB.
+            UC_WATCHLIST_CAP = 25
+            already = {m.ticker for m in flb_watch}
+
+            def _is_uc_eligible(m: Market) -> bool:
+                if m.ticker in already:
+                    return False
+                if m.venue != "kalshi":
+                    return False
+                if m.status not in ("active", "open"):
+                    return False
+                if is_excluded_series(m.ticker):
+                    return False
+                if not is_underconfident_allowed_series(m.ticker):
+                    return False
+                if m.close_time is not None:
+                    dt = m.close_time - now
+                    if dt < min_horizon or dt > flb_max_horizon:
+                        return False
+                # favorite ask = max(yes_ask, no_ask=1-yes_bid); in [0.55, 0.75)
+                fa = None
+                if m.yes_ask is not None and m.yes_bid is not None:
+                    fa = max(m.yes_ask, Decimal("1") - m.yes_bid)
+                elif m.yes_ask is not None:
+                    fa = m.yes_ask
+                if fa is None or not (
+                    UNDERCONFIDENT_FAVORITE_MIN_PRICE <= fa
+                    < UNDERCONFIDENT_FAVORITE_MAX_PRICE
+                ):
+                    return False
+                sp = _spread_cents(m)
+                if sp is not None and sp > FLB_MAX_SPREAD_CENTS:
+                    return False
+                if _vol_24h_dollars(m) < FLB_MIN_VOL_24H_DOLLARS:
+                    return False
+                return True
+
+            uc_eligible = [m for m in flb_candidates if _is_uc_eligible(m)]
+            uc_eligible.sort(key=_flb_rank_key)
+            uc_watch = self._diversify_by_event_ticker(
+                uc_eligible, target_size=UC_WATCHLIST_CAP,
+            )
+            for m in uc_watch:
+                self._markets[m.ticker] = m
+
             logger.info(
                 "flb_watchlist_pool",
                 extra={
                     "n_scanned": len(flb_candidates),
                     "n_extreme_price_eligible": len(flb_eligible),
                     "n_picked": len(flb_watch),
+                    "n_underconfident_eligible": len(uc_eligible),
+                    "n_underconfident_picked": len(uc_watch),
                     "max_horizon_days": flb_max_horizon.days,
                 },
             )
@@ -2042,9 +2126,52 @@ class Runner:
                 extra={"error": f"{type(exc).__name__}: {exc}"},
             )
 
+        # Audit-67-followup: sports_model universe probe. Like weather, the
+        # head-to-head sports GAME/MATCH series (KXMLBGAME, KXNFLGAME, ...) are
+        # neither LIP-eligible nor FLB-allowlisted, so neither the LIP nor FLB
+        # scan subscribes them — and the sharp-odds prefetcher reads market_mids
+        # (subscribed only), so WITHOUT this probe the strategy never saw them
+        # (the "why only WNBA" bug: only WNBA happened to be reachable). We probe
+        # each modeled series by EXACT series_ticker (Kalshi's filter is
+        # exact-match) and subscribe its open, near-dated game markets.
+        sports_tickers: set[str] = set()
+        try:
+            if "sports_model" not in self._disabled_modules:
+                from src.strategies.sports_model import MODELED_SERIES
+                for series_prefix in MODELED_SERIES:
+                    try:
+                        markets_s, _ = await self.client.get_markets(
+                            status="open", limit=200, series_ticker=series_prefix,
+                        )
+                    except Exception:
+                        continue
+                    for m_obj in (markets_s or []):
+                        if not m_obj or not m_obj.ticker:
+                            continue
+                        # Near-dated only (settles within a week) so we don't
+                        # subscribe far-future fall listings (NFL in June).
+                        if m_obj.close_time is not None:
+                            dt = m_obj.close_time - now
+                            if dt < min_horizon or dt > timedelta(days=7):
+                                continue
+                        self._markets[m_obj.ticker] = m_obj
+                        sports_tickers.add(m_obj.ticker)
+                if sports_tickers:
+                    logger.info(
+                        "sports_universe_probed",
+                        extra={"n_series": len(MODELED_SERIES),
+                               "n_tickers": len(sports_tickers)},
+                    )
+        except Exception as exc:
+            logger.warning(
+                "sports_universe_probe_failed",
+                extra={"error": f"{type(exc).__name__}: {exc}"},
+            )
+
         # Final subscribe set = watchlist + position-held tickers
         # + tickers with resting orders (audit-44)
         # + weather_ensemble series probe (audit-50).
+        # + sports_model series probe (audit-67-followup).
         # Audit-22 C1: also DROP stale tickers — anything currently
         # subscribed that's neither in the new watchlist nor backing an
         # open position. Pre-fix add_tickers was append-only so the
@@ -2056,6 +2183,7 @@ class Runner:
             | position_tickers
             | outstanding_order_tickers
             | weather_tickers
+            | sports_tickers
         )
         keep = set(all_tickers)
         prior = list(self.ws.tickers)
@@ -3671,8 +3799,26 @@ class Runner:
                 order=order, market=market,
                 module_id=primary_module,
             )
-        except Exception:
-            logger.exception("execution_place_failed", extra={"ticker": qr.market_ticker})
+        except Exception as exc:
+            # Audit-66j: 'post only cross' is a BENIGN, expected maker-
+            # protection rejection — the post_only flag did its job. The
+            # cached book moved vs the live book between the pre-placement
+            # snap and Kalshi's match attempt, so the resting quote would
+            # have crossed the spread; Kalshi refused it and NO bad fill
+            # occurred. execution.place already categorised it
+            # (status=rejected_post_only_cross), marked the DB row, and
+            # DEBUG-logged it before re-raising for telemetry. Re-logging
+            # it here as an ERROR + full traceback is noise that buries
+            # genuine failures. Log it at WARNING without a stack; keep the
+            # full traceback for every other (unexpected) place failure.
+            if "post only cross" in str(exc).lower():
+                logger.warning(
+                    "quote_post_only_cross",
+                    extra={"ticker": qr.market_ticker},
+                )
+            else:
+                logger.exception(
+                    "execution_place_failed", extra={"ticker": qr.market_ticker})
             return
         if fill is not None:
             self._n_fills_last_60s += 1
@@ -3919,11 +4065,32 @@ class Runner:
         from src.strategies.flb_config import (
             TUNED_FAVORITE_MIN_PRICE, TUNED_FAVORITE_MAX_PRICE,
             TUNED_LONGSHOT_MAX_PRICE, TUNED_LONGSHOT_MIN_PRICE,
+            is_pm_allowed_series, pm_binary_event_tickers,
         )
         # Symmetric mirror of favorite band (1-max_fav = 0.03).
         flb_lng_min = TUNED_LONGSHOT_MIN_PRICE
 
+        # audit-66: classify genuine 2-outcome PM events from the FULL pull
+        # (complete per-event leg counts) so FLB can trade finals / 2-way
+        # races, not just the static politics allowlist — without leaking
+        # into multi-outcome futures. This set is also the runtime money
+        # gate (flb.pm_binary_ticker_fn reads it via self._pm_binary_tickers).
+        self._pm_binary_tickers = pm_binary_event_tickers(mkts)
+        logger.info(
+            "pm_binary_events_classified",
+            extra={"n_binary_tickers": len(self._pm_binary_tickers)},
+        )
+
+        def _is_pm_flb_eligible(t: str) -> bool:
+            return is_pm_allowed_series(t) or t in self._pm_binary_tickers
+
         def _is_flb_extreme(m: Market) -> bool:
+            # audit-66: mirror the on_orderbook PM universe control at the
+            # watchlist stage so PM subscription slots aren't spent on
+            # multi-outcome futures FLB's money gate will reject. The money
+            # gate (flb_residual.on_orderbook) stays authoritative.
+            if not _is_pm_flb_eligible(m.ticker):
+                return False
             if m.yes_ask is not None and (
                 TUNED_FAVORITE_MIN_PRICE <= m.yes_ask <= TUNED_FAVORITE_MAX_PRICE
             ):
@@ -4933,6 +5100,29 @@ class Runner:
             if not date_hdr:
                 logger.warning("clock_drift_no_date_header")
                 return
+            # audit-66f: during the scheduled maintenance pause (Kalshi
+            # Thu 3-5 AM ET) the /exchange/status response is served from
+            # cache with a FROZEN `Date` header, so the measured "drift"
+            # grows spuriously as local time advances and the >300s guard
+            # crash-loops the runner (2026-06-04 incident: Date stuck at
+            # 07:02:50 while local advanced 12-16 min → 10 crashes → the
+            # supervisor halted). If the exchange reports a maintenance
+            # pause, the Date header is unreliable AND we won't trade
+            # anyway (the order-placement gate skips orders while paused),
+            # so we must NOT fatally exit on drift here. A genuinely-
+            # drifted local clock is still caught by the next check (and
+            # the hourly re-check) once the Date header is fresh again
+            # post-maintenance. See research/kalshi_docs/getting_started/
+            # maintenance_and_pauses.md.
+            _exchange_paused = False
+            try:
+                _body = r.json()
+                _exchange_paused = not (
+                    bool(_body.get("trading_active", True))
+                    and bool(_body.get("exchange_active", True))
+                )
+            except Exception:
+                _exchange_paused = False
             server_time = parsedate_to_datetime(date_hdr)
             local_time = datetime.now(timezone.utc)
             drift = (local_time - server_time).total_seconds()
@@ -4948,6 +5138,21 @@ class Runner:
             )
             fail_threshold = 25 if pm_live else 300
             warn_threshold = 15 if pm_live else 120
+            if abs_drift > fail_threshold and _exchange_paused:
+                # audit-66f: spurious drift from the frozen maintenance-
+                # cache Date header. Do NOT crash-loop; the order gate
+                # blocks trading during the pause and the next check
+                # re-measures against a fresh Date once trading resumes.
+                logger.warning(
+                    "clock_drift_check_skipped_exchange_paused",
+                    extra={
+                        "drift_s": drift,
+                        "note": "exchange in maintenance pause; Date header "
+                                "unreliable (cached). Not fatal — order gate "
+                                "prevents trading; will re-check post-pause.",
+                    },
+                )
+                return
             if abs_drift > fail_threshold:
                 # Audit-23.17: auto-recover via w32tm /resync /force on
                 # Windows before failing. The 2026-05-13 04:15-04:20
@@ -5189,6 +5394,66 @@ class Runner:
                 )
             except Exception as exc:
                 logger.warning("lip_refresh_failed", extra={"error": str(exc)})
+
+    async def _universe_sweep_loop(self) -> None:
+        """Audit-66j A2/#15: broad OBSERVE-ONLY universe sweep. Periodically
+        pages the FULL active market list per venue (REST, un-hydrated) and
+        records each price to price_history — so the shadow forward-test +
+        price_dynamics research see a MUCH wider universe than the trading
+        watchlist (which selects only ~10 tradeable markets). READ-ONLY: no
+        orders, no subscriptions, decoupled from the trading path. Per-venue
+        + parallel (Kalshi and PM swept independently on their own clients).
+
+        First sweep runs after one full interval so startup isn't slowed.
+        """
+        while not self._stop.is_set():
+            await asyncio.sleep(self.UNIVERSE_SWEEP_SECONDS)
+            from src.research.universe_sweep import sweep_kalshi, sweep_polymarket
+            try:
+                k = await sweep_kalshi(self.client)
+                logger.info("universe_sweep_done", extra=k)
+            except Exception as exc:
+                logger.warning("universe_sweep_kalshi_failed",
+                               extra={"error": str(exc)})
+            pm = getattr(self, "pm_client", None)
+            if pm is not None:
+                try:
+                    p = await sweep_polymarket(pm)
+                    logger.info("universe_sweep_done", extra=p)
+                except Exception as exc:
+                    logger.warning("universe_sweep_pm_failed",
+                                   extra={"error": str(exc)})
+
+    async def _sports_odds_prefetch_loop(self) -> None:
+        """Audit-67: keep sports_model's fair-odds cache fresh. Pulls sharp
+        bookmaker odds, de-vigs the consensus, matches each live Kalshi sports
+        event, writes per-ticker fair P(yes) → probs.json. Credit-conscious:
+        only spends an API credit when a league has matchable Kalshi games, and
+        []-graceful with no ODDS_API_KEY (so it's a safe no-op until the operator
+        adds one). Offloaded to a thread (network + DB writes) so the event loop
+        stays responsive. Skipped entirely if sports_model is disabled."""
+        while not self._stop.is_set():
+            await asyncio.sleep(self.SPORTS_ODDS_REFRESH_SECONDS)
+            try:
+                from src.core.kill_criteria import load_disabled_modules
+                if "sports_model" in (load_disabled_modules() or {}):
+                    continue
+            except Exception:
+                pass
+            try:
+                from src.live.sports_odds_prefetcher import (
+                    prefetch_sports_probs, make_default_odds_provider,
+                )
+                prov = make_default_odds_provider()
+                s = await asyncio.get_event_loop().run_in_executor(
+                    None, lambda: prefetch_sports_probs(odds_provider=prov))
+                logger.info("sports_odds_prefetch_loop", extra={
+                    "matched": s.get("matched_events"),
+                    "unmatched": s.get("unmatched_events"),
+                    "probs": s.get("probs_written")})
+            except Exception as exc:
+                logger.warning("sports_odds_prefetch_failed",
+                               extra={"error": str(exc)})
 
     async def _flb_refresh_loop(self) -> None:
         """Re-scan the FLB watchlist hourly so settling-soon markets

@@ -2860,7 +2860,16 @@ def _gate_progress() -> dict:
         return out
     for mid in ("flb_residual", "lip_mm"):
         try:
-            s = _forward_test_summary(venue="kalshi", module_id=mid)
+            # Audit-66j (audit follow-up #3): for FLB show the CURRENT
+            # allowlisted-universe CLV (mirrors readiness_check), not the
+            # leak-contaminated full history — so the operator's landing-page
+            # gate pill agrees with `pmq readiness` instead of understating
+            # the true forward edge. Display-only; the runner's live gate is
+            # protected by its own n>=30 short-circuit.
+            s = _forward_test_summary(
+                venue="kalshi", module_id=mid,
+                allowed_series_only=(mid == "flb_residual"),
+            )
             metric = s.get("metric", "clv")
             if metric == "maker_net_edge":
                 n = int(s.get("n_round_trips") or 0)
@@ -2905,8 +2914,10 @@ def _per_module_metrics(
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
     try:
         from src.core.metrics import compute_metrics, _daily_pnl_series
-        from src.core.metrics_io import fills_dataframe
+        from src.core.metrics_io import fills_dataframe, restrict_to_health_universe
         df = fills_dataframe(module_id=module_id, since=cutoff, mode=mode)
+        # Audit-66j D2: FLB health metrics on its allowlisted universe only.
+        df = restrict_to_health_universe(df, module_id)
         if df is None or len(df) == 0:
             return None
         m = compute_metrics(df, module_id=module_id, bankroll_usd=1000.0)

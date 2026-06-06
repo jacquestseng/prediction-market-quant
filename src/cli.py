@@ -348,6 +348,226 @@ def cmd_metrics(args) -> int:
     return 0
 
 
+def cmd_flb_health(args) -> int:
+    """FLB edge-decay monitor (audit-66j). Read-only; re-run weekly.
+
+    Surfaces per-series settlement-CLV + the weekly CLV trend over FLB's
+    CURRENT allowlisted universe (leak-free, same scope as the kill
+    criteria + forward-test gate). Flags any series drifting negative as
+    an exclusion/watch candidate. See memory `flb_edge_shrinking_verdict`.
+    """
+    from src.core.analytics import flb_decay_report
+    rpt = flb_decay_report(mode=args.mode, days=args.days)
+    if args.json:
+        print(json.dumps(rpt, indent=2, default=str))
+        return 0
+    if not rpt:
+        print(f"no settled allowlisted FLB fills in the last {args.days}d "
+              f"(mode={args.mode})")
+        return 0
+    print("=" * 66)
+    print(f"  FLB edge-decay monitor | mode={rpt['mode']} | "
+          f"last {rpt['window_days']}d | allowlisted universe only")
+    print("=" * 66)
+    print(f"  TOTAL: {rpt['n_fills']} fills / {rpt['total_qty']} ct / "
+          f"net CLV ${rpt['total_clv_dollars']:+.2f} / "
+          f"avg ${rpt['avg_clv_per_contract']:+.4f}/ct")
+    print(f"  WEEKLY TREND: slope {rpt['clv_slope_per_week']}/wk → "
+          f"{rpt['trend']}")
+    for w in rpt["weekly"]:
+        print(f"    {w['week']}  fills={w['n_fills']:3d} ct={w['contracts']:4d} "
+              f"net=${w['total_clv_dollars']:+7.2f} "
+              f"clv/ct=${w['clv_per_contract']:+.4f}")
+    print("  PER SERIES (CLV-ranked; the edge lives in thin sports):")
+    print(f"    {'series':24s} {'fills':>5} {'ct':>5} {'net$':>8} "
+          f"{'clv/ct':>8} {'win%':>5}")
+    for s in rpt["per_series"]:
+        flag = "  ⚠ NEG" if s["clv_per_contract"] < 0 else ""
+        print(f"    {s['series']:24s} {s['n_fills']:5d} {s['contracts']:5d} "
+              f"{s['total_clv_dollars']:+8.2f} {s['clv_per_contract']:+8.4f} "
+              f"{100*s['win_rate']:5.0f}{flag}")
+    if rpt["negative_clv_series"]:
+        print(f"  ⚠ NEGATIVE-CLV series (watch / exclusion candidates): "
+              f"{', '.join(rpt['negative_clv_series'])}")
+    print("=" * 66)
+    return 0
+
+
+def cmd_flb_shadow(args) -> int:
+    """FLB segmentation + significance analysis (audit-66j). Read-only.
+
+    Segments FLB's REAL settled fills (allowlisted + the excluded universe it
+    traded historically) by universe / domain / time-to-resolution / favorite
+    band, with MARKET-CLUSTERED significance, and flags any non-allowlisted
+    series that clears a conservative (Bonferroni-style) bar as a promotion
+    candidate. See src/research/flb_shadow.py for the limits (selection +
+    multiple-comparison + maker-optimism)."""
+    from src.research.flb_shadow import segment_analysis
+    r = segment_analysis(mode=args.mode, days=args.days, source=args.source)
+    if args.json:
+        print(json.dumps(r, indent=2, default=str))
+        return 0
+    if not r or r.get("n_fills", 0) == 0:
+        print(f"no settled FLB fills in the last {args.days}d (mode={args.mode})")
+        return 0
+    print("=" * 70)
+    _src = "REAL fills" if r.get("source") == "fills" else "SHADOW (hypothetical, broad universe)"
+    print(f"  FLB segmentation | source={_src} | mode={r['mode']} | "
+          f"{r['n_fills']} settled obs | last {r['window_days']}d")
+    print(f"  significance bar: n_markets >= {r['min_markets_for_signif']} "
+          f"AND |t| >= {r['promote_t_stat_bar']} (multiple-comparison corrected)")
+    print("=" * 70)
+    for label, key in [("BY UNIVERSE", "by_universe"), ("BY DOMAIN", "by_domain"),
+                       ("BY TIME-TO-RESOLUTION", "by_ttr"), ("BY FAVORITE BAND", "by_band")]:
+        print(f"\n  {label}:")
+        print(f"    {'segment':18s} {'nmkt':>4} {'clv/ct':>8} {'mkt_win':>7} "
+              f"{'t':>6} {'net$':>9}")
+        for s in r[key]:
+            if s.get("n_markets", 0) == 0:
+                continue
+            flag = "  *SIG" if s.get("significant") else ""
+            print(f"    {s['segment']:18s} {s['n_markets']:4d} "
+                  f"{s.get('mean_clv_per_contract', 0):+8.4f} "
+                  f"{s.get('market_win_rate', 0):7.2f} {s.get('t_stat', 0):+6.2f} "
+                  f"{s['total_clv_dollars']:+9.2f}{flag}")
+    promo = r.get("promotion_candidates", [])
+    print(f"\n  PROMOTION CANDIDATES (non-allowlisted, significant +): {len(promo)}")
+    for s in promo:
+        print(f"    {s['segment']}  nmkt={s['n_markets']} "
+              f"clv/ct={s['mean_clv_per_contract']:+.4f} t={s['t_stat']}")
+    if not promo:
+        print("    (none clear the bar — the current data doesn't support adding a series)")
+    print("=" * 70)
+    return 0
+
+
+def cmd_universe_sweep(args) -> int:
+    """Broad OBSERVE-ONLY universe sweep (read-only → price_history). Pages the
+    full active market list per venue and records prices so the shadow
+    forward-test + price_dynamics see a wide universe. No orders; runs in any
+    mode. The runner also runs this every 30 min automatically."""
+    import asyncio
+    from src.core.config import load_settings
+    from src.research.universe_sweep import sweep_kalshi, sweep_polymarket
+
+    async def _go():
+        settings = load_settings()
+        try:
+            from src.core.kalshi_api import KalshiClient
+            kc = KalshiClient(settings=settings)
+            await kc.aopen()
+            try:
+                ks = await sweep_kalshi(kc, max_pages=args.max_pages)
+                print(f"  kalshi: recorded {ks['prices_recorded']} prices over "
+                      f"{ks['pages']} pages ({ks['markets_seen']} markets seen)")
+            finally:
+                await kc.aclose()
+        except Exception as exc:
+            print(f"  kalshi sweep FAILED: {type(exc).__name__}: {exc}")
+        if not args.kalshi_only:
+            try:
+                from src.core.venues.polymarket import PolymarketClient
+                pm = PolymarketClient(settings=settings)
+                await pm.aopen()
+                try:
+                    ps = await sweep_polymarket(pm)
+                    print(f"  polymarket: recorded {ps['prices_recorded']} prices "
+                          f"({ps['markets_seen']} markets seen)")
+                finally:
+                    await pm.aclose()
+            except Exception as exc:
+                print(f"  polymarket sweep skipped/FAILED: "
+                      f"{type(exc).__name__}: {exc}")
+
+    print("broad observe-only universe sweep (read-only → price_history):")
+    asyncio.run(_go())
+    print("  → feeds `pmq shadow-sweep` + `python -m src.research.price_dynamics`")
+    return 0
+
+
+def cmd_shadow_sweep(args) -> int:
+    """Materialize hypothetical FLB entries over the broad observed universe
+    (price_history) into shadow_signals. Read-only forward-test data
+    collection — no orders. Re-run periodically; the supervisor also runs it."""
+    from src.research.shadow_collector import materialize_shadow_signals, shadow_clv_rows
+    s = materialize_shadow_signals()
+    settled = len(shadow_clv_rows())
+    print(f"shadow-sweep: scanned {s['markets_scanned']} markets, "
+          f"{s['shadow_entries']} in band [{s['band'][0]},{s['band'][1]}] "
+          f"({s['new_entries_written']} new), {settled} settled so far.")
+    print("  → segment with `pmq flb-shadow --source shadow` (needs settlements "
+          "to accrue; the screen is OPTIMISTIC — validate in paper before promoting).")
+    return 0
+
+
+def cmd_sports_prefetch(args) -> int:
+    """Build the sports_model fair-odds probs from live Kalshi events + sharp
+    bookmaker odds (audit-67). Read-only; needs ODDS_API_KEY in .env.master.
+    The runner also runs this on a loop."""
+    from src.live.sports_odds_prefetcher import (
+        prefetch_sports_probs, make_default_odds_provider,
+    )
+    prov = make_default_odds_provider()
+    has_key = getattr(prov, "has_key", True)
+    s = prefetch_sports_probs(odds_provider=prov)
+    print(f"sports odds prefetch: matched_events={s['matched_events']} "
+          f"unmatched={s['unmatched_events']} → probs_written={s['probs_written']}")
+    if not has_key:
+        print("  NOTE: no ODDS_API_KEY — add it to .env.master "
+              "(`addkey ODDS_API_KEY <key>`); sports_model emits nothing until "
+              "odds exist.")
+    if s.get("unmatched_examples"):
+        print("  UNMATCHED Kalshi events (verify/extend the alias maps in "
+              "src/data/odds/event_map.py from these real codes):")
+        for ex in s["unmatched_examples"]:
+            print(f"    {ex}")
+    return 0
+
+
+def cmd_sports_premise(args) -> int:
+    """sports_model PREMISE validation (audit-67-followup): is the de-vigged
+    sharp fair value actually predictive of Kalshi settlement, and does it BEAT
+    the market mid? Read this BEFORE any CLV — if the sharp consensus doesn't
+    beat the market, the clean universe is too efficient to pay and the thesis
+    is void. Also reports accrual state + the paper adverse-selection proxy."""
+    from src.core.analytics import (
+        sports_premise_validation, sports_premise_accrual,
+        sports_model_adverse_selection,
+    )
+    days = getattr(args, "days", None)
+    acc = sports_premise_accrual()
+    print("SPORTS MODEL — premise validation")
+    print(f"  accrual: {acc['snapshots']} snapshots over {acc['markets']} markets "
+          f"/ {acc['leagues']} leagues; {acc['resolved']} resolved")
+    print(f"  span: {acc['first']} → {acc['last']}")
+    v = sports_premise_validation(days=days)
+    print(f"\n  PREMISE (n_settled={v['n_settled']}): {v['verdict']}")
+    if v["n_settled"]:
+        bf, bm = v["brier_fair"], v["brier_mid"]
+        print(f"    Brier(sharp fair) = {bf}   Brier(market mid) = {bm}   "
+              f"(lower = better forecast)")
+        print(f"    sharp beats market: {v['fair_better_pct']}% of markets   "
+              f"calibration(mean fair−outcome) = {v['mean_fair_calibration']}")
+        if v["per_league"]:
+            print("    per league:")
+            for lg in v["per_league"]:
+                print(f"      {lg['league']:<20} n={lg['n']:<4} "
+                      f"Brier_fair={lg['brier_fair']} Brier_mid={lg['brier_mid']} "
+                      f"sharp_better={lg['fair_better_pct']}%")
+        if v["verdict"] == "MARKET_EFFICIENT":
+            print("    → the market already tracks the sharp line on the settled "
+                  "subset; the clean universe is efficient. Honest verdict per "
+                  "the audit: stop unless a thin tradeable tail shows edge.")
+    else:
+        print("    no settled sports markets yet — games haven't resolved. "
+              "Re-run after the matched events settle.")
+    adv = sports_model_adverse_selection(days=days)
+    print(f"\n  ADVERSE SELECTION (paper): {adv['n_fills']} fills, "
+          f"{adv['n_measured']} measured → mean ${adv['mean_adverse_per_contract']}/ct "
+          f"— {adv['interpretation']}")
+    return 0
+
+
 def cmd_ingest_settlements(args) -> int:
     from src.core.settlements import ingest_settlements_once_sync
     n = ingest_settlements_once_sync()
@@ -1179,6 +1399,10 @@ def cmd_weather_status(args) -> int:
           f"  ({progress['gate_pct']}% to promotion)")
     print(f"  Avg CLV per contract: ${progress['avg_clv_per_contract']:+.4f}"
           f"  ({'positive — passes' if progress['avg_clv_per_contract'] > 0 else 'negative — blocks'})")
+    if progress.get("min_settlement_days"):
+        print(f"  Settlement days:     {progress.get('n_settlement_days', 0)}"
+              f" / {progress['min_settlement_days']}"
+              f"  ({'enough' if progress.get('n_settlement_days', 0) >= progress['min_settlement_days'] else 'too few — blocks (correlated-day gate)'})")
     print(f"  Emissions logged:     {progress['n_emissions']}"
           f"  (fill rate {progress['fill_rate_pct']}%)")
     print(f"  Gate state:           "
@@ -1360,6 +1584,52 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--days", type=int, default=30)
     sp.add_argument("--bankroll", type=float, default=1000.0)
     sp.set_defaults(func=cmd_metrics)
+
+    sp = sub.add_parser(
+        "flb-health",
+        help="FLB edge-decay monitor: per-series CLV + weekly trend (allowlisted universe)",
+    )
+    sp.add_argument("--days", type=int, default=90)
+    sp.add_argument("--mode", default="live")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_flb_health)
+
+    sp = sub.add_parser(
+        "flb-shadow",
+        help="FLB segmentation + significance (universe/domain/TTR/band) + promotion candidates",
+    )
+    sp.add_argument("--days", type=int, default=180)
+    sp.add_argument("--mode", default="live")
+    sp.add_argument("--source", choices=["fills", "shadow"], default="fills",
+                    help="'fills'=real traded; 'shadow'=hypothetical broad universe")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_flb_shadow)
+
+    sp = sub.add_parser(
+        "universe-sweep",
+        help="broad observe-only price sweep (both venues) → price_history (feeds the shadow forward-test)",
+    )
+    sp.add_argument("--max-pages", type=int, default=60)
+    sp.add_argument("--kalshi-only", action="store_true")
+    sp.set_defaults(func=cmd_universe_sweep)
+
+    sub.add_parser(
+        "shadow-sweep",
+        help="materialize hypothetical FLB entries over the broad observed universe (shadow forward-test)",
+    ).set_defaults(func=cmd_shadow_sweep)
+
+    sub.add_parser(
+        "sports-prefetch",
+        help="build sports_model fair-odds probs from live Kalshi events + sharp bookmaker odds (audit-67)",
+    ).set_defaults(func=cmd_sports_prefetch)
+
+    sp_premise = sub.add_parser(
+        "sports-premise",
+        help="sports_model premise validation: is the sharp de-vig predictive of settlement + beating the market? (read before CLV)",
+    )
+    sp_premise.add_argument("--days", type=int, default=None,
+                            help="restrict to the last N days of snapshots")
+    sp_premise.set_defaults(func=cmd_sports_premise)
 
     sub.add_parser(
         "ingest-settlements",

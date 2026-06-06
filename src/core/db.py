@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -188,6 +189,69 @@ CREATE TABLE IF NOT EXISTS market_mids (
     PRIMARY KEY (market_ticker, venue)
 );
 CREATE INDEX IF NOT EXISTS idx_market_mids_ts ON market_mids(ts);
+
+-- audit-66e: APPEND-ONLY price history (unlike market_mids, which keeps only
+-- the latest snapshot per (ticker,venue)). This is the data foundation for
+-- testing PRICE-DYNAMICS edges the project is currently blind to: momentum,
+-- short-term reversal, mean-reversion, statistical pairs/correlation arb,
+-- volatility, and patient-horizon (minutes-hours) over/under-reaction. One row
+-- per market per persist cycle. Pruned to a retention window (rows accumulate
+-- fast). Research-only today (no live strategy reads it); see
+-- src/research/price_dynamics.py.
+CREATE TABLE IF NOT EXISTS price_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    venue TEXT NOT NULL DEFAULT 'kalshi',
+    market_ticker TEXT NOT NULL,
+    yes_bid TEXT,
+    yes_ask TEXT,
+    mid TEXT,
+    last_price TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_price_history_ticker_ts
+    ON price_history(market_ticker, venue, ts);
+CREATE INDEX IF NOT EXISTS idx_price_history_ts ON price_history(ts);
+
+-- Shadow forward-test (audit-66j A2). Materialized HYPOTHETICAL FLB
+-- favorite-longshot entries over the BROAD observed universe (every market
+-- in price_history, not just the allowlist), replayed offline by
+-- src/research/shadow_collector.py. One row per market = the first time its
+-- favorite entered FLB's [0.75,0.97] band (mimicking FLB's first maker fill).
+-- NO orders, NO capital — this is observe-only data for the segmentation +
+-- promotion screen (pmq flb-shadow --source shadow). Joined to
+-- market_resolutions for the shadow settlement CLV. Decoupling observation
+-- from trading: trading stays gated by the allowlist; this just records what
+-- FLB WOULD have considered, to discover never-traded profitable segments.
+CREATE TABLE IF NOT EXISTS shadow_signals (
+    market_ticker TEXT NOT NULL,
+    venue TEXT NOT NULL DEFAULT 'kalshi',
+    series TEXT,
+    favorite_side TEXT NOT NULL,     -- 'yes' | 'no' (the side priced >= 0.5)
+    entry_price TEXT NOT NULL,       -- the favorite's price at first band-entry
+    entry_ts TEXT NOT NULL,
+    last_seen_ts TEXT,
+    PRIMARY KEY (market_ticker, venue)
+);
+CREATE INDEX IF NOT EXISTS idx_shadow_signals_series ON shadow_signals(series);
+
+-- Sharp-anchored sports fair odds (audit-67). Each row = a per-market-leg fair
+-- probability the odds prefetcher computed (de-vigged sharp consensus), with the
+-- market mid at fetch time. Lets us VALIDATE the strategy's PREMISE — is our
+-- sharp fair value actually predictive of settlement? — independent of whether
+-- we filled (the weather_forecasts pattern). One row per (ticker, as_of). Pruned
+-- with the other volatile tables. NO money path.
+CREATE TABLE IF NOT EXISTS sports_fair_odds (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    as_of TEXT NOT NULL,
+    venue TEXT NOT NULL DEFAULT 'kalshi',
+    market_ticker TEXT NOT NULL,
+    league TEXT,
+    fair_p_yes TEXT NOT NULL,
+    market_mid TEXT,
+    n_books INTEGER,
+    sharp_used INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_sports_fair_odds_ticker ON sports_fair_odds(market_ticker, as_of);
 
 -- Risk-rejected order intents (session-16 T49). When the risk manager
 -- rejects an order via ``risk.evaluate()`` the intent never reaches
@@ -1549,6 +1613,102 @@ def upsert_market_mid(
                 json.dumps(raw or {}),
             ),
         )
+        # audit-66e: ALSO append to the append-only price_history (same
+        # transaction). market_mids keeps only the latest snapshot; this
+        # accumulates the PRICE PATH so price-dynamics edges (momentum,
+        # reversal, mean-reversion, pairs/correlation, volatility) become
+        # testable. Best-effort: a failure here must never break the MTM
+        # upsert above, so it's swallowed (research data, not money path).
+        #
+        # audit-66g THROTTLE: upsert_market_mid is called ~every 5s/market
+        # (MTM refresh), which appended ~494k rows/h and bloated the DB
+        # 46MB -> 782MB in 6h. Minutes-hours price-dynamics research does
+        # NOT need 5s granularity — throttle to one row per market per
+        # _PRICE_HISTORY_MIN_INTERVAL_S via an in-memory last-append cache
+        # (resets on restart; ~universe-size dict; no per-call DB query).
+        try:
+            _ph_key = (market_ticker, venue)
+            _ph_now = time.monotonic()
+            if (
+                _ph_now - _price_hist_last_append.get(_ph_key, 0.0)
+                >= _PRICE_HISTORY_MIN_INTERVAL_S
+            ):
+                c.execute(
+                    """INSERT INTO price_history
+                       (ts, venue, market_ticker, yes_bid, yes_ask, mid, last_price)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        ts_value,
+                        venue,
+                        market_ticker,
+                        None if yes_bid is None else str(yes_bid),
+                        None if yes_ask is None else str(yes_ask),
+                        None if mid is None else str(mid),
+                        None if last_price is None else str(last_price),
+                    ),
+                )
+                _price_hist_last_append[_ph_key] = _ph_now
+            # Audit-66j (audit follow-up #22): bound the in-memory throttle
+            # cache for a long-running (VPS) process — the subscribed universe
+            # rotates over days, so distinct (ticker,venue) keys accumulate.
+            # Evict stale entries (older than the interval, so re-adding them
+            # writes a fresh row anyway) only when the dict grows large; O(n)
+            # but rare, no behaviour change to the throttle itself.
+            if len(_price_hist_last_append) > 5000:
+                _stale = [
+                    k for k, v in _price_hist_last_append.items()
+                    if _ph_now - v >= _PRICE_HISTORY_MIN_INTERVAL_S
+                ]
+                for k in _stale:
+                    del _price_hist_last_append[k]
+        except Exception:
+            pass
+
+
+# audit-66g: price_history write throttle. upsert_market_mid fires ~every 5s
+# per market (MTM refresh); minutes-hours research needs only ~5-min snapshots.
+# One row per (ticker,venue) per interval, gated by an in-memory last-append
+# cache (resets each process; bounded by the subscribed-universe size).
+_PRICE_HISTORY_MIN_INTERVAL_S = 300.0
+_price_hist_last_append: dict[tuple[str, str], float] = {}
+
+
+def prune_old_price_history(*, retention_days: int = 7) -> int:
+    """audit-66e: prune append-only price_history beyond the retention
+    window (it grows ~one row/market/persist-cycle). 30 days is enough to
+    fit momentum/reversal/mean-reversion at the patient (minutes-hours-days)
+    horizon. Returns rows deleted."""
+    from datetime import timedelta as _td
+    cutoff = (datetime.now(timezone.utc) - _td(days=retention_days)).isoformat()
+    try:
+        with cursor() as c:
+            c.execute("DELETE FROM price_history WHERE ts < ?", (cutoff,))
+            return c.rowcount or 0
+    except Exception:
+        return 0
+
+
+def load_price_path(
+    *, market_ticker: str, venue: str = "kalshi",
+) -> "list[tuple[str, Optional[float], Optional[float], Optional[float]]]":
+    """audit-66e research helper: return the (ts, mid, yes_bid, yes_ask)
+    price path for a market, oldest-first. Empty until price_history
+    accumulates. Used by src/research/price_dynamics.py."""
+    out: list = []
+    with cursor() as c:
+        c.execute(
+            "SELECT ts, mid, yes_bid, yes_ask FROM price_history "
+            " WHERE market_ticker = ? AND venue = ? ORDER BY ts ASC",
+            (market_ticker, venue),
+        )
+        for row in c.fetchall():
+            def _f(v):
+                try:
+                    return float(v) if v is not None else None
+                except (TypeError, ValueError):
+                    return None
+            out.append((row["ts"], _f(row["mid"]), _f(row["yes_bid"]), _f(row["yes_ask"])))
+    return out
 
 
 def upsert_market_resolution(
@@ -1888,6 +2048,8 @@ __all__ = [
     "upsert_lip_estimate",
     "upsert_market_resolution",
     "upsert_market_mid",
+    "prune_old_price_history",
+    "load_price_path",
     "insert_risk_block",
     "latest_resolution_settled_ts",
     "insert_backtest_fill",

@@ -197,7 +197,7 @@ def fee_for_fill(
     # Kalshi (default)
     if fee_type is None:
         fee_type = "quadratic"
-    qty = Decimal(quantity)
+    qty = Decimal(str(quantity))  # audit-66j #21: str() for float-safety symmetry
     if qty <= _ZERO:
         return _ZERO
     overrides = fee_overrides or {}

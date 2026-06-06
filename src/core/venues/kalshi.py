@@ -575,6 +575,7 @@ class KalshiClient:
         event_ticker: Optional[str] = None,
         series_ticker: Optional[str] = None,
         mve_filter: Optional[str] = None,
+        hydrate: bool = True,
     ) -> tuple[list[Market], Optional[str]]:
         """Returns (markets, next_cursor).
 
@@ -582,6 +583,12 @@ class KalshiClient:
         (KXMV*) at the API level — useful for cross-venue matching where
         compound sports props produce only false positives.
         Per research/kalshi_docs/api_reference/get_markets.md.
+
+        ``hydrate=False`` (audit-66j) SKIPS the per-event category +
+        per-series fee enrichment — used by the broad OBSERVE-ONLY universe
+        sweep, which only needs prices and would otherwise fire 5-20 extra
+        API calls per 200-market batch across thousands of markets (rate-limit
+        heavy). The watchlist/trading paths keep hydrate=True (the default).
         """
         params: dict[str, Any] = {"limit": limit, "status": status}
         if cursor:
@@ -594,6 +601,8 @@ class KalshiClient:
             params["mve_filter"] = mve_filter
         data = await self.get("/markets", params=params)
         markets = [parse_market(m) for m in data.get("markets", [])]
+        if not hydrate:
+            return markets, data.get("cursor") or None
         # Session-19: hydrate both category (event) and fee_type/multiplier
         # (series). Both caches hit ~100% on a bulk pass since markets
         # cluster by event/series. Cost: 5-20 fetches per 200-market batch.

@@ -427,13 +427,18 @@ def test_sharpe_sortino_gated_at_low_daily_obs():
     # time-dependent — it passed when "now" was within 14 days of
     # May 7, started failing the moment today drifted past May 21.
     # 10 days back gives 6 days of cushion against the 14-day filter.
+    # Audit-66j D2: the per-module health metrics now filter flb_residual
+    # to its allowlisted universe (restrict_to_health_universe), so the
+    # fixture MUST use a real allowlisted series (KXNCAABBGAME) or every
+    # seeded fill is dropped and _per_module_metrics returns None. This
+    # test is about the n_daily_obs gating, not the universe filter.
     base_ts = datetime.now(timezone.utc) - timedelta(days=10)
     prices = ["0.50", "0.40", "0.60", "0.45"]
     for i in range(4):
         ts = (base_ts + timedelta(days=i)).isoformat()
         _record_fill_row(
-            ticker=f"KXTEST-RATIO-{i}",
-            event_ticker=f"KXTEST-RATIO-{i}-EV",
+            ticker=f"KXNCAABBGAME-RATIO-{i}",
+            event_ticker=f"KXNCAABBGAME-RATIO-{i}-EV",
             side="yes", action="buy", qty=10, price=prices[i],
             ts=ts,
             cid=f"audit23-ratio-fill-{i}",
@@ -444,7 +449,7 @@ def test_sharpe_sortino_gated_at_low_daily_obs():
                 "(market_ticker, market_result, settlement_value_cents, "
                 " settled_ts, source, ingested_ts) "
                 "VALUES (?,?,?,?,?,?)",
-                (f"KXTEST-RATIO-{i}", "yes", 100, ts, "test", ts),
+                (f"KXNCAABBGAME-RATIO-{i}", "yes", 100, ts, "test", ts),
             )
 
     from src.live.project_dashboard import _per_module_metrics

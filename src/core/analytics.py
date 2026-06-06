@@ -690,6 +690,152 @@ def clv_summary(
 clv_vs_closing_line_summary = clv_summary
 
 
+# ---- FLB decay monitor (audit-66j) --------------------------------------
+
+
+def flb_decay_report(
+    *, mode: Optional[str] = "live", days: int = 90,
+) -> Optional[dict]:
+    """FLB edge-decay monitor over its CURRENT allowlisted universe.
+
+    The adversarial confirmation (memory `flb_edge_shrinking_verdict`)
+    put a 12–18-month decay clock on the FLB favorite-longshot residual
+    and noted the durable edge lives in THIN sports, not liquid politics.
+    This is the recurring early-warning surface for that: it reports, over
+    settled FLB fills on the allowlisted universe only (so historical
+    leak-market noise can't contaminate the read — same scope as the
+    audit-64 forward-test gate and the audit-66j kill criteria):
+
+      - per-SERIES settlement-CLV (which series carry the edge; a series
+        drifting negative is an exclusion/watch candidate — e.g. the
+        boxing-favorite-upset class);
+      - per-WEEK CLV trend + a least-squares slope (is the edge fading
+        week-over-week?).
+
+    Settlement-based CLV per the `clv_summary` convention (YES-equivalent
+    edge vs the {0,1} settlement). READ-ONLY. Re-run weekly. Returns None
+    if no settled allowlisted fills exist in the window.
+    """
+    from src.strategies.flb_config import (
+        is_allowed_series, is_excluded_series,
+    )
+
+    def _allowed(t: str) -> bool:
+        return bool(t) and is_allowed_series(t) and not is_excluded_series(t)
+
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    where_parts = [
+        "f.module_id = 'flb_residual'",
+        "r.settlement_value_cents IS NOT NULL",
+        "f.ts >= ?",
+    ]
+    params: list = [cutoff]
+    if mode:
+        where_parts.append("f.mode = ?")
+        params.append(mode)
+    where_sql = " AND ".join(where_parts)
+    try:
+        with db.cursor() as c:
+            c.execute(
+                f"""SELECT f.fill_price, f.qty, f.action, f.side,
+                           f.market_ticker,
+                           r.settlement_value_cents,
+                           COALESCE(r.settled_ts, f.ts) AS settle_ts
+                      FROM fills f
+                      JOIN market_resolutions r
+                        ON r.market_ticker = f.market_ticker
+                     WHERE {where_sql}
+                     LIMIT 50000""",
+                params,
+            )
+            rows = [dict(r) for r in c.fetchall()]
+    except Exception:
+        return None
+
+    per_series: dict[str, list] = {}   # [clv$, qty, n_fills, n_won]
+    per_week: dict[str, list] = {}     # [clv$, qty, n_fills]
+    tot_clv = 0.0
+    tot_qty = 0
+    n = 0
+    for r in rows:
+        t = r["market_ticker"]
+        if not _allowed(t):
+            continue
+        try:
+            fill_px = float(r["fill_price"])
+            qty = int(r["qty"])
+            payout = float(r["settlement_value_cents"]) / 100.0
+        except (TypeError, ValueError):
+            continue
+        yes_eq_fill, yes_eq_action = _yes_eq(fill_px, r["side"], r["action"])
+        edge_per = (payout - yes_eq_fill) if yes_eq_action == "buy" else (yes_eq_fill - payout)
+        clv = edge_per * qty
+        series = t.split("-")[0]
+        s = per_series.setdefault(series, [0.0, 0, 0, 0])
+        s[0] += clv; s[1] += qty; s[2] += 1; s[3] += (1 if edge_per > 0 else 0)
+        # ISO-week of the settlement day
+        try:
+            d = datetime.fromisoformat(str(r["settle_ts"]).replace("Z", "+00:00"))
+            wk = f"{d.isocalendar()[0]}-W{d.isocalendar()[1]:02d}"
+        except (TypeError, ValueError):
+            wk = "?"
+        w = per_week.setdefault(wk, [0.0, 0, 0])
+        w[0] += clv; w[1] += qty; w[2] += 1
+        tot_clv += clv; tot_qty += qty; n += 1
+
+    if n == 0 or tot_qty == 0:
+        return None
+
+    series_list = [
+        {
+            "series": k, "n_fills": v[2], "contracts": v[1],
+            "total_clv_dollars": round(v[0], 4),
+            "clv_per_contract": round(v[0] / v[1], 4) if v[1] else 0.0,
+            "win_rate": round(v[3] / v[2], 4) if v[2] else 0.0,
+        }
+        for k, v in per_series.items()
+    ]
+    series_list.sort(key=lambda d: -d["total_clv_dollars"])
+    negative = [s["series"] for s in series_list if s["clv_per_contract"] < 0]
+
+    weeks = sorted(w for w in per_week if w != "?")
+    weekly = [
+        {
+            "week": w, "n_fills": per_week[w][2], "contracts": per_week[w][1],
+            "total_clv_dollars": round(per_week[w][0], 4),
+            "clv_per_contract": round(per_week[w][0] / per_week[w][1], 4) if per_week[w][1] else 0.0,
+        }
+        for w in weeks
+    ]
+    # Least-squares slope of weekly CLV/contract vs week index.
+    slope = None
+    clvs = [wk["clv_per_contract"] for wk in weekly]
+    if len(clvs) >= 3:
+        m = len(clvs)
+        xs = list(range(m))
+        xm = sum(xs) / m
+        ym = sum(clvs) / m
+        den = sum((x - xm) ** 2 for x in xs)
+        slope = (sum((xs[i] - xm) * (clvs[i] - ym) for i in range(m)) / den) if den else 0.0
+    trend = (
+        "insufficient_weeks" if slope is None
+        else ("DECAYING" if slope < -0.005 else "STABLE/UP")
+    )
+    return {
+        "mode": mode,
+        "window_days": days,
+        "n_fills": n,
+        "total_qty": tot_qty,
+        "total_clv_dollars": round(tot_clv, 4),
+        "avg_clv_per_contract": round(tot_clv / tot_qty, 4),
+        "per_series": series_list,
+        "negative_clv_series": negative,
+        "weekly": weekly,
+        "clv_slope_per_week": (round(slope, 5) if slope is not None else None),
+        "trend": trend,
+    }
+
+
 # ---- LIP MM net edge summary --------------------------------------------
 
 
@@ -731,7 +877,13 @@ def per_module_risk_metrics(
     modules = sorted(set(df["module_id"].dropna()))
     for mod in modules:
         sub = df[df["module_id"] == mod].copy()
-        if len(sub) == 0:
+        # Audit-66j (audit follow-up #4): the one per-module HEALTH surface the
+        # D2 pass missed — restrict flb_residual to its CURRENT allowlisted
+        # universe (NO-OP for other modules) so this /analyze Sortino/Sharpe/
+        # hit-rate table matches the kill criteria + readiness, not the
+        # now-excluded leak history (the -3.02 Sortino / -110974% ann-ret class).
+        sub = metrics_io.restrict_to_health_universe(sub, mod)
+        if sub is None or len(sub) == 0:
             continue
         try:
             result = _metrics.compute_metrics(
@@ -1211,26 +1363,50 @@ def weather_forward_test_progress(
         )
         n_emissions = int(c.fetchone()["n"])
 
+        # Settlement-based per-contract edge (== realised P&L per contract,
+        # gross of fee). This MUST agree in sign with total realised P&L and
+        # with the canonical runner gate (runner._forward_test_summary).
+        #
+        # Audit-65a FIX: the prior formula computed the buy-NO leg as
+        # ``(payout - fill) * -1 = fill - payout``, which is the WRONG
+        # realised edge for a NO buy. The NO contract pays $1 on outcome=NO,
+        # so the correct per-contract edge is ``(1 - fill) - payout`` — the
+        # SAME YES-equivalent conversion ``weather_per_station_breakdown``
+        # already uses (lines ~1318-1322). The bug FLIPPED the sign on the
+        # buy-NO leg (which is ~97% of weather fills), so the panel reported
+        # avg_clv = -$0.097 while the true settlement edge is +$0.028 and the
+        # realised P&L is positive — the exact contradiction the operator
+        # flagged. Also switched AVG(per-fill) → qty-weighted SUM/SUM so the
+        # "per contract" label is literal and matches the canonical gate.
         c.execute(
             """SELECT COUNT(*) AS n_settled,
-                      AVG(
+                      SUM(
                         CASE WHEN f.action = 'buy'
-                             THEN ((mr.settlement_value_cents / 100.0) - CAST(f.fill_price AS REAL)) *
-                                  CASE WHEN f.side = 'yes' THEN 1.0 ELSE -1.0 END
+                             THEN (CASE WHEN f.side = 'yes'
+                                   THEN (mr.settlement_value_cents / 100.0)
+                                        - CAST(f.fill_price AS REAL)
+                                   ELSE (1.0 - CAST(f.fill_price AS REAL))
+                                        - (mr.settlement_value_cents / 100.0)
+                                   END) * f.qty
                              ELSE 0.0
                         END
-                      ) AS avg_clv
+                      ) AS total_edge,
+                      SUM(CASE WHEN f.action = 'buy' THEN f.qty ELSE 0 END)
+                        AS total_qty
                  FROM fills f
                  JOIN market_resolutions mr
                    ON mr.market_ticker = f.market_ticker
                 WHERE f.module_id = 'weather_ensemble'
                   AND f.mode = ?
-                  AND (mr.settlement_value_cents / 100.0) IS NOT NULL""",
+                  AND mr.settlement_value_cents IS NOT NULL""",
             (mode,),
         )
         row = c.fetchone()
         n_settled = int(row["n_settled"] or 0)
-        avg_clv = float(row["avg_clv"] or 0.0)
+        total_qty = int(row["total_qty"] or 0)
+        avg_clv = (
+            float(row["total_edge"] or 0.0) / total_qty if total_qty else 0.0
+        )
 
         # Audit-55c: total fills (settled + still-open). The gate counts
         # SETTLED fills (you need the outcome for CLV), but the operator
@@ -1245,6 +1421,39 @@ def weather_forward_test_progress(
         )
         n_total_fills = int(c.fetchone()["n_total"] or 0)
 
+        # Audit-65a: distinct settlement-DAY count. weather is a spatially+
+        # temporally correlated universe, so the REAL runner gate
+        # (runner._forward_test_summary) ALSO requires
+        # >= MIN_FORWARD_SETTLEMENT_DAYS distinct days — 281 fills on one
+        # weather day are ~1 independent sample, not 281. The panel must
+        # reflect that gate too, otherwise it would claim "PASSES" on a
+        # positive-CLV single-day sample while the runner still (correctly)
+        # refuses to promote.
+        c.execute(
+            """SELECT COUNT(DISTINCT substr(mr.settled_ts, 1, 10)) AS n_days
+                 FROM fills f
+                 JOIN market_resolutions mr
+                   ON mr.market_ticker = f.market_ticker
+                WHERE f.module_id = 'weather_ensemble'
+                  AND f.mode = ?
+                  AND mr.settlement_value_cents IS NOT NULL
+                  AND mr.settled_ts IS NOT NULL""",
+            (mode,),
+        )
+        n_settlement_days = int(c.fetchone()["n_days"] or 0)
+
+    # Mirror the runner's day gate without importing it at module load
+    # (circular: src.live.runner imports src.core.analytics).
+    try:
+        from src.live.runner import (
+            MIN_FORWARD_SETTLEMENT_DAYS as _MIN_DAYS,
+            DAY_GATED_MODULES as _DAY_GATED,
+        )
+        day_gated = "weather_ensemble" in _DAY_GATED
+        min_days = int(_MIN_DAYS)
+    except Exception:
+        day_gated, min_days = True, 10
+
     n_open_fills = max(0, n_total_fills - n_settled)
     fill_rate = (
         (100.0 * n_settled / n_emissions) if n_emissions > 0 else 0.0
@@ -1255,11 +1464,15 @@ def weather_forward_test_progress(
     gate_passes = (
         n_settled >= min_fills_for_promotion and avg_clv > 0.0
     )
+    if day_gated:
+        gate_passes = gate_passes and (n_settlement_days >= min_days)
     return {
         "n_settled_fills": n_settled,
         "n_total_fills": n_total_fills,
         "n_open_fills": n_open_fills,
         "n_emissions": n_emissions,
+        "n_settlement_days": n_settlement_days,
+        "min_settlement_days": min_days if day_gated else 0,
         "avg_clv_per_contract": round(avg_clv, 4),
         "fill_rate_pct": round(fill_rate, 1),
         "gate_pct": round(gate_pct, 1),
@@ -1583,7 +1796,224 @@ def weather_cache_status() -> dict:
     }
 
 
+# ---- Sports model: premise validation + adverse selection (audit-67-followup) --
+#
+# The audit-67-followup decision (notes/sharp_sports_universe_audit_2026-06-06.md
+# §4.6): "Premise validation FIRST, fills second — read `sports_fair_odds`: is our
+# de-vigged fair value actually PREDICTIVE of settlement (calibration)? If the
+# sharp consensus doesn't predict Kalshi settlement, the whole thesis is void —
+# check this BEFORE reading any CLV." These functions are that read.
+
+
+def sports_premise_validation(days: Optional[int] = None) -> dict:
+    """Is the de-vigged sharp fair value (sports_fair_odds.fair_p_yes) actually
+    predictive of Kalshi settlement — and does it BEAT the market mid?
+
+    The strategy's whole thesis (P3: trust the sharp de-vig as fair value) is
+    only sound if the sharp consensus is a MORE accurate predictor of settlement
+    than the Kalshi market price. We measure that with the Brier score:
+      • Brier(fair) = mean( (fair_p_yes − outcome)^2 )   — sharp consensus error
+      • Brier(mid)  = mean( (market_mid − outcome)^2 )   — market error
+    If Brier(fair) < Brier(mid) the sharp line is the better forecast → there is
+    a real mispricing to harvest. If they're equal, the market already tracks the
+    sharp line (the "liquid head is efficient" worry) and the clean universe is
+    too efficient to pay. This is the gating read; CLV is downstream of it.
+
+    Uses the LATEST pre-settlement snapshot per resolved ticker. Returns a small
+    JSON-friendly dict. n_settled==0 → still accruing (games haven't resolved)."""
+    where = ""
+    params: list = []
+    if days is not None:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=int(days))).isoformat()
+        where = "AND s.as_of >= ?"
+        params.append(cutoff)
+    # Latest snapshot per ticker that has a binary settlement.
+    sql = f"""
+        SELECT s.market_ticker, s.league, s.fair_p_yes, s.market_mid,
+               s.n_books, s.sharp_used, r.market_result
+        FROM sports_fair_odds s
+        JOIN market_resolutions r ON s.market_ticker = r.market_ticker
+        JOIN (
+            SELECT market_ticker, MAX(as_of) AS max_as_of
+            FROM sports_fair_odds GROUP BY market_ticker
+        ) latest
+          ON s.market_ticker = latest.market_ticker AND s.as_of = latest.max_as_of
+        WHERE r.market_result IN ('yes', 'no') {where}
+    """
+    try:
+        with db.cursor() as c:
+            c.execute(sql, params)
+            rows = c.fetchall()
+    except Exception:
+        rows = []
+
+    per_league: dict[str, dict] = defaultdict(
+        lambda: {"n": 0, "sse_fair": 0.0, "sse_mid": 0.0, "fair_better": 0})
+    n = 0
+    sse_fair = sse_mid = 0.0
+    fair_better = 0
+    sum_signed = 0.0  # mean(fair − outcome): >0 = fair over-predicts YES
+    for r in rows:
+        fair = _as_float(r["fair_p_yes"])
+        mid = _as_float(r["market_mid"])
+        if fair is None or mid is None:
+            continue
+        outcome = 1.0 if r["market_result"] == "yes" else 0.0
+        ef = (fair - outcome) ** 2
+        em = (mid - outcome) ** 2
+        n += 1
+        sse_fair += ef
+        sse_mid += em
+        sum_signed += (fair - outcome)
+        better = ef < em
+        if better:
+            fair_better += 1
+        lg = r["league"] or "?"
+        pl = per_league[lg]
+        pl["n"] += 1
+        pl["sse_fair"] += ef
+        pl["sse_mid"] += em
+        pl["fair_better"] += 1 if better else 0
+
+    brier_fair = round(sse_fair / n, 4) if n else None
+    brier_mid = round(sse_mid / n, 4) if n else None
+    leagues = []
+    for lg, pl in sorted(per_league.items()):
+        ln = pl["n"]
+        leagues.append({
+            "league": lg, "n": ln,
+            "brier_fair": round(pl["sse_fair"] / ln, 4) if ln else None,
+            "brier_mid": round(pl["sse_mid"] / ln, 4) if ln else None,
+            "fair_better_pct": round(100.0 * pl["fair_better"] / ln, 1) if ln else None,
+        })
+    # Verdict: the sharp line must be a better forecast than the market for the
+    # thesis to hold. Require a real sample before claiming either way.
+    if n < 20:
+        verdict = "ACCRUING"
+    elif brier_fair is not None and brier_mid is not None and brier_fair < brier_mid:
+        verdict = "SHARP_BEATS_MARKET"
+    else:
+        verdict = "MARKET_EFFICIENT"
+    return {
+        "n_settled": n,
+        "brier_fair": brier_fair,
+        "brier_mid": brier_mid,
+        "fair_minus_mid_brier": (
+            round(brier_fair - brier_mid, 4)
+            if brier_fair is not None and brier_mid is not None else None),
+        "fair_better_pct": round(100.0 * fair_better / n, 1) if n else None,
+        "mean_fair_calibration": round(sum_signed / n, 4) if n else None,
+        "per_league": leagues,
+        "verdict": verdict,
+    }
+
+
+def sports_premise_accrual() -> dict:
+    """Current accrual state of the premise data — how much sharp-vs-market
+    evidence has been logged, and how much has resolved. Cheap status read."""
+    try:
+        with db.cursor() as c:
+            c.execute(
+                "SELECT COUNT(*) AS n, COUNT(DISTINCT market_ticker) AS m, "
+                "COUNT(DISTINCT league) AS lg, MIN(as_of) AS first, MAX(as_of) AS last "
+                "FROM sports_fair_odds")
+            row = c.fetchone()
+            c.execute(
+                "SELECT COUNT(DISTINCT s.market_ticker) AS r FROM sports_fair_odds s "
+                "JOIN market_resolutions rr ON s.market_ticker = rr.market_ticker "
+                "WHERE rr.market_result IN ('yes','no')")
+            resolved = c.fetchone()["r"]
+    except Exception:
+        return {"snapshots": 0, "markets": 0, "leagues": 0, "resolved": 0,
+                "first": None, "last": None}
+    return {
+        "snapshots": row["n"] or 0,
+        "markets": row["m"] or 0,
+        "leagues": row["lg"] or 0,
+        "resolved": resolved or 0,
+        "first": row["first"],
+        "last": row["last"],
+    }
+
+
+def sports_model_adverse_selection(days: Optional[int] = None,
+                                   horizon_minutes: int = 5) -> dict:
+    """Paper-aware adverse-selection proxy for sports_model fills.
+
+    The live RiskManager adverse tracker DELIBERATELY excludes simulated/paper
+    fills (risk_manager.record_fill, audit-30 P13) so paper dynamics never
+    pollute the live widen_spread signal. sports_model is paper, so it needs its
+    own diagnostic. We reconstruct the same measure — (fill_price − mid a few
+    minutes later), signed so POSITIVE = the mid moved AGAINST our fill (we got
+    picked off) — from the append-only `price_history` table (audit-66e).
+
+    A persistently positive mean is the maker's core enemy: fills clustering just
+    before the line moves against us. It is the signal that the pre-game TTC
+    floor (or the EDGE_FLOOR) needs to widen. n==0 → no sports fills yet."""
+    where = ""
+    params: list = []
+    if days is not None:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=int(days))).isoformat()
+        where = "AND f.fill_time >= ?"
+        params.append(cutoff)
+    sql = f"""
+        SELECT f.market_ticker, f.side, f.fill_price, f.fill_time, f.venue
+        FROM fills f
+        WHERE f.module_id = 'sports_model' {where}
+        ORDER BY f.fill_time
+    """
+    try:
+        with db.cursor() as c:
+            c.execute(sql, params)
+            fills = c.fetchall()
+    except Exception:
+        fills = []
+    realised: list[float] = []
+    n_no_mid = 0
+    for f in fills:
+        fp = _as_float(f["fill_price"])
+        if fp is None or not f["fill_time"]:
+            continue
+        try:
+            ft = datetime.fromisoformat(f["fill_time"])
+        except (TypeError, ValueError):
+            continue
+        target = (ft + timedelta(minutes=horizon_minutes)).isoformat()
+        # First mid at/after fill+horizon for this ticker.
+        try:
+            with db.cursor() as c2:
+                c2.execute(
+                    "SELECT mid FROM price_history WHERE market_ticker = ? "
+                    "AND ts >= ? ORDER BY ts LIMIT 1",
+                    (f["market_ticker"], target))
+                mrow = c2.fetchone()
+        except Exception:
+            mrow = None
+        mid = _as_float(mrow["mid"]) if mrow else None
+        if mid is None:
+            n_no_mid += 1
+            continue
+        # Same sign convention as AdverseSelectionTracker.settle_realised.
+        adv = (fp - mid) if f["side"] == "yes" else (mid - fp)
+        realised.append(adv)
+    n = len(realised)
+    mean_adv = round(sum(realised) / n, 4) if n else None
+    return {
+        "n_fills": len(fills),
+        "n_measured": n,
+        "n_no_mid": n_no_mid,
+        "mean_adverse_per_contract": mean_adv,
+        "interpretation": (
+            "no sports fills yet" if not fills
+            else "POSITIVE = picked off (widen gates)" if (mean_adv or 0) > 0.005
+            else "benign" if mean_adv is not None else "no mid history to measure"),
+    }
+
+
 __all__ = [
+    "sports_premise_validation",
+    "sports_premise_accrual",
+    "sports_model_adverse_selection",
     "flb_band_breakdown",
     "category_breakdown",
     "fee_type_breakdown",

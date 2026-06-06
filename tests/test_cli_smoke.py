@@ -127,3 +127,56 @@ def test_violations_bankroll_sourced_from_runner_dynamic_equity(monkeypatch):
         "cmd_violations did NOT call RiskManager.dynamic_equity; the "
         "CLI bankroll source has drifted from the runner."
     )
+
+
+# ---- Audit-66j (audit follow-up #20): the new analysis commands ----
+# They do heavy f-string key access in the print branch, so a renamed key
+# would only surface at call time. Pin rc==0 on empty + seeded DBs.
+
+from types import SimpleNamespace
+from datetime import datetime, timezone
+
+
+def _seed_one_settled_flb():
+    ts = datetime.now(timezone.utc).isoformat()
+    from src.core import db
+    with db.cursor() as c:
+        c.execute(
+            "INSERT INTO fills (ts, mode, module_id, market_ticker, side, action,"
+            " qty, fill_price, fee, simulated, client_order_id, venue) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (ts, "live", "flb_residual", "KXATPMATCH-26X-A", "no", "buy", 10,
+             "0.80", "0", 0, "co-smoke", "kalshi"),
+        )
+        c.execute(
+            "INSERT OR REPLACE INTO market_resolutions "
+            "(market_ticker, settlement_value_cents, settled_ts, source, "
+            " market_result, ingested_ts) VALUES (?,?,?,?,?,?)",
+            ("KXATPMATCH-26X-A", 0, ts, "test", "no", ts),
+        )
+        db.get_conn().commit()
+
+
+def test_flb_health_smoke():
+    from src.cli import cmd_flb_health
+    a = SimpleNamespace(days=90, mode="live", json=False)
+    assert cmd_flb_health(a) == 0                      # empty
+    _seed_one_settled_flb()
+    assert cmd_flb_health(a) == 0                      # seeded text
+    assert cmd_flb_health(SimpleNamespace(days=90, mode="live", json=True)) == 0
+
+
+def test_flb_shadow_smoke_both_sources():
+    from src.cli import cmd_flb_shadow
+    _seed_one_settled_flb()
+    for src in ("fills", "shadow"):
+        assert cmd_flb_shadow(
+            SimpleNamespace(days=180, mode="live", source=src, json=False)) == 0
+        assert cmd_flb_shadow(
+            SimpleNamespace(days=180, mode="live", source=src, json=True)) == 0
+
+
+def test_shadow_sweep_and_sports_prefetch_smoke():
+    from src.cli import cmd_shadow_sweep, cmd_sports_prefetch
+    assert cmd_shadow_sweep(SimpleNamespace()) == 0
+    assert cmd_sports_prefetch(SimpleNamespace()) == 0
