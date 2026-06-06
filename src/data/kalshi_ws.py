@@ -413,11 +413,13 @@ class KalshiWS:
         # jitter, a server-side pong lag, or a busy event loop during a book-
         # update burst) tripped it even though data was still flowing. That
         # forced a full re-subscribe + snapshot churn every couple of minutes.
-        # The REAL liveness check is the application-level _heartbeat_watchdog
-        # (closes on 30s of NO messages — see run()), so a generous library
-        # ping_timeout removes the spurious drops without weakening genuine
-        # dead-connection detection (a truly dead socket stops delivering
-        # messages and the 30s watchdog fires first).
+        # A genuinely dead socket is still detected without weakening: the
+        # library pong-timeout now fires at ~ping_interval+ping_timeout (~80s),
+        # and the application-level _heartbeat_watchdog closes on
+        # HEARTBEAT_TIMEOUT_SECONDS (120s) of NO inbound messages (see run()).
+        # A truly dead socket stops delivering frames, so one of those backstops
+        # fires; what we removed is only the SPURIOUS drop of a live, data-
+        # flowing connection whose pong was merely late.
         self._ws = await websockets.connect(
             self.ws_url,
             additional_headers=headers,
