@@ -446,6 +446,7 @@ def cmd_universe_sweep(args) -> int:
     full active market list per venue and records prices so the shadow
     forward-test + price_dynamics see a wide universe. No orders; runs in any
     mode. The runner also runs this every 30 min automatically."""
+    import asyncio
     from src.core.config import load_settings
     from src.research.universe_sweep import sweep_kalshi, sweep_polymarket
 
