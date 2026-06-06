@@ -1,5 +1,17 @@
 # Next steps — plan of record (2026-06-05, audit-66j+)
 
+> **PROGRESS (2026-06-05 session 3):** HOUSERACE kept live + monitored
+> (`notes/decisions.md`). **Shadow forward-test SHIPPED** (A2): `shadow_signals`
+> table + `src/research/shadow_collector.py` (offline band-entry replay over
+> price_history — 435 in-band entries over 691 markets, observe-only, no
+> live-path change) + `pmq shadow-sweep` + `flb-shadow --source shadow` +
+> supervisor daily wiring. **Sports engine activatable** (B1): `pmq
+> sports-prefetch` reports the exact unrated live player codes (AFIR/GDOM/MCAR/
+> PRAM/RPRA/VKEY/WSO) — one operator step (drop ratings) starts the forward
+> test; deliberately NOT building a fragile FIDE scraper for a thin/possibly-
+> efficient/FLB-overlapping target (chess-target concern flagged for the audit).
+> Everything pushed (9ade1de). A full multi-agent systems audit is running.
+>
 > **PROGRESS (2026-06-05 session 2):** operator said "do all of these, simpler
 > first, very carefully." Done + committed: **D2** (FLB health metrics →
 > allowlisted universe on ALL surfaces; killed the −110974% artifact), **A3**
