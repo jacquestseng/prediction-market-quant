@@ -480,6 +480,43 @@ load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
 
+- **audit-67-followup-7 (2026-06-07)** — **Deep EV / annualized-EV / sizing / caps /
+  diversification audit (3 parallel agents) — VERDICT: math is correct, conservative
+  posture is right at n=70, change almost nothing now.** Operator asked to verify
+  EV/ann-EV are correctly calculated, that trades are correctly placed on ann-EV, and
+  to recalibrate/optimize sizing/caps/diversification to minimize risk + maximize
+  return. **First, the n clarification: on the RECALIBRATED allowlist (post integrity-
+  tennis removal + major-league adds) FLB is n=70 settled / 27 markets / +$52.92 /
+  96% market-win / +$0.158/ct — NOT yet n≥100** (the earlier n>100 included the
+  now-removed toxic tennis). The clean prove-or-bury clock is at 70.
+  - **EV / ann-EV / edge / Kelly math: VERIFIED CORRECT (clean bill).** No path can
+    place a −EV trade; every imprecision errs conservative. ann-EV gate
+    `(edge/cost)×365/days ≥ 0.05` is a true 5%-annualized-return-on-locked-capital
+    floor (units self-consistent — 0.05 is a fraction). Kelly `f*=edge/(1−price)` is
+    exactly binary-Kelly `(wr−price)/(1−price)`. edge_lo = conservative 1.96σ CI-lower
+    EV; NO-side CI flip correct; fee once (quadratic=$0); TTR-scaled edge floor correct.
+  - **One consequential finding (suboptimal-but-SAFE):** the gate+edge use `fav_ask`
+    (taker ask) but the maker fills at `quote_price` (bid+1¢, cheaper), and sizing
+    mixes ask-based edge with quote-based price → it systematically UNDER-sizes (~5×)
+    and skips some spread-width +EV trades. This is the dominant THROUGHPUT leak, but
+    entirely in the conservative direction (the `edge_lo` 1.96σ haircut is the de-facto
+    sizer).
+  - **Calibration verdict (all 3 agents converge):** at n=70 unproven + decaying,
+    LEAVE the caps (5/15/25/10 — ~15× slack, raising moves $0), LEAVE Kelly 0.25
+    (never raise — negative-skew over-bet penalty), LEAVE the 1.96σ edge_lo haircut
+    (correct discipline when you can't tell "calibrator conservative" from "70 samples
+    lucky"). The round-robin diversifier is correctly optimized for throughput.
+  - **Staged levers documented (`notes/flb_recalibration_plan_2026-06-07.md`):**
+    (1) **highest value — relax the SIZING edge_lo z 1.96σ→~1.0σ + make the ask/quote
+    sizing basis consistent (≈2× throughput), GATED on n≥100 clean + positive CLV**
+    (keep the entry gate at 1.96σ; race the decay; J-protocol). (2) per-league +
+    same-settlement-day correlation governor (Kalshi's "Sports" category is too coarse
+    — all ~21 sports collapse into one bucket; the correlated favorite-upset tail is
+    bounded only reactively by the 10% kill switch) — GATED on bankroll growth (latent
+    at 3–5 slots; would starve a throughput-constrained book now). **No live-money-path
+    behavior changed** (only a stale-comment fix: per-category 20%/per-module 35% →
+    15%/25%); FLB backtest byte-identical; 1027 green.
+
 - **audit-67-followup-6 (2026-06-07)** — **Market-discovery ROOT-CAUSE fix + clean
   major-league game series added + caps/sizing calibration audit.** Operator caught
   that NBA/NHL/NFL *are* listed on Kalshi (I'd wrongly said they weren't — the

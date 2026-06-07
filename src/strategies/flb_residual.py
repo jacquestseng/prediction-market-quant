@@ -903,14 +903,28 @@ class FLBResidualStrategy(Strategy):
         #   contracts = max(1, $441 × (0.0164/0.21) × 0.25 × 0.43 / $0.79)
         #             = max(1, 4.69) → 5
         # The 3-5x under-sizing was leaving capital deployed at <20% of
-        # the per-event-cap budget the audit-32 cap raise was meant to
-        # enable. The runner's macro caps (per-event 5%, per-category 20%,
-        # per-module 35%, collateral-aware shorts) still bind on top via
-        # the runner's max_n_by_cap min — this change only fixes the Kelly
-        # INPUT edge, not the cap envelope, and per-ticker headroom
-        # (filled + outstanding) is also enforced here as defense in
-        # depth. Bankroll-less tests (bankroll_fn=None) fall through to
-        # the legacy runner-Kelly path via desired_size=None.
+        # the per-event-cap budget. The runner's macro caps (per-event 5%,
+        # per-category 15%, per-module 25% — audit-59 reverted the audit-32
+        # 20/35 widening; collateral-aware shorts) still bind on top via the
+        # runner's max_n_by_cap min — this change only fixes the Kelly INPUT
+        # edge, not the cap envelope, and per-ticker headroom (filled +
+        # outstanding) is also enforced here as defense in depth. Bankroll-less
+        # tests (bankroll_fn=None) fall through to the legacy runner-Kelly path
+        # via desired_size=None.
+        #
+        # Audit-67-followup-7 (deep EV/sizing/diversification audit): the EV /
+        # annualized-EV / Kelly math is VERIFIED correct (no -EV trade is
+        # placeable). The KNOWN suboptimal-but-SAFE item is that this sizing
+        # uses the ask-based `fav_edge_lo_after_fee` with the quote-based
+        # `price_f` (the real maker fill is cheaper than the ask), so it
+        # UNDER-sizes — the dominant throughput leak, but conservative. Plus the
+        # edge fed to Kelly is the 1.96σ CI-lower (edge_lo). At n=70 clean +
+        # unproven + decaying, that conservatism is CORRECT and is deliberately
+        # left as-is. The staged optimization (relax the SIZING edge_lo z toward
+        # ~1.0σ + make the ask/quote sizing basis consistent → ~2x throughput)
+        # is GATED ON n>=100 proven + positive CLV. See
+        # notes/flb_recalibration_plan_2026-06-07.md. DO NOT pull these levers
+        # before the proof milestone.
         desired_size: int | None = None
         if self.bankroll_fn is not None:
             try:
