@@ -1726,6 +1726,51 @@ class Runner:
                 if not cursor:
                     break
 
+            # Audit-67-followup-6 — ROOT-CAUSE FIX for the recurring market-
+            # discovery miss. The generic scan above pages only the first ~4000
+            # open markets by Kalshi's volume/recency default sort. Kalshi lists
+            # FAR more (one esports series alone has ~185k events), so a
+            # LOW-VOLUME or NEWLY-LISTED allowlisted series — e.g. the NBA/NHL/NFL
+            # game winners — never appears in those 4000 and FLB can't trade it
+            # even though it IS allowlisted (verified live: KXNBAGAME/KXNHLGAME/
+            # KXNFLGAME/KXNCAAFGAME were ALL absent from the generic 4000-market
+            # scan). The authoritative discovery source is the REST series probe,
+            # NOT the volume-ranked page (and NEVER the subscribed-only
+            # market_mids table). Fix = the project's own probe pattern
+            # (weather/sports): query each allowlisted series DIRECTLY by
+            # series_ticker so FLB always sees its whole universe regardless of
+            # volume rank. Deduped against the generic scan. ~27 cheap REST calls
+            # per 10-min refresh (out-of-season series return empty).
+            try:
+                from src.strategies.flb_config import (
+                    ALLOWED_SERIES_PREFIXES as _FLB_ALLOWED,
+                )
+                _have = {m.ticker for m in flb_candidates}
+                _probe_added = 0
+                for _pref in _FLB_ALLOWED:
+                    try:
+                        _pm, _ = await self.client.get_markets(
+                            status="open", limit=200, series_ticker=_pref,
+                        )
+                    except Exception:
+                        continue
+                    for _m in (_pm or []):
+                        if _m and _m.ticker and _m.ticker not in _have:
+                            flb_candidates.append(_m)
+                            _have.add(_m.ticker)
+                            _probe_added += 1
+                if _probe_added:
+                    logger.info(
+                        "flb_allowlist_series_probed",
+                        extra={"n_added": _probe_added,
+                               "n_series": len(_FLB_ALLOWED)},
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "flb_allowlist_probe_failed",
+                    extra={"error": f"{type(exc).__name__}: {exc}"},
+                )
+
             # Audit-9.6: pull FLB scan bands from flb_config.py so the
             # universe scanner is ALWAYS in sync with the strategy's
             # actual entry filter. Pre-fix the runner hardcoded

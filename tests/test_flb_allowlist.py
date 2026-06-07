@@ -98,6 +98,19 @@ def test_is_allowed_series_accepts_research_backed():
     assert is_allowed_series("KXNCAABBGAME-26MAY29UICGET-UIC") is True
 
 
+def test_major_league_game_winners_allowlisted():
+    """Audit-67-followup-6: US major pro + top-college game winners (verified
+    2-leg binary via REST series probe; cleanest possible head-to-head — deep
+    liquidity, high scrutiny, ~zero fixing risk) are allowlisted. These were
+    invisible to the generic volume-ranked scan (root cause fixed by the
+    per-series probe in runner._build_watchlist)."""
+    from src.strategies.flb_config import is_excluded_series
+    for s in ("KXNBAGAME", "KXNHLGAME", "KXNFLGAME", "KXNCAAFGAME"):
+        t = f"{s}-26JUN10SASNYK-SAS"
+        assert is_allowed_series(t) is True, f"{s} should be allowlisted"
+        assert is_excluded_series(t) is False, f"{s} should not be denylisted"
+
+
 def test_integrity_risk_tennis_removed_from_allowlist():
     """Audit-67-followup-5: ITF + ATP/WTA Challenger are the documented
     match-fixing tiers; FLB buys the favorite, so a thrown favorite is informed

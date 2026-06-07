@@ -1260,6 +1260,23 @@ ALLOWED_SERIES_PREFIXES: tuple[str, ...] = (
     #     bounded by the per-event cap). Sport labels confirmed from
     #     sample matchup codes. ---
     "KXMLBGAME",            # [binary] MLB baseball game winner (e.g. COL/LAD)
+    # --- audit-67-followup-6: US MAJOR PRO + top-college game winners. These
+    #     are the CLEANEST possible head-to-head markets — deepest liquidity,
+    #     highest scrutiny, ~zero match-fixing risk (the opposite end of the
+    #     spectrum from the just-removed integrity-tennis) — and all VERIFIED
+    #     2-leg binary via the authoritative REST series probe (GET /series +
+    #     GET /markets?series_ticker=, NOT the subscribed-only market_mids
+    #     table). They were INVISIBLE to the generic 4000-market volume-ranked
+    #     scan (root cause now fixed by the per-series probe in
+    #     runner._build_watchlist). The favorite-longshot bias is well-documented
+    #     in these leagues; this is the clean volume that replaces the removed
+    #     integrity-tennis. (NFL game-winners are 2-leg; a regular-season tie is
+    #     ~0.1% and settles both legs to NO = just a rare favorite loss, NOT a
+    #     tradeable 3rd leg → not the soccer-3-way class.) ---
+    "KXNBAGAME",            # [binary] NBA game winner (no ties) — major pro
+    "KXNHLGAME",            # [binary] NHL game winner (shootout → no ties) — major pro
+    "KXNFLGAME",            # [binary] NFL game winner (ties ~0.1%, = favorite loss)
+    "KXNCAAFGAME",          # [binary] NCAA FBS football game winner (top college)
     "KXIIHFGAME",           # [binary] IIHF hockey GAME winner (NOT KXIIHF,
                             # the multi-way tournament-outright field)
     "KXNCAASBGAME",         # [binary] NCAA softball game winner
