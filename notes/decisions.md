@@ -9,6 +9,37 @@ weekly report or backtest JSON that motivated the decision.
 
 ---
 
+## 2026-06-07 · audit-67-followup-5 · remove integrity-risk tennis from FLB allowlist
+
+- **Decision**: REMOVE the lower-tier integrity-risk tennis (KXITFMATCH,
+  KXITFWMATCH, KXATPCHALLENGERMATCH, KXWTACHALLENGERMATCH) from the FLB
+  allowlist and denylist them (allowlist 31→27). Keep main-tour KXATPMATCH.
+- **Why (logic)**: ITF World Tour + ATP/WTA Challenger are the documented
+  match-fixing tiers (ITIA alerts concentrate there; rare on main tour). FLB
+  BUYS THE FAVORITE, so a fixed match (favorite thrown) is *informed* adverse
+  selection against a favorite-buyer — the fat negative tail a win-often/
+  lose-big strategy cannot absorb and a ~25-market positive sample cannot
+  disprove.
+- **Why (stat)**: on settled live fills the CLEAN universe (ex these) is
+  **+$52.92 / 96% market-win ($1.96/mkt)** vs the integrity tier **+$17.60 /
+  88% ($0.70/mkt; Challenger weakest at 82%)**. The edge is NOT carried by the
+  toxic tier — removing it RAISES average quality and makes the n≥100
+  prove-or-bury verdict trustworthy.
+- **Volume**: integrity-tennis was ~85% of the available tennis universe, but
+  at the current ~$460 bankroll the per-module cap (≈5 concurrent events) binds
+  before market count, so DEPLOYED volume barely changes. A universe scan found
+  NO clean binary head-to-head replacement (NBA/NHL/NFL game-winners aren't
+  listed; everything else is props/multi-outcome/soccer-3-way). Accept
+  less-but-clean over busy-but-toxic for a thin, decaying edge. Never re-add
+  toxic volume — add MORE clean binary series instead if bankroll ever makes
+  market count the binding constraint.
+- **Safety**: flb_residual.py (strategy) byte-identical; only flb_config.py
+  allowlist/denylist data changed; FLB backtest byte-identical (universe-
+  agnostic). Also fixed sports_model (paper) game-start gate this session (was
+  trading in-play on stale pre-game odds, −$1,197 paper). 1026 tests green.
+
+---
+
 ## 2026-05-09 · audit-22 · 6-agent pre-live audit + 7-phase fix wave + B1 unblock
 
 - **Decision**: Run a comprehensive pre-live audit (6 parallel agents

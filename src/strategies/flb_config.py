@@ -717,6 +717,20 @@ EXCLUDED_SERIES_PREFIXES = (
     "KXETH",   # Ethereum hourly intraday — same
     "KXSPX",   # S&P 500 hourly intraday — index, news-driven
     # ----------------------------------------------------------------
+    # Audit-67-followup-5: INTEGRITY-RISK lower-tier tennis. ITF World Tour +
+    # ATP/WTA Challenger are the DOCUMENTED match-fixing tiers (ITIA alerts
+    # concentrate here, ~rare on main tour). FLB BUYS THE FAVORITE; a fixed
+    # match throws the favorite → informed adverse selection against a
+    # favorite-buyer = the fat negative tail this strategy can't absorb. Removed
+    # from the allowlist AND denylisted here (denylist wins) so they can never
+    # re-leak. STAT: clean universe (ex these) is +$52.92/96% vs the toxic tier
+    # +$17.60/88% — the edge is NOT carried by them. Main-tour KXATPMATCH stays
+    # allowlisted (clean top tier). See the allowlist note + decisions.md.
+    "KXITFMATCH",            # ITF men's match winner — fixing tier
+    "KXITFWMATCH",           # ITF women's match winner — fixing tier
+    "KXATPCHALLENGERMATCH",  # ATP Challenger match winner — fixing tier
+    "KXWTACHALLENGERMATCH",  # WTA Challenger match winner — fixing tier
+    # ----------------------------------------------------------------
     # Audit-22b P0: sports player props and in-play sports markets.
     # These violate Bürgi's mean-reversion-on-favorites assumption:
     # the YES probability is dominated by single-event variance (one
@@ -1195,14 +1209,28 @@ ALLOWED_SERIES_PREFIXES: tuple[str, ...] = (
     # --- Sports: BINARY head-to-head MATCH / GAME winner ONLY (Bürgi
     #     favorite-longshot is binary). NOT outrights/fields/props/
     #     spreads/totals/in-play (those stay denied). ---
-    "KXATPMATCH",           # [proven] ATP tennis match winner (+net)
-    "KXATPCHALLENGERMATCH",  # [binary] ATP challenger match winner
-    "KXITFMATCH",           # [proven] ITF men's match winner (+net)
-    "KXITFWMATCH",          # [binary] ITF women's match winner
-    "KXWTACHALLENGERMATCH",  # [binary] WTA challenger match winner.
-                            # NOTE: main-tour KXWTAMATCH is deliberately
-                            # NOT allowlisted — worst upset magnet
-                            # (-$24/4 markets); revisit with more data.
+    "KXATPMATCH",           # [proven] ATP MAIN-TOUR match winner (+$17.45/100%,
+                            # the clean tennis core — high-scrutiny top tier).
+    # --- audit-67-followup-5 REMOVED the integrity-risk LOWER-TIER tennis:
+    #     KXITFMATCH, KXITFWMATCH (ITF World Tour) + KXATPCHALLENGERMATCH,
+    #     KXWTACHALLENGERMATCH (Challenger). These are the DOCUMENTED match-
+    #     fixing tiers (ITIA: the large majority of fixing alerts are ITF/
+    #     Challenger, ~rare on main tour). FLB BUYS THE FAVORITE; a fixed match
+    #     throws the favorite, so trading these is INFORMED adverse selection
+    #     against a favorite-buyer — the fat negative tail a win-often/lose-big
+    #     strategy can't absorb and a ~25-market positive sample can't disprove.
+    #     STAT-BACKED: on settled live fills the CLEAN universe (ex these) is
+    #     +$52.92/96% market-win ($1.96/market) vs the integrity tier
+    #     +$17.60/88% ($0.70/market; Challenger weakest at 82%) — the edge is
+    #     NOT carried by the toxic tier; removing it RAISES average quality and
+    #     makes the prove-or-bury verdict trustworthy. The lost volume is moot
+    #     at the current bankroll (the per-module cap binds before market count),
+    #     and there is no CLEAN binary head-to-head replacement in the universe
+    #     (NBA/NHL/NFL game-winners aren't listed; everything else is props/
+    #     multi-outcome/soccer-3-way). Also denylisted below (belt-and-suspenders).
+    #     Re-add ONLY with strong evidence the fixing tail is absent (it won't be).
+                            # NOTE: main-tour KXWTAMATCH is also NOT allowlisted —
+                            # worst upset magnet (-$24/4 markets); revisit later.
     "KXIPLFINALS",          # [binary] IPL cricket final (T20 ties → super-over
                             # decides a winner, so effectively 2-way)
     "KXIPLPLAYOFF",         # [binary] IPL cricket playoff

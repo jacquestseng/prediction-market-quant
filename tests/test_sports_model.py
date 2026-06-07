@@ -23,6 +23,38 @@ from src.data.sports_model_probs import FileModelProbProvider
 from src.strategies.sports_model import SportsModelStrategy
 
 
+def test_prob_yes_fresh_game_start_gate(tmp_path):
+    """Audit-67-followup-5: with pregame_cutoff_minutes set, prob_yes_fresh
+    returns the prob ONLY while still before game start; once commence has
+    passed it returns None (the in-play stale-odds fix)."""
+    from datetime import datetime, timezone, timedelta
+    p = tmp_path / "probs.json"
+    now = datetime.now(timezone.utc)
+    fresh_as_of = now.isoformat()
+    future = (now + timedelta(hours=2)).isoformat()   # game starts in 2h
+    past = (now - timedelta(hours=1)).isoformat()      # game started 1h ago
+    p.write_text(json.dumps({
+        "PRE":  {"p_yes": 0.70, "as_of": fresh_as_of, "commence": future},
+        "LIVE": {"p_yes": 0.70, "as_of": fresh_as_of, "commence": past},
+        "NOCOMMENCE": {"p_yes": 0.70, "as_of": fresh_as_of},  # back-compat
+    }), encoding="utf-8")
+    prov = FileModelProbProvider(path=p)
+    # Pre-game: returned.
+    assert abs(prov.prob_yes_fresh("PRE", max_age_seconds=3600,
+               pregame_cutoff_minutes=0) - 0.70) < 1e-9
+    # In-play (commence passed): blocked.
+    assert prov.prob_yes_fresh("LIVE", max_age_seconds=3600,
+               pregame_cutoff_minutes=0) is None
+    # No commence → no game-start gate (back-compat).
+    assert abs(prov.prob_yes_fresh("NOCOMMENCE", max_age_seconds=3600,
+               pregame_cutoff_minutes=0) - 0.70) < 1e-9
+    # A pre-game buffer of 180 min blocks PRE too (starts in only 120 min).
+    assert prov.prob_yes_fresh("PRE", max_age_seconds=3600,
+               pregame_cutoff_minutes=180) is None
+    # Without the cutoff param, the game-start gate is OFF (pure staleness).
+    assert prov.prob_yes_fresh("LIVE", max_age_seconds=3600) is not None
+
+
 def test_file_prob_provider(tmp_path):
     p = tmp_path / "probs.json"
     prov = FileModelProbProvider(path=p)

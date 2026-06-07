@@ -93,6 +93,24 @@ def _min_ttc_minutes() -> float:
         return 60.0
 
 
+# Audit-67-followup-5: GAME-START cutoff (minutes before commence). The de-vigged
+# line is a PRE-GAME fair value; once the game starts the market price tracks the
+# live outcome while our cached line stays stale, so quoting in-play = buying a
+# collapsing longshot vs a near-settled result (the KC −$1k/789-fill paper case
+# that contaminated the forward test). This is the REAL in-play fix — the
+# close_time TTC floor above can't catch it because sports markets close days
+# after the game. Default 0 = stop exactly at first pitch/tip; raise it to also
+# skip the final pre-game scramble (lineups/scratches/late sharp money). 0 keeps
+# the most volume for the forward test; the adverse-selection proxy will say if
+# it needs widening. Requires the prefetcher to write `commence` (it now does);
+# a record without a commence time is NOT game-start-gated (back-compat).
+def _pregame_cutoff_minutes() -> float:
+    try:
+        return float(os.environ.get("SPORTS_MODEL_PREGAME_CUTOFF_MINUTES", "") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 class SportsModelStrategy(Strategy):
     """Model-vs-market maker for head-to-head sports. See module docstring."""
 
@@ -122,7 +140,8 @@ class SportsModelStrategy(Strategy):
         try:
             if hasattr(self._provider, "prob_yes_fresh"):
                 p_yes = self._provider.prob_yes_fresh(
-                    market.ticker, max_age_seconds=MAX_PROB_AGE_SECONDS)
+                    market.ticker, max_age_seconds=MAX_PROB_AGE_SECONDS,
+                    pregame_cutoff_minutes=_pregame_cutoff_minutes())
             else:
                 p_yes = self._provider.prob_yes(market.ticker)
         except Exception:

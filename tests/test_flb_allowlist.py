@@ -91,12 +91,27 @@ def _favorite_snap(ticker: str) -> OrderBookSnapshot:
 
 def test_is_allowed_series_accepts_research_backed():
     assert is_allowed_series("KXTRUMPMENTION-26MAY-FOO") is True
-    assert is_allowed_series("KXATPMATCH-26JUN-ABC") is True
-    assert is_allowed_series("KXITFMATCH-26JUN-XYZ") is True
+    assert is_allowed_series("KXATPMATCH-26JUN-ABC") is True  # ATP MAIN tour stays
     # prefix covers sub-variants (KXTRUMPMENTION matches ...MENTIONB)
     assert is_allowed_series("KXTRUMPMENTIONB-26MAY-FOO") is True
     # audit-60: NCAA basketball GAME winner (binary head-to-head) added.
     assert is_allowed_series("KXNCAABBGAME-26MAY29UICGET-UIC") is True
+
+
+def test_integrity_risk_tennis_removed_from_allowlist():
+    """Audit-67-followup-5: ITF + ATP/WTA Challenger are the documented
+    match-fixing tiers; FLB buys the favorite, so a thrown favorite is informed
+    adverse selection. Removed from the allowlist AND denylisted (denylist wins).
+    Main-tour KXATPMATCH stays. Net-tradeable must be False for all four."""
+    from src.strategies.flb_config import is_excluded_series
+    for s in ("KXITFMATCH", "KXITFWMATCH",
+              "KXATPCHALLENGERMATCH", "KXWTACHALLENGERMATCH"):
+        t = f"{s}-26JUN07ABCXYZ-ABC"
+        assert is_allowed_series(t) is False, f"{s} must NOT be allowlisted"
+        assert is_excluded_series(t) is True, f"{s} must be denylisted"
+    # The clean top tier is unaffected.
+    assert is_allowed_series("KXATPMATCH-26JUN-ABC") is True
+    assert is_excluded_series("KXATPMATCH-26JUN-ABC") is False
 
 
 def test_audit60_binary_universe_additions_trade():

@@ -142,10 +142,10 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of audit-23.18 (2026-05-13):
 
 - **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq`. Polymarket added as second venue per revised P5.
-- **~57,000 LOC src + 22,000 LOC tests, 1024 tests (all passing, 0 skips) as of audit-67-followup-4** (project-wide subsystem audit: event-loop offload [the real WS root cause], WS gap resync, reconcile/db/state hardening). Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~60s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
+- **~57,000 LOC src + 22,000 LOC tests, 1026 tests (all passing, 0 skips) as of audit-67-followup-5** (sports_model game-start gate + FLB integrity-tennis removed from the allowlist). Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~60s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
 - **Modules** (current optimized config — see `flb_config.py` + `lip_mm_config.py` for tuned constants):
   - **Module 0 lip_mm** — Kalshi-only market maker. Post-at-inside with AS-derived ceiling + skew floor (NOT canonical Avellaneda-Stoikov — see `lip_mm_canonical_form` memory). Cap=15 per market, hard ceiling 2×cap, aggregate 100. **Audit-23.15 EV gates**: two-sided rebate gate (single-sided fills back off to no-rebate score), cross-strike correlation guard (`event_position_fn`), annualized-return gate `MIN_LIP_ANNUALIZED_RETURN_PCT=2%`, realistic `LIP_QUALIFYING_FRACTION=0.65` discount on rebate accrual, hard horizon `MAX_HORIZON_DAYS=45`. Excluded series: sports player props (KXMLBHR/HIT/KS/etc), in-play (KXNHLFIRSTGOAL, KXNBASPREAD), intraday crypto/index, news-driven (KXLLM*, KXALBUMEQUIV), and all daily/weekly/monthly oil+gas (KXAAAGASD/M, KXWTID/M, KXBRENT*).
-  - **Module 5 flb_residual** — favorite-longshot residual; **session-19 canonical form: always BUY the favorite side** (no SELL paths). Tuned: favorite band `[0.75, 0.97]`, longshot `[0.03, 0.25]` (audit-26 widened from [0.78, 0.97] / [0.01, 0.22]), max TTR 30d, Kelly 0.25, edge floor $0.003, min annualized EV 5%, min TTR 60min. Per-ticker cap 12, aggregate 200. **Audit-23.16**: per-Bürgi-band realised win rate tracking via `analytics.flb_band_breakdown` — surfaces band-specific underperformance before aggregate kill criterion trips. **Audit-59: STRUCTURE-based universe ALLOWLIST** (`ALLOWED_SERIES_PREFIXES`) — FLB trades a Kalshi series only if research-backed (binary politics + binary sports MATCH) AND not denylisted; the fix for the audit-58 −$40.64 out-of-scope-universe leak. See Section J + `notes/flb_universe_decision_2026-06-01.md`. **Audit-60/61: allowlist = the research-backed binary universe** (26 prefixes after audit-61's soccer removal) — verified binary head-to-head sports GAME/MATCH winners (KXNCAABBGAME [142 tickers, the big one], KXMLBGAME, KXIIHFGAME, KXNCAASBGAME, KXVBAGAME, KXGBLGAME, KXT20MATCH, KXATPDOUBLES, KXWTADOUBLES, KXCHESSMATCH, KXBOXING) + binary politics (KXHOUSERACE, D-vs-R). Each verified 2-leg-per-event. **Audit-61 REMOVED the 3-way soccer GAME series (KXCONMEBOLLIBGAME + KXINTLFRIENDLYGAME — audit-59 mislabels — and KXISLGAME, an audit-60 add): they are home/away/TIE markets, so a draw settles the "favorite" leg to 0 and the Bürgi binary residual is undefined — the exact multi-outcome leak the allowlist exists to close. Only re-add a soccer series after confirming a draw-free knockout 2-leg structure (`test_three_way_soccer_game_series_not_allowlisted` guards this).** Denylist still wins; KXWTAMATCH stays deliberately excluded. The allowlist is now ALSO applied at the runner watchlist stage (`_build_watchlist._is_flb_eligible`) so discovery slots aren't spent on markets `on_orderbook` would reject. **NOTE the real FLB volume ceiling is the per_module 25% cap on the ~$380 bankroll (~4–5 concurrent events), NOT the allowlist — raise bankroll to scale volume.**
+  - **Module 5 flb_residual** — favorite-longshot residual; **session-19 canonical form: always BUY the favorite side** (no SELL paths). Tuned: favorite band `[0.75, 0.97]`, longshot `[0.03, 0.25]` (audit-26 widened from [0.78, 0.97] / [0.01, 0.22]), max TTR 30d, Kelly 0.25, edge floor $0.003, min annualized EV 5%, min TTR 60min. Per-ticker cap 12, aggregate 200. **Audit-23.16**: per-Bürgi-band realised win rate tracking via `analytics.flb_band_breakdown` — surfaces band-specific underperformance before aggregate kill criterion trips. **Audit-59: STRUCTURE-based universe ALLOWLIST** (`ALLOWED_SERIES_PREFIXES`) — FLB trades a Kalshi series only if research-backed (binary politics + binary sports MATCH) AND not denylisted; the fix for the audit-58 −$40.64 out-of-scope-universe leak. See Section J + `notes/flb_universe_decision_2026-06-01.md`. **Audit-60/61: allowlist = the research-backed binary universe** (26 prefixes after audit-61's soccer removal) — verified binary head-to-head sports GAME/MATCH winners (KXNCAABBGAME [142 tickers, the big one], KXMLBGAME, KXIIHFGAME, KXNCAASBGAME, KXVBAGAME, KXGBLGAME, KXT20MATCH, KXATPDOUBLES, KXWTADOUBLES, KXCHESSMATCH, KXBOXING) + binary politics (KXHOUSERACE, D-vs-R). Each verified 2-leg-per-event. **Audit-61 REMOVED the 3-way soccer GAME series (KXCONMEBOLLIBGAME + KXINTLFRIENDLYGAME — audit-59 mislabels — and KXISLGAME, an audit-60 add): they are home/away/TIE markets, so a draw settles the "favorite" leg to 0 and the Bürgi binary residual is undefined — the exact multi-outcome leak the allowlist exists to close. Only re-add a soccer series after confirming a draw-free knockout 2-leg structure (`test_three_way_soccer_game_series_not_allowlisted` guards this).** Denylist still wins; KXWTAMATCH stays deliberately excluded. The allowlist is now ALSO applied at the runner watchlist stage (`_build_watchlist._is_flb_eligible`) so discovery slots aren't spent on markets `on_orderbook` would reject. **NOTE the real FLB volume ceiling is the per_module 25% cap on the ~$380 bankroll (~4–5 concurrent events), NOT the allowlist — raise bankroll to scale volume.** **Audit-67-followup-5: INTEGRITY-RISK lower-tier tennis (KXITFMATCH, KXITFWMATCH, KXATPCHALLENGERMATCH, KXWTACHALLENGERMATCH) REMOVED from the allowlist AND denylisted (allowlist now 27 prefixes).** These are the documented match-fixing tiers (ITIA); FLB buys the favorite, so a thrown favorite is *informed* adverse selection. Stat-backed: on settled live fills the CLEAN universe (ex these) is +$52.92/96% market-win ($1.96/mkt) vs the integrity tier +$17.60/88% ($0.70/mkt) — the edge is NOT carried by the toxic tier; removal RAISES quality and makes the prove-or-bury verdict trustworthy. Main-tour KXATPMATCH stays (clean top tier, +$17.45/100%). No clean binary head-to-head replacement exists in the universe (NBA/NHL/NFL game-winners aren't listed; everything else is props/multi-outcome/soccer-3-way), and the volume loss is moot at current bankroll (cap binds first).
   - **Module 3 cme_macro REMOVED audit-59** (2026-06-01) — CME-FedWatch-vs-Kalshi FOMC arb. It was a live, forward-test-ungated autonomous order path (dormant only because FOMC is sparse), paper-gated audit-58 and deleted per operator instruction. No shared primitives; FLB untouched.
   - **Module 6 informed_flow_fader REMOVED audit-49** (2026-05-28) — thesis empirically inverted on Kalshi 2024 corpus per session-12; disabled at capital=0 since audit-25; deleted to clear project clutter. The shared retail-flow + sybil primitives (`src/strategies/retail_flow.py` + `src/strategies/iff_config.py`) are preserved for the cross-venue retail-fade module (Module 8) which reuses them.
   - Modules 7/8/9 — cross-venue lead-lag / retail-fade / calibration-residual; enabled=False pending outcome_mappings.yaml population (Stage 2 deferred). **DISABLED audit-25**.
@@ -176,7 +176,7 @@ Python venv lives at `venv/` (Windows). Install deps:
 pip install -r requirements.txt
 ```
 
-Test command: `venv/Scripts/python.exe -m pytest tests/ -q` (1024 tests; ~60s on a typical Windows dev box). pytest is installed in the venv. There is no lint or build step — keep it that way unless ruff catches a real bug class. `conftest.py` redirects `db.DB_PATH` to a per-session tmp file so tests never touch `db/pmq.sqlite`. The `_clean_volatile_tables` autouse fixture truncates ALL tables (enumerated from `sqlite_master`, not a hand-list) between tests so a record_fill in one test doesn't pollute another.
+Test command: `venv/Scripts/python.exe -m pytest tests/ -q` (1026 tests; ~60s on a typical Windows dev box). pytest is installed in the venv. There is no lint or build step — keep it that way unless ruff catches a real bug class. `conftest.py` redirects `db.DB_PATH` to a per-session tmp file so tests never touch `db/pmq.sqlite`. The `_clean_volatile_tables` autouse fixture truncates ALL tables (enumerated from `sqlite_master`, not a hand-list) between tests so a record_fill in one test doesn't pollute another.
 
 `research/datasets/becker/` is a separately-managed third-party project (uv + Make based) with its own `pyproject.toml`, `Makefile`, and `data/` cache. Treat it as a vendored dataset/tool, not part of this project's build. Its commands (`uv sync`, `make setup`, `make index`, `make analyze`) only apply inside that subdirectory.
 
@@ -479,6 +479,45 @@ MM earned $0 actual rebate at $100 bankroll" — not a test, but
 load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
+
+- **audit-67-followup-5 (2026-06-07)** — **Recent-trade correctness check → sports_model
+  game-start gate + FLB integrity-tennis removal.** Operator: "bunch of trades
+  recently, check they're correct + stat summary." **FLB live (real money) was
+  CORRECT** (0 post-allowlist violations, proper NO-favorite convention, $0
+  quadratic maker fees, no dup trade_ids, mode/sim isolation clean). **Two real
+  findings fixed:**
+  - **sports_model (paper) bug FIXED — it was trading 6+ hours INTO settled games
+    on stale pre-game odds** (e.g. bought a NO leg 789× as its price fell $0.47 →
+    $0.02 while the game was being decided → −$1,197 paper / 23% win, contaminating
+    the forward test). The close_time-based TTC floor can't catch this (sports
+    markets close days after the game). FIX: the prefetcher now writes the odds
+    event's `commence` (UTC game start) into probs.json, and
+    `FileModelProbProvider.prob_yes_fresh(pregame_cutoff_minutes=…)` returns the
+    line ONLY while still before game start — `sports_model` passes
+    `SPORTS_MODEL_PREGAME_CUTOFF_MINUTES` (default 0 = stop at first pitch). A
+    record without `commence` is not game-start-gated (back-compat). (Note: the
+    paper-accumulation past cap is a separate, known limitation — off-mode paper
+    fills under a live runner skip the live exposure books by design (audit-56),
+    so caps don't bind paper modules; the game-start gate removes the runaway. CLV
+    and the Brier premise are per-market/per-contract so they're now measurable.)
+  - **FLB allowlist: integrity-risk lower-tier tennis REMOVED** (KXITFMATCH,
+    KXITFWMATCH, KXATPCHALLENGERMATCH, KXWTACHALLENGERMATCH) and denylisted (31→27
+    prefixes). Documented match-fixing tiers (ITIA); FLB buys the favorite → a
+    thrown favorite is informed adverse selection (the fat tail a win-often/
+    lose-big strategy can't absorb, unprovable on a ~25-market sample). STAT: the
+    clean universe is BETTER without them (+$52.92/96% vs +$17.60/88%; Challenger
+    weakest at 82%). Allowlist audit confirmed: every remaining sports series is
+    2-leg binary (no soccer-3-way), and there is NO clean binary head-to-head
+    series we're missing (scan found only props/multi-outcome/soccer). Main-tour
+    KXATPMATCH stays. **flb_residual.py (strategy) byte-identical; only
+    flb_config.py allowlist/denylist data changed; FLB backtest byte-identical
+    (universe-agnostic).** Updated 3 old-policy tests to the new intent + 2 new
+    tests. 1026 green.
+  - **Stat summary at the time:** FLB allowed-universe n≈107, +$70.52, 94%
+    fill-win / 92% market-win, +$0.15/ct, weekly P&L MONOTONICALLY RISING (W20
+    +$10 → W23 +$29) — crossed n≥100 prove-milestone POSITIVE. weather flat
+    (+$0.001/ct, commodity, cut). flb_underconfident n=10 (too small). sports_model
+    contaminated (pre-fix). See `notes/decisions.md`.
 
 - **audit-67-followup-4 (2026-06-06)** — **Project-wide subsystem audit** (same
   rigor as the order-lifecycle pass, applied to every other domain: money math,

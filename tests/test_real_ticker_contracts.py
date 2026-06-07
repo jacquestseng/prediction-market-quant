@@ -80,11 +80,16 @@ REAL_FLB_MUST_EXCLUDE = [
     "KXNBATEAMTOTAL-26MAY30SASOKC-SAS113",
     "KXNBAOVERTIME-26MAY30SASOKC-OT",
     "KXTRUEV-26MAY15-T1266.85",        # spot ladder (audit-25)
+    # audit-67-followup-5: integrity-risk lower-tier tennis (match-fixing
+    # tiers; FLB buys the favorite → informed adverse selection). Removed
+    # from the allowlist AND denylisted.
+    "KXITFMATCH-26MAY27CRAMAR-MAR",
+    "KXATPCHALLENGERMATCH-26MAY21MUKGRA-GRA",
+    "KXWTACHALLENGERMATCH-26JUN07XY-X",
 ]
 # Series FLB legitimately trades (must NOT be excluded).
 REAL_FLB_MUST_ALLOW = [
-    "KXATPMATCH-26MAY27KHATRU-TRU",    # tennis match outright (allowed)
-    "KXITFMATCH-26MAY27CRAMAR-MAR",
+    "KXATPMATCH-26MAY27KHATRU-TRU",    # ATP MAIN-tour match (clean tier, allowed)
     "KXTRUMPMENTION-26MAY27-CRYP",     # mention market (allowed)
 ]
 

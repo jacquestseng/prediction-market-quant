@@ -1049,19 +1049,27 @@ def test_sport_moneyline_reenabled_f15():
     from src.strategies.flb_config import is_excluded_series
     from src.strategies.lip_mm_config import is_lip_excluded
 
-    # NOW eligible (re-enabled in F15)
+    # NOW eligible (re-enabled in F15) — clean game/main-tennis series.
+    # (audit-67-followup-5: the integrity-risk lower-tier tennis
+    # KXATPCHALLENGERMATCH / KXITFMATCH / KXITFWMATCH were later FLB-DENYLISTED
+    # — documented match-fixing tiers — so they're asserted excluded below, not
+    # here. KXWTAMATCH stays merely non-allowlisted, not denylisted.)
     for ticker in [
         "KXNFLGAME-X", "KXNBAGAME-X", "KXNHLGAME-X", "KXMLBGAME-X",
         "KXEPLMATCH-X", "KXMLSMATCH-X",
         "KXNCAAFGAME-X", "KXNCAABGAME-X",
-        "KXATPMATCH-X", "KXATPCHALLENGERMATCH-X",
-        "KXITFMATCH-X", "KXITFWMATCH-X", "KXWTAMATCH-X",
+        "KXATPMATCH-X", "KXWTAMATCH-X",
     ]:
         assert is_excluded_series(ticker) is False, (
-            f"F15: {ticker} should be re-enabled for FLB"
+            f"F15: {ticker} should NOT be FLB-denylisted"
         )
         assert is_lip_excluded(ticker) is False, (
             f"F15: {ticker} should be re-enabled for LIP MM"
+        )
+    # audit-67-followup-5: integrity-risk lower-tier tennis is FLB-denylisted.
+    for ticker in ["KXATPCHALLENGERMATCH-X", "KXITFMATCH-X", "KXITFWMATCH-X"]:
+        assert is_excluded_series(ticker) is True, (
+            f"integrity-tennis {ticker} must be FLB-denylisted"
         )
 
     # STILL excluded (clear empirical or structural evidence)

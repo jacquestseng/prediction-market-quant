@@ -51,10 +51,12 @@ class FileModelProbProvider(ModelProbProvider):
 
     def __init__(self, path: Path = DEFAULT_PROBS_PATH) -> None:
         self._path = Path(path)
-        # ticker -> (p_yes, as_of_iso|None). Two on-disk formats supported:
+        # ticker -> (p_yes, as_of_iso|None, commence_iso|None). On-disk formats:
         #   {ticker: 0.73}                       (bare prob; no freshness)
-        #   {ticker: {"p_yes": 0.73, "as_of": "..."}}  (audit-67 sharp-odds)
-        self._cache: dict[str, tuple[float, Optional[str]]] = {}
+        #   {ticker: {"p_yes": 0.73, "as_of": "...", "commence": "..."}}
+        # commence (audit-67-followup-5) is the game's UTC start, used for the
+        # game-start gate (don't quote a pre-game line in-play).
+        self._cache: dict[str, tuple[float, Optional[str], Optional[str]]] = {}
         self._mtime: Optional[float] = None
 
     def _refresh(self) -> None:
@@ -72,13 +74,13 @@ class FileModelProbProvider(ModelProbProvider):
             # Keep the last good cache rather than going blind on a
             # half-written file; the writer should use atomic rename.
             return
-        out: dict[str, tuple[float, Optional[str]]] = {}
+        out: dict[str, tuple[float, Optional[str], Optional[str]]] = {}
         for k, v in (raw or {}).items():
             try:
                 if isinstance(v, dict):
-                    out[str(k)] = (float(v["p_yes"]), v.get("as_of"))
+                    out[str(k)] = (float(v["p_yes"]), v.get("as_of"), v.get("commence"))
                 else:
-                    out[str(k)] = (float(v), None)
+                    out[str(k)] = (float(v), None, None)
             except (TypeError, ValueError, KeyError):
                 continue
         self._cache = out
@@ -96,22 +98,43 @@ class FileModelProbProvider(ModelProbProvider):
 
     def prob_yes_fresh(
         self, market_ticker: str, *, max_age_seconds: float,
+        pregame_cutoff_minutes: Optional[float] = None,
     ) -> Optional[float]:
         """Audit-67/#18 staleness gate: the prob ONLY if its as_of is within
         ``max_age_seconds``. A bare-prob entry (no as_of) is treated as fresh
         (back-compat for the chess path). A stale or unparseable as_of → None
-        (skip — a stale sharp line mid-game is worse than no line)."""
+        (skip — a stale sharp line mid-game is worse than no line).
+
+        Audit-67-followup-5 GAME-START gate: when ``pregame_cutoff_minutes`` is
+        set AND the record carries a ``commence`` time, the prob is returned ONLY
+        while we are still that many minutes BEFORE the game start (>=0). Once the
+        game has started (or is within the cutoff buffer), return None — a
+        pre-game line is worthless in-play, where the market price tracks the live
+        outcome and our cached line is stale. No commence → no game-start gate
+        (back-compat). This is the real fix for the in-play stale-odds problem
+        that the close_time-based TTC floor can't catch (sports markets close
+        days after the game)."""
         self._refresh()
         rec = self._cache.get(market_ticker)
         if rec is None:
             return None
-        p, as_of = rec
+        p, as_of, commence = rec
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc)
+        # Game-start gate (only when both a cutoff and a commence time exist).
+        if pregame_cutoff_minutes is not None and commence:
+            try:
+                start = datetime.fromisoformat(str(commence).replace("Z", "+00:00"))
+                seconds_to_start = (start - now).total_seconds()
+                if seconds_to_start <= float(pregame_cutoff_minutes) * 60.0:
+                    return None  # game started / too close to start → stale line
+            except (ValueError, AttributeError):
+                return None  # unparseable commence → fail-closed (skip)
         if as_of is None:
             return self._clamped(p)
         try:
-            from datetime import datetime, timezone
             t = datetime.fromisoformat(str(as_of).replace("Z", "+00:00"))
-            age = (datetime.now(timezone.utc) - t).total_seconds()
+            age = (now - t).total_seconds()
         except (ValueError, AttributeError):
             return None
         if age > max_age_seconds:

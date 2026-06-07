@@ -179,6 +179,13 @@ def prefetch_sports_probs(
                     "p_yes": round(p_yes, 4), "as_of": as_of,
                     "league": cfg.kalshi_series, "n_books": fp.n_books,
                     "sharp": fp.sharp_used,
+                    # Audit-67-followup-5: carry the game's UTC start time so the
+                    # strategy can refuse to quote ONCE THE GAME HAS STARTED. The
+                    # de-vigged line is a PRE-GAME fair value; in-play the market
+                    # price tracks the live game state while this cached line
+                    # stays stale, so quoting in-play = buying a collapsing
+                    # longshot vs a settled outcome (the KC −$1k paper case).
+                    "commence": getattr(m, "commence_time", None) or None,
                 }
                 audit.append((now, "kalshi", ticker, cfg.kalshi_series,
                               str(round(p_yes, 4)),
