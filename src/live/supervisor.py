@@ -714,12 +714,15 @@ async def _run_daily_snapshot_block(loop: asyncio.AbstractEventLoop, today: date
                 timeout=60.0,
             )
             # audit-66e/g: prune the append-only price_history (research data
-            # for price-dynamics edges). 7d window — the writer is throttled
-            # to ~5-min snapshots (audit-66g) so 7d of paths is ample and the
-            # table stays bounded (~2M rows vs the 355M/30d unthrottled bloat).
+            # for price-dynamics edges). audit-67-followup-8: tightened 7d -> 5d.
+            # It is the single largest table (~430k rows/day across the broad
+            # universe-sweep), so at 7d it pushed the DB toward ~2 GB. 5 days
+            # still spans the patient minutes-hours-days price-dynamics horizon
+            # the research consumes (shadow_signals are materialized daily and
+            # persisted separately), and caps the firehose ~28% lower.
             await asyncio.wait_for(
                 loop.run_in_executor(
-                    None, lambda: prune_old_price_history(retention_days=7),
+                    None, lambda: prune_old_price_history(retention_days=5),
                 ),
                 timeout=60.0,
             )
@@ -781,20 +784,25 @@ async def _run_daily_snapshot_block(loop: asyncio.AbstractEventLoop, today: date
                     )
                 except Exception:
                     pass
-            # Real warning: USED data exceeds threshold. Prune retention
-            # too generous OR write rate too high. Signals/market_mids
-            # retention dials are the lever (7d each).
-            if used_mb > 100.0:
+            # Real warning: USED data exceeds the steady-state ceiling.
+            # audit-67-followup-8: raised 100 MB -> 2000 MB. The old 100 MB
+            # threshold predated the broad universe-sweep price_history
+            # firehose and fired on EVERY cycle (the DB legitimately holds
+            # >1 GB of in-retention research data). Growth is bounded by the
+            # prune retentions (price_history 5d, market_mids/signals 7d), so
+            # crossing 2 GB now means a prune has genuinely stalled or the
+            # write rate jumped — the only state worth an operator alert.
+            if used_mb > 2000.0:
                 try:
                     alerts.warn(
                         "db_size_growing",
                         f"pmq.sqlite used={used_mb:.1f} MB (file "
-                        f"{file_mb:.1f} MB, freelist {freelist_pct:.0f}%). "
-                        f"Daily housekeeping runs signals(7d), "
-                        f"market_mids(7d), heartbeats(30d), alerts(90d). "
-                        f"Manual fallback if growing: "
-                        f"prune_old_signals(retention_days=3) + "
-                        f"prune_old_market_mids(retention_days=3).",
+                        f"{file_mb:.1f} MB, freelist {freelist_pct:.0f}%) — "
+                        f"above the 2 GB steady-state ceiling. Daily "
+                        f"housekeeping runs price_history(5d), signals(7d), "
+                        f"market_mids(7d), heartbeats(30d), alerts(90d); a "
+                        f"breach means a prune stalled or write rate jumped. "
+                        f"Reclaim with `pmq stop && pmq db-compact && pmq start`.",
                         size_mb=round(used_mb, 1),
                     )
                 except Exception:

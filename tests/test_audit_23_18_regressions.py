@@ -328,6 +328,47 @@ def test_reconcile_positions_treats_orders_only_ticker_as_bot_tracked(
     )
 
 
+def test_reconcile_settled_lag_drift_warns_not_critical(monkeypatch):
+    """audit-67-followup-8: a drift where the VENUE is flat (k==0) but the
+    bot's fill-sum still over-counts is benign settlement-lag (the just-
+    settled position hasn't hit market_resolutions yet). It must fire a
+    WARNING (reconciliation_settlement_lag), NOT a CRITICAL — that's the
+    recurring post-settlement alert noise the operator flagged."""
+    from src.core import reconcile as rec
+
+    # Bot is tracked on the ticker (seed an order so it's bot-known, not
+    # 'manual-only'); the ticker is NOT in market_resolutions yet.
+    _seed_order(
+        client_order_id="pmq-lag-1",
+        kalshi_order_id="kal-lag-1",
+        ticker="KXLAG-1",
+        action="buy", side="yes", qty=7, limit_price="0.20",
+    )
+
+    class _FakeClient:
+        async def get(self, path, params=None):
+            assert path == "/portfolio/positions"
+            return {"market_positions": []}  # venue is FLAT (k==0)
+
+    crit: list[str] = []
+    warned: list[str] = []
+    monkeypatch.setattr("src.live.alerts.critical",
+                        lambda code, msg=None, **kw: crit.append(code))
+    monkeypatch.setattr("src.live.alerts.warn",
+                        lambda code, msg=None, **kw: warned.append(code))
+
+    import asyncio
+    asyncio.run(rec.reconcile_positions(
+        _FakeClient(),
+        bot_positions={"KXLAG-1": -7},  # bot still over-counts a short
+    ))
+
+    assert "reconciliation_settlement_lag" in warned, (
+        f"Expected settlement-lag WARNING, got warned={warned} crit={crit}")
+    assert "reconciliation_position_drift" not in crit, (
+        f"venue-flat over-count must NOT be CRITICAL, got crit={crit}")
+
+
 # ---- 4. Reconcile orders: filled vs cancelled distinction -----------
 
 

@@ -567,17 +567,42 @@ async def reconcile_positions(
     )
 
     if bot_drifts:
-        # Surface up to 5 worst (by absolute drift) in the message.
-        bot_drifts.sort(key=lambda d: -abs(d[3]))
-        sample = ", ".join(
-            f"{t}: K={k} bot={b} (Δ{d:+})" for t, k, b, d in bot_drifts[:5]
-        )
-        alerts.critical(
-            "reconciliation_position_drift",
-            f"{len(bot_drifts)} position mismatches against Kalshi: {sample}",
-            n_drifts=len(bot_drifts),
-            sample=sample,
-        )
+        # Audit-67-followup-8: split severity by venue exposure. A drift
+        # where Kalshi shows a REAL non-zero position differing from the
+        # bot (k != 0) is genuine and money-relevant -> CRITICAL. A drift
+        # where the venue is FLAT (k == 0) but the bot's fill-sum still
+        # over-counts is benign settlement-lag: the just-settled position
+        # hasn't been ingested into market_resolutions yet, so the k==0
+        # suppression above hasn't engaged. The venue carries no exposure
+        # in that case, so it's a WARNING (cuts the recurring post-
+        # settlement CRITICAL noise), not a CRITICAL. It self-heals on the
+        # next settlement ingest.
+        genuine = [d for d in bot_drifts if d[1] != 0]
+        settled_lag = [d for d in bot_drifts if d[1] == 0]
+        if genuine:
+            # Surface up to 5 worst (by absolute drift) in the message.
+            genuine.sort(key=lambda d: -abs(d[3]))
+            sample = ", ".join(
+                f"{t}: K={k} bot={b} (Δ{d:+})" for t, k, b, d in genuine[:5]
+            )
+            alerts.critical(
+                "reconciliation_position_drift",
+                f"{len(genuine)} position mismatches against Kalshi: {sample}",
+                n_drifts=len(genuine),
+                sample=sample,
+            )
+        if settled_lag:
+            settled_lag.sort(key=lambda d: -abs(d[3]))
+            sample_s = ", ".join(
+                f"{t}: K={k} bot={b} (Δ{d:+})" for t, k, b, d in settled_lag[:5]
+            )
+            alerts.warn(
+                "reconciliation_settlement_lag",
+                f"{len(settled_lag)} settled-position over-count(s) "
+                f"(venue flat, pending settlement ingest): {sample_s}",
+                n_drifts=len(settled_lag),
+                sample=sample_s,
+            )
     if manual_only:
         # Info-level log so the operator knows manual positions are
         # being tracked (and not silently ignored). No alert spam.
