@@ -563,6 +563,7 @@ def clv_summary(
     module_id: Optional[str] = None,
     days: int = 30,
     exclude_lip_mm: bool = True,
+    allowed_series_only: bool = False,
 ) -> Optional[dict]:
     """Settlement-based CLV (closing-line value). Per Bürgi/Deng/Whelan
     2026 §4 the canonical edge measure on binary contracts is
@@ -624,7 +625,7 @@ def clv_summary(
         with db.cursor() as c:
             c.execute(
                 f"""SELECT f.fill_price, f.qty, f.action, f.side,
-                           r.settlement_value_cents
+                           f.market_ticker, r.settlement_value_cents
                       FROM fills f
                       JOIN market_resolutions r
                         ON r.market_ticker = f.market_ticker
@@ -637,6 +638,18 @@ def clv_summary(
         return None
     if not rows:
         return None
+    # audit-dash: restrict to the FLB allowlisted universe so this CLV
+    # agrees with `pmq readiness` / the Edge tab / the forward-test gate
+    # (the leak-market full-history was the cross-tab CLV mismatch).
+    _allowed = None
+    if allowed_series_only:
+        try:
+            from src.strategies.flb_config import (
+                is_allowed_series, is_excluded_series,
+            )
+            _allowed = lambda t: bool(t) and is_allowed_series(t) and not is_excluded_series(t)  # noqa: E731
+        except Exception:
+            _allowed = None
     n = 0
     total_qty = 0
     cum_edge = 0.0
@@ -644,6 +657,8 @@ def clv_summary(
     winning_contracts = 0
     for r in rows:
         try:
+            if _allowed is not None and not _allowed(r["market_ticker"]):
+                continue
             fill_px = float(r["fill_price"])
             qty = int(r["qty"])
             action = r["action"]

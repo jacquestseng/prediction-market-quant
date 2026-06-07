@@ -73,6 +73,7 @@ def _page_analyze(query: dict | None = None) -> str:
     # but is always accurate.
     clv_flb = clv_summary(
         module_id="flb_residual", mode=flt_mode, days=flt_days,
+        allowed_series_only=True,   # match readiness/Edge/gate (allowlisted)
     )
     lip_net = lip_net_edge_summary(mode=flt_mode, days=flt_days)
 

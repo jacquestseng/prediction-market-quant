@@ -243,7 +243,8 @@ def _page_now(query: dict | None = None) -> str:
     # (excluding lip_mm) so the operator's at-a-glance number isn't
     # dragged around by maker fills that aren't really directional.
     from src.live.runner import _forward_test_summary as _fwd
-    clv = _clv_summary(mode=flt_mode, days=30, module_id="flb_residual")
+    clv = _clv_summary(mode=flt_mode, days=30, module_id="flb_residual",
+                       allowed_series_only=True)  # allowlisted = matches Edge/readiness
     # Audit-23.13: pass mode through so live view shows live data
     # (not paper). Promotion gate (CLAUDE.md P6.c) is by definition
     # paper-only, but the dashboard widget should reflect whichever

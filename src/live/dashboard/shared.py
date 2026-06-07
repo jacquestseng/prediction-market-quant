@@ -1858,6 +1858,7 @@ def _fmt_pt_short(ts_str: Optional[str]) -> str:
 def _clv_summary(
     *, mode: Optional[str] = None, days: int = 30,
     module_id: Optional[str] = None,
+    allowed_series_only: bool = False,
 ) -> Optional[dict]:
     """CLV (closing-line value) summary across all settled fills.
 
@@ -1887,7 +1888,7 @@ def _clv_summary(
         with db.cursor() as c:
             c.execute(
                 "SELECT f.fill_price, f.qty, f.action, f.side, "
-                "       r.settlement_value_cents "
+                "       f.market_ticker, r.settlement_value_cents "
                 "  FROM fills f "
                 "  JOIN market_resolutions r ON r.market_ticker = f.market_ticker "
                 f"  {where} LIMIT 5000",
@@ -1899,12 +1900,27 @@ def _clv_summary(
     if not rows:
         return None
 
+    # audit-dash: restrict to the FLB allowlisted universe so the headline
+    # CLV matches `pmq readiness` / Edge / the forward-test gate (the
+    # leak-market full-history was the Overview-neg-vs-Edge-pos mismatch).
+    _allowed = None
+    if allowed_series_only:
+        try:
+            from src.strategies.flb_config import (
+                is_allowed_series, is_excluded_series,
+            )
+            _allowed = lambda t: bool(t) and is_allowed_series(t) and not is_excluded_series(t)  # noqa: E731
+        except Exception:
+            _allowed = None
+
     n = 0
     total_qty = 0
     cum_edge_dollars = 0.0
     n_winners = 0
     for r in rows:
         try:
+            if _allowed is not None and not _allowed(r["market_ticker"]):
+                continue
             # Audit-22b P0: CLV must be computed on a single axis.
             # Pre-fix this compared raw fill_price (in side-axis) to
             # settlement_value (always in YES axis), sign-flipping the
@@ -1956,8 +1972,28 @@ def _bankroll_context_subline(mode: str) -> str:
     return "paper notional + realised P&L · sim only"
 
 
-def _daily_pnl_rows_filtered(mode: Optional[str] = None) -> list[dict]:
+# audit-dash: modules excluded from BLENDED P&L aggregates because their
+# settled fills are not a meaningful read of forward-test progress:
+#   • weather_ensemble — DISABLED (audit-66h); its 1,500+ settled paper
+#     fills shouldn't drag a "how are my paper strategies doing" headline.
+#   • sports_model — its paper history is contaminated by the documented
+#     pre-game-gate stale-odds run (−$1,197, audit-67-followup-5); the
+#     game-start gate stops new ones but the old fills poison any blended
+#     total. Per-module detail still shows on Strategies / Edge.
+# Both are PAPER-ONLY (zero live fills) so excluding them is a no-op for
+# the live P&L surfaces. flb_underconfident is kept (small, clean, active).
+_BLENDED_PNL_EXCLUDE = frozenset({"weather_ensemble", "sports_model"})
+
+
+def _daily_pnl_rows_filtered(
+    mode: Optional[str] = None, *, include_all_modules: bool = False,
+) -> list[dict]:
     """Settlement-aware per-(day, module) P&L.
+
+    By default excludes the contaminated/disabled paper modules in
+    `_BLENDED_PNL_EXCLUDE` so blended headline P&L is honest. Pass
+    `include_all_modules=True` for a per-module view that wants every
+    module (e.g. the Strategies/Edge per-module breakdowns).
 
     Audit-9.9: ALWAYS compute on-the-fly from fills + market_resolutions,
     even when mode is unset. Pre-fix the unset-mode path read the
@@ -1998,6 +2034,8 @@ def _daily_pnl_rows_filtered(mode: Optional[str] = None) -> list[dict]:
     for f in fill_rows:
         # Skip unsettled — no realised P&L until the market resolves.
         if f["settlement_value_cents"] is None or f["market_result"] is None:
+            continue
+        if not include_all_modules and f["module_id"] in _BLENDED_PNL_EXCLUDE:
             continue
         try:
             settle_day = (f["settle_ts"] or "")[:10]
@@ -2981,8 +3019,21 @@ def _gate_progress() -> dict:
             # gate pill agrees with `pmq readiness` instead of understating
             # the true forward edge. Display-only; the runner's live gate is
             # protected by its own n>=30 short-circuit.
+            # audit-dash: pass the module's EFFECTIVE mode, not the
+            # paper default. FLB trades LIVE on Kalshi, so the gate must
+            # read its live forward-test (76/30 PASSES) — the paper
+            # default showed 0/30 and contradicted `pmq readiness` +
+            # the Promotion tab.
+            try:
+                from src.core.module_modes import effective_mode_for_module
+                _eff_mode = effective_mode_for_module(
+                    module_id=mid,
+                    venue_default_mode=_per_venue_modes().get("kalshi", "paper"),
+                )
+            except Exception:
+                _eff_mode = _per_venue_modes().get("kalshi", "paper")
             s = _forward_test_summary(
-                venue="kalshi", module_id=mid,
+                venue="kalshi", module_id=mid, mode=_eff_mode,
                 allowed_series_only=(mid == "flb_residual"),
             )
             metric = s.get("metric", "clv")

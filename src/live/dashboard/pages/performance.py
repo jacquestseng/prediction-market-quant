@@ -123,7 +123,8 @@ def _page_performance(query: dict | None = None) -> str:
         )
     clv_flb_card = _clv_card(
         "CLV · flb_residual",
-        _clv_summary(mode=flt_mode or None, days=30, module_id="flb_residual"),
+        _clv_summary(mode=flt_mode or None, days=30, module_id="flb_residual",
+                     allowed_series_only=True),  # allowlisted = matches Edge/readiness
     )
 
     # Audit-23.13 + audit-24 P7: Equity = cash + positions MTM
