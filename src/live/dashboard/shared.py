@@ -671,6 +671,14 @@ tr.detail-row > td { background: var(--bg-2); font-size: 11px; padding: 10px 14p
 .table-filter:focus { outline: none; border-color: var(--accent); }
 /* cap bar wrapper */
 .cap-bar-wrap { margin: 2px 0; }
+/* merged-tab in-page jump nav */
+.section-jump { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 12px; }
+.section-jump .jump-link {
+  font-size: 11px; font-family: var(--font-mono); color: var(--fg-1);
+  padding: 3px 9px; border-radius: 6px; background: var(--bg-1);
+  border: 1px solid var(--border); text-decoration: none; transition: all 120ms;
+}
+.section-jump .jump-link:hover { color: var(--fg-0); border-color: var(--accent); background: var(--accent-soft); }
 """
 
 # Navigation organised into 4 operator-task buckets (session-19
@@ -697,38 +705,25 @@ tr.detail-row > td { background: var(--bg-2); font-size: 11px; padding: 10px 14p
 # /promotion), /params (config-snapshots history is in /system), /
 # kalshi-flb (legacy redirect; use /performance?module=flb_residual),
 # /overview (legacy alias of /now).
+# IA-rework Phase 2: 16 routes → 9 operator-question-first primary tabs.
+# The 4 merges fold overlapping surfaces into one tab each:
+#   Edge       ← performance + analyze + edge   ("is the edge real?")
+#   Strategies ← strategies + promotion/gates   ("running? promote/die?")
+#   Flow       ← fills + funnel                 ("what filled / why not?")
+#   Ops        ← system + alerts + logs         ("is the process healthy?")
+# Old routes stay live as drilldowns / bookmark aliases (router) but
+# leave the top nav. Grouped: MONITOR (capital + edge + safety) | OPERATE
+# (what's running + flow + universe + process).
 _NAV_ITEMS = [
-    ("/overview", "Overview", "trade"),
-    ("/positions", "Positions", "trade"),
-    ("/performance", "Performance", "trade"),
-    ("/risk", "Risk", "trade"),
-    # Phase-3: unified per-venue (Kalshi/PM) + per-mode (paper/live)
-    # separation view. Lives in Trade — "where is my capital, per venue".
-    ("/venues", "Venues", "trade"),
-    ("/fills", "Fills", "diagnose"),
-    ("/funnel", "Funnel", "diagnose"),
-    # Audit-23.16: /analyze — strategy breakdowns (per-band, per-domain,
-    # per-fee-type, per-TTC, CLV vs closing line). Lives in the Diagnose
-    # group because its purpose is forensic edge-attribution, not
-    # day-to-day trading state. See _page_analyze for the data sources.
-    ("/analyze", "Analyze", "diagnose"),
-    # Phase-3: FLB edge-decay + sports-model premise (was CLI-only:
-    # `pmq flb-health` / `pmq sports-premise`). The "is the edge real
-    # and holding?" diagnostic.
-    ("/edge", "Edge", "diagnose"),
-    ("/alerts", "Alerts", "diagnose"),
-    # Audit-50.3: /weather moved OUT of the top nav into the
-    # /strategies drilldown. The dedicated tab cluttered Diagnose;
-    # operators now access the weather drilldown via the prominent
-    # CTA on /strategies. The route stays active for direct linking.
-    ("/markets", "Markets", "configure"),
-    ("/strategies", "Strategies", "configure"),
-    ("/promotion", "Gates", "ops"),
-    ("/system", "System", "ops"),
-    # Phase-3 declutter: /lab (audit-25 A/B simulator for the FLB
-    # lifecycle multiplier + TTR edge floor) moved OUT of the top nav —
-    # it's a niche tuning toy, not a day-to-day operational view. Route
-    # stays active for direct linking (reachable via typed URL).
+    ("/overview", "Pulse", "monitor"),       # command center + GO/WATCH/STOP
+    ("/positions", "Positions", "monitor"),
+    ("/edge", "Edge", "monitor"),            # MERGED: performance+analyze+edge
+    ("/risk", "Risk", "monitor"),
+    ("/venues", "Venues", "monitor"),
+    ("/flow", "Flow", "operate"),            # MERGED: fills+funnel
+    ("/markets", "Markets", "operate"),
+    ("/strategies", "Strategies", "operate"),  # MERGED: strategies+gates
+    ("/ops", "Ops", "operate"),              # MERGED: system+alerts+logs
 ]
 # Audit-23.13: /backtests removed from primary nav (still accessible
 # via direct URL for manual research). The Becker dataset is K-canonical
@@ -1373,7 +1368,7 @@ def _layout(title: str, body_html: str, *, active_path: str = "/overview",
     </main>
     <footer class="mt-12 pt-5 border-t text-xs mono" style="color:var(--fg-2); border-color:var(--border);">
       pmq · build <code>{_BUILD_VERSION}</code> loaded {_BUILD_LOADED_AT}
-      <span class="ml-3">·</span> keyboard: g+(n=overview, o=positions, p=performance, r=risk, f=fills, u=funnel, k=markets, g=strategies, m=gates, s=system) · / focuses search
+      <span class="ml-3">·</span> keyboard: g+(n=pulse, o=positions, e=edge, r=risk, v=venues, f=flow, k=markets, g=strategies, s=ops) · / focuses search
       <span class="ml-3">·</span> <span id="pmq-poll-age">live · 0s</span>
       <br><span class="text-xs" style="color:var(--fg-2); opacity:0.6;">
       CLAUDE.md P1–P6 · all writes gated through src/core/execution.py
@@ -1392,15 +1387,13 @@ def _layout(title: str, body_html: str, *, active_path: str = "/overview",
       if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
       if (e.key === 'g') {{ pending = Date.now(); return; }}
       if (pending && Date.now() - pending < 1500) {{
-        // 4-bucket nav per session-19 reorg.
-        // Trade:    n=now, o=positions, p=performance, r=risk
-        // Diagnose: f=fills, u=funnel, t=trace
-        // Configure: k=markets, g=strategies, b=backtests
-        // Ops:      m=gates(promotion), s=system, a=alerts
-        const map = {{ n: '/now', o: '/positions', p: '/performance', r: '/risk',
-                       f: '/fills', u: '/funnel', t: '/trace',
-                       k: '/markets', g: '/strategies', b: '/backtests',
-                       m: '/promotion', s: '/system', a: '/alerts' }};
+        // IA-rework: 9 primary tabs.
+        // Monitor: n=pulse, o=positions, e=edge, r=risk, v=venues
+        // Operate: f=flow, k=markets, g=strategies, s=ops
+        // t=trace (header search target)
+        const map = {{ n: '/overview', o: '/positions', e: '/edge', r: '/risk',
+                       v: '/venues', f: '/flow', k: '/markets',
+                       g: '/strategies', s: '/ops', t: '/trace' }};
         if (map[e.key]) {{ window.location.href = map[e.key]; }}
         pending = null;
       }}
@@ -1526,6 +1519,47 @@ def _layout(title: str, body_html: str, *, active_path: str = "/overview",
   </script>
 </body>
 </html>"""
+
+
+def _extract_main(full_html: str) -> str:
+    """Pull the inner HTML of <main id="pmq-main"> out of a fully-rendered
+    page. Lets a merged primary tab (IA Phase 2) compose existing page
+    renderers without duplicating their data logic. Strips a leading
+    <h1> (the merged tab supplies its own section headings) and falls
+    back to the whole string if the marker is absent."""
+    marker = '<main id="pmq-main">'
+    i = full_html.find(marker)
+    if i < 0:
+        return full_html
+    i += len(marker)
+    j = full_html.find("</main>", i)
+    inner = (full_html[i:j] if j > 0 else full_html[i:]).strip()
+    if inner.startswith("<h1"):
+        k = inner.find("</h1>")
+        if k > 0:
+            inner = inner[k + len("</h1>"):].lstrip()
+    return inner
+
+
+def _merged_section(title: str, sub: str, body_html: str, *,
+                    anchor: str = "") -> str:
+    """A titled section inside a merged tab (heading + caption + body)."""
+    anchor_attr = f' id="{html.escape(anchor)}"' if anchor else ""
+    sub_html = f' <span class="caption">{html.escape(sub)}</span>' if sub else ""
+    return (
+        f'<div class="section-title" style="margin-top:24px;"{anchor_attr}>'
+        f'{html.escape(title)}{sub_html}</div>{body_html}'
+    )
+
+
+def _section_jump_nav(items: list) -> str:
+    """A thin in-page anchor nav for merged tabs: [(anchor, label), ...].
+    Lets the operator jump between merged sub-sections without scrolling."""
+    links = " ".join(
+        f'<a href="#{html.escape(a)}" class="jump-link">{html.escape(l)}</a>'
+        for a, l in items
+    )
+    return f'<div class="section-jump">{links}</div>'
 
 
 def _mode_subline(mode: str) -> str:

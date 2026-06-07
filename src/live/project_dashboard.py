@@ -29,7 +29,14 @@ from src.live.dashboard.pages.alerts import _page_alerts
 from src.live.dashboard.pages.research import _page_research
 from src.live.dashboard.pages.trace import _page_trace
 from src.live.dashboard.pages.venues import _page_venues
-from src.live.dashboard.pages.edge import _page_edge
+from src.live.dashboard.pages.edge import _page_edge as _page_edge_diag
+# IA-rework Phase 2: the 4 MERGED primary tabs (Edge, Strategies, Flow, Ops).
+from src.live.dashboard.pages.merged import (
+    _page_edge,              # MERGED: performance + analyze + edge
+    _page_strategies_merged,  # MERGED: strategies + gates
+    _page_flow,               # MERGED: fills + funnel
+    _page_ops,                # MERGED: system + alerts + logs
+)
 
 
 # ---- Server --------------------------------------------------------------
@@ -47,31 +54,40 @@ _PARAM_ROUTES: dict[str, Any] = {
 }
 
 _ROUTES = {
-    # Top-nav routes (4 buckets per session-19 reorg).
-    # Audit-23.18 F17: /overview is now the CANONICAL URL for the
-    # Overview landing tab. /now and / are kept as legacy aliases
-    # so old bookmarks + nav links don't break, but the canonical
-    # name in docs + nav is /overview (matches the display label).
+    # ── IA-rework Phase 2: 9 primary tabs (the nav). ──────────────────
+    # /overview is the CANONICAL landing URL; /now and / are legacy
+    # aliases so old bookmarks don't break.
     "/": _page_now,             # default landing
-    "/overview": _page_now,     # CANONICAL
+    "/overview": _page_now,     # CANONICAL (nav label "Pulse")
     "/now": _page_now,          # legacy alias
     "/risk": _page_risk,
-    "/venues": _page_venues,    # Phase-3: unified venue + mode separation
-    "/promotion": _page_promotion,
-    "/system": _page_system,
-    "/strategies": _page_strategies,
-    "/edge": _page_edge,          # Phase-3: FLB decay + sports premise diagnostics
-    "/weather": _page_weather,   # Audit-50.2 weather_ensemble drilldown
+    "/venues": _page_venues,
+    "/markets": _page_markets,
+    # The 4 MERGED primary tabs.
+    "/edge": _page_edge,                    # performance + analyze + edge
+    "/strategies": _page_strategies_merged,  # strategies + gates
+    "/flow": _page_flow,                    # fills + funnel
+    "/ops": _page_ops,                      # system + alerts + logs
+    # ── Drilldowns / off-nav (reachable from inside a tab, the header
+    #    search box, or a typed/bookmarked URL). ───────────────────────
+    "/edge-diagnostics": _page_edge_diag,  # the FLB-decay+premise section alone
+    "/strategies-only": _page_strategies,  # the module control center alone
+    "/weather": _page_weather,   # weather_ensemble drilldown
     "/backtests": _page_backtests,
-    "/lab": _page_lab,           # Audit-25: A/B simulator
-    # Off-nav but still reachable (linked from inside other pages, the
-    # header search bar, or a typed URL):
-    "/alerts": _page_alerts,
-    "/logs": _page_logs,
+    "/lab": _page_lab,           # A/B simulator
     "/research": _page_research,
-    # Legacy back-compat aliases — kept so old bookmarks don't 404:
-    "/killcriteria": _page_promotion,  # kill criteria fold into Gates page
-    "/params": _page_system,            # config-snapshots fold into Ops page
+    # ── Legacy routes — now drilldowns into / aliases of a merged tab.
+    #    Kept live so every old bookmark/deep-link still renders. ───────
+    "/performance": _page_performance,  # → also lives in Edge
+    "/analyze": _page_analyze,          # → also lives in Edge
+    "/fills": _page_fills,              # → also lives in Flow
+    "/funnel": _page_funnel,            # → also lives in Flow
+    "/system": _page_system,            # → also lives in Ops
+    "/alerts": _page_alerts,            # → also lives in Ops
+    "/logs": _page_logs,                # → also lives in Ops
+    "/promotion": _page_strategies_merged,  # Gates folded into Strategies
+    "/killcriteria": _page_strategies_merged,
+    "/params": _page_ops,               # config-snapshots history in Ops
     "/kalshi-flb": lambda: _page_performance_drill("flb_residual"),
 }
 

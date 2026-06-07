@@ -454,3 +454,58 @@ def test_live_bankroll_reads_heartbeat_balance(monkeypatch):
         "If this reads 999999, the dashboard is still consulting "
         "the env override instead of the API balance."
     )
+
+
+# ---- IA-rework Phase 2: nav merge + cross-tab consistency ---------------
+
+
+def test_nav_has_nine_primary_tabs():
+    """The IA rework collapses 16 routes to 9 operator-question-first
+    primary tabs. Guard the exact set so a future edit can't silently
+    re-bloat the nav or drop a tab."""
+    from src.live.dashboard.shared import _NAV_ITEMS
+    paths = [p for p, _l, _g in _NAV_ITEMS]
+    assert paths == [
+        "/overview", "/positions", "/edge", "/risk", "/venues",
+        "/flow", "/markets", "/strategies", "/ops",
+    ], f"nav drifted: {paths}"
+
+
+def test_merged_tabs_compose_their_constituents():
+    """Each merged primary tab must carry every constituent section
+    (anchors) + the in-page jump nav — i.e. the merge is lossless, not a
+    silent drop of a sub-view."""
+    edge = _dispatch("/edge")
+    for anchor in ("edge-perf", "edge-decay", "edge-attr"):
+        assert f'id="{anchor}"' in edge, f"/edge missing section {anchor}"
+    assert "section-jump" in edge
+
+    flow = _dispatch("/flow")
+    assert 'id="flow-fills"' in flow and 'id="flow-funnel"' in flow
+
+    ops = _dispatch("/ops")
+    for anchor in ("ops-system", "ops-alerts", "ops-logs"):
+        assert f'id="{anchor}"' in ops, f"/ops missing section {anchor}"
+
+    strat = _dispatch("/strategies")
+    assert 'id="strat-modules"' in strat and 'id="strat-gates"' in strat
+
+
+def test_legacy_routes_still_render_after_merge():
+    """Old bookmarks/deep-links must keep working post-merge (they become
+    drilldowns / aliases of a merged tab, never 404s)."""
+    for path in ("/performance", "/analyze", "/fills", "/funnel",
+                 "/system", "/alerts", "/logs", "/promotion", "/now"):
+        html = _dispatch(path)
+        assert "<html" in html.lower(), f"legacy route {path} did not render"
+
+
+def test_forward_test_gate_token_consistent_across_tabs():
+    """One source of truth per metric: the FLB forward-test gate fraction
+    is computed by a single shared helper, so wherever it surfaces it must
+    read identically. Pin the helper's value is stable across calls (the
+    regression that would let two tabs disagree is a per-page recompute)."""
+    from src.live.dashboard.shared import _gate_progress
+    a = _gate_progress()
+    b = _gate_progress()
+    assert a == b, "gate-progress helper is not deterministic/state-free"

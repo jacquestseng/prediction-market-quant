@@ -50,7 +50,13 @@ def test_every_route_renders_non_empty_html(path):
 
 
 def test_route_table_covers_nav_buckets():
-    """Guard: the canonical landing + the headline nav tabs are wired."""
-    for path in ("/overview", "/strategies", "/positions", "/system",
-                 "/weather", "/analyze"):
-        assert path in dash._ROUTES or path in dash._PARAM_ROUTES
+    """Guard: the canonical landing + the 9 primary nav tabs + key
+    drilldowns/legacy aliases are all wired."""
+    for path in (
+        # 9 primary tabs (IA-rework)
+        "/overview", "/positions", "/edge", "/risk", "/venues",
+        "/flow", "/markets", "/strategies", "/ops",
+        # drilldowns + legacy aliases that must keep resolving
+        "/weather", "/analyze", "/performance", "/system", "/promotion",
+    ):
+        assert path in dash._ROUTES or path in dash._PARAM_ROUTES, path
