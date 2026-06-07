@@ -731,6 +731,12 @@ EXCLUDED_SERIES_PREFIXES = (
     "KXATPCHALLENGERMATCH",  # ATP Challenger match winner — fixing tier
     "KXWTACHALLENGERMATCH",  # WTA Challenger match winner — fixing tier
     # ----------------------------------------------------------------
+    # Audit-67-followup-8: KXBOXING removed from the allowlist + denylisted.
+    # Combat-sport consistency (UFC/MMA/Bellator below are already excluded):
+    # the FLB favorite premise is weak/fat-tailed in single-KO sports + boxing
+    # has documented judging/integrity issues. See the allowlist note above.
+    "KXBOXING",              # boxing bout winner — combat-sport (weak favorite premise)
+    # ----------------------------------------------------------------
     # Audit-22b P0: sports player props and in-play sports markets.
     # These violate Bürgi's mean-reversion-on-favorites assumption:
     # the YES probability is dominated by single-event variance (one
@@ -1288,9 +1294,21 @@ ALLOWED_SERIES_PREFIXES: tuple[str, ...] = (
     "KXWTADOUBLES",         # [binary] WTA tennis doubles match winner
     "KXCHESSMATCH",         # [binary] chess match winner (2-player; structure-
                             # clean binary, niche — watch the band breakdown)
-    "KXBOXING",             # [binary] boxing bout winner (combat head-to-head;
-                            # higher upset variance than tennis — per-event cap
-                            # bounds the tail). NOT UFC method/round props.
+    # --- audit-67-followup-8 REMOVED KXBOXING (combat-sport consistency).
+    #     THESIS, not P&L: the FLB favorite-longshot edge requires the
+    #     favorite to be genuinely UNDER-priced (win MORE than the implied
+    #     prob). Combat sports break that premise — a single punch/KO ends
+    #     the bout, so even a dominant favorite has a much lower + noisier
+    #     true win prob than a tennis #1 or an MLB team, AND boxing carries
+    #     documented judging/integrity issues. That is exactly why UFC/MMA/
+    #     Bellator are already denylisted (KXUFCFIGHT, KXMMAFIGHT, KXBELLATOR
+    #     + the UFC prop families). Keeping KXBOXING IN was the lone
+    #     combat-sport inconsistency. Removed on the thesis (weak/fat-tailed
+    #     favorite premise + integrity), consistent with the rest of the
+    #     combat-sport exclusions. (Corroborating but NOT the reason: on the
+    #     live sample boxing favorites won just 3-of-9 fills / 33% — a
+    #     thesis-violation signature, not mere variance — but the decision
+    #     rests on structure, not the small sample.) Also denylisted below.
     # --- audit-66: extend the PROVEN maker-NO favorite-longshot harvest into
     #     more BINARY World/Media/politics event markets. These are the
     #     structural siblings of the proven winners (KXTRUMPMENTION +$3.50/16-0,

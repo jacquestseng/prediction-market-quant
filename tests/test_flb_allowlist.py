@@ -141,11 +141,22 @@ def test_audit60_binary_universe_additions_trade():
         "KXATPDOUBLES-26MAY26ABC-FUC",       # ATP doubles match winner
         "KXWTADOUBLES-26MAY26ABC-XYZ",       # WTA doubles match winner
         "KXCHESSMATCH-26JUN02AFIRGDOM-AFIR",  # chess match winner
-        "KXBOXING-26MAY29RAMIREVOKHID-RAMIRE",  # boxing bout winner
     ]
     for t in adds:
         assert is_allowed_series(t) is True, f"{t} must be allowlisted"
         assert is_excluded_series(t) is False, f"{t} must not be denylisted"
+
+
+def test_boxing_excluded_combat_sport_consistency():
+    """audit-67-followup-8: KXBOXING removed from the allowlist + denylisted
+    on the THESIS (combat-sport weak/fat-tailed favorite premise + integrity),
+    consistent with the already-excluded UFC/MMA/Bellator. NOT a P&L decision."""
+    t = "KXBOXING-26MAY29RAMIREVOKHID-RAMIRE"
+    assert is_allowed_series(t) is False, "boxing must NOT be allowlisted"
+    assert is_excluded_series(t) is True, "boxing must be denylisted (combat sport)"
+    # consistency: the other combat sports are also excluded
+    for combat in ("KXUFCFIGHT-26-X", "KXMMAFIGHT-26-X", "KXBELLATOR-26-X"):
+        assert is_excluded_series(combat) is True, f"{combat} should be excluded"
 
 
 def test_audit60_lookalikes_stay_blocked():
