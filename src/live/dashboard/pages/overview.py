@@ -49,7 +49,11 @@ def _page_now(query: dict | None = None) -> str:
     today_pnl_by_mod = _today_pnl_by_module(mode=flt_mode)
     today_pnl_active = sum(today_pnl_by_mod.values())
     wtd_active, mtd_active = _wtd_mtd_pnl(mode=flt_mode)
-    open_exposure, n_open = _open_exposure_dollars()
+    # Mode-scope the resting-order exposure to match the rest of this
+    # (single-mode) page. Safe today (paper Kalshi orders carry no
+    # kalshi_order_id) but prevents a PM-live resting order from being
+    # counted into this mode-scoped card once POLYMARKET_MODE=live.
+    open_exposure, n_open = _open_exposure_dollars(mode=flt_mode)
     counters = _pipeline_counters()
 
     if hb is not None:
