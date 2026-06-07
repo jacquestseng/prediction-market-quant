@@ -40,6 +40,61 @@ def _page_markets(query: dict | None = None) -> str:
     return _layout("Markets", body, active_path="/markets", refresh_seconds=30)
 
 
+def _flb_universe_coverage_html(mid_rows: list) -> str:
+    """IA Phase 6 (§3.8): per-allowlisted-series coverage — how many of the
+    research-backed binary FLB series currently have live mids vs are
+    dormant. Directly answers 'is FLB seeing its whole universe' after the
+    audit-67-followup-6 series-probe fix. Dormant is often benign (no game
+    today), so it reads neutral, not red.
+
+    Computed from the already-loaded watchlist rows (NOT a fresh scan —
+    market_mids holds ~430k swept-universe tickers/hr so a DISTINCT scan
+    cost ~6s; the in-memory tracked set is the right scope anyway)."""
+    try:
+        from src.strategies.flb_config import ALLOWED_SERIES_PREFIXES
+    except Exception:
+        return ""
+    tickers = []
+    for r in (mid_rows or []):
+        try:
+            tickers.append(r["market_ticker"])
+        except (KeyError, IndexError, TypeError):
+            continue
+    prefixes = sorted(ALLOWED_SERIES_PREFIXES, key=len, reverse=True)
+    counts = {p: 0 for p in ALLOWED_SERIES_PREFIXES}
+    for t in tickers:
+        for p in prefixes:  # longest-prefix-first so KX..GAME vs KX.. don't clash
+            if t.startswith(p):
+                counts[p] += 1
+                break
+    n_series = len(ALLOWED_SERIES_PREFIXES)
+    n_visible = sum(1 for v in counts.values() if v > 0)
+    n_markets = sum(counts.values())
+    tiles = []
+    for p in sorted(ALLOWED_SERIES_PREFIXES):
+        cnt = counts[p]
+        tone = "good" if cnt else ""
+        tiles.append(
+            f'<div class="series-tile {tone}">'
+            f'<div class="st-name" title="{html.escape(p)}">{html.escape(p)}</div>'
+            f'<div class="st-val {tone}">{cnt}</div>'
+            f'<div class="st-sub">{"visible" if cnt else "dormant"}</div></div>'
+        )
+    strip = _kpi_strip([
+        _stat("FLB series visible", f"{n_visible} / {n_series}",
+              sub="allowlisted prefixes in the live watchlist",
+              tone=("good" if n_visible >= 3 else "warn")),
+        _stat("Markets tracked", str(n_markets),
+              sub="watchlist mids on allowlisted series"),
+    ], cols=4)
+    return (
+        '<div class="section-title">FLB universe coverage '
+        '<span class="caption">allowlisted series in the live watchlist '
+        'vs dormant — dormant is usually just "no game today"</span></div>'
+        + strip + '<div class="tile-grid">' + "".join(tiles) + "</div>"
+    )
+
+
 def _markets_watchlist_html(venue_filter: str = "") -> str:
     """Live watchlist with mid prices + freshness + venue split.
 
@@ -137,6 +192,12 @@ def _markets_watchlist_html(venue_filter: str = "") -> str:
                     sub="per venue")
         + '</div>'
     )
+
+    # IA Phase 6: FLB universe coverage — is the bot seeing its whole
+    # allowlisted universe? (audit-67-followup-6 made the runner probe every
+    # allowlisted series directly, volume-rank-independent.) Computed from
+    # the watchlist rows already loaded above — no extra DB scan.
+    out += _flb_universe_coverage_html(mid_rows)
 
     # Operator hint — most markets in the universe are "wide" by nature;
     # tell them how to act on the liquid count.
