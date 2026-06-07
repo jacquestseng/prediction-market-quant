@@ -4377,18 +4377,40 @@ class Runner:
         calibrator can re-fit .US priors once ≥30 days accumulate.
         Persisting BEFORE the strategy callbacks so a strategy crash
         doesn't drop the trade record."""
-        ticker = msg.get("market_slug") or msg.get("slug") or msg.get("market_ticker") or ""
+        # audit-67-followup-9: PM.US trade messages are camelCase + nested —
+        #   {marketSlug, price:{value}, quantity:{value}, tradeTime,
+        #    taker:{side, outcomeSide}, ...}
+        # The old snake_case reads (market_slug / size / taker_side) returned
+        # empty, so pm_trades stored a BLANK slug + size=0 AND
+        # self._markets.get("") was None → the trade never reached the paper-
+        # fill simulator (the reason PM had 0 forward-test fills despite a
+        # live trade firehose). Extract the real fields.
+        def _pmval(v):
+            return v.get("value") if isinstance(v, dict) else v
+        ticker = (msg.get("marketSlug") or msg.get("market_slug")
+                  or msg.get("slug") or msg.get("market_ticker") or "")
+        trade_px = _pmval(msg.get("price")) or msg.get("yes_price") or "0"
+        trade_sz = (_pmval(msg.get("quantity")) or _pmval(msg.get("size"))
+                    or msg.get("count") or "0")
+        _taker = msg.get("taker") if isinstance(msg.get("taker"), dict) else {}
+        _outcome = str(_taker.get("outcomeSide") or "").upper()
+        taker_side = ("yes" if "YES" in _outcome else
+                      "no" if "NO" in _outcome else
+                      (msg.get("taker_side") or "yes"))
+        trade_ts = (msg.get("tradeTime") or msg.get("ts")
+                    or msg.get("created_time")
+                    or datetime.now(timezone.utc).isoformat())
         # Persist to pm_trades regardless of whether the ticker is in
         # our active watchlist — the firehose may include broadcast
         # markets we want for later analysis.
         try:
             db.insert_pm_trade(
-                ts=str(msg.get("ts") or msg.get("created_time") or datetime.now(timezone.utc).isoformat()),
+                ts=str(trade_ts),
                 market_slug=ticker,
                 outcome_id=msg.get("outcome_id"),
-                price=str(msg.get("price") or msg.get("yes_price") or "0"),
-                size=str(msg.get("size") or msg.get("count") or "0"),
-                taker_side=msg.get("taker_side"),
+                price=str(trade_px),
+                size=str(trade_sz),
+                taker_side=taker_side,
                 raw=msg,
             )
             # Audit-23.13: PM SE inflator on the Bayesian calibrator
@@ -4414,6 +4436,68 @@ class Runner:
         except Exception:
             logger.exception("pm_trade_persist_failed", extra={"ticker": ticker})
         self._n_public_trades_last_60s += 1
+
+        # audit-67-followup-9: route the PM public trade to the paper-fill
+        # SIMULATOR so resting PM maker quotes actually fill — this is what
+        # makes PM forward-test (it was entirely missing on the PM path;
+        # Kalshi's _on_trade has it). PM is paper (POLYMARKET_MODE=paper).
+        # PM-scoped fill processing mirrors the Kalshi block minus the
+        # Kalshi-only LIP-shadow bookkeeping (PM has no LIP).
+        if ticker and str(trade_px) not in ("", "0", "None"):
+            try:
+                _pm_fills = self.execution.on_public_trade(
+                    ticker=ticker, price_str=str(trade_px),
+                    size_str=str(trade_sz), taker_side=str(taker_side),
+                )
+            except Exception:
+                logger.exception(
+                    "pm_paper_fill_resolution_failed", extra={"ticker": ticker})
+                _pm_fills = []
+            for _f, _mod in _pm_fills:
+                self._n_fills_last_60s += 1
+                _m = self._markets.get(ticker)
+                _fill_venue = (getattr(_f, "venue", None)
+                               or getattr(_m, "venue", "polymarket")
+                               or "polymarket")
+                _mid = self.risk._latest_mid.get((_fill_venue, ticker))
+                if _mid is None:
+                    _mid = ((Decimal("1") - _f.fill_price)
+                            if _f.side == "no" else _f.fill_price)
+                if _m is not None:
+                    try:
+                        self.risk.record_fill(
+                            fill=_f, market=_m, module_id=_mod, mid_at_fill=_mid)
+                    except Exception:
+                        logger.exception(
+                            "pm_paper_record_fill_failed", extra={"ticker": ticker})
+                try:
+                    from src.core.module_modes import (
+                        effective_mode_for_module as _eff_mode,
+                    )
+                    _fmode = _eff_mode(
+                        module_id=_mod,
+                        venue_default_mode=str(self.settings.polymarket_mode),
+                    )
+                except Exception:
+                    _fmode = "paper"
+                try:
+                    db.insert_fill(
+                        fill=_f, mode=_fmode, module_id=_mod,
+                        fee_type=(getattr(_m, "fee_type", None) or "polymarket")
+                        if _m is not None else "polymarket",
+                        event_ticker=getattr(_m, "event_ticker", None)
+                        if _m is not None else None,
+                    )
+                except Exception:
+                    logger.warning(
+                        "pm_paper_fill_persist_failed", extra={"ticker": ticker})
+                if _f.client_order_id:
+                    try:
+                        db.update_order_status(
+                            client_order_id=_f.client_order_id, status="filled")
+                    except Exception:
+                        pass
+
         market = self._markets.get(ticker)
         if market is None:
             return
@@ -4422,8 +4506,8 @@ class Runner:
         # 'size' rather than Kalshi's 'yes_price_dollars' + 'count_fp'.
         norm = dict(msg)
         norm.setdefault("market_ticker", ticker)
-        norm.setdefault("yes_price_dollars", msg.get("price"))
-        norm.setdefault("count_fp", msg.get("size"))
+        norm.setdefault("yes_price_dollars", str(trade_px))
+        norm.setdefault("count_fp", str(trade_sz))
         for s in self.strategies:
             try:
                 sigs = await s.on_trade(norm, market)
