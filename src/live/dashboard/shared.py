@@ -1486,6 +1486,56 @@ def _layout(title: str, body_html: str, *, active_path: str = "/overview",
       el.textContent = 'live · ' + age + 's since last update';
     }}
     setInterval(updatePollAge, 500);
+    function captureUIState() {{
+      var open = [];
+      document.querySelectorAll('details.collapse-section[open]').forEach(function(d){{
+        if (d.id) open.push(d.id);
+      }});
+      var sorts = [];
+      document.querySelectorAll('table.sortable').forEach(function(t){{
+        if (!t.id) return;
+        var th = t.querySelector('thead th.sort-asc, thead th.sort-desc');
+        if (th) {{
+          var idx = Array.prototype.indexOf.call(th.parentNode.children, th);
+          sorts.push({{ id: t.id, idx: idx, dir: th.classList.contains('sort-asc') ? 'asc' : 'desc' }});
+        }}
+      }});
+      var expanded = [];
+      document.querySelectorAll('tr.expandable.expanded').forEach(function(tr){{
+        expanded.push(tr.textContent.replace(/\\s+/g, ' ').trim().slice(0, 80));
+      }});
+      return {{ open: open, sorts: sorts, expanded: expanded }};
+    }}
+    function restoreUIState(st) {{
+      if (!st) return;
+      st.open.forEach(function(id){{
+        var d = document.getElementById(id);
+        if (d && d.tagName === 'DETAILS' && !d.open) d.open = true;  // fires toggle → lazy refetch
+      }});
+      st.expanded.forEach(function(key){{
+        var rows = document.querySelectorAll('tr.expandable');
+        for (var i = 0; i < rows.length; i++) {{
+          var tr = rows[i];
+          if (tr.classList.contains('expanded')) continue;
+          if (tr.textContent.replace(/\\s+/g, ' ').trim().slice(0, 80) === key) {{
+            var d = tr.nextElementSibling;
+            if (d && d.classList.contains('detail-row')) {{ d.hidden = false; tr.classList.add('expanded'); }}
+            break;
+          }}
+        }}
+      }});
+      st.sorts.forEach(function(s){{
+        var t = document.getElementById(s.id);
+        if (!t || !t.tHead || !t.tHead.rows[0]) return;
+        var th = t.tHead.rows[0].children[s.idx];
+        if (!th || !th.getAttribute('data-sort')) return;
+        // sortTable() flips based on current class → set the OPPOSITE so a
+        // synthetic click lands on the saved direction.
+        th.classList.remove('sort-asc', 'sort-desc');
+        th.classList.add(s.dir === 'asc' ? 'sort-desc' : 'sort-asc');
+        th.click();
+      }});
+    }}
     async function tick() {{
       if (inFlight || paused) return;
       inFlight = true;
@@ -1497,6 +1547,10 @@ def _layout(title: str, body_html: str, *, active_path: str = "/overview",
         if (!r.ok) throw new Error('http ' + r.status);
         const text = await r.text();
         const doc = new DOMParser().parseFromString(text, 'text/html');
+        // IA Phase 7: preserve interactive state across the region swap so
+        // expanded ladders, open collapsibles, and applied table sorts don't
+        // reset on every 5s poll.
+        const uiState = captureUIState();
         preserveFocus(() => {{
           for (const id of SWAP_IDS) {{
             const fresh = doc.getElementById(id);
@@ -1507,6 +1561,7 @@ def _layout(title: str, body_html: str, *, active_path: str = "/overview",
             }}
           }}
         }});
+        restoreUIState(uiState);
         pulseLive();
         lastSuccess = Date.now();
         consecutiveFailures = 0;
