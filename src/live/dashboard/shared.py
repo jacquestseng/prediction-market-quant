@@ -113,45 +113,49 @@ _BUILD_LOADED_AT = _now_pt_str()
 # so the file stays small.
 _CUSTOM_CSS = """
 :root {
-  /* ── Phase-2 redesign (modern fintech, refined). Deep-ink surfaces,
-     one confident azure accent, a premium gold for milestones, and a
-     stable venue/mode identity system. Token NAMES are unchanged so the
-     whole component layer re-skins from here. ── */
-  --bg-0: #090b11; --bg-1: #0f131c; --bg-2: #161b27; --bg-3: #212838;
-  --fg-0: #eef1f7; --fg-1: #aeb7c8; --fg-2: #818ca3; --fg-3: #5b6678;
-  --accent: #5b9dff; --accent-2: #3f7fde;     /* mono-azure depth, not blue→purple */
-  --accent-soft: rgba(91,157,255,0.13);
-  --gold: #d8b878; --gold-soft: rgba(216,184,120,0.12);
-  --good: #3fcf8e; --warn: #e3b341; --bad: #f0685f;
-  --good-soft: rgba(63,207,142,0.11); --bad-soft: rgba(240,104,95,0.13);
-  --border: #1e2530; --border-strong: #2c3547;
-  /* venue identity — Kalshi azure, Polymarket teal (distinct, not purple) */
-  --kalshi: #5b9dff; --polymarket: #2dd4bf;
-  /* mode identity — paper cool/azure, live warm/red */
-  --paper: #5b9dff; --live: #f0685f;
-  --font-display: 'Bricolage Grotesque', 'Hanken Grotesk', sans-serif;
-  --font-ui: 'Hanken Grotesk', -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  /* ── Overhaul: professional slate system. ONE sky accent; saturated
+     colour reserved for semantic P&L only (no gold, no glows, no display
+     serif). Surface elevation via lighter fills, not shadows. Token NAMES
+     unchanged so the whole component layer re-skins from here. ── */
+  --bg-0: #0b0e15;   /* app base (deep slate, not pure black) */
+  --bg-1: #131825;   /* surface / cards */
+  --bg-2: #1b2230;   /* raised / table header / inputs */
+  --bg-3: #273041;   /* hover / elevated */
+  --fg-0: #e9edf4;   /* primary text (not pure white) */
+  --fg-1: #9aa6ba;   /* secondary */
+  --fg-2: #6a7689;   /* muted labels / axis */
+  --fg-3: #4a5468;   /* faint */
+  --accent: #38bdf8; --accent-2: #0ea5e0;     /* the ONE accent (sky) */
+  --accent-soft: rgba(56,189,248,0.12);
+  --gold: #38bdf8; --gold-soft: rgba(56,189,248,0.12);  /* legacy alias → accent */
+  --good: #4ade80; --warn: #fbbf24; --bad: #f87171;     /* P&L semantics (text-on-dark) */
+  --good-soft: rgba(74,222,128,0.12); --bad-soft: rgba(248,113,113,0.13);
+  --border: #222a39; --border-strong: #313c50;
+  /* venue identity — Kalshi sky, Polymarket violet (distinct from P&L) */
+  --kalshi: #38bdf8; --polymarket: #a78bfa;
+  /* mode identity — paper cool/sky, live warm/red */
+  --paper: #38bdf8; --live: #f87171;
+  --font-display: 'Geist', -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-ui: 'Geist', -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, "SF Mono", Menlo, monospace;
   --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px;
-  --space-5: 24px; --radius: 12px; --radius-sm: 8px;
-  --shadow-sm: 0 1px 2px 0 rgba(0,0,0,0.35);
-  --shadow-md: 0 8px 24px -8px rgba(0,0,0,0.55);
-  --shadow-glow: 0 0 28px -10px rgba(91,157,255,0.45);
+  --space-5: 22px; --radius: 9px; --radius-sm: 6px;
+  --shadow-sm: 0 1px 2px 0 rgba(0,0,0,0.30);
+  --shadow-md: 0 6px 18px -8px rgba(0,0,0,0.5);
+  --shadow-glow: none;
 }
 * { box-sizing: border-box; }
 html { background: var(--bg-0); }
 html, body { color: var(--fg-0); margin: 0; padding: 0; }
-/* Atmospheric depth — faint twin radial washes (fixed, so they don't
-   scroll) over the deep-ink base so the page reads as a crafted surface,
-   not a flat fill. */
+/* One very faint top wash for depth — restrained (no "everything glows"). */
 body {
   background:
-    radial-gradient(1100px 600px at 12% -8%, rgba(91,157,255,0.06), transparent 60%),
-    radial-gradient(900px 520px at 100% 0%, rgba(45,212,191,0.05), transparent 55%),
+    radial-gradient(1200px 520px at 50% -10%, rgba(56,189,248,0.04), transparent 60%),
     var(--bg-0);
   background-attachment: fixed;
   font-family: var(--font-ui);
-  letter-spacing: -0.004em;
+  font-size: 13px;
+  letter-spacing: -0.003em;
   -webkit-font-smoothing: antialiased;
 }
 h1, h2, h3, .brand, .kpi-value, .section-title, .hero-num {
@@ -169,20 +173,19 @@ h1, h2, h3, .brand, .kpi-value, .section-title, .hero-num {
   backdrop-filter: blur(16px) saturate(1.3);
   -webkit-backdrop-filter: blur(16px) saturate(1.3);
   border-bottom: 1px solid var(--border);
-  padding: 11px 24px;
+  padding: 9px 24px;
 }
-.app-header-inner { display: flex; align-items: center; gap: 16px; max-width: 1500px; margin: 0 auto; }
+.app-header-inner { display: flex; align-items: center; gap: 14px; max-width: 1560px; margin: 0 auto; }
 .brand {
-  font-size: 19px; font-weight: 800; letter-spacing: -0.03em;
-  display: inline-flex; align-items: center; gap: 9px; color: var(--fg-0);
+  font-size: 16px; font-weight: 700; letter-spacing: -0.02em;
+  display: inline-flex; align-items: center; gap: 8px; color: var(--fg-0);
 }
-/* gold square mark — premium quant-desk identity flourish */
+/* small accent mark — clean, no glow */
 .brand::before {
-  content: ""; width: 16px; height: 16px; border-radius: 5px; flex: none;
-  background: linear-gradient(150deg, var(--gold), #b8924e);
-  box-shadow: 0 0 0 1px rgba(216,184,120,0.35), 0 2px 8px -2px rgba(216,184,120,0.5);
+  content: ""; width: 11px; height: 11px; border-radius: 3px; flex: none;
+  background: var(--accent);
 }
-.brand-tag { color: var(--fg-2); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.1em; font-weight: 600; font-family: var(--font-mono); }
+.brand-tag { color: var(--fg-2); font-size: 10px; text-transform: uppercase; letter-spacing: 0.09em; font-weight: 600; font-family: var(--font-mono); }
 /* Health beacon */
 .health-beacon {
   display: inline-flex; align-items: center; gap: 6px;
@@ -219,27 +222,25 @@ h1, h2, h3, .brand, .kpi-value, .section-title, .hero-num {
 .surface-elev { background: linear-gradient(180deg, var(--bg-1), #0d111a); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow-md); }
 /* Nav */
 .nav-bar {
-  background: var(--bg-1); border: 1px solid var(--border); border-radius: 12px;
-  display: flex; flex-wrap: wrap; gap: 2px; padding: 5px;
-  box-shadow: var(--shadow-sm);
+  background: var(--bg-1); border: 1px solid var(--border); border-radius: 10px;
+  display: flex; flex-wrap: wrap; gap: 1px; padding: 4px;
 }
 .nav-bar a {
-  padding: 8px 14px; border-radius: 8px; font-size: 13px; font-weight: 600;
+  padding: 6px 11px; border-radius: 7px; font-size: 12.5px; font-weight: 500;
   letter-spacing: -0.005em; position: relative;
-  color: var(--fg-1); transition: all 140ms; text-decoration: none;
+  color: var(--fg-1); transition: background 120ms, color 120ms; text-decoration: none;
 }
 .nav-bar a:hover { background: var(--bg-2); color: var(--fg-0); text-decoration: none; }
 .nav-bar a.active {
   background: var(--accent-soft);
-  color: #cfe2ff;
-  box-shadow: inset 0 0 0 1px rgba(91,157,255,0.30);
+  color: #bfe4fb; font-weight: 600;
 }
 /* active-tab underline accent — a crisp signal mark rather than a glow */
 .nav-bar a.active::after {
-  content: ""; position: absolute; left: 12px; right: 12px; bottom: 3px;
+  content: ""; position: absolute; left: 11px; right: 11px; bottom: 2px;
   height: 2px; border-radius: 2px; background: var(--accent);
 }
-.nav-bar .nav-divider { width: 1px; background: var(--border); margin: 6px 6px; }
+.nav-bar .nav-divider { width: 1px; background: var(--border); margin: 5px 5px; }
 .nav-bar .nav-group { display: contents; }
 /* Global filter bar (session-14) */
 .filter-bar {
@@ -252,57 +253,50 @@ h1, h2, h3, .brand, .kpi-value, .section-title, .hero-num {
   cursor: pointer;
 }
 .filter-select:hover { border-color: var(--accent); }
-.filter-select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px rgba(95,179,255,0.2); }
-/* Tables (session-17 polish — sticky header, sharper hover, more breathing room) */
+.filter-select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px rgba(56,189,248,0.2); }
+/* Tables — dense, tabular, subtle zebra, sticky header */
 table.pmq {
   border-collapse: separate; border-spacing: 0; width: 100%;
-  background: var(--bg-1); border: 1px solid var(--border); border-radius: 10px;
+  background: var(--bg-1); border: 1px solid var(--border); border-radius: 9px;
   overflow: hidden;
 }
 table.pmq th {
-  color: var(--fg-1); font-weight: 600; text-align: left;
-  padding: 10px 14px; border-bottom: 1px solid var(--border);
-  background: var(--bg-2);
-  font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.07em;
+  color: var(--fg-2); font-weight: 600; text-align: left;
+  padding: 7px 12px; border-bottom: 1px solid var(--border);
+  background: var(--bg-2); position: sticky; top: 0; z-index: 1;
+  font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em;
   white-space: nowrap;
+  font-family: var(--font-mono);
 }
 table.pmq td {
-  padding: 9px 14px; border-bottom: 1px solid var(--border);
-  color: var(--fg-0); font-size: 12.5px; line-height: 1.4;
+  padding: 6px 12px; border-bottom: 1px solid rgba(255,255,255,0.035);
+  color: var(--fg-0); font-size: 12px; line-height: 1.35;
 }
-table.pmq tbody tr { transition: background 100ms; }
+table.pmq tbody tr { transition: background 90ms; }
+table.pmq tbody tr:nth-child(even) td { background: rgba(255,255,255,0.014); }
 table.pmq tbody tr:last-child td { border-bottom: 0; }
-table.pmq tbody tr:hover { background: var(--bg-2); }
-.num { text-align: right; font-variant-numeric: tabular-nums; }
-/* KPI cards (session-17 polish — tighter, more professional density) */
+table.pmq tbody tr:hover td { background: var(--accent-soft); }
+/* numeric columns: right-aligned tabular figures (the single biggest
+   table legibility fix) */
+.num, td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; font-family: var(--font-mono); }
+/* KPI cards — compact, dense; signal via a left accent rail not a glow */
 .kpi {
-  padding: 15px 17px; transition: all 180ms cubic-bezier(.2,.7,.3,1);
-  display: flex; flex-direction: column; min-height: 84px; position: relative;
+  padding: 11px 14px; transition: border-color 140ms, background 140ms;
+  display: flex; flex-direction: column; min-height: 66px; position: relative;
   overflow: hidden;
 }
-/* hairline top-accent that lights on hover — subtle card "aliveness" */
-.kpi::before {
-  content: ""; position: absolute; top: 0; left: 0; right: 0; height: 2px;
-  background: linear-gradient(90deg, var(--accent), transparent 70%);
-  opacity: 0; transition: opacity 180ms;
-}
-.kpi:hover {
-  transform: translateY(-2px);
-  box-shadow: var(--shadow-md);
-  border-color: var(--border-strong);
-}
-.kpi:hover::before { opacity: 0.8; }
+.kpi:hover { border-color: var(--border-strong); background: var(--bg-2); }
 .kpi-label {
-  color: var(--fg-2); font-size: 10px; font-weight: 700;
-  text-transform: uppercase; letter-spacing: 0.1em; font-family: var(--font-mono);
+  color: var(--fg-2); font-size: 9.5px; font-weight: 600;
+  text-transform: uppercase; letter-spacing: 0.08em; font-family: var(--font-mono);
 }
 .kpi-value {
-  font-size: 26px; font-weight: 700; margin-top: 7px;
+  font-size: 21px; font-weight: 700; margin-top: 5px;
   letter-spacing: -0.02em; line-height: 1.05; color: var(--fg-0);
 }
 .kpi-sub {
-  color: var(--fg-1); font-size: 11px; margin-top: auto; padding-top: 7px;
-  letter-spacing: 0.005em;
+  color: var(--fg-2); font-size: 10.5px; margin-top: auto; padding-top: 5px;
+  letter-spacing: 0.002em;
 }
 .kpi-value.good { color: var(--good); }
 .kpi-value.warn { color: var(--warn); }
@@ -321,7 +315,7 @@ table.pmq tbody tr:hover { background: var(--bg-2); }
 .mode-paper { background: rgba(74,222,128,0.06); border: 1px solid rgba(74,222,128,0.25); color: var(--good); }
 .mode-live { background: rgba(248,113,113,0.15); border: 1px solid rgba(248,113,113,0.5); color: var(--bad); animation: pulse 1.6s ease-in-out infinite; }
 .mode-demo { background: rgba(251,191,36,0.10); border: 1px solid rgba(251,191,36,0.35); color: var(--warn); }
-.mode-backtest { background: rgba(95,179,255,0.08); border: 1px solid rgba(95,179,255,0.25); color: var(--accent); }
+.mode-backtest { background: rgba(56,189,248,0.08); border: 1px solid rgba(56,189,248,0.25); color: var(--accent); }
 /* Code/pre */
 pre, code { background: var(--bg-2); color: var(--fg-0); border: 1px solid var(--border); border-radius: 5px; }
 pre { padding: 12px 14px; overflow-x: auto; font-size: 12px; line-height: 1.5; }
@@ -344,7 +338,7 @@ input[type=text], input[type=number] {
   border-radius: 6px; padding: 7px 11px; font-family: inherit; font-size: 13px;
   transition: border-color 120ms;
 }
-input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px rgba(95,179,255,0.15); }
+input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px rgba(56,189,248,0.15); }
 /* Refresh indicator */
 .refresh-indicator {
   position: fixed; bottom: 16px; right: 16px;
@@ -380,23 +374,23 @@ input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px 
 }
 /* ─── Session-14 UI polish: typography, sections, subtabs, etc. ─── */
 .section-title {
-  font-size: 15px;
-  font-weight: 700;
-  color: var(--fg-0);
-  letter-spacing: -0.015em;
-  margin: 26px 0 12px 0;
-  display: flex; align-items: baseline; gap: 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-1);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  margin: 20px 0 10px 0;
+  display: flex; align-items: center; gap: 9px;
 }
-/* accent bar before each section heading — improves scanability + gives
-   every page the same organizational rhythm. */
+/* short accent rail before each section heading — quiet structure */
 .section-title::before {
   content: ""; align-self: center;
-  width: 3px; height: 15px; border-radius: 2px; flex: none;
-  background: linear-gradient(180deg, var(--accent), var(--accent-2));
+  width: 2px; height: 12px; border-radius: 2px; flex: none;
+  background: var(--accent);
 }
 .section-title .caption {
   font-size: 11px; font-weight: 400; color: var(--fg-2);
-  letter-spacing: 0;
+  letter-spacing: 0; text-transform: none;
 }
 .section-title .tag {
   font-size: 10px; font-weight: 500; color: var(--fg-2);
@@ -541,9 +535,9 @@ input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px 
 .mode-toggle-btn:hover { color: var(--fg-0); text-decoration: none; }
 .mode-toggle-btn.active { color: var(--fg-0); background: var(--bg-3); }
 .mode-toggle-btn.paper.active {
-  background: rgba(95,179,255,0.12);
+  background: rgba(56,189,248,0.12);
   color: var(--accent);
-  border-color: rgba(95,179,255,0.4);
+  border-color: rgba(56,189,248,0.4);
 }
 .mode-toggle-btn.live { color: rgba(248,113,113,0.7); }
 .mode-toggle-btn.live:hover { color: var(--bad); }
@@ -627,7 +621,7 @@ h1 { font-weight: 800; }
 .pnl-pos { color: var(--good); } .pnl-neg { color: var(--bad); } .pnl-flat { color: var(--fg-2); }
 
 /* Hero stat (used by overview + the new compare views) */
-.hero-num { font-size: 34px; font-weight: 800; letter-spacing: -0.03em; line-height: 1; }
+.hero-num { font-size: 25px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.05; font-family: var(--font-mono); }
 .hero-num.good { color: var(--good); } .hero-num.bad { color: var(--bad); }
 
 /* Refined health beacon */
@@ -1273,7 +1267,7 @@ def _layout(title: str, body_html: str, *, active_path: str = "/overview",
   <meta http-equiv="refresh" content="60">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,600;12..96,700;12..96,800&family=Hanken+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
   <!-- Tailwind Play CDN (JIT-compiles classes at runtime — SRI not
        applicable; the served script rotates as the CDN updates).
        Audit L4: defense-in-depth via Content-Security-Policy header
@@ -1284,6 +1278,42 @@ def _layout(title: str, body_html: str, *, active_path: str = "/overview",
        is one of many concerns. -->
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <script>
+  /* Global Chart.js theming — applies to every chart so they read as a
+     premium fintech product, not default Chart.js. (Overhaul Phase 3.) */
+  (function() {{
+    if (!window.Chart) return;
+    var C = Chart.defaults;
+    C.font.family = "'Geist', ui-sans-serif, system-ui, sans-serif";
+    C.font.size = 11;
+    C.color = '#6a7689';
+    C.borderColor = 'rgba(148,163,184,0.10)';
+    C.maintainAspectRatio = false;
+    C.devicePixelRatio = Math.max(2, window.devicePixelRatio || 1);
+    C.animation.duration = 240;
+    C.animation.easing = 'easeOutQuart';
+    C.elements.point.radius = 0;
+    C.elements.point.hoverRadius = 3;
+    C.elements.point.hitRadius = 10;
+    C.elements.line.borderWidth = 1.75;
+    C.elements.line.tension = 0.32;
+    C.elements.bar.borderRadius = 3;
+    C.elements.arc.borderWidth = 0;
+    C.plugins.legend.display = false;
+    var T = C.plugins.tooltip;
+    T.backgroundColor = '#1b2230';
+    T.borderColor = '#313c50';
+    T.borderWidth = 1;
+    T.titleColor = '#9aa6ba';
+    T.bodyColor = '#e9edf4';
+    T.padding = 9;
+    T.cornerRadius = 6;
+    T.displayColors = false;
+    T.boxPadding = 4;
+    T.titleFont = {{ size: 10, weight: '600' }};
+    T.bodyFont = {{ family: "'JetBrains Mono', ui-monospace, monospace", size: 11 }};
+  }})();
+  </script>
   <style>{_CUSTOM_CSS}</style>
 </head>
 <body>
@@ -3240,7 +3270,7 @@ def _check_pill(ok: bool, label: str) -> str:
     return f'<span class="pill {cls}">{icon} {html.escape(label)}</span>'
 
 
-def _spark_html(values: list[float], *, height: int = 24, color: str = "#5fb3ff") -> str:
+def _spark_html(values: list[float], *, height: int = 24, color: str = "#38bdf8") -> str:
     """Inline SVG sparkline. Values can be empty."""
     if not values or len(values) < 2:
         return f'<div class="text-xs text-gray-600 mono">— no data —</div>'
@@ -3265,7 +3295,7 @@ def _spark_html(values: list[float], *, height: int = 24, color: str = "#5fb3ff"
 # blue + green + amber + magenta + violet + emerald + orange + cyan.
 # Index 0 is "primary trend" (used for the headline series), index 1 is
 # "secondary" (used for backtest comparison), then categorical from 2.
-_CHART_PALETTE = ["#5fb3ff", "#4ade80", "#fbbf24", "#f472b6", "#a78bfa",
+_CHART_PALETTE = ["#38bdf8", "#4ade80", "#fbbf24", "#f472b6", "#a78bfa",
                   "#34d399", "#fb923c", "#22d3ee"]
 
 
@@ -3399,19 +3429,22 @@ def _chart_block(*, chart_id: str, title: str, height: int = 220,
     scales_cfg = (
         f"""scales: {{
           x: {{ stacked: {stacked_cfg},
-                ticks: {{ color: '#a8b1c2', maxRotation: 0, autoSkip: true,
-                          maxTicksLimit: 12, {x_tick_cfg}
+                ticks: {{ color: '#6a7689', maxRotation: 0, autoSkip: true,
+                          autoSkipPadding: 24, maxTicksLimit: 10, {x_tick_cfg}
                           font: {{ family: 'JetBrains Mono', size: 10 }} }},
-                grid: {{ color: 'rgba(127,127,127,0.06)', drawBorder: false }}
+                grid: {{ display: false }},
+                border: {{ display: false }}
                 {x_title_cfg} }},
           y: {{ stacked: {stacked_cfg},
-                ticks: {{ color: '#a8b1c2', callback: {tick_cb},
+                ticks: {{ color: '#6a7689', callback: {tick_cb}, maxTicksLimit: 5,
+                          padding: 8,
                           font: {{ family: 'JetBrains Mono', size: 10 }} }},
-                grid: {{ color: 'rgba(127,127,127,0.06)', drawBorder: false,
-                         lineWidth: ctx => ctx.tick.value === 0 ? 1.5 : 1,
+                border: {{ display: false }},
+                grid: {{ drawTicks: false,
+                         lineWidth: ctx => ctx.tick.value === 0 ? 1.25 : 1,
                          color: ctx => ctx.tick.value === 0
-                           ? 'rgba(168, 177, 194, 0.35)'
-                           : 'rgba(127,127,127,0.06)' }}
+                           ? 'rgba(154,166,186,0.28)'
+                           : 'rgba(148,163,184,0.07)' }}
                 {y_title_cfg} }}
         }},"""
         if has_axes else ""
@@ -3429,9 +3462,9 @@ def _chart_block(*, chart_id: str, title: str, height: int = 220,
         else f"""legend: {{
           position: '{legend_position}', align: 'start',
           labels: {{
-            color: '#a8b1c2',
-            font: {{ family: 'Inter', size: 11, weight: '500' }},
-            boxWidth: 10, boxHeight: 10, padding: 12, usePointStyle: true,
+            color: '#9aa6ba',
+            font: {{ family: 'Geist', size: 11, weight: '500' }},
+            boxWidth: 8, boxHeight: 8, padding: 12, usePointStyle: true,
           }}
         }},"""
     )
