@@ -1142,29 +1142,40 @@ class FLBResidualStrategy(Strategy):
         # where the majority of trades actually clear on a binary
         # contract that has crystallised a favorite. Tier ceilings
         # stay unchanged.
-        lp_raw = market.last_price or market.yes_bid or Decimal("0.50")
-        try:
-            lp_f = float(lp_raw)
-            px_for_vol = max(lp_f, 1.0 - lp_f)
-            volume_dollars = float(market.volume) * px_for_vol
-        except (TypeError, ValueError):
-            volume_dollars = 0.0
-        if volume_dollars < TIER_MIN_LIFETIME_VOLUME_DOLLARS[tier]:
-            return False
+        # audit-67-followup-9: the two volume gates below are KALSHI-specific
+        # (lifetime `market.volume` in contracts + `raw.volume_24h`). PM.US
+        # Market objects don't carry either (PM `raw` is empty + PM doesn't
+        # expose Kalshi-style lifetime/24h volume), so on PM they evaluate to
+        # 0 and reject EVERY market — the reason FLB emitted 0 PM signals even
+        # once books were streaming. PM liquidity is already screened upstream
+        # (the runner's `_build_pm_watchlist` `liquid` filter) and downstream
+        # (the on_orderbook live-spread gate + favorite band), so skip the
+        # Kalshi volume gates for PM. The TTC/age gates below still apply.
+        is_pm = market.venue == "polymarket"
+        if not is_pm:
+            lp_raw = market.last_price or market.yes_bid or Decimal("0.50")
+            try:
+                lp_f = float(lp_raw)
+                px_for_vol = max(lp_f, 1.0 - lp_f)
+                volume_dollars = float(market.volume) * px_for_vol
+            except (TypeError, ValueError):
+                volume_dollars = 0.0
+            if volume_dollars < TIER_MIN_LIFETIME_VOLUME_DOLLARS[tier]:
+                return False
 
-        # 24h contract-count gate (proxy for trade-count). Per
-        # flb_config.TIER_MIN_VOLUME_24H_CONTRACTS comment: avoids
-        # the per-candidate /trades API call kalshi-flb makes.
-        try:
-            v24 = int(float(
-                (market.raw or {}).get("volume_24h_fp")
-                or (market.raw or {}).get("volume_24h")
-                or 0
-            ))
-        except (TypeError, ValueError):
-            v24 = 0
-        if v24 < TIER_MIN_VOLUME_24H_CONTRACTS[tier]:
-            return False
+            # 24h contract-count gate (proxy for trade-count). Per
+            # flb_config.TIER_MIN_VOLUME_24H_CONTRACTS comment: avoids
+            # the per-candidate /trades API call kalshi-flb makes.
+            try:
+                v24 = int(float(
+                    (market.raw or {}).get("volume_24h_fp")
+                    or (market.raw or {}).get("volume_24h")
+                    or 0
+                ))
+            except (TypeError, ValueError):
+                v24 = 0
+            if v24 < TIER_MIN_VOLUME_24H_CONTRACTS[tier]:
+                return False
 
         # Market age — open_time isn't directly on Market.raw, fall back
         # gracefully: if we can't compute age, allow (the volume floor
