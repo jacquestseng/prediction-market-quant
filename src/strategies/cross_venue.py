@@ -252,8 +252,9 @@ class CrossVenueRetailFadeStrategy(Strategy):
 
     **Disabled by default**: enabled=False until backtest confirms
     cross-venue correlation actually beats single-venue IFF on the
-    same data. Stage 3 backtest harness (B-tier, src/backtest/
-    run_cross_venue.py) is the gating step.
+    same data, and `config/outcome_mappings.yaml` is populated. The
+    Stage 3 backtest harness was archived (audit-66j) as
+    `notes/archive/run_cross_venue.py.archived` pending that work.
     """
 
     MIN_VOLUME_TIE_BREAKER = Decimal("1")
