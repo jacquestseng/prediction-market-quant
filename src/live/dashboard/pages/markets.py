@@ -52,16 +52,25 @@ def _markets_watchlist_html(venue_filter: str = "") -> str:
     """
     try:
         with db.cursor() as c:
-            # Live mids — what the watchlist is currently tracking
+            # Live mids — only what the watchlist is CURRENTLY tracking.
+            # audit-dash perf: market_mids now holds ~500k swept-universe
+            # snapshots (audit-66j universe_sweep). The old unbounded
+            # `ORDER BY ingested_ts DESC` over the whole table was the
+            # 2.6s /markets stall. The live watchlist = rows re-ingested
+            # recently (subscribed markets update every few seconds);
+            # filter to a 15-min window + cap so we read hundreds, not
+            # half a million — which is ALSO the correct watchlist scope.
+            from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+            cutoff = (_dt.now(_tz.utc) - _td(minutes=15)).isoformat()
             mid_sql = (
                 "SELECT market_ticker, venue, mid, yes_bid, yes_ask, ts, "
-                "       ingested_ts FROM market_mids"
+                "       ingested_ts FROM market_mids WHERE ingested_ts > ?"
             )
-            mid_params: list = []
+            mid_params: list = [cutoff]
             if venue_filter:
-                mid_sql += " WHERE venue = ?"
+                mid_sql += " AND venue = ?"
                 mid_params.append(venue_filter)
-            mid_sql += " ORDER BY ingested_ts DESC"
+            mid_sql += " ORDER BY ingested_ts DESC LIMIT 3000"
             c.execute(mid_sql, mid_params)
             mid_rows = list(c.fetchall())
     except Exception:
@@ -213,25 +222,26 @@ def _markets_watchlist_html(venue_filter: str = "") -> str:
 # Audit-23.14: cache /incentive_programs at 5min TTL — Kalshi rate
 # limit on this endpoint is generous but we hit it on every dashboard
 # poll if uncached. The market list changes on the order of hours.
+import threading as _threading
+
 _LIP_MARKETS_CACHE: dict = {"ts": 0.0, "rows": [], "error": None}
-_LIP_MARKETS_TTL = 300.0
+# audit-dash perf: 5min -> 30min. Incentive programs change on the order
+# of hours, and the fetch is now off the request thread, so a longer TTL
+# only reduces background churn.
+_LIP_MARKETS_TTL = 1800.0
+_LIP_REFRESH_LOCK = _threading.Lock()
+_LIP_REFRESHING = {"v": False}
 
 
-def _fetch_lip_markets_sync() -> tuple[list[dict], Optional[str]]:
-    """Synchronously fetch /incentive_programs via a fresh asyncio
-    run-loop. Cached for _LIP_MARKETS_TTL seconds. Returns
-    (rows, error_message). Each row dict carries:
-      market_ticker, program (LIP/VIP), pool_dollars, target_size,
-      end_date, start_date, paid_out.
-    """
+def _refresh_lip_markets_worker() -> None:
+    """Background worker — fetch /incentive_programs and update the cache.
+    Runs OFF the request thread so the /markets render never blocks on the
+    ~3.5s cold network call (it was the slowest tab by far)."""
     import time as _time
-    now = _time.monotonic()
-    if (now - _LIP_MARKETS_CACHE["ts"] < _LIP_MARKETS_TTL
-            and (_LIP_MARKETS_CACHE["rows"] or _LIP_MARKETS_CACHE["error"])):
-        return _LIP_MARKETS_CACHE["rows"], _LIP_MARKETS_CACHE["error"]
     try:
         import asyncio as _asyncio
         from src.core.venues.kalshi import KalshiClient
+
         async def _fetch():
             client = KalshiClient()
             try:
@@ -241,43 +251,62 @@ def _fetch_lip_markets_sync() -> tuple[list[dict], Optional[str]]:
                     await client.aclose()
                 except Exception:
                     pass
+        loop = _asyncio.new_event_loop()
         try:
-            loop = _asyncio.new_event_loop()
             incentives = loop.run_until_complete(_fetch())
         finally:
             loop.close()
+        rows: list[dict] = []
+        for inc in incentives:
+            if inc.program != "LIP":
+                continue
+            raw = inc.raw
+            try:
+                pool_dollars = float(raw.get("period_reward", 0)) / 10000.0
+            except (TypeError, ValueError):
+                pool_dollars = 0.0
+            try:
+                target_size = float(raw.get("target_size_fp", 0))
+            except (TypeError, ValueError):
+                target_size = 0.0
+            rows.append({
+                "market_ticker": inc.market_ticker,
+                "pool_dollars": pool_dollars,
+                "target_size": target_size,
+                "end_date": raw.get("end_date") or "",
+                "start_date": raw.get("start_date") or "",
+                "paid_out": bool(raw.get("paid_out", False)),
+                "discount_factor_bps": raw.get("discount_factor_bps"),
+            })
+        rows.sort(key=lambda r: -r["pool_dollars"])
+        _LIP_MARKETS_CACHE["ts"] = _time.monotonic()
+        _LIP_MARKETS_CACHE["rows"] = rows
+        _LIP_MARKETS_CACHE["error"] = None
     except Exception as exc:
-        _LIP_MARKETS_CACHE["ts"] = now
+        _LIP_MARKETS_CACHE["ts"] = _time.monotonic()
         _LIP_MARKETS_CACHE["error"] = f"{type(exc).__name__}: {exc}"
-        return [], _LIP_MARKETS_CACHE["error"]
-    rows: list[dict] = []
-    for inc in incentives:
-        if inc.program != "LIP":
-            continue
-        raw = inc.raw
-        # period_reward is in centi-cents per Kalshi OpenAPI
-        try:
-            pool_dollars = float(raw.get("period_reward", 0)) / 10000.0
-        except (TypeError, ValueError):
-            pool_dollars = 0.0
-        try:
-            target_size = float(raw.get("target_size_fp", 0))
-        except (TypeError, ValueError):
-            target_size = 0.0
-        rows.append({
-            "market_ticker": inc.market_ticker,
-            "pool_dollars": pool_dollars,
-            "target_size": target_size,
-            "end_date": raw.get("end_date") or "",
-            "start_date": raw.get("start_date") or "",
-            "paid_out": bool(raw.get("paid_out", False)),
-            "discount_factor_bps": raw.get("discount_factor_bps"),
-        })
-    rows.sort(key=lambda r: -r["pool_dollars"])
-    _LIP_MARKETS_CACHE["ts"] = now
-    _LIP_MARKETS_CACHE["rows"] = rows
-    _LIP_MARKETS_CACHE["error"] = None
-    return rows, None
+    finally:
+        _LIP_REFRESHING["v"] = False
+
+
+def _fetch_lip_markets_sync() -> tuple[list[dict], Optional[str]]:
+    """Non-blocking: return the CACHED LIP markets immediately and trigger
+    a background refresh when stale. The page render never blocks on the
+    network. Returns (rows, error_message); rows may be empty on the very
+    first (cold) load while the background refresh runs — `_markets_lip_html`
+    shows a "loading" state for that case."""
+    import time as _time
+    now = _time.monotonic()
+    fresh = (now - _LIP_MARKETS_CACHE["ts"] < _LIP_MARKETS_TTL
+             and (_LIP_MARKETS_CACHE["rows"] or _LIP_MARKETS_CACHE["error"]))
+    if not fresh and not _LIP_REFRESHING["v"]:
+        with _LIP_REFRESH_LOCK:
+            if not _LIP_REFRESHING["v"]:
+                _LIP_REFRESHING["v"] = True
+                _threading.Thread(
+                    target=_refresh_lip_markets_worker, daemon=True,
+                ).start()
+    return _LIP_MARKETS_CACHE["rows"], _LIP_MARKETS_CACHE["error"]
 
 
 def _markets_lip_html() -> str:
@@ -297,6 +326,13 @@ def _markets_lip_html() -> str:
             '</div>'
         )
     if not rows:
+        if _LIP_REFRESHING["v"] or _LIP_MARKETS_CACHE["ts"] == 0.0:
+            return (
+                '<div class="surface p-3 text-sm" style="color:var(--fg-2);">'
+                '<span class="fresh-dot stale"></span>Loading LIP programs '
+                '(fetched in the background — refreshes automatically)…'
+                '</div>'
+            )
         return (
             '<div class="surface p-3 text-sm" style="color:var(--fg-2);">'
             'No active LIP programs reported by Kalshi right now.'
