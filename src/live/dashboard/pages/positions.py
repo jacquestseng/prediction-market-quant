@@ -1579,6 +1579,89 @@ _SORT_LABELS = {
 }
 
 
+def _render_ladder(fills: list, net: int) -> str:
+    """Render one position's partial-fill ladder (leg/qty/price/fee + running
+    cumulative) from already-fetched fill rows."""
+    if not fills:
+        return ('<div class="empty" style="margin:0;">no fill rows recorded '
+                'for this position</div>')
+    rows = []
+    cum = 0
+    total_ct = 0
+    total_fee = 0.0
+    for f in fills:
+        q = int(f["qty"] or 0)
+        total_ct += abs(q)
+        total_fee += float(f["fee"] or 0.0)
+        signed = q if f["action"] == "buy" else -q
+        cum += signed
+        rows.append([
+            _fmt_pt_short(f["ts"]),
+            f'{html.escape(str(f["action"]))} {html.escape(str(f["side"]))}',
+            f'<span class="{"pnl-pos" if signed >= 0 else "pnl-neg"}">{signed:+d}</span>',
+            f'${float(f["fill_price"] or 0):.2f}',
+            f'${float(f["fee"] or 0):.4f}',
+            f'<span class="mono">{cum:+d}</span>',
+        ])
+    tbl = _table(rows, ["time", "leg", "qty", "price", "fee", "cumulative"],
+                 num_cols={2, 3, 4, 5})
+    hdr = (
+        f'<div style="font-size:11px;color:var(--fg-2);margin-bottom:6px;">'
+        f'partial-fill ladder · {len(fills)} fills · {total_ct} ct traded · '
+        f'${total_fee:.4f} fees · built up to net <span class="mono">{net:+d}</span>'
+        f'</div>'
+    )
+    return hdr + tbl
+
+
+def _fill_ladders_for(positions: list) -> dict:
+    """IA Phase 5: build the partial-fill ladder for every position in ONE
+    query (not per-position — under live write-contention each query can
+    block up to the 10s busy_timeout, so N queries risked a multi-second
+    stall on the 5s-poll page). Returns {row_index: ladder_html}.
+
+    FLB builds up to its per-event cap via many small maker partials, so
+    the ladder is the 'why is the position this size' answer."""
+    if not positions:
+        return {}
+    tickers = sorted({p.market_ticker for p in positions})
+    grouped: dict[tuple, list] = {}
+    try:
+        ph = ",".join("?" * len(tickers))
+        with db.cursor() as c:
+            c.execute(
+                f"SELECT market_ticker, mode, COALESCE(venue,'kalshi') AS venue, "
+                f"ts, side, action, qty, fill_price, fee FROM fills "
+                f"WHERE market_ticker IN ({ph}) ORDER BY ts ASC",
+                tickers,
+            )
+            for f in c.fetchall():
+                grouped.setdefault(
+                    (f["market_ticker"], f["mode"], f["venue"]), []).append(f)
+    except Exception:
+        grouped = {}
+    out: dict[int, str] = {}
+    for i, p in enumerate(positions):
+        key = (p.market_ticker, p.mode, getattr(p, "venue", "kalshi") or "kalshi")
+        out[i] = _render_ladder(grouped.get(key, []), getattr(p, "net_yes", 0))
+    return out
+
+
+# Open-table columns + numeric-sort set (shared by the live + pending tables).
+_OPEN_HEADERS = [
+    "Ticker", "Account", "Entry", "Size", "Mid", "MTM / Total",
+    "Expected EV", "Ann EV",
+    ("Fills / Posts",
+     "FILLS = matched executions (one fill row per counterparty leg that "
+     "matched our order). POSTS = total order submissions including cancel-"
+     "replace cycles (makers run 100-1000:1 posts:fills). CT = total "
+     "contracts traded. NET = current open size. ct > |net| ⇒ the bot "
+     "bought AND sold on this market (round-trip)."),
+    "Placed", "To Resolve",
+]
+_OPEN_NUM_COLS = {3, 4, 5, 6, 7, 8}
+
+
 def _positions_open_section(open_pos: list, *, sort: str = "recent") -> str:
     sub = _SORT_LABELS.get(sort, "live exposure")
     # Audit-23.14.4: split open positions into "live" (still trading)
@@ -1611,35 +1694,18 @@ def _positions_open_section(open_pos: list, *, sort: str = "recent") -> str:
         )
     if truly_open:
         truly_open = _sort_positions(truly_open, sort, default_open=True)
-        rows = [_position_row_html(p, show_mtm=True) for p in truly_open[:200]]
-        out += _table(
-            rows,
-            # Audit-23.18 F11: 12-column layout. Merged Venue+Mode+Module
-            # into "Account" (3 -> 1) and MTM+Unrealised into "Mark"
-            # (2 -> 1), freeing space for the NEW Entry EV column.
-            # Placed and To Resolve restored as SEPARATE columns per
-            # operator request 2026-05-14.
-            ["Ticker", "Account", "Entry", "Size", "Mid", "MTM / Total",
-             "Expected EV", "Ann EV",
-             # Audit-23.18 F20: tuple form — _table renders this as
-             # <th title="..."> with dotted-underline hint. Avoids the
-             # html.escape pre-fix that turned the whole <span> into
-             # visible text (operator screenshot 2026-05-14).
-             ("Fills / Posts",
-              "FILLS = matched executions (one fill row per "
-              "counterparty leg that matched our order). A 4-contract "
-              "order hit by a single 4-ct counterparty = 1 fill. A 4-ct "
-              "order hit by four 1-ct counterparties = 4 fills. "
-              "POSTS = total order submissions including cancel-replace "
-              "cycles (makers naturally have 100-1000:1 posts:fills "
-              "ratio). CT = total contracts traded across all fills "
-              "(the unit Kalshi pays out on). NET = current open "
-              "position size. When ct > |net|, the bot bought AND sold "
-              "on this market — e.g. 6 fills · 18 ct → net 6 means "
-              "12 ct were round-trip (buy + sell back) plus 6 ct "
-              "un-offset."),
-             "Placed", "To Resolve"],
-            num_cols={3, 4, 5, 6, 7, 8},
+        shown = truly_open[:200]
+        rows = [_position_row_html(p, show_mtm=True) for p in shown]
+        # IA Phase 5: sortable + filterable, each row expands to its
+        # partial-fill ladder (click the row). Server sort sets the initial
+        # order; client-side header sort + filter refine without a reload.
+        out += _data_table(
+            rows, _OPEN_HEADERS,
+            num_cols=_OPEN_NUM_COLS,
+            table_id="pos-open",
+            sortable=True,
+            filter_box=True,
+            detail_rows=_fill_ladders_for(shown),
         )
     else:
         out += (
@@ -1655,30 +1721,14 @@ def _positions_open_section(open_pos: list, *, sort: str = "recent") -> str:
             '(settlement ingest runs every 15 min; WS lifecycle catches '
             'most in real time)</span></div>'
         )
-        rows = [_position_row_html(p, show_mtm=True) for p in pending[:200]]
-        out += _table(
-            rows,
-            ["Ticker", "Account", "Entry", "Size", "Mid", "MTM / Total",
-             "Expected EV", "Ann EV",
-             # Audit-23.18 F20: tuple form — _table renders this as
-             # <th title="..."> with dotted-underline hint. Avoids the
-             # html.escape pre-fix that turned the whole <span> into
-             # visible text (operator screenshot 2026-05-14).
-             ("Fills / Posts",
-              "FILLS = matched executions (one fill row per "
-              "counterparty leg that matched our order). A 4-contract "
-              "order hit by a single 4-ct counterparty = 1 fill. A 4-ct "
-              "order hit by four 1-ct counterparties = 4 fills. "
-              "POSTS = total order submissions including cancel-replace "
-              "cycles (makers naturally have 100-1000:1 posts:fills "
-              "ratio). CT = total contracts traded across all fills "
-              "(the unit Kalshi pays out on). NET = current open "
-              "position size. When ct > |net|, the bot bought AND sold "
-              "on this market — e.g. 6 fills · 18 ct → net 6 means "
-              "12 ct were round-trip (buy + sell back) plus 6 ct "
-              "un-offset."),
-             "Placed", "To Resolve"],
-            num_cols={3, 4, 5, 6, 7, 8},
+        shown_p = pending[:200]
+        rows = [_position_row_html(p, show_mtm=True) for p in shown_p]
+        out += _data_table(
+            rows, _OPEN_HEADERS,
+            num_cols=_OPEN_NUM_COLS,
+            table_id="pos-pending",
+            sortable=True,
+            detail_rows=_fill_ladders_for(shown_p),
         )
     return out
 
