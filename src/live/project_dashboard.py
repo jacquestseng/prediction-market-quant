@@ -28,6 +28,8 @@ from src.live.dashboard.pages.logs import _page_logs
 from src.live.dashboard.pages.alerts import _page_alerts
 from src.live.dashboard.pages.research import _page_research
 from src.live.dashboard.pages.trace import _page_trace
+from src.live.dashboard.pages.venues import _page_venues
+from src.live.dashboard.pages.edge import _page_edge
 
 
 # ---- Server --------------------------------------------------------------
@@ -54,9 +56,11 @@ _ROUTES = {
     "/overview": _page_now,     # CANONICAL
     "/now": _page_now,          # legacy alias
     "/risk": _page_risk,
+    "/venues": _page_venues,    # Phase-3: unified venue + mode separation
     "/promotion": _page_promotion,
     "/system": _page_system,
     "/strategies": _page_strategies,
+    "/edge": _page_edge,          # Phase-3: FLB decay + sports premise diagnostics
     "/weather": _page_weather,   # Audit-50.2 weather_ensemble drilldown
     "/backtests": _page_backtests,
     "/lab": _page_lab,           # Audit-25: A/B simulator

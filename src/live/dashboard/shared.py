@@ -681,6 +681,9 @@ _NAV_ITEMS = [
     ("/positions", "Positions", "trade"),
     ("/performance", "Performance", "trade"),
     ("/risk", "Risk", "trade"),
+    # Phase-3: unified per-venue (Kalshi/PM) + per-mode (paper/live)
+    # separation view. Lives in Trade — "where is my capital, per venue".
+    ("/venues", "Venues", "trade"),
     ("/fills", "Fills", "diagnose"),
     ("/funnel", "Funnel", "diagnose"),
     # Audit-23.16: /analyze — strategy breakdowns (per-band, per-domain,
@@ -688,6 +691,10 @@ _NAV_ITEMS = [
     # group because its purpose is forensic edge-attribution, not
     # day-to-day trading state. See _page_analyze for the data sources.
     ("/analyze", "Analyze", "diagnose"),
+    # Phase-3: FLB edge-decay + sports-model premise (was CLI-only:
+    # `pmq flb-health` / `pmq sports-premise`). The "is the edge real
+    # and holding?" diagnostic.
+    ("/edge", "Edge", "diagnose"),
     ("/alerts", "Alerts", "diagnose"),
     # Audit-50.3: /weather moved OUT of the top nav into the
     # /strategies drilldown. The dedicated tab cluttered Diagnose;
