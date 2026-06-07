@@ -853,6 +853,20 @@ class FLBResidualStrategy(Strategy):
         quote_price = max(
             MIN_TICK, min(Decimal("0.99"), fav_bid + MIN_TICK)
         )
+        # audit-67-followup-9: PM forward-test fill unblock. On a 1¢-wide
+        # book fav_bid + MIN_TICK == fav_ask, so a post-only maker quote
+        # CROSSES → the post_only preflight rejects it. PM's in-band binaries
+        # are mostly 1¢-wide, so EVERY PM quote was rejected (0 resting orders
+        # → 0 forward-test fills). Cap the PM quote one tick BELOW the favorite
+        # ask so it rests as a genuine maker (leads/joins the bid) rather than
+        # crossing. PM-ONLY: the live Kalshi post-price (fav_bid + MIN_TICK) is
+        # unchanged — Kalshi keeps its slightly-better price + accepts the
+        # occasional benign post-only-cross. PM is paper; getting fills to
+        # MEASURE the edge is the point.
+        if market.venue == "polymarket" and fav_ask is not None:
+            quote_price = max(
+                MIN_TICK, min(quote_price, fav_ask - MIN_TICK)
+            )
 
         # Dedup: if our prior quote on this ticker is unchanged, don't
         # emit again. The runner's existing maker order is still where
