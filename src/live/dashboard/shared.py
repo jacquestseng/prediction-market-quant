@@ -644,6 +644,33 @@ h1 { font-weight: 800; }
 /* Table header sharper in the new system */
 table.pmq th { font-family: var(--font-mono); font-size: 10px; color: var(--fg-2); }
 table.pmq tbody tr:hover { background: var(--accent-soft); }
+
+/* ── IA-rework Phase 1 components ────────────────────────────────── */
+/* mode/venue chip — K·live / PM·paper, live is loud */
+.mv-chip {
+  display: inline-flex; align-items: center; gap: 2px;
+  padding: 1px 6px; border-radius: 5px; font-size: 10px; font-weight: 600;
+  font-family: var(--font-mono); letter-spacing: 0; white-space: nowrap;
+  border: 1px solid var(--border-strong);
+}
+.mv-chip.paper { color: var(--paper); background: var(--accent-soft); border-color: rgba(56,189,248,0.30); }
+.mv-chip.live  { color: var(--live);  background: var(--bad-soft);    border-color: rgba(248,113,113,0.45); font-weight: 700; }
+/* sortable table headers */
+table.sortable th[data-sort] { cursor: pointer; user-select: none; }
+table.sortable th[data-sort]:hover { color: var(--fg-0); }
+table.sortable th .sort-caret { display: inline-block; width: 0; height: 0; margin-left: 4px; opacity: 0.4; }
+table.sortable th.sort-asc  .sort-caret { border-left: 3px solid transparent; border-right: 3px solid transparent; border-bottom: 4px solid var(--accent); opacity: 1; }
+table.sortable th.sort-desc .sort-caret { border-left: 3px solid transparent; border-right: 3px solid transparent; border-top: 4px solid var(--accent); opacity: 1; }
+/* expandable rows */
+tr.expandable { cursor: pointer; }
+tr.expandable:hover { background: var(--accent-soft); }
+tr.expandable.expanded > td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
+tr.detail-row > td { background: var(--bg-2); font-size: 11px; padding: 10px 14px; }
+/* per-table filter input */
+.table-filter { background: var(--bg-2); border: 1px solid var(--border); border-radius: 6px; color: var(--fg-0); font-size: 11px; padding: 3px 8px; font-family: var(--font-mono); }
+.table-filter:focus { outline: none; border-color: var(--accent); }
+/* cap bar wrapper */
+.cap-bar-wrap { margin: 2px 0; }
 """
 
 # Navigation organised into 4 operator-task buckets (session-19
@@ -761,6 +788,8 @@ def _mode_banner_html() -> str:
 _FILTERABLE_ROUTES = frozenset({
     "/overview", "/now", "/positions", "/fills", "/funnel", "/performance",
     "/markets", "/trace", "/risk", "/system", "/alerts", "/analyze",
+    # IA-rework: the merged primary tabs (Phase 2) + venues.
+    "/edge", "/strategies", "/venues", "/flow", "/ops", "/promotion",
 })
 
 # Period choices in days. Used by every filterable page.
@@ -1355,6 +1384,7 @@ def _layout(title: str, body_html: str, *, active_path: str = "/overview",
     <span class="pulse-dot"></span>live<span class="bar"></span>
   </div>
   {_filter_persistence_script()}
+  {_table_interactions_script()}
   <script>
   (function(){{
     let pending = null;
@@ -3315,6 +3345,289 @@ def _palette_translucent(i: int, alpha: float = 0.15) -> str:
     g = int(hex_color[2:4], 16)
     b = int(hex_color[4:6], 16)
     return f"rgba({r},{g},{b},{alpha:.2f})"
+
+
+# ── IA-rework Phase 1: reusable components ──────────────────────────
+# Built on the existing _kpi_card / _table / _spark_html / _check_pill
+# primitives. These give every page ONE way to render a KPI strip, a
+# trend stat, a sortable/expandable table, a verdict pill, a cap bar, and
+# a mode/venue chip — so the dense IA composes identically everywhere.
+
+
+def _kpi_strip(cards: list, *, cols: int = 0) -> str:
+    """Wrap KPI/stat card fragments in a responsive grid strip. cols=0 →
+    auto-fit (min 150px); else a fixed N-column grid. Replaces the ad-hoc
+    inline `grid-template-columns:repeat(4,1fr)` divs sprinkled per page."""
+    cards = [c for c in cards if c]
+    if not cards:
+        return ""
+    if cols > 0:
+        cols_css = f"repeat({cols},minmax(0,1fr))"
+    else:
+        cols_css = "repeat(auto-fit,minmax(150px,1fr))"
+    return (
+        f'<div class="kpi-strip" style="display:grid;gap:12px;'
+        f'grid-template-columns:{cols_css};margin-bottom:16px;">'
+        + "".join(cards) + "</div>"
+    )
+
+
+def _delta_span(delta, *, kind: str = "num") -> str:
+    """A small ▲/▼ delta chip, green up / red down. kind: num|money|pct|per_ct."""
+    if delta is None:
+        return ""
+    try:
+        d = float(delta)
+    except (TypeError, ValueError):
+        return ""
+    cls = "pnl-pos" if d >= 0 else "pnl-neg"
+    arrow = "▲" if d > 0 else ("▼" if d < 0 else "·")
+    if kind == "money":
+        txt = f"${d:+,.2f}"
+    elif kind == "per_ct":
+        txt = f"${d:+,.4f}"
+    elif kind == "pct":
+        txt = f"{d:+.1f}%"
+    else:
+        txt = f"{d:+.2f}"
+    return f'<span class="mono {cls}" style="font-size:11px;">{arrow} {txt}</span>'
+
+
+def _stat(label: str, value: str, *, sub: str = "", tone: str = "",
+          delta=None, delta_kind: str = "num", spark: str = "") -> str:
+    """Enhanced KPI: label + big value (+tone) + optional delta chip and/or
+    inline sparkline in the sub-row. Superset of _kpi_card for headline
+    strips where the trend matters."""
+    tone_cls = f" {tone}" if tone in ("good", "warn", "bad") else ""
+    bits = []
+    dchip = _delta_span(delta, kind=delta_kind)
+    if dchip:
+        bits.append(dchip)
+    if sub:
+        bits.append(f'<span style="color:var(--fg-2);">{sub}</span>')
+    sub_row = (
+        '<div class="kpi-sub" style="display:flex;gap:8px;align-items:center;'
+        'flex-wrap:wrap;">' + " ".join(bits) + "</div>"
+    ) if bits else ""
+    spark_row = f'<div style="margin-top:6px;">{spark}</div>' if spark else ""
+    return (
+        f'<div class="surface kpi"><div class="kpi-label">{html.escape(str(label))}</div>'
+        f'<div class="kpi-value{tone_cls}">{value}</div>{sub_row}{spark_row}</div>'
+    )
+
+
+_VERDICT_STYLE = {
+    "GO":    "#4ade80",
+    "WATCH": "#fbbf24",
+    "STOP":  "#f87171",
+}
+
+
+def _verdict_pill(status: str, *, sub: str = "") -> str:
+    """Big GO / WATCH / STOP synthesis pill for the Pulse command center —
+    the one thing to read if you read nothing else."""
+    s = (status or "").upper()
+    color = _VERDICT_STYLE.get(s, "#fbbf24")
+    sub_html = (
+        f'<div class="kpi-sub" style="margin-top:4px;">{sub}</div>' if sub else ""
+    )
+    return (
+        f'<div class="surface kpi" style="border-color:{color}55;">'
+        f'<div class="kpi-label">status</div>'
+        f'<div style="font-size:30px;font-weight:800;letter-spacing:-0.02em;'
+        f'color:{color};line-height:1.1;margin-top:2px;font-family:var(--font-display);">'
+        f'{html.escape(s or "—")}</div>{sub_html}</div>'
+    )
+
+
+_VENUE_ABBR = {"kalshi": "K", "polymarket": "PM"}
+
+
+def _mode_venue_chip(venue: str, mode: str) -> str:
+    """Compact `K·live` / `PM·paper` chip. Live is loud (red), paper subdued."""
+    v = _VENUE_ABBR.get((venue or "").lower(), (venue or "?")[:2].upper())
+    m = (mode or "").lower()
+    cls = "live" if m in ("live", "demo") else "paper"
+    return (
+        f'<span class="mv-chip {cls}" title="{html.escape(str(venue))} · {html.escape(str(mode))}">'
+        f'{v}·{html.escape(m or "?")}</span>'
+    )
+
+
+def _cap_bar(used: float, cap: float, *, label: str = "", height: int = 8) -> str:
+    """Horizontal exposure-vs-cap bar. Fill % = used/cap, colour by
+    proximity (green <70%, amber <90%, red ≥90%/over). Makes 'how close to
+    the cap' instantly readable on Risk + Positions."""
+    try:
+        u = max(0.0, float(used))
+        c = float(cap)
+    except (TypeError, ValueError):
+        u, c = 0.0, 0.0
+    pct = (u / c * 100.0) if c > 0 else 0.0
+    fill = min(100.0, pct)
+    if pct >= 90.0:
+        color = "var(--bad)"
+    elif pct >= 70.0:
+        color = "var(--warn)"
+    else:
+        color = "var(--good)"
+    lab = (
+        f'<div style="display:flex;justify-content:space-between;font-size:10px;'
+        f'color:var(--fg-2);margin-bottom:2px;"><span>{html.escape(str(label))}</span>'
+        f'<span class="mono">${u:,.0f}/${c:,.0f} · {pct:.0f}%</span></div>'
+    ) if label else ""
+    return (
+        f'<div class="cap-bar-wrap">{lab}'
+        f'<div style="height:{height}px;border-radius:{height}px;background:var(--bg-2);'
+        f'overflow:hidden;border:1px solid var(--border);">'
+        f'<div style="height:100%;width:{fill:.1f}%;background:{color};'
+        f'border-radius:{height}px;transition:width .3s;"></div></div></div>'
+    )
+
+
+def _data_table(rows: list, headers: list, *,
+                num_cols: "Optional[set]" = None,
+                table_id: "Optional[str]" = None,
+                sortable: bool = True,
+                sort_types: "Optional[dict]" = None,
+                detail_rows: "Optional[dict]" = None,
+                filter_box: bool = False,
+                table_class: str = "pmq") -> str:
+    """Sortable / filterable / expandable table.
+
+    Headers are click-to-sort (delegated JS in _table_interactions_script,
+    so sorting survives the soft-refresh region swap). `sort_types` maps a
+    column index → 'num'|'text' (defaults: num_cols → num, else text). A
+    cell may carry a `data-sort-value` attribute to sort by a hidden key.
+    `detail_rows` maps a row index → HTML revealed by clicking that row.
+    `filter_box=True` prepends a text filter that hides non-matching rows.
+    Backwards-compatible superset of _table; existing _table callers are
+    untouched."""
+    num_cols = num_cols or set()
+    sort_types = sort_types or {}
+    detail_rows = detail_rows or {}
+    if table_id is None:
+        table_id = "t" + str(abs(hash(tuple(str(h) for h in headers))) % 1000000)
+    cls = table_class + (" sortable" if sortable else "")
+    out: list[str] = []
+    if filter_box:
+        out.append(
+            f'<div style="margin-bottom:8px;"><input type="text" class="table-filter" '
+            f'data-table-filter="{table_id}" placeholder="filter rows…" '
+            f'autocomplete="off"></div>'
+        )
+    out.append(
+        f'<div class="surface overflow-x-auto"><table class="{cls}" id="{table_id}">'
+    )
+    out.append("<thead><tr>")
+    for i, h in enumerate(headers):
+        thcls = "num" if i in num_cols else ""
+        st = sort_types.get(i, "num" if i in num_cols else "text")
+        sort_attr = f' data-sort="{st}" tabindex="0"' if sortable else ""
+        if isinstance(h, tuple) and len(h) == 2:
+            label, tip = h
+            inner = (
+                f'<span title="{html.escape(str(tip))}" '
+                f'style="text-decoration:underline dotted;cursor:help;">'
+                f'{html.escape(str(label))}</span>'
+            )
+        elif isinstance(h, str) and h.lstrip().startswith("<"):
+            inner = h
+        else:
+            inner = html.escape(str(h))
+        caret = '<span class="sort-caret"></span>' if sortable else ""
+        out.append(f'<th class="{thcls}"{sort_attr}>{inner}{caret}</th>')
+    out.append("</tr></thead><tbody>")
+    n_cols = len(headers)
+    for ri, row in enumerate(rows):
+        det = detail_rows.get(ri)
+        expand_attr = ' class="expandable" data-expand="1"' if det else ""
+        out.append(f"<tr{expand_attr}>")
+        for i, c in enumerate(row):
+            tdcls = "num" if i in num_cols else ""
+            out.append(f'<td class="{tdcls}">{c}</td>')
+        out.append("</tr>")
+        if det:
+            out.append(
+                f'<tr class="detail-row" hidden><td colspan="{n_cols}">{det}</td></tr>'
+            )
+    out.append("</tbody></table></div>")
+    return "\n".join(out)
+
+
+def _table_interactions_script() -> str:
+    """Delegated JS for click-to-sort headers, expandable rows, and
+    per-table text filters. Document-level delegation so it keeps working
+    after the soft-refresh swaps #pmq-main. Included once by _layout."""
+    return """
+  <script>
+  (function(){
+    function cellVal(row, idx, type){
+      var cell = row.cells[idx];
+      if (!cell) return type === 'num' ? -Infinity : '';
+      var raw = cell.getAttribute('data-sort-value');
+      var t = (raw !== null && raw !== undefined) ? raw : cell.textContent.trim();
+      if (type === 'num'){
+        var n = parseFloat(String(t).replace(/[^0-9.\\-]/g, ''));
+        return isNaN(n) ? -Infinity : n;
+      }
+      return String(t).toLowerCase();
+    }
+    function sortTable(th){
+      var table = th.closest('table'); if (!table || !table.tBodies[0]) return;
+      var tbody = table.tBodies[0];
+      var idx = Array.prototype.indexOf.call(th.parentNode.children, th);
+      var type = th.getAttribute('data-sort') || 'text';
+      var asc = !th.classList.contains('sort-asc');
+      Array.prototype.forEach.call(th.parentNode.children, function(h){
+        h.classList.remove('sort-asc','sort-desc');
+      });
+      th.classList.add(asc ? 'sort-asc' : 'sort-desc');
+      var pairs = [], rows = tbody.rows, i;
+      for (i = 0; i < rows.length; i++){
+        var r = rows[i];
+        if (r.classList.contains('detail-row')) continue;
+        var d = (r.nextElementSibling && r.nextElementSibling.classList.contains('detail-row'))
+                ? r.nextElementSibling : null;
+        pairs.push([r, d]);
+      }
+      pairs.sort(function(a, b){
+        var av = cellVal(a[0], idx, type), bv = cellVal(b[0], idx, type);
+        return (av < bv ? -1 : av > bv ? 1 : 0) * (asc ? 1 : -1);
+      });
+      pairs.forEach(function(p){ tbody.appendChild(p[0]); if (p[1]) tbody.appendChild(p[1]); });
+    }
+    document.addEventListener('click', function(e){
+      var th = e.target.closest && e.target.closest('table.sortable th[data-sort]');
+      if (th){ sortTable(th); return; }
+      var tr = e.target.closest && e.target.closest('tr.expandable');
+      if (tr){
+        var d = tr.nextElementSibling;
+        if (d && d.classList.contains('detail-row')){
+          d.hidden = !d.hidden;
+          tr.classList.toggle('expanded', !d.hidden);
+        }
+      }
+    });
+    document.addEventListener('input', function(e){
+      var inp = e.target.closest && e.target.closest('input[data-table-filter]');
+      if (!inp) return;
+      var table = document.getElementById(inp.getAttribute('data-table-filter'));
+      if (!table || !table.tBodies[0]) return;
+      var q = inp.value.trim().toLowerCase();
+      var rows = table.tBodies[0].rows, i;
+      for (i = 0; i < rows.length; i++){
+        var r = rows[i];
+        if (r.classList.contains('detail-row')) continue;
+        var match = !q || r.textContent.toLowerCase().indexOf(q) >= 0;
+        r.hidden = !match;
+        var d = r.nextElementSibling;
+        if (d && d.classList.contains('detail-row')) d.hidden = true;
+      }
+    });
+  })();
+  </script>
+"""
 
 
 def _chart_block(*, chart_id: str, title: str, height: int = 220,
