@@ -679,6 +679,21 @@ tr.detail-row > td { background: var(--bg-2); font-size: 11px; padding: 10px 14p
   border: 1px solid var(--border); text-decoration: none; transition: all 120ms;
 }
 .section-jump .jump-link:hover { color: var(--fg-0); border-color: var(--accent); background: var(--accent-soft); }
+/* progressive-disclosure collapsible sections */
+details.collapse-section > summary { cursor: pointer; list-style: none; }
+details.collapse-section > summary::-webkit-details-marker { display: none; }
+details.collapse-section > summary::before { content: '▸ '; color: var(--fg-2); font-weight: 400; }
+details.collapse-section[open] > summary::before { content: '▾ '; }
+details.collapse-section > summary:hover { color: var(--fg-0); }
+/* per-series small-multiple tile grid */
+.tile-grid { display: grid; grid-template-columns: repeat(auto-fill,minmax(140px,1fr)); gap: 10px; margin-bottom: 16px; }
+.series-tile { background: var(--bg-1); border: 1px solid var(--border); border-radius: 9px; padding: 9px 11px; border-left: 3px solid var(--fg-3); }
+.series-tile.good { border-left-color: var(--good); }
+.series-tile.warn { border-left-color: var(--warn); }
+.series-tile.bad  { border-left-color: var(--bad); }
+.series-tile .st-name { font-family: var(--font-mono); font-size: 10.5px; color: var(--fg-1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.series-tile .st-val { font-family: var(--font-mono); font-size: 15px; font-weight: 600; margin-top: 3px; }
+.series-tile .st-sub { font-size: 10px; color: var(--fg-2); margin-top: 1px; }
 """
 
 # Navigation organised into 4 operator-task buckets (session-19
@@ -1549,6 +1564,40 @@ def _merged_section(title: str, sub: str, body_html: str, *,
     return (
         f'<div class="section-title" style="margin-top:24px;"{anchor_attr}>'
         f'{html.escape(title)}{sub_html}</div>{body_html}'
+    )
+
+
+def _collapsible(title: str, body_html: str, *, sub: str = "",
+                 open: bool = False, anchor: str = "") -> str:
+    """Progressive-disclosure section: a <details> whose summary reads like
+    a section-title. Forensic / secondary breakdowns collapse by default so
+    the daily-read content stays above the fold."""
+    anchor_attr = f' id="{html.escape(anchor)}"' if anchor else ""
+    open_attr = " open" if open else ""
+    sub_html = f' <span class="caption">{html.escape(sub)}</span>' if sub else ""
+    return (
+        f'<details class="collapse-section"{open_attr}{anchor_attr}>'
+        f'<summary class="section-title" style="margin-top:24px;">'
+        f'{html.escape(title)}{sub_html}</summary>'
+        f'<div style="margin-top:10px;">{body_html}</div></details>'
+    )
+
+
+def _lazy_collapsible(title: str, src: str, *, sub: str = "",
+                      anchor: str = "") -> str:
+    """A collapsible whose body is fetched from `src` (a dashboard route)
+    the first time it's expanded — so a heavy forensic section doesn't cost
+    the parent tab's initial render or every 5s poll. The fetched page's
+    <main> is injected and its inline chart scripts re-executed."""
+    anchor_attr = f' id="{html.escape(anchor)}"' if anchor else ""
+    sub_html = f' <span class="caption">{html.escape(sub)}</span>' if sub else ""
+    return (
+        f'<details class="collapse-section"{anchor_attr}>'
+        f'<summary class="section-title" style="margin-top:24px;">'
+        f'{html.escape(title)}{sub_html}</summary>'
+        f'<div class="lazy-body" data-lazy-src="{html.escape(src)}" '
+        f'style="margin-top:10px;"><div class="empty">expand to load…</div></div>'
+        f'</details>'
     )
 
 
@@ -3855,6 +3904,33 @@ def _table_interactions_script() -> str:
         if (d && d.classList.contains('detail-row')) d.hidden = true;
       }
     });
+    // lazy-load a collapsible's body from a route on first expand (toggle
+    // doesn't bubble → capture phase). Heavy forensic sections cost the
+    // parent tab nothing until the operator opens them.
+    document.addEventListener('toggle', function(e){
+      var det = e.target;
+      if (!det || det.tagName !== 'DETAILS' || !det.open) return;
+      var box = det.querySelector('.lazy-body[data-lazy-src]');
+      if (!box || box.getAttribute('data-loaded')) return;
+      box.setAttribute('data-loaded', '1');
+      box.innerHTML = '<div class="empty">loading…</div>';
+      fetch(box.getAttribute('data-lazy-src'), { cache: 'no-store' })
+        .then(function(r){ return r.text(); })
+        .then(function(t){
+          var doc = new DOMParser().parseFromString(t, 'text/html');
+          var main = doc.getElementById('pmq-main');
+          box.innerHTML = main ? main.innerHTML : '<div class="empty">failed to load</div>';
+          box.querySelectorAll('script').forEach(function(old){
+            var s = document.createElement('script');
+            for (var k = 0; k < old.attributes.length; k++){
+              s.setAttribute(old.attributes[k].name, old.attributes[k].value);
+            }
+            s.textContent = old.textContent;
+            old.parentNode.replaceChild(s, old);
+          });
+        })
+        .catch(function(){ box.innerHTML = '<div class="empty">failed to load</div>'; });
+    }, true);
   })();
   </script>
 """
