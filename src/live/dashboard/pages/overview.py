@@ -1164,8 +1164,14 @@ def _page_now(query: dict | None = None) -> str:
             '</div>'
         )
 
+    # IA-rework Phase 3: lead with the Pulse command center (GO/WATCH/STOP
+    # verdict + safety strip + edge strip) — the "is it safe, working, real"
+    # answer above any drilldown. Critical mode-mismatch + drift banners
+    # stay above even that. The pre-existing detailed sections become the
+    # drilldown below the fold.
     body = (
         mode_mismatch_banner_html + drift_banner_html
+        + _pulse_banner(flt_mode)
         + kpi_grid + pulse_html
         + equity_chart_html + fills_chart_html
         + modules_html + alerts_html + bottom_rail
@@ -1174,7 +1180,7 @@ def _page_now(query: dict | None = None) -> str:
     # users were noticing mid/MTM lag of "up to 10s" which when combined
     # with the 15s mid-persist cadence gave ~25s total lag.
     # Audit-23.18 F17: active_path swapped /now → /overview (canonical).
-    return _layout("Overview", body, active_path="/overview",
+    return _layout("Pulse", body, active_path="/overview",
                    refresh_seconds=5, active_mode=flt_mode or "")
 
 

@@ -509,3 +509,26 @@ def test_forward_test_gate_token_consistent_across_tabs():
     a = _gate_progress()
     b = _gate_progress()
     assert a == b, "gate-progress helper is not deterministic/state-free"
+
+
+# ---- IA-rework Phase 3: Pulse command-center verdict --------------------
+
+
+def test_pulse_verdict_shape_and_determinism():
+    """The GO/WATCH/STOP synthesis must return a valid status and be
+    state-free across calls (so two renders of /overview never disagree)."""
+    from src.live.dashboard.shared import _pulse_verdict
+    a = _pulse_verdict("live")
+    b = _pulse_verdict("live")
+    assert a["status"] in ("GO", "WATCH", "STOP")
+    assert a == b, "pulse verdict is not deterministic"
+    assert isinstance(a["reasons"], list) and a["reasons"]
+
+
+def test_pulse_banner_in_overview():
+    """The Pulse command center (verdict + safety/edge strips) leads the
+    Overview body."""
+    html = _dispatch("/overview")
+    assert "Command center" in html
+    assert "daily-loss kill switch" in html
+    assert "FLB CLV / ct" in html

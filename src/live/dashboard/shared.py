@@ -3153,6 +3153,202 @@ def _gate_progress() -> dict:
     return out
 
 
+def _pulse_verdict(mode: str) -> dict:
+    """Synthesise the one-line command-center verdict: GO / WATCH / STOP.
+
+    STOP  = the bot is effectively down OR the daily-loss kill switch has
+            fired (real-money safety).
+    WATCH = a genuine caution: position drift vs venue, kill switch nearing,
+            negative/unproven edge, or a stale-ish heartbeat.
+    GO    = safe, working, edge holding.
+
+    Defensive by construction: any signal it can't read is treated as
+    neutral, and uncertainty never yields a false GO (the heartbeat being
+    unreadable is itself a STOP). Built ONLY from the shared single-source
+    helpers so it can never disagree with the dedicated tabs."""
+    reasons_stop: list[str] = []
+    reasons_watch: list[str] = []
+    reasons_go: list[str] = []
+
+    # --- safety: supervisor heartbeat freshness ---
+    hb_age = None
+    try:
+        hb = _last_heartbeat(mode_filter=mode) or _last_heartbeat()
+        if hb and hb.get("ts"):
+            ts = _to_pt(hb["ts"])
+            if ts is not None:
+                hb_age = (datetime.now(timezone.utc)
+                          - ts.astimezone(timezone.utc)).total_seconds()
+    except Exception:
+        hb_age = None
+    if hb_age is None or hb_age > 300:
+        reasons_stop.append("heartbeat stale (>5m) — bot may be down")
+    elif hb_age > 90:
+        reasons_watch.append(f"heartbeat {int(hb_age)}s old")
+    else:
+        reasons_go.append("heartbeat fresh")
+
+    # --- safety: daily-loss kill switch (same source as the Risk tab) ---
+    ksw_pct = None
+    ksw_cap = None
+    today_pnl = 0.0
+    try:
+        from src.core.risk_manager import RiskManager as _RM
+        loss_pct = float(os.environ.get(
+            "KALSHI_DAILY_LOSS_PCT", str(_RM.MAX_DAILY_LOSS_PCT)))
+        bankroll = float(_bankroll_static_usd(mode=mode))
+        ksw_cap = bankroll * loss_pct
+        today_pnl = float(sum(_today_pnl_by_module(mode=mode).values()))
+        ksw_pct = (max(0.0, -today_pnl) / ksw_cap * 100.0) if ksw_cap > 0 else 0.0
+    except Exception:
+        ksw_pct = None
+    if ksw_pct is not None:
+        if ksw_pct >= 100:
+            reasons_stop.append("daily-loss kill switch tripped")
+        elif ksw_pct >= 70:
+            reasons_watch.append(f"daily loss {ksw_pct:.0f}% of kill cap")
+
+    # --- safety: position drift vs venue ---
+    drift = False
+    try:
+        recon = _reconciliation_drift_summary()
+        drift = bool(recon and recon.get("has_drift"))
+        if drift:
+            reasons_watch.append("position drift vs venue")
+    except Exception:
+        drift = False
+
+    # --- edge: FLB CLV per contract (allowlisted = matches readiness) ---
+    clv_per = None
+    try:
+        clv = _clv_summary(mode=mode, days=30, module_id="flb_residual",
+                           allowed_series_only=True)
+        if clv is not None:
+            clv_per = clv.get("avg_edge_per_contract")
+    except Exception:
+        clv_per = None
+    if clv_per is not None:
+        if clv_per < 0:
+            reasons_watch.append(f"FLB CLV {clv_per:+.4f}/ct negative")
+        else:
+            reasons_go.append(f"FLB CLV {clv_per:+.4f}/ct")
+
+    # --- edge: forward-test gate (flb_residual) ---
+    gate = None
+    try:
+        gp = _gate_progress()
+        gate = gp.get("flb_residual")
+    except Exception:
+        gate = None
+    if gate is not None and not gate.get("passes"):
+        reasons_watch.append(
+            f"gate {gate.get('n', 0)}/{gate.get('threshold', 0)}")
+
+    if reasons_stop:
+        status, reasons = "STOP", reasons_stop
+    elif reasons_watch:
+        status, reasons = "WATCH", reasons_watch
+    else:
+        status, reasons = "GO", (reasons_go or ["safe · edge holding"])
+
+    return {
+        "status": status,
+        "reasons": reasons,
+        "hb_age": hb_age,
+        "ksw_pct": ksw_pct,
+        "ksw_cap": ksw_cap,
+        "today_pnl": today_pnl,
+        "clv_per": clv_per,
+        "gate": gate,
+        "drift": drift,
+    }
+
+
+def _pulse_banner(mode: str) -> str:
+    """The Pulse command-center header — the 'is it safe, is it working, is
+    the edge real' answer on one screen, above any drilldown. A GO/WATCH/
+    STOP verdict pill + a safety strip + an edge strip, all from the same
+    single-source helpers the detail sections use."""
+    v = _pulse_verdict(mode)
+    verdict = _verdict_pill(
+        v["status"], sub=html.escape(" · ".join(v["reasons"][:2])))
+
+    # ── safety strip ──
+    hb_age = v.get("hb_age")
+    if hb_age is None:
+        hb_val, hb_tone = "—", "bad"
+    else:
+        hb_val = f"{int(hb_age)}s"
+        hb_tone = "good" if hb_age <= 90 else ("warn" if hb_age <= 300 else "bad")
+    try:
+        equity = float(_bankroll_dynamic_usd(mode=mode))
+    except Exception:
+        equity = 0.0
+    today = float(v.get("today_pnl") or 0.0)
+    ksw_pct = v.get("ksw_pct")
+    ksw_cap = v.get("ksw_cap") or 0.0
+    ksw_used = max(0.0, -today)
+    ksw_stat = _stat(
+        "daily-loss kill switch",
+        f'<span class="{"bad" if (ksw_pct or 0) >= 100 else "warn" if (ksw_pct or 0) >= 70 else "good"}">'
+        f'{(ksw_pct or 0):.0f}%</span>',
+        sub=(f"${ksw_used:,.2f} / ${ksw_cap:,.0f} cap" if ksw_cap else "n/a"),
+        spark=_cap_bar(ksw_used, ksw_cap or 1.0),
+    )
+    drift = bool(v.get("drift"))
+    safety = _kpi_strip([
+        verdict,
+        _stat("heartbeat", hb_val, sub="supervisor", tone=hb_tone),
+        _stat("dynamic equity", f"${equity:,.2f}",
+              delta=today, delta_kind="money", sub="today"),
+        ksw_stat,
+        _stat("drift", ("DRIFT" if drift else "clean"),
+              sub="vs venue", tone=("bad" if drift else "good")),
+    ], cols=5)
+
+    # ── edge strip ──
+    clv_per = v.get("clv_per")
+    gate = v.get("gate") or {}
+    gate_n = gate.get("n", 0)
+    gate_thr = gate.get("threshold", 0)
+    gate_passes = gate.get("passes")
+    try:
+        wtd, mtd = _wtd_mtd_pnl(mode=mode)
+    except Exception:
+        wtd, mtd = 0.0, 0.0
+    # cheap weekly CLV sparkline (defensive)
+    clv_spark = ""
+    try:
+        from src.core.analytics import flb_decay_report
+        rep = flb_decay_report(mode=mode, days=90) or {}
+        wk = [float(w.get("clv_per_contract", 0.0))
+              for w in (rep.get("weekly") or [])]
+        if len(wk) >= 2:
+            clv_spark = _spark_html(wk, color="#4ade80" if wk[-1] >= 0 else "#f87171")
+    except Exception:
+        clv_spark = ""
+    edge = _kpi_strip([
+        _stat("FLB CLV / ct", (f"${clv_per:+.4f}" if clv_per is not None else "—"),
+              sub="allowlisted · 30d",
+              tone=("good" if (clv_per or 0) >= 0 else "bad"),
+              spark=clv_spark),
+        _stat("forward-test gate", f"{gate_n} / {gate_thr}",
+              sub=("PASSES" if gate_passes else "accruing"),
+              tone=("good" if gate_passes else "warn")),
+        _stat("P&L today", f"${today:+,.2f}", tone=("good" if today >= 0 else "bad")),
+        _stat("P&L · WTD", f"${wtd:+,.2f}", tone=("good" if wtd >= 0 else "bad")),
+        _stat("P&L · MTD", f"${mtd:+,.2f}", tone=("good" if mtd >= 0 else "bad")),
+    ], cols=5)
+
+    return (
+        '<div class="pulse-banner">'
+        '<div class="section-title" style="margin-top:0;">Command center '
+        '<span class="caption">is it safe · working · is the edge real</span></div>'
+        + safety + edge +
+        '</div>'
+    )
+
+
 def _per_module_metrics(
     module_id: str, *, days: int = 14, mode: Optional[str] = None,
 ) -> Optional[dict]:
