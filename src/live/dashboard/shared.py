@@ -703,11 +703,11 @@ _NAV_ITEMS = [
     ("/markets", "Markets", "configure"),
     ("/strategies", "Strategies", "configure"),
     ("/promotion", "Gates", "ops"),
-    # Audit-25: /lab — A/B simulator for the audit-25 lifecycle
-    # multiplier + TTR-aware edge floor. Lets the operator explore
-    # alternative tunings before changing flb_config.py.
-    ("/lab", "Lab", "ops"),
     ("/system", "System", "ops"),
+    # Phase-3 declutter: /lab (audit-25 A/B simulator for the FLB
+    # lifecycle multiplier + TTR edge floor) moved OUT of the top nav —
+    # it's a niche tuning toy, not a day-to-day operational view. Route
+    # stays active for direct linking (reachable via typed URL).
 ]
 # Audit-23.13: /backtests removed from primary nav (still accessible
 # via direct URL for manual research). The Becker dataset is K-canonical

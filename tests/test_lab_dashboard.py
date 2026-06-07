@@ -123,11 +123,13 @@ def test_lab_page_handles_bad_input():
     assert len(h_garbage) > 1000  # rendered fully
 
 
-def test_lab_in_nav():
-    """The /lab tab should appear in the dashboard nav."""
-    from src.live.project_dashboard import _NAV_ITEMS
+def test_lab_off_nav_but_reachable():
+    """Phase-3 declutter: /lab is intentionally OFF the top nav (niche
+    A/B tuning toy) but the route stays active for direct linking."""
+    from src.live.project_dashboard import _NAV_ITEMS, _ROUTES
     paths = [p for p, _l, _g in _NAV_ITEMS]
-    assert "/lab" in paths
+    assert "/lab" not in paths          # off-nav by design
+    assert "/lab" in _ROUTES            # still reachable via typed URL
 
 
 def test_lab_route_registered():
