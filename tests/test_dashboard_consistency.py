@@ -108,9 +108,12 @@ def test_ann_return_suppressed_when_window_too_short(monkeypatch):
     a "need ≥7d" sub message. Math is right; display is meaningless
     on short windows so we suppress."""
     import src.live.project_dashboard as dash
-    # Stub _per_module_metrics to return short-window data
+    import src.live.dashboard.pages.performance as perf
+    # Stub _per_module_metrics to return short-window data. The page
+    # renderer now lives in pages/performance.py and resolves the helper
+    # in ITS namespace, so patch there (post dashboard-package split).
     monkeypatch.setattr(
-        dash, "_per_module_metrics",
+        perf, "_per_module_metrics",
         lambda mid, **kw: {
             "n_fills": 50, "n_settled": 50,
             "mean_holding_days": 0.5,  # 12 hours
@@ -136,9 +139,10 @@ def test_ann_return_suppressed_when_window_too_short(monkeypatch):
 
 def test_ann_return_shown_when_window_long_enough(monkeypatch):
     """At ≥7d mean holding, the Ann return number renders normally."""
-    import src.live.project_dashboard as dash
+    import src.live.project_dashboard as dash  # noqa: F401
+    import src.live.dashboard.pages.performance as perf
     monkeypatch.setattr(
-        dash, "_per_module_metrics",
+        perf, "_per_module_metrics",
         lambda mid, **kw: {
             "n_fills": 50, "n_settled": 50,
             "mean_holding_days": 14.0,

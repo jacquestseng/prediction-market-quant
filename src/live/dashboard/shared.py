@@ -3531,3 +3531,8 @@ def _fmt_age(seconds: Optional[float]) -> str:
 # Don't rename to "Now" — see the dashboard_naming feedback memory.
 
 
+# Export every public + underscore-prefixed module-level name so
+# `from src.live.dashboard.shared import *` re-exports the full infra
+# layer (page modules rely on this; replaces the old manual
+# underscore-pull bridge that used to live in project_dashboard.py).
+__all__ = [_n for _n in dict(globals()) if not _n.startswith("__")]

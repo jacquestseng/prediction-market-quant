@@ -1262,7 +1262,7 @@ def test_dashboard_weather_route_still_works():
 
 def test_strategies_page_has_weather_drilldown_card():
     """Audit-50.3: /strategies surfaces the weather drilldown CTA."""
-    from src.live.project_dashboard import _MODULE_DRILLDOWNS
+    from src.live.dashboard.pages.strategies import _MODULE_DRILLDOWNS
     assert "weather_ensemble" in _MODULE_DRILLDOWNS
     cfg = _MODULE_DRILLDOWNS["weather_ensemble"]
     assert cfg["url"] == "/weather"
