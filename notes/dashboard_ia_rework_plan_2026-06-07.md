@@ -1,5 +1,36 @@
 # Dashboard — comprehensive information-architecture rework plan (2026-06-07)
 
+> **EXECUTED 2026-06-07** (branch `dashboard-ia-rework`, 7 committed phases).
+> - **P1** shared components — `_kpi_strip`, `_stat` (delta+spark), `_verdict_pill`,
+>   `_mode_venue_chip`, `_cap_bar`, `_data_table` (sortable/filterable/expandable),
+>   delegated `_table_interactions_script`. Filter bar already existed; extended to
+>   the new routes.
+> - **P2** nav 16→9 (`_NAV_ITEMS`) + 4 merges via zero-touch `_extract_main`
+>   composition (`pages/merged.py`): Edge=perf+analyze+edge, Strategies=strategies+
+>   gates, Flow=fills+funnel, Ops=system+alerts+logs. Legacy routes kept as
+>   drilldowns/aliases. +consistency tests.
+> - **P3** Pulse command center — `_pulse_verdict` (GO/WATCH/STOP) + safety/edge
+>   strips leading Overview.
+> - **P4** curated Edge — headline strip + per-series small-multiple tiles + premise;
+>   Performance/Attribution forensics LAZY-load on expand (9.5s→0.15s).
+> - **P5** Positions — `_data_table` (client sort + filter) + expandable partial-fill
+>   ladder (batched single query).
+> - **P6** Markets FLB universe-coverage strip/tiles (in-memory, no extra scan).
+>   Strategies/Flow/Ops got their dense pass via the P2 merges; Risk/Venues already
+>   purpose-built.
+> - **P7** soft-refresh now preserves open `<details>` / table sort / expanded rows
+>   across the 5s swap (`captureUIState`/`restoreUIState`).
+> - **P8** full suite 1041 green · 29/29 routes 200-OK live.
+>
+> **Known perf finding (NOT a regression, runner-side):** dashboard reads on
+> fills/positions/metrics pages intermittently block 10–25s during the runner's
+> ~30-min universe-sweep write bursts (large SQLite write-lock holds); fast in
+> steady state. Durable fix = smaller sweep write transactions in the runner
+> (live-path; deferred). The 88 MB WAL was a red herring (truncate didn't change
+> read latency). New components (`_kpi_strip`/`_stat`/`_cap_bar`/`_verdict_pill`/
+> `_data_table`) are available for the deeper per-tab curation of Risk/Venues/
+> Strategies/Flow/Ops bodies if pursued later.
+
 Status: PLAN (not yet executed). Supersedes the ad-hoc reskin work in
 commits 1c6a662…bd047b0. Those commits delivered the *foundation* (per-tab
 split, consistent data, slate theme, themed charts, fast tabs). This plan
