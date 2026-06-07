@@ -302,6 +302,25 @@ async def run_startup_repair(
             except (ArithmeticError, ValueError):
                 continue
         bot_pos = _live_position_book()
+        # audit-67-followup-9: tickers the bot has already SETTLED (a
+        # market_resolutions row exists). A drift on a settled ticker is the
+        # INVERSE settled-drift case — Kalshi's /portfolio/positions REST
+        # endpoint LAGS the settlement determination the bot already booked
+        # via WS market_lifecycle, so it still reports a non-zero position
+        # for a market that is resolved. That is NOT a genuine open-market
+        # disagreement and must not block startup (it cleared the live FLB
+        # bot when KXTRUMPMENTION-BARA settled YES while Kalshi REST still
+        # showed -14). audit-59 handled only the K=0 direction.
+        settled_tickers: set[str] = set()
+        try:
+            with db.cursor() as _c:
+                _c.execute(
+                    "SELECT DISTINCT market_ticker FROM market_resolutions "
+                    "WHERE settlement_value_cents IS NOT NULL"
+                )
+                settled_tickers = {r[0] for r in _c.fetchall()}
+        except Exception:
+            settled_tickers = set()
         all_tickers = set(kalshi_pos) | set(bot_pos)
         drift_rows: list[tuple[str, int, int]] = []
         blocking_rows: list[tuple[str, int, int]] = []
@@ -310,9 +329,11 @@ async def run_startup_repair(
             b = bot_pos.get(t, 0)
             if k != b:
                 drift_rows.append((t, k, b))
-                if k != 0:
-                    # Kalshi still holds a position the bot disagrees on
-                    # (or the bot is unaware of a real position) → block.
+                if k != 0 and t not in settled_tickers:
+                    # Kalshi still holds a position the bot disagrees on,
+                    # AND the bot has no settlement for it → genuine open
+                    # drift → block. (A settled ticker is the benign
+                    # REST-lag case above.)
                     blocking_rows.append((t, k, b))
         summary["position_drift_rows"] = len(drift_rows)
         summary["blocking_drift_rows"] = len(blocking_rows)
