@@ -75,10 +75,49 @@ SUB_POSITION = 3
 SUB_ACCOUNT_BALANCE = 4
 
 
+# audit-67-followup-9: the LIVE PM.US WS sends camelCase keys + an enum
+# STRING `subscriptionType` (e.g. "SUBSCRIPTION_TYPE_MARKET_DATA") and a
+# single `marketData` / `trade` / `order` / `position` / `accountBalance`
+# payload key — NOT the snake_case `*_subscription_snapshot` keys + int
+# `subscription_type` the (stale) docs describe. The old parser matched
+# none of it, so EVERY market-data frame was silently dropped → PM never
+# forward-tested. We route on the enum string (unambiguous — no int
+# collision) first, then the camelCase payload key, then the legacy
+# snake_case keys for back-compat.
+_SUBTYPE_STR_TO_KIND = {
+    "SUBSCRIPTION_TYPE_MARKET_DATA": "market_data",
+    "SUBSCRIPTION_TYPE_MARKET_DATA_LITE": "market_data",
+    "SUBSCRIPTION_TYPE_TRADE": "trade",
+    "SUBSCRIPTION_TYPE_ORDER": "order",
+    "SUBSCRIPTION_TYPE_POSITION": "position",
+    "SUBSCRIPTION_TYPE_ACCOUNT_BALANCE": "balance",
+}
+# camelCase payload key (real API) → kind
+_PAYLOAD_KEY_TO_KIND = {
+    "marketData": "market_data",
+    "marketDataLite": "market_data",
+    "trade": "trade",
+    "trades": "trade",
+    "order": "order",
+    "orders": "order",
+    "position": "position",
+    "positions": "position",
+    "accountBalance": "balance",
+}
+
+
 def _payload_kind(msg: dict):
-    """Unambiguous PM WS message kind from the payload key prefix —
-    independent of the colliding ``subscription_type`` int (audit-66j #1).
-    Returns 'market_data'|'trade'|'order'|'position'|'balance' or None."""
+    """Unambiguous PM WS message kind. Tries (1) the enum-STRING
+    `subscriptionType` (live API, collision-free), (2) the camelCase
+    payload key (live API), (3) the legacy snake_case `*_subscription_*`
+    keys (stale docs / back-compat). Returns
+    'market_data'|'trade'|'order'|'position'|'balance' or None."""
+    st = msg.get("subscriptionType")
+    if isinstance(st, str) and st in _SUBTYPE_STR_TO_KIND:
+        return _SUBTYPE_STR_TO_KIND[st]
+    for k in _PAYLOAD_KEY_TO_KIND:
+        if k in msg:
+            return _PAYLOAD_KEY_TO_KIND[k]
     for k in msg:
         if k.startswith("order_subscription_"):
             return "order"
@@ -267,7 +306,13 @@ class PolymarketWS:
         self._ws = await websockets.connect(
             WS_PUBLIC_URL,
             additional_headers=list(headers.items()) if headers else None,
-            ping_interval=20, ping_timeout=20,
+            # audit-67-followup-9: ping_timeout 20s→60s. PM.US was dropping
+            # the socket ~hourly with `1011 keepalive ping timeout` (a slow/
+            # missed pong on a quiet socket killed a healthy connection — the
+            # same class fixed for Kalshi in followup-3). The app-level 600s
+            # no-message watchdog (_consume_until_close) is the real death
+            # detector.
+            ping_interval=20, ping_timeout=60,
             max_size=4 * 1024 * 1024,  # 4 MB; full book snapshots can be large
         )
         self._last_msg_ts = time.monotonic()
@@ -403,8 +448,10 @@ class PolymarketWS:
             logger.warning("pmus_ws_error", extra={"raw": msg})
             return
 
-        sub_type = msg.get("subscription_type")
-        rid = msg.get("request_id")
+        # Live API is camelCase (`subscriptionType`/`requestId`); fall back
+        # to the legacy snake_case for back-compat.
+        sub_type = msg.get("subscriptionType", msg.get("subscription_type"))
+        rid = msg.get("requestId", msg.get("request_id"))
         # Mark subscription confirmed on first response
         if rid in self._subs and not self._subs[rid].confirmed:
             self._subs[rid].confirmed = True
@@ -454,16 +501,25 @@ class PolymarketWS:
     async def _handle_market_data(self, msg: dict) -> None:
         """Convert a MARKET_DATA payload into our internal
         OrderBookSnapshot and fan out to book callbacks."""
-        snap = (
-            msg.get("market_data_subscription_snapshot")
-            or msg.get("market_data_subscription_update")
-            or msg.get("market_data_lite_subscription_snapshot")
-            or msg.get("market_data_lite_subscription_update")
-            or {}
-        )
-        markets = snap.get("markets") or [snap]
+        # Live API (audit-67-followup-9): a single `marketData` object per
+        # frame: {marketSlug, bids:[{px:{value},qty}], offers:[...], ...}.
+        # Legacy/back-compat: the snake_case `*_subscription_*` envelope
+        # with a `markets` list.
+        live_md = msg.get("marketData") or msg.get("marketDataLite")
+        if live_md is not None:
+            markets = [live_md]
+        else:
+            snap = (
+                msg.get("market_data_subscription_snapshot")
+                or msg.get("market_data_subscription_update")
+                or msg.get("market_data_lite_subscription_snapshot")
+                or msg.get("market_data_lite_subscription_update")
+                or {}
+            )
+            markets = snap.get("markets") or [snap]
         for entry in markets:
-            ticker = entry.get("market_slug") or entry.get("slug")
+            ticker = (entry.get("marketSlug") or entry.get("market_slug")
+                      or entry.get("slug"))
             if not ticker:
                 continue
             book_payload = entry.get("order_book") or entry
@@ -579,14 +635,22 @@ class PolymarketWS:
     async def _handle_trade(self, msg: dict) -> None:
         """Forward TRADE messages to the trade callbacks. The runner's
         existing on_trade handler accepts a dict, so we pass through."""
-        snap = (
-            msg.get("trade_subscription_snapshot")
-            or msg.get("trade_subscription_update")
-            or {}
-        )
-        trades = snap.get("trades") or []
-        if not trades and "trade" in snap:
-            trades = [snap["trade"]]
+        # Live API (audit-67-followup-9): camelCase `trade` (single object)
+        # or `trades` (list). Legacy/back-compat: the snake_case envelope.
+        trades: list = []
+        if isinstance(msg.get("trade"), dict):
+            trades = [msg["trade"]]
+        elif isinstance(msg.get("trades"), list):
+            trades = msg["trades"]
+        else:
+            snap = (
+                msg.get("trade_subscription_snapshot")
+                or msg.get("trade_subscription_update")
+                or {}
+            )
+            trades = snap.get("trades") or []
+            if not trades and "trade" in snap:
+                trades = [snap["trade"]]
         for tr in trades:
             # Tag with venue so the runner-side dispatcher knows which
             # strategy on_trade handlers to invoke.

@@ -266,12 +266,33 @@ def parse_market(raw: dict) -> Market:
     )
 
 
-def parse_orderbook(ticker: str, raw: dict) -> OrderBookSnapshot:
-    """Convert Polymarket.US /order-book payload to our OrderBookSnapshot.
+def _pm_level_price_size(level: dict) -> tuple[Optional[Decimal], Optional[Decimal]]:
+    """Extract (price, size) from one order-book level, handling BOTH the
+    live PM.US WS/REST shape `{"px": {"value": "0.75"}, "qty": "1203"}`
+    AND the legacy/doc shape `{"price": "0.45", "size": "100"}`."""
+    px = level.get("px")
+    if isinstance(px, dict):
+        p = _as_decimal(px.get("value"))
+    else:
+        p = _as_decimal(level.get("price"))
+    s = _as_decimal(level.get("qty"))
+    if s is None:
+        s = _as_decimal(level.get("size"))
+    return p, s
 
-    Per `research/polymarket_us_docs/api_reference/order_book/get_order_book.md`:
-        { "bids": [{"price":"0.45","size":"100"}, ...],
-          "asks": [{"price":"0.55","size":"60"},  ...] }
+
+def parse_orderbook(ticker: str, raw: dict) -> OrderBookSnapshot:
+    """Convert a Polymarket.US order book (WS `marketData` or REST
+    `/v1/order-book`) into our OrderBookSnapshot.
+
+    audit-67-followup-9: the LIVE API returns
+        { "bids":   [{"px": {"value": "0.75", "currency": "USD"}, "qty": "1203"}, ...],
+          "offers": [{"px": {"value": "0.76", ...}, "qty": "1158"}, ...] }
+    NOT the stale-doc `{"bids":[{"price","size"}], "asks":[...]}`. The ask
+    side key is `offers` on the live API (`asks` only on the old docs). We
+    accept both shapes (via _pm_level_price_size + the offers/asks fallback)
+    so the REST sanity-check path keeps working regardless of which the
+    gateway returns.
 
     Both sides are returned (unlike Kalshi which returns bids only). We
     convert into our internal bids-only convention by deriving NO bids
@@ -279,16 +300,14 @@ def parse_orderbook(ticker: str, raw: dict) -> OrderBookSnapshot:
     """
     yes_bids: list[tuple[Decimal, Decimal]] = []
     for level in (raw.get("bids") or []):
-        p = _as_decimal(level.get("price"))
-        s = _as_decimal(level.get("size"))
+        p, s = _pm_level_price_size(level)
         if p is not None and s is not None and s > 0:
             yes_bids.append((p, s))
     yes_bids.sort(key=lambda x: x[0])
 
     no_bids: list[tuple[Decimal, Decimal]] = []
-    for level in (raw.get("asks") or []):
-        p_ask = _as_decimal(level.get("price"))
-        s = _as_decimal(level.get("size"))
+    for level in (raw.get("offers") or raw.get("asks") or []):
+        p_ask, s = _pm_level_price_size(level)
         if p_ask is not None and s is not None and s > 0:
             no_bids.append((Decimal("1") - p_ask, s))
     no_bids.sort(key=lambda x: x[0])
