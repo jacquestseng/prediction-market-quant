@@ -216,13 +216,13 @@ def _clv_scatter_html(clv_rows: list) -> str:
 
 
 def _venue_pill(venue: str) -> str:
-    """Compact pill that visually distinguishes Kalshi (blue/grey) from
-    Polymarket (purple). One source of truth so colour stays consistent
-    across /fills, /positions, /system, etc."""
+    """Compact venue-identity chip — Kalshi azure, Polymarket teal
+    (Phase-2 redesign; was purple). One source of truth so the venue
+    colour stays consistent across /fills, /positions, /system, etc.
+    Styled by `.venue-chip` in _CUSTOM_CSS."""
     if venue == "polymarket":
-        return ('<span class="pill" style="background:rgba(139,92,246,0.15); '
-                'color:#c4b5fd; border-color:rgba(139,92,246,0.35);">pm</span>')
-    return '<span class="pill muted">k</span>'
+        return '<span class="venue-chip polymarket" title="Polymarket.US">PM</span>'
+    return '<span class="venue-chip kalshi" title="Kalshi">K</span>'
 
 
 def _subtab_bar_html(items: list[tuple[str, str, str, int]], active: str) -> str:

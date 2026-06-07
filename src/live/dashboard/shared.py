@@ -113,44 +113,76 @@ _BUILD_LOADED_AT = _now_pt_str()
 # so the file stays small.
 _CUSTOM_CSS = """
 :root {
-  --bg-0: #0a0c11; --bg-1: #11141c; --bg-2: #1a1f2b; --bg-3: #242c3d;
-  /* audit-55: lifted muted text (--fg-2 #6b7280 → #818ca3) for legible
-     labels/captions, and added explicit spacing + radius scale tokens so
-     every page composes with one rhythm (clarity/organization). */
-  --fg-0: #e8ecf3; --fg-1: #a8b1c2; --fg-2: #818ca3; --fg-3: #5f6b80;
-  --accent: #5fb3ff; --accent-2: #8b5cf6;
-  --good: #4ade80; --warn: #fbbf24; --bad: #f87171;
-  --border: #232a39; --border-strong: #2f3a4f;
+  /* ── Phase-2 redesign (modern fintech, refined). Deep-ink surfaces,
+     one confident azure accent, a premium gold for milestones, and a
+     stable venue/mode identity system. Token NAMES are unchanged so the
+     whole component layer re-skins from here. ── */
+  --bg-0: #090b11; --bg-1: #0f131c; --bg-2: #161b27; --bg-3: #212838;
+  --fg-0: #eef1f7; --fg-1: #aeb7c8; --fg-2: #818ca3; --fg-3: #5b6678;
+  --accent: #5b9dff; --accent-2: #3f7fde;     /* mono-azure depth, not blue→purple */
+  --accent-soft: rgba(91,157,255,0.13);
+  --gold: #d8b878; --gold-soft: rgba(216,184,120,0.12);
+  --good: #3fcf8e; --warn: #e3b341; --bad: #f0685f;
+  --good-soft: rgba(63,207,142,0.11); --bad-soft: rgba(240,104,95,0.13);
+  --border: #1e2530; --border-strong: #2c3547;
+  /* venue identity — Kalshi azure, Polymarket teal (distinct, not purple) */
+  --kalshi: #5b9dff; --polymarket: #2dd4bf;
+  /* mode identity — paper cool/azure, live warm/red */
+  --paper: #5b9dff; --live: #f0685f;
+  --font-display: 'Bricolage Grotesque', 'Hanken Grotesk', sans-serif;
+  --font-ui: 'Hanken Grotesk', -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, "SF Mono", Menlo, monospace;
   --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px;
-  --space-5: 24px; --radius: 10px; --radius-sm: 7px;
-  --shadow-sm: 0 1px 2px 0 rgba(0,0,0,0.3);
-  --shadow-md: 0 4px 12px -2px rgba(0,0,0,0.4);
-  --shadow-glow: 0 0 24px -8px rgba(95, 179, 255, 0.4);
+  --space-5: 24px; --radius: 12px; --radius-sm: 8px;
+  --shadow-sm: 0 1px 2px 0 rgba(0,0,0,0.35);
+  --shadow-md: 0 8px 24px -8px rgba(0,0,0,0.55);
+  --shadow-glow: 0 0 28px -10px rgba(91,157,255,0.45);
 }
 * { box-sizing: border-box; }
-html, body { background: var(--bg-0); color: var(--fg-0); margin: 0; padding: 0; }
+html { background: var(--bg-0); }
+html, body { color: var(--fg-0); margin: 0; padding: 0; }
+/* Atmospheric depth — faint twin radial washes (fixed, so they don't
+   scroll) over the deep-ink base so the page reads as a crafted surface,
+   not a flat fill. */
 body {
-  font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  font-feature-settings: 'cv02','cv03','cv04','cv11';
-  letter-spacing: -0.005em;
+  background:
+    radial-gradient(1100px 600px at 12% -8%, rgba(91,157,255,0.06), transparent 60%),
+    radial-gradient(900px 520px at 100% 0%, rgba(45,212,191,0.05), transparent 55%),
+    var(--bg-0);
+  background-attachment: fixed;
+  font-family: var(--font-ui);
+  letter-spacing: -0.004em;
+  -webkit-font-smoothing: antialiased;
 }
-.mono, code, pre, td.num, th.num, .kpi-value {
-  font-family: 'JetBrains Mono', ui-monospace, "SF Mono", Menlo, monospace;
+h1, h2, h3, .brand, .kpi-value, .section-title, .hero-num {
+  font-family: var(--font-display);
+}
+.mono, code, pre, td.num, th.num, .kpi-value, .tag-mini {
+  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   letter-spacing: 0;
 }
 /* Sticky header (hypermodern) */
 .app-header {
   position: sticky; top: 0; z-index: 50;
-  background: rgba(10,12,17,0.85);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  background: rgba(9,11,17,0.82);
+  backdrop-filter: blur(16px) saturate(1.3);
+  -webkit-backdrop-filter: blur(16px) saturate(1.3);
   border-bottom: 1px solid var(--border);
-  padding: 10px 24px;
+  padding: 11px 24px;
 }
-.app-header-inner { display: flex; align-items: center; gap: 18px; max-width: 1500px; margin: 0 auto; }
-.brand { font-size: 18px; font-weight: 700; letter-spacing: -0.02em; }
-.brand-tag { color: var(--fg-2); font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; font-weight: 500; }
+.app-header-inner { display: flex; align-items: center; gap: 16px; max-width: 1500px; margin: 0 auto; }
+.brand {
+  font-size: 19px; font-weight: 800; letter-spacing: -0.03em;
+  display: inline-flex; align-items: center; gap: 9px; color: var(--fg-0);
+}
+/* gold square mark — premium quant-desk identity flourish */
+.brand::before {
+  content: ""; width: 16px; height: 16px; border-radius: 5px; flex: none;
+  background: linear-gradient(150deg, var(--gold), #b8924e);
+  box-shadow: 0 0 0 1px rgba(216,184,120,0.35), 0 2px 8px -2px rgba(216,184,120,0.5);
+}
+.brand-tag { color: var(--fg-2); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.1em; font-weight: 600; font-family: var(--font-mono); }
 /* Health beacon */
 .health-beacon {
   display: inline-flex; align-items: center; gap: 6px;
@@ -178,26 +210,34 @@ body {
 }
 .global-search input.with-icon { padding-left: 30px; }
 /* Surfaces */
-.surface { background: var(--bg-1); border: 1px solid var(--border); border-radius: 10px; transition: border-color 120ms; }
+.surface {
+  background: linear-gradient(180deg, var(--bg-1), #0d111a);
+  border: 1px solid var(--border); border-radius: 12px; transition: border-color 140ms;
+}
 .surface:hover { border-color: var(--border-strong); }
-.surface-2 { background: var(--bg-2); border: 1px solid var(--border); border-radius: 8px; }
-.surface-elev { background: var(--bg-1); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow-md); }
+.surface-2 { background: var(--bg-2); border: 1px solid var(--border); border-radius: 10px; }
+.surface-elev { background: linear-gradient(180deg, var(--bg-1), #0d111a); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow-md); }
 /* Nav */
 .nav-bar {
-  background: var(--bg-1); border: 1px solid var(--border); border-radius: 10px;
-  display: flex; flex-wrap: wrap; gap: 3px; padding: 5px;
+  background: var(--bg-1); border: 1px solid var(--border); border-radius: 12px;
+  display: flex; flex-wrap: wrap; gap: 2px; padding: 5px;
+  box-shadow: var(--shadow-sm);
 }
 .nav-bar a {
-  padding: 8px 14px; border-radius: 7px; font-size: 13px; font-weight: 600;
-  letter-spacing: -0.005em;
+  padding: 8px 14px; border-radius: 8px; font-size: 13px; font-weight: 600;
+  letter-spacing: -0.005em; position: relative;
   color: var(--fg-1); transition: all 140ms; text-decoration: none;
 }
 .nav-bar a:hover { background: var(--bg-2); color: var(--fg-0); text-decoration: none; }
 .nav-bar a.active {
-  background: linear-gradient(135deg, rgba(95,179,255,0.18), rgba(139,92,246,0.12));
-  color: var(--accent);
-  box-shadow: inset 0 0 0 1px rgba(95,179,255,0.35),
-              0 1px 6px -1px rgba(95,179,255,0.25);
+  background: var(--accent-soft);
+  color: #cfe2ff;
+  box-shadow: inset 0 0 0 1px rgba(91,157,255,0.30);
+}
+/* active-tab underline accent — a crisp signal mark rather than a glow */
+.nav-bar a.active::after {
+  content: ""; position: absolute; left: 12px; right: 12px; bottom: 3px;
+  height: 2px; border-radius: 2px; background: var(--accent);
 }
 .nav-bar .nav-divider { width: 1px; background: var(--border); margin: 6px 6px; }
 .nav-bar .nav-group { display: contents; }
@@ -236,24 +276,32 @@ table.pmq tbody tr:hover { background: var(--bg-2); }
 .num { text-align: right; font-variant-numeric: tabular-nums; }
 /* KPI cards (session-17 polish — tighter, more professional density) */
 .kpi {
-  padding: 14px 16px; transition: all 160ms;
-  display: flex; flex-direction: column; min-height: 78px;
+  padding: 15px 17px; transition: all 180ms cubic-bezier(.2,.7,.3,1);
+  display: flex; flex-direction: column; min-height: 84px; position: relative;
+  overflow: hidden;
+}
+/* hairline top-accent that lights on hover — subtle card "aliveness" */
+.kpi::before {
+  content: ""; position: absolute; top: 0; left: 0; right: 0; height: 2px;
+  background: linear-gradient(90deg, var(--accent), transparent 70%);
+  opacity: 0; transition: opacity 180ms;
 }
 .kpi:hover {
-  transform: translateY(-1px);
+  transform: translateY(-2px);
   box-shadow: var(--shadow-md);
   border-color: var(--border-strong);
 }
+.kpi:hover::before { opacity: 0.8; }
 .kpi-label {
-  color: var(--fg-2); font-size: 10px; font-weight: 600;
-  text-transform: uppercase; letter-spacing: 0.08em;
+  color: var(--fg-2); font-size: 10px; font-weight: 700;
+  text-transform: uppercase; letter-spacing: 0.1em; font-family: var(--font-mono);
 }
 .kpi-value {
-  font-size: 22px; font-weight: 700; margin-top: 6px;
-  letter-spacing: -0.025em; line-height: 1.1;
+  font-size: 26px; font-weight: 700; margin-top: 7px;
+  letter-spacing: -0.02em; line-height: 1.05; color: var(--fg-0);
 }
 .kpi-sub {
-  color: var(--fg-1); font-size: 11px; margin-top: auto; padding-top: 6px;
+  color: var(--fg-1); font-size: 11px; margin-top: auto; padding-top: 7px;
   letter-spacing: 0.005em;
 }
 .kpi-value.good { color: var(--good); }
@@ -332,18 +380,18 @@ input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px 
 }
 /* ─── Session-14 UI polish: typography, sections, subtabs, etc. ─── */
 .section-title {
-  font-size: 13px;
-  font-weight: 600;
+  font-size: 15px;
+  font-weight: 700;
   color: var(--fg-0);
-  letter-spacing: -0.005em;
-  margin: 22px 0 11px 0;
+  letter-spacing: -0.015em;
+  margin: 26px 0 12px 0;
   display: flex; align-items: baseline; gap: 12px;
 }
-/* audit-55: accent bar before each section heading — improves scan-
-   ability + gives every page the same organizational rhythm. */
+/* accent bar before each section heading — improves scanability + gives
+   every page the same organizational rhythm. */
 .section-title::before {
   content: ""; align-self: center;
-  width: 3px; height: 13px; border-radius: 2px; flex: none;
+  width: 3px; height: 15px; border-radius: 2px; flex: none;
   background: linear-gradient(180deg, var(--accent), var(--accent-2));
 }
 .section-title .caption {
@@ -540,8 +588,68 @@ body[data-mode-view="paper"] .app-header {
 @keyframes refreshBar { 0% { width: 0%; } 100% { width: 100%; } }
 /* Section headings */
 h1, h2, h3 { letter-spacing: -0.02em; }
-h1 { font-weight: 700; }
+h1 { font-weight: 800; }
 /* (.section-title is defined above with the session-14 styles) */
+
+/* ════════════════════════════════════════════════════════════════════
+   Phase-2 redesign layer — venue/mode identity + refined chrome.
+   ════════════════════════════════════════════════════════════════════ */
+
+/* Venue identity chips — Kalshi azure, Polymarket teal (one source of
+   truth via _venue_pill / _venue_chip). Distinct hues so the operator
+   never mistakes which venue a row/position belongs to. */
+.venue-chip {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 2px 8px 2px 7px; border-radius: 999px;
+  font-size: 10.5px; font-weight: 700; letter-spacing: 0.03em;
+  font-family: var(--font-mono); white-space: nowrap;
+}
+.venue-chip::before {
+  content: ""; width: 6px; height: 6px; border-radius: 50%; flex: none;
+  background: currentColor; box-shadow: 0 0 7px currentColor;
+}
+.venue-chip.kalshi { color: var(--kalshi); background: rgba(91,157,255,0.12); border: 1px solid rgba(91,157,255,0.32); }
+.venue-chip.polymarket { color: var(--polymarket); background: rgba(45,212,191,0.12); border: 1px solid rgba(45,212,191,0.34); }
+
+/* Mode chip — paper cool, live warm. Pairs with the venue chip. */
+.mode-chip {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 8px; border-radius: 999px;
+  font-size: 10.5px; font-weight: 700; letter-spacing: 0.04em;
+  font-family: var(--font-mono); text-transform: uppercase; white-space: nowrap;
+}
+.mode-chip.paper { color: var(--paper); background: rgba(91,157,255,0.10); border: 1px solid rgba(91,157,255,0.28); }
+.mode-chip.live  { color: var(--live);  background: rgba(240,104,95,0.13); border: 1px solid rgba(240,104,95,0.42); }
+.mode-chip.demo  { color: var(--warn);  background: rgba(227,179,65,0.12);  border: 1px solid rgba(227,179,65,0.34); }
+.mode-chip.backtest { color: var(--fg-1); background: var(--bg-3); border: 1px solid var(--border); }
+
+/* P&L numerics — consistent positive/negative semantics anywhere */
+.pnl-pos { color: var(--good); } .pnl-neg { color: var(--bad); } .pnl-flat { color: var(--fg-2); }
+
+/* Hero stat (used by overview + the new compare views) */
+.hero-num { font-size: 34px; font-weight: 800; letter-spacing: -0.03em; line-height: 1; }
+.hero-num.good { color: var(--good); } .hero-num.bad { color: var(--bad); }
+
+/* Refined health beacon */
+.health-beacon { font-family: var(--font-mono); font-weight: 600; letter-spacing: 0.02em; }
+
+/* Premium gold accent for milestone/gate emphasis */
+.accent-gold { color: var(--gold); }
+.bar-track { height: 8px; background: var(--bg-2); border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
+.bar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--accent), #7fb4ff); transition: width 240ms ease-out; }
+.bar-fill.gold { background: linear-gradient(90deg, #b8924e, var(--gold)); }
+.bar-fill.good { background: linear-gradient(90deg, #2fa874, var(--good)); }
+
+/* Custom scrollbars — the small touches that read as "designed" */
+* { scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
+*::-webkit-scrollbar { width: 10px; height: 10px; }
+*::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 6px; border: 2px solid var(--bg-0); }
+*::-webkit-scrollbar-thumb:hover { background: #3a4458; }
+::selection { background: rgba(91,157,255,0.30); color: #fff; }
+
+/* Table header sharper in the new system */
+table.pmq th { font-family: var(--font-mono); font-size: 10px; color: var(--fg-2); }
+table.pmq tbody tr:hover { background: var(--accent-soft); }
 """
 
 # Navigation organised into 4 operator-task buckets (session-19
@@ -1158,7 +1266,7 @@ def _layout(title: str, body_html: str, *, active_path: str = "/overview",
   <meta http-equiv="refresh" content="60">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,600;12..96,700;12..96,800&family=Hanken+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
   <!-- Tailwind Play CDN (JIT-compiles classes at runtime — SRI not
        applicable; the served script rotates as the CDN updates).
        Audit L4: defense-in-depth via Content-Security-Policy header
