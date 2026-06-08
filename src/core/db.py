@@ -950,13 +950,22 @@ def insert_fill(
     event_ticker: Optional[str] = None,
     raw: Optional[dict] = None,
     trade_id: Optional[str] = None,
-) -> None:
+) -> bool:
     """Insert a fill row. Audit-23.18: `trade_id` is the Kalshi per-
     execution identifier (from WS user_fills.trade_id or REST
     /portfolio/fills.trade_id). When provided, the
     uq_fills_trade_id(venue, trade_id) partial index dedupes against
     WS retransmissions and any later REST backfill of the same fill.
-    None for paper-sim and backtest fills (no venue trade)."""
+    None for paper-sim and backtest fills (no venue trade).
+
+    Returns True if a NEW row was inserted, False if the fill was a
+    trade_id duplicate (already present). 2026-06-08: callers that mutate
+    the in-memory risk books (RiskManager.record_fill) MUST gate that
+    mutation on the True return — record_fill has no idempotency, so a
+    duplicate WS user_fill retransmission would otherwise double-count the
+    persistent daily-loss kill-switch accumulator (the DB row is deduped
+    here, but the risk-book mutation upstream is not). Existing callers
+    that ignore the return are unaffected."""
     venue = getattr(fill, "venue", "kalshi") or "kalshi"
     with cursor() as c:
         try:
@@ -997,7 +1006,7 @@ def insert_fill(
             # re-raise so it can't vanish unnoticed.
             msg = str(e).lower()
             if "uq_fills_trade_id" in msg or "unique" in msg:
-                return
+                return False
             from src.core.logging import get_logger as _gl
             _gl(__name__).error(
                 "insert_fill_integrity_error",
@@ -1008,6 +1017,7 @@ def insert_fill(
                 },
             )
             raise
+    return True
 
 
 def insert_signal(*, signal: Signal, mode: str, was_acted_on: bool = False) -> None:

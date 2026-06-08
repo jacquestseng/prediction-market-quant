@@ -173,13 +173,22 @@ def _backfill_missing_fills(rest_fills: list[dict]) -> int:
                     ),
                 )
                 n_new += 1
-                # Flip the parent order to filled (matches WS path).
+                # Update the parent order status the SAME way the WS path
+                # does (audit 2026-06-08): keep it 'submitted' until
+                # cumulative fills cover the ordered qty, so a PARTIALLY
+                # filled maker GTC order's still-resting remainder stays
+                # visible to _outstanding_order_notional (cap accounting)
+                # and smart cancel-replace. The pre-fix wholesale flip to
+                # 'filled' on the first backfilled leg orphaned that
+                # remainder from the cap — the same exposure-erasure class
+                # as the cancel-replace breach. db.update_order_status_on_fill
+                # opens its own cursor (autocommit, same thread-local conn)
+                # and sees the row we just inserted.
                 if cli:
                     try:
-                        c.execute(
-                            "UPDATE orders SET status='filled' "
-                            "WHERE client_order_id = ?",
-                            (str(cli),),
+                        db.update_order_status_on_fill(
+                            client_order_id=str(cli),
+                            kalshi_order_id=str(kid) if kid else None,
                         )
                     except Exception:
                         pass

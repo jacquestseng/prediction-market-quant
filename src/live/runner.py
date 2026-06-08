@@ -2427,12 +2427,25 @@ class Runner:
     def _module_aggregate_position(self, module_id: str) -> int:
         """Inner helper: sum |net_yes| over open positions for a module.
         Each call hits the DB; callers should wrap with a TTL cache.
+
+        2026-06-08 audit: filter by the module's EFFECTIVE mode, not the
+        global KALSHI_MODE. A paper-override module (flb_underconfident /
+        weather_ensemble / sports_model) under KALSHI_MODE=live has its
+        fills stamped mode='paper', so the old `mode_filter=settings.mode`
+        ('live') returned 0 and the module's aggregate hard-ceiling cap
+        (`aggregate_position_fn`) never bound. Byte-identical for the live
+        module (flb_residual → 'live').
         """
         from src.core.positions import list_positions
         try:
+            from src.core.module_modes import effective_mode_for_module
+            eff_mode = effective_mode_for_module(
+                module_id=module_id,
+                venue_default_mode=str(self.settings.mode),
+            )
             positions = list_positions(
                 module_filter=module_id,
-                mode_filter=str(self.settings.mode),
+                mode_filter=eff_mode,
                 include_closed=False,
             )
             return sum(abs(int(p.net_yes or 0)) for p in positions)
@@ -3253,11 +3266,17 @@ class Runner:
                     (Decimal("1") - f.fill_price) if f.side == "no"
                     else f.fill_price
                 )
-            self.risk.record_fill(
-                fill=f, market=m, module_id=module_id, mid_at_fill=mid_for_as,
-            )
+            # Persist FIRST so the trade_id dedup decides whether this is a
+            # NEW fill. record_fill is NOT idempotent — a duplicate WS
+            # user_fill retransmission (same trade_id) would otherwise
+            # double-count the PERSISTENT daily-loss kill-switch accumulator
+            # (_daily_pnl_usd) and the MTM book. insert_fill dedups the DB
+            # row by trade_id and returns False on a duplicate; gate the
+            # in-memory risk-book mutation on the True return. (2026-06-08
+            # audit — sibling of the cancel-replace exposure-erasure class.)
+            _fill_is_new = True
             try:
-                db.insert_fill(
+                _fill_is_new = db.insert_fill(
                     fill=f, mode=self.settings.mode, module_id=module_id,
                     fee_type=(m.fee_type if m is not None else "standard"),
                     event_ticker=getattr(m, "event_ticker", None) if m is not None else None,
@@ -3272,6 +3291,16 @@ class Runner:
                     "user_fill_persist_failed",
                     extra={"ticker": ticker, "client_order_id": client_order_id},
                 )
+            if _fill_is_new:
+                self.risk.record_fill(
+                    fill=f, market=m, module_id=module_id, mid_at_fill=mid_for_as,
+                )
+            else:
+                logger.warning(
+                    "duplicate_ws_fill_skipped_record_fill",
+                    extra={"ticker": ticker,
+                           "trade_id": str(trade_id) if trade_id else None},
+                )
             # Audit-23.15: credit shadow LIP rebate estimate for any
             # MAKER (not is_taker) fill on a LIP-eligible market that
             # didn't come from LIP MM. Real Kalshi pays this rebate at
@@ -3284,7 +3313,8 @@ class Runner:
             # for the conservative-rest-time rationale.
             is_taker = bool(msg.get("is_taker"))
             if (
-                not is_taker
+                _fill_is_new
+                and not is_taker
                 and module_id != "lip_mm"
                 and ticker in self._lip_tickers
             ):
@@ -4760,9 +4790,6 @@ class Runner:
                     (Decimal("1") - f.fill_price) if f.side == "no"
                     else f.fill_price
                 )
-            self.risk.record_fill(
-                fill=f, market=m, module_id=module_id, mid_at_fill=mid_for_as,
-            )
             # Audit-33 (2026-05-23): include trade_id on PM fill insert
             # so the uq_fills_trade_id partial unique index dedupes PM
             # WS retransmissions. Pre-fix PM had no per-execution dedupe
@@ -4775,6 +4802,11 @@ class Runner:
                 or msg.get("id")
                 or msg.get("fill_id")
             )
+            # 2026-06-08 audit: persist FIRST and gate record_fill on the
+            # new-row verdict — same idempotency fix as the Kalshi path so
+            # a duplicate PM WS retransmission can't double-count the
+            # (per-venue) risk books. Latent until PM-live.
+            _pm_fill_is_new = True
             try:
                 # Audit-56: a Polymarket.US fill must be stamped with the
                 # PM venue's mode, NOT the Kalshi mode. KALSHI_MODE and
@@ -4797,7 +4829,7 @@ class Runner:
                     _pm_fill_mode = str(
                         getattr(self.settings, "polymarket_mode", "paper")
                     )
-                db.insert_fill(
+                _pm_fill_is_new = db.insert_fill(
                     fill=f, mode=_pm_fill_mode, module_id=module_id,
                     fee_type="pmus",
                     event_ticker=getattr(m, "event_ticker", None) if m is not None else None,
@@ -4808,11 +4840,23 @@ class Runner:
                     "pm_fill_persist_failed",
                     extra={"ticker": ticker, "client_order_id": client_order_id},
                 )
+            if _pm_fill_is_new:
+                self.risk.record_fill(
+                    fill=f, market=m, module_id=module_id, mid_at_fill=mid_for_as,
+                )
+            else:
+                logger.warning(
+                    "duplicate_pm_fill_skipped_record_fill",
+                    extra={"ticker": ticker,
+                           "trade_id": str(pm_trade_id) if pm_trade_id else None},
+                )
             if client_order_id:
                 try:
-                    db.update_order_status(
+                    # Partial-fill-safe (mirrors the Kalshi path): keep the
+                    # order 'submitted' until cumulative fills cover its qty
+                    # so a resting PM remainder stays counted toward caps.
+                    db.update_order_status_on_fill(
                         client_order_id=str(client_order_id),
-                        status="filled",
                         kalshi_order_id=order_id,
                     )
                 except Exception:
@@ -5037,7 +5081,18 @@ class Runner:
                 avg_adv = self.risk.adverse.average_realised(venue="kalshi")
                 unreal = self.risk.unrealised_pnl()
                 real = self.risk.daily_pnl_today()
-                kill = self.risk.kill_switch_active()
+                # Per-venue kill-switch evaluation (2026-06-08 audit). The
+                # switch is per-venue; cancel each venue's resting orders
+                # ONLY when THAT venue tripped. Pre-fix the handler used
+                # the aggregate (any-venue) flag and then cancelled all
+                # LIVE Kalshi orders, so a PM-PAPER phantom drawdown (PM
+                # paper bankroll ~$1000 → ~$100 daily cap) could flatten
+                # the live Kalshi FLB book — a paper bug reaching live
+                # money. evaluate() already blocks NEW orders per-venue;
+                # this aligns the cancel handler.
+                _kalshi_killed = self.risk.kill_switch_active(venue="kalshi")
+                _pm_killed = self.risk.kill_switch_active(venue="polymarket")
+                kill = _kalshi_killed or _pm_killed
                 logger.info(
                     "risk_health",
                     extra={
@@ -5114,18 +5169,19 @@ class Runner:
                     except Exception:
                         logger.exception("kill_switch_alert_failed")
                     self._kill_switch_handled_date = _today_iso
-                    # Cancel all open orders on whichever venues are
-                    # in a writable mode. Each call is best-effort and
-                    # logged on failure — we still want to stop even
-                    # if cancel partially fails.
+                    # Cancel resting orders ONLY on the venue(s) that
+                    # actually tripped, and only when that venue is in a
+                    # writable mode. Each call is best-effort and logged on
+                    # failure — we still want to stop even if cancel
+                    # partially fails.
                     try:
-                        if str(self.settings.mode) in ("live", "demo"):
+                        if _kalshi_killed and str(self.settings.mode) in ("live", "demo"):
                             await self._cancel_all_open_orders()
                     except Exception:
                         logger.exception("kill_switch_cancel_kalshi_failed")
                     try:
                         pm_mode = getattr(self.settings, "polymarket_mode", "paper")
-                        if str(pm_mode) == "live" and self.pm_client is not None:
+                        if _pm_killed and str(pm_mode) == "live" and self.pm_client is not None:
                             await self.pm_client.cancel_all_open_orders()
                     except Exception:
                         logger.exception("kill_switch_cancel_polymarket_failed")
