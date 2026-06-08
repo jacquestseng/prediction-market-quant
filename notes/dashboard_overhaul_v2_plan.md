@@ -24,7 +24,7 @@
 >   density pass; P8 dedicated read-only WAL connection + runner-side
 >   sweep-transaction chunking (P1 already removed most contention exposure).
 
-Status: **PLAN** (not yet executed). This SUPERSEDES and goes far beyond the
+Status: **EXECUTED** (see the banner above). This SUPERSEDES and goes far beyond the
 IA-rework plan (`dashboard_ia_rework_plan_2026-06-07.md`, executed). That
 plan fixed *information architecture* (16→9 tabs, merges, a Pulse command
 center). It did **not** fix three things the operator now explicitly calls

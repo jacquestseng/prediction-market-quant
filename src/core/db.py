@@ -1858,11 +1858,12 @@ _PRICE_HISTORY_MIN_INTERVAL_S = 300.0
 _price_hist_last_append: dict[tuple[str, str], float] = {}
 
 
-def prune_old_price_history(*, retention_days: int = 7) -> int:
+def prune_old_price_history(*, retention_days: int = 5) -> int:
     """audit-66e: prune append-only price_history beyond the retention
-    window (it grows ~one row/market/persist-cycle). 30 days is enough to
-    fit momentum/reversal/mean-reversion at the patient (minutes-hours-days)
-    horizon. Returns rows deleted."""
+    window (it grows ~one row/market/persist-cycle — the largest table, the
+    universe-sweep firehose). audit-68: default 7→5d (the supervisor passes 5
+    explicitly); 5 days still spans the patient minutes-hours-days price-
+    dynamics horizon the research consumes. Returns rows deleted."""
     from datetime import timedelta as _td
     cutoff = (datetime.now(timezone.utc) - _td(days=retention_days)).isoformat()
     try:

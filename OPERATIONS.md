@@ -680,33 +680,35 @@ All timestamps display in PT (Pacific Time) via
 `zoneinfo.ZoneInfo("America/Los_Angeles")`. Hover any timestamp to see
 the original UTC.
 
-Key sections worth knowing (URL → display label in nav):
-- `/overview` → **Overview** (daily landing — canonical URL as of
-  audit-23.18 F17; `/now` and `/` are legacy aliases). KPI strip
-  with Bankroll, Equity, Positions, Open positions, CLV (flb),
-  LIP net edge, **Sortino · best** (F17), Resting maker orders,
-  Last fill age. Pipeline pulse panel below.
-- `/performance` — equity curve, CLV scatter, Sortino comparison,
-  per-module drilldowns. **LIP shadow rebate** section (session-19)
-  shows estimated rebate income for paper-mode visibility.
-- `/positions` — open / closed / all sub-tabs. Shows entry in
-  YES-equivalent units, MTM with both % and per-contract $.
-- `/fills` — execution analytics including CLV scatter against
-  settled fills.
-- `/funnel` — signal → quote → fill conversion per module/venue.
-- `/analyze` — **(audit-23.16)** strategy breakdowns: FLB per-Bürgi-
-  band win rate, Le-2026 per-domain P&L, per-fee-type performance,
-  per-TTC bucket, CLV-vs-closing-line (Bürgi canonical edge), empirical
-  α vs Le prior, universe-scan stats. Live-updated from `fills` JOIN
-  `market_resolutions`; honours mode + module + days filters.
-  Diagnoses "why no fills" with risk-block + price-distance breakdown.
-- `/markets` — watchlist with liquidity bucket (liquid / thin / wide).
-- `/strategies?module=flb_residual` — FLB drilldown including
-  per-market quote-efficiency panel (vs Bürgi θ=0.60 context).
-- `/system` — pipeline counters, WS uptime, DB metrics, alerts,
-  reconciliation drift, live processes, recent log files. Heartbeat
-  table labels balance as "venue cash (K+P)" — that's REAL money on
-  exchange accounts, NOT paper trading capital.
+Nav = **9 operator-question tabs** (audit-68 IA rework; URL → display label):
+- `/overview` → **Pulse** (daily landing — canonical URL; `/now` and `/` are
+  legacy aliases). A command center: a synthesized **GO/WATCH/STOP** verdict
+  at the top, a safety strip (heartbeat · equity+today · daily-loss kill-switch
+  cap bar · drift), an edge strip (FLB CLV/ct + weekly spark · forward-test gate
+  · P&L today/WTD/MTD), then the detailed sections below.
+- `/positions` → **Positions** — open / pending / closed; sortable + filterable
+  table, each row expands to its **partial-fill ladder**. Entry in YES-equivalent
+  units, MTM with both % and per-contract $.
+- `/edge` → **Edge** (MERGES the old performance + analyze + edge): FLB CLV/ct +
+  prove-or-bury, per-series **CLV bullet column**, sports-model premise, with the
+  equity/risk-adjusted + per-band/domain/fee/TTC forensics lazy-loaded below.
+- `/risk` → **Risk** — exposure cap bars + per-venue daily-loss kill switch.
+- `/venues` → **Venues** — per-venue (Kalshi/PM) + per-mode separation.
+- `/flow` → **Flow** (MERGES fills + funnel): what filled + the
+  risk-block/why-no-fills diagnosis.
+- `/markets` → **Markets** — watchlist + the **FLB universe-coverage** strip
+  (allowlisted series visible vs dormant).
+- `/strategies` → **Strategies** (MERGES strategies + gates): module control
+  center + forward-test gate progress + dossiers.
+- `/ops` → **Ops** (MERGES system + alerts + logs): process health, reconcile,
+  WS uptime, DB metrics, alerts. Heartbeat balance is labeled "venue cash" —
+  REAL money on exchange accounts, NOT paper capital.
+
+Old routes (`/performance`, `/analyze`, `/fills`, `/funnel`, `/system`,
+`/alerts`, `/logs`, `/promotion`) still render as drilldowns / bookmark aliases.
+(audit-68: the per-fill CLV scatter + the Sortino-vs-backtest chart were killed —
+the scatter is now an honest per-fill outcome strip; charts are mostly inline
+sparklines/bullets, not Chart.js canvases.)
 
 ---
 

@@ -31,7 +31,9 @@
 > `_data_table`) are available for the deeper per-tab curation of Risk/Venues/
 > Strategies/Flow/Ops bodies if pursued later.
 
-Status: PLAN (not yet executed). Supersedes the ad-hoc reskin work in
+Status: EXECUTED (see the banner above) — and itself later SUPERSEDED by
+`notes/dashboard_overhaul_v2_plan.md` (perf + chart cull + ATLAS-DENSE visual
+system). Supersedes the ad-hoc reskin work in
 commits 1c6a662…bd047b0. Those commits delivered the *foundation* (per-tab
 split, consistent data, slate theme, themed charts, fast tabs). This plan
 is the *information-architecture* rework on top of that foundation:

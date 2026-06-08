@@ -812,7 +812,7 @@ class Runner:
     # FULL market list per venue (REST, un-hydrated) → price_history, so the
     # shadow forward-test + price_dynamics see a MUCH wider universe than the
     # trading watchlist. 30min × the 5-min price_history throttle = ~1 row/
-    # market/sweep; 7-day retention bounds the size. Decoupled from trading.
+    # market/sweep; 5-day retention bounds the size (audit-68). Decoupled from trading.
     UNIVERSE_SWEEP_SECONDS = 30 * 60
     # Audit-67: sharp-odds prefetch cadence for sports_model. 90 min is credit-
     # conscious (the operator-flagged "don't exhaust external API credits"):

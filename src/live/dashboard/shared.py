@@ -4488,61 +4488,11 @@ def _chart_block(*, chart_id: str, title: str, height: int = 220,
 """
 
 
-def _doughnut_block(*, chart_id: str, title: str, labels: list[str],
-                    data: list[float], height: int = 180) -> str:
-    """Doughnut chart for share-of-total visualizations (exposure split,
-    fill source split, etc.). Polished tooltip + percentage display."""
-    return f"""
-<div class="chart-card">
-  <div class="chart-card-header">
-    <div class="chart-card-title">{html.escape(title)}</div>
-  </div>
-  <div style="height: {height}px;"><canvas id="{chart_id}"></canvas></div>
-</div>
-<script>
-(function() {{
-  const ctx = document.getElementById('{chart_id}');
-  if (!ctx) return;
-  const data = {json.dumps(data)};
-  const total = data.reduce((s, v) => s + (+v || 0), 0) || 1;
-  new Chart(ctx, {{
-    type: 'doughnut',
-    data: {{
-      labels: {json.dumps(labels)},
-      datasets: [{{
-        data: data,
-        backgroundColor: {json.dumps(_CHART_PALETTE[:len(labels)])},
-        borderColor: '#11141c',
-        borderWidth: 2,
-      }}]
-    }},
-    options: {{
-      responsive: true, maintainAspectRatio: false,
-      cutout: '62%',
-      plugins: {{
-        legend: {{
-          position: 'right',
-          labels: {{
-            color: '#a8b1c2',
-            font: {{ family: 'Inter', size: 11, weight: '500' }},
-            boxWidth: 10, boxHeight: 10, padding: 8, usePointStyle: true,
-          }}
-        }},
-        tooltip: {{
-          backgroundColor: '#11141c', borderColor: '#2f3a4f', borderWidth: 1,
-          titleColor: '#e8ecf3', bodyColor: '#e8ecf3', padding: 10,
-          titleFont: {{ family: 'Inter', size: 12, weight: '600' }},
-          bodyFont: {{ family: 'JetBrains Mono', size: 11 }},
-          callbacks: {{
-            label: c => `${{c.label}}: ${{Math.round(c.raw).toLocaleString()}} (${{((c.raw/total)*100).toFixed(1)}}%)`
-          }}
-        }}
-      }}
-    }}
-  }});
-}})();
-</script>
-"""
+# audit-68: `_doughnut_block` was DELETED. The v2 chart cull migrated all 6
+# callers (exposure/positions/fills×3/alerts share) to `_share_bar` (a labeled
+# 100%-split bar — length beats angle perceptually, no legend lookup, no
+# Chart.js canvas). Re-add only with a genuine new caller, and prefer
+# `_share_bar` / `_split_bar`.
 
 
 def _hourly_series(table: str, *, hours: int = 48,
