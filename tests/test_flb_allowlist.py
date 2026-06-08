@@ -159,6 +159,28 @@ def test_boxing_excluded_combat_sport_consistency():
         assert is_excluded_series(combat) is True, f"{combat} should be excluded"
 
 
+def test_trump_mention_excluded_but_sibling_b_spared():
+    """audit-68: KXTRUMPMENTION (the only negative-CLV allowlisted series,
+    -$0.0747/ct over n=24, win-often/lose-big toxic) is denylisted via the
+    HYPHENATED prefix `KXTRUMPMENTION-` so it excludes KXTRUMPMENTION ONLY and
+    spares the structurally-distinct, POSITIVE sibling KXTRUMPMENTIONB (+$1.42).
+    Pins the prefix-boundary so a future denylist edit can't catch the sibling."""
+    tm = "KXTRUMPMENTION-26JUN07-BARA"
+    tmb = "KXTRUMPMENTIONB-26MAY11-TRAN"
+    # KXTRUMPMENTION: excluded, does NOT trade.
+    assert is_excluded_series(tm) is True
+    assert not (is_allowed_series(tm) and not is_excluded_series(tm)), \
+        "KXTRUMPMENTION must NOT trade (denylist wins)"
+    # KXTRUMPMENTIONB: NOT caught by the hyphenated denylist; still trades.
+    assert is_excluded_series(tmb) is False, \
+        "KXTRUMPMENTIONB must NOT be caught by the 'KXTRUMPMENTION-' prefix"
+    assert is_allowed_series(tmb) is True and not is_excluded_series(tmb), \
+        "KXTRUMPMENTIONB (positive sibling) must still trade"
+    # The other (positive, small-n) mention series stay allowlisted (on watch).
+    for keep in ("KXLASTWORDMENTION-26-X", "KXHEARINGMENTION-26-X"):
+        assert is_allowed_series(keep) is True and not is_excluded_series(keep)
+
+
 def test_audit60_lookalikes_stay_blocked():
     """The structural siblings of the audit-60 adds must NOT leak in:
     outright fields, totals, set-winners, primaries, the deliberate WTA
@@ -229,7 +251,7 @@ def test_misclassified_seed_entries_not_allowlisted():
 @pytest.mark.asyncio
 async def test_flb_emits_on_allowlisted_kalshi_series():
     s = FLBResidualStrategy()
-    t = "KXTRUMPMENTION-26MAY-FAV"
+    t = "KXATPMATCH-26MAY-FAV"  # audit-68: was KXTRUMPMENTION (now denylisted)
     sigs = list(await s.on_orderbook(_favorite_snap(t), _market(t)))
     assert len(sigs) >= 1, "allowlisted favorite-band market must still emit"
 
@@ -356,6 +378,26 @@ def test_pm_binary_event_classifier():
     assert not any(t.startswith("tec-mlb-champ") for t in binary), "multi-outcome field excluded"
     assert not any("draw" in t or t.endswith("-rsa") for t in binary), "soccer/draw excluded"
     assert not any(t.startswith("tec-fifa-wc") for t in binary), "sum≪1 partial field excluded"
+
+
+def test_pm_event_key_does_not_merge_game_dates():
+    """audit-68: two different game DATES of the same matchup must NOT be
+    merged into a phantom 2-leg binary. `aec-nhl-car-veg-2026-06-06` and
+    `…-06-09` are single-market-per-game binaries ending in a date day; the
+    old pm_event_key stripped the trailing `06`/`09` as if it were an outcome
+    leg, merging both into `aec-nhl-car-veg-2026-06` (legs ['06','09']) whose
+    two ~0.50 mids passed the sum-to-1 gate → a false-binary mis-pairing of
+    unrelated dates. They must now be distinct events, neither classified."""
+    from src.strategies.flb_config import pm_event_key, pm_binary_event_tickers
+    a = "aec-nhl-car-veg-2026-06-06"
+    b = "aec-nhl-car-veg-2026-06-09"
+    assert pm_event_key(a) != pm_event_key(b), "distinct game dates → distinct events"
+    assert pm_event_key(a) == a and pm_event_key(b) == b, "digit-trailing slug = own event"
+    # alphabetic leg slugs still split correctly (not over-broad)
+    assert pm_event_key("tec-nba-champ-2026-07-01-ny") == "tec-nba-champ-2026-07-01"
+    # the two dates must NOT be classified as a phantom binary event
+    binary = pm_binary_event_tickers([_pm_mkt(a, 0.50), _pm_mkt(b, 0.51)])
+    assert a not in binary and b not in binary, "single-game-date markets must not pair"
 
 
 @pytest.mark.asyncio

@@ -86,11 +86,16 @@ REAL_FLB_MUST_EXCLUDE = [
     "KXITFMATCH-26MAY27CRAMAR-MAR",
     "KXATPCHALLENGERMATCH-26MAY21MUKGRA-GRA",
     "KXWTACHALLENGERMATCH-26JUN07XY-X",
+    # audit-68: KXTRUMPMENTION excluded (only negative-CLV series, -$0.0747/ct
+    # over n=24). Denylisted via the hyphenated `KXTRUMPMENTION-` prefix.
+    "KXTRUMPMENTION-26MAY27-CRYP",
 ]
 # Series FLB legitimately trades (must NOT be excluded).
 REAL_FLB_MUST_ALLOW = [
     "KXATPMATCH-26MAY27KHATRU-TRU",    # ATP MAIN-tour match (clean tier, allowed)
-    "KXTRUMPMENTION-26MAY27-CRYP",     # mention market (allowed)
+    # audit-68: the POSITIVE sibling KXTRUMPMENTIONB (+$1.42) must stay allowed —
+    # the hyphenated `KXTRUMPMENTION-` denylist must not catch it.
+    "KXTRUMPMENTIONB-26MAY11-TRAN",
 ]
 
 

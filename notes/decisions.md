@@ -9,6 +9,64 @@ weekly report or backtest JSON that motivated the decision.
 
 ---
 
+## 2026-06-08 · audit-68 · de-risk FLB, park sports_model, fix PM classifier
+
+The audit-68 direction (leave the dashboard, work on the edge). Three calls:
+
+**1. FLB — EXCLUDE KXTRUMPMENTION.** Denylisted via the hyphenated prefix
+`KXTRUMPMENTION-` (spares the structurally-distinct POSITIVE sibling
+`KXTRUMPMENTIONB`, +$1.42).
+- **Why (stat)**: `pmq flb-health` — KXTRUMPMENTION is the **ONLY** negative-CLV
+  allowlisted series and the largest-n politics-mention series: net **−$6.05 /
+  −$0.0747 per ct over n=24 fills / 81 ct, 88% win**. Classic win-often /
+  lose-big TOXIC profile.
+- **Why (logic)**: FLB buys the favorite-NO; when the mention does NOT happen
+  as priced, the favorite loses big = informed adverse selection on what Trump
+  will/won't say. Matches the research verdict that FLB's politics thesis is
+  empirically dead. The other mention series (KXLASTWORDMENTION /
+  KXHEARINGMENTION / KXVOTEHUBTRUMPUPDOWN / KXTRUMPTIME / KXTRUMPMENTIONB) are
+  all positive but small-n → stay allowlisted ON WATCH.
+- FLB backtest unaffected (allowlist is a live-universe gate, not a backtest
+  input). +regression test pinning the prefix boundary.
+
+**2. sports_model — PARK (`default_enabled=False`).** The go/no-go call, now
+that the premise read is HONEST (the audit-68 MIN-as_of pre-game fix).
+- **Why**: pre-game, the de-vigged sharp line ≈ the market on the clean
+  major-league universe (median |fair−mid| = **0.0068**; `pmq sports-premise`
+  Brier_fair **0.263** vs Brier_mid **0.257**; fair-better **50%**, n=26). The
+  only large divergences (15.5% of snapshots clear the 4¢ floor) are **in-play**
+  — correctly blocked by the game-start gate (the −$1,197 stale-odds class). So
+  the modeled universe has NO tradeable pre-game tail, and the only place a thin
+  tail might live (lower-tier ITF/Challenger tennis) is correctly excluded for
+  integrity. Net: no edge, 0 settled tradeable fills.
+- **Re-enable condition**: a validated medium-liquidity clean universe with a
+  non-efficient pre-game premise (Brier_fair < Brier_mid on ≥30 settled). Code
+  + prefetcher preserved.
+
+**3. PM forward-test (PARITY) — fix the classifier, NOT the allowlist.** A PM
+universe audit (PM_ALLOWED_SERIES_PREFIXES had only 2 entries vs ~599 liquid PM
+markets) found the static allowlist is the WRONG lever: FLB-on-PM already has a
+**runtime binary classifier** (`pm_binary_event_tickers`) that correctly admits
+the research-backed binary universe (**60 binary tickers** live: D-vs-R
+Senate/Gov generals, NBA/NHL finals, ATP final, LA mayor, House control).
+Expanding the prefix allowlist would be redundant AND dangerous (the same
+election prefix mixes 2-leg and 3-leg events — e.g. `ewc-usse-ne` is a 3-way
+race → the audit-61 multi-outcome leak). **DECISION: leave the allowlist; the
+classifier is the correct gate.**
+- **Fixed a real (paper) classifier bug**: `pm_event_key` stripped a trailing
+  pure-digit DATE token as if it were an outcome leg, merging two different
+  game DATES of the same matchup (`aec-nhl-...-06-06` + `…-06-09`) into a
+  phantom 2-leg event that passed the sum-to-1 gate. Now a digit-trailing slug
+  is its own (single-leg) event → correctly rejected; the real finals binary
+  still comes through the proper multi-leg series (`tec-nhl-scw`). +regression
+  test.
+- **Accrual state**: FLB-on-PM is functioning (60 binaries classified, 524
+  fresh mids/1h, actively quoting — 8 submitted / 5 cancelled / 2 paper fills).
+  Accrual is opportunity-limited (paper maker fills need retail to trade
+  through a resting quote), NOT a config gap. PM stays paper; gate not flipped.
+
+---
+
 ## 2026-06-07 · audit-67-followup-5 · remove integrity-risk tennis from FLB allowlist
 
 - **Decision**: REMOVE the lower-tier integrity-risk tennis (KXITFMATCH,

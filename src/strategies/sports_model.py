@@ -280,12 +280,20 @@ MANIFEST = StrategyManifest(
     ),
     venue_kind="kalshi",
     default_capital_allocation=0.05,
-    # Audit-67: RE-ENABLED (was parked audit-66j). The target is re-justified —
-    # sharp-anchored EXECUTION on major sports, not niche-sports forecasting (see
-    # notes/sharp_anchored_sports_mm_analysis_2026-06-06.md + STRATEGY_STATUS.md).
-    # Still PAPER via logs/module_modes.json + forward_test_gated; emits nothing
-    # until ODDS_API_KEY + the prefetcher populate probs.
-    default_enabled=True,
+    # Audit-68: PARKED (default_enabled=False) — the go/no-go call. The
+    # premise read is now HONEST (the audit-68 MIN-as_of pre-game fix) and
+    # decisive: pre-game, the de-vigged sharp line ≈ the market on the clean
+    # major-league universe (median |fair-mid| = 0.0068; Brier_fair 0.263 vs
+    # Brier_mid 0.257; fair-better 50%). The ONLY large divergences (15.5% of
+    # snapshots clear the 4¢ floor) are IN-PLAY — correctly blocked by the
+    # game-start gate (the −$1,197 stale-odds class). So the modeled universe
+    # (MLB/WNBA in season; the rest seasonal) has NO tradeable pre-game tail,
+    # and the only place a thin tail might live — lower-tier ITF/Challenger
+    # tennis — is correctly excluded for match-fixing integrity. Net: no edge,
+    # 0 settled tradeable fills. Re-enable ONLY on a validated medium-liquidity
+    # clean universe with a non-efficient pre-game premise (Brier_fair <
+    # Brier_mid on ≥30 settled). Code + prefetcher preserved. See decisions.md.
+    default_enabled=False,
     backtest_supported=False,
     kill_criterion_name=None,  # add once it has a forward-test track record
     make=_make_sports_model,

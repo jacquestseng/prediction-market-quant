@@ -737,6 +737,20 @@ EXCLUDED_SERIES_PREFIXES = (
     # has documented judging/integrity issues. See the allowlist note above.
     "KXBOXING",              # boxing bout winner — combat-sport (weak favorite premise)
     # ----------------------------------------------------------------
+    # Audit-68: KXTRUMPMENTION excluded — the ONLY negative-CLV allowlisted
+    # series and the largest-n politics-mention series. Live settled: net
+    # -$6.05 / -$0.0747 per ct over n=24 fills / 81 ct, 88% win — the classic
+    # win-often / lose-big TOXIC profile (when the mention does NOT happen as
+    # priced, the favorite-NO loses big = informed adverse selection on what
+    # Trump will/won't say). Matches the research verdict that FLB's politics
+    # thesis is empirically dead. NOTE the trailing hyphen: it excludes
+    # `KXTRUMPMENTION-...` ONLY and spares the structurally-distinct, POSITIVE
+    # sibling `KXTRUMPMENTIONB-...` (+$1.42, n=5), which the allowlist's
+    # `KXTRUMPMENTION` prefix still covers. The other mention series
+    # (KXLASTWORDMENTION / KXHEARINGMENTION / KXVOTEHUBTRUMPUPDOWN / KXTRUMPTIME)
+    # stay allowlisted on WATCH — all positive but small-n. See decisions.md.
+    "KXTRUMPMENTION-",       # Trump-mention favorite — net-negative toxic tail
+    # ----------------------------------------------------------------
     # Audit-22b P0: sports player props and in-play sports markets.
     # These violate Bürgi's mean-reversion-on-favorites assumption:
     # the YES probability is dominated by single-event variance (one
@@ -1483,8 +1497,25 @@ PM_BINARY_SUM_HI: float = 1.10   # accepted as a complete binary outcome space
 def pm_event_key(ticker: str) -> str:
     """The PM event slug = the ticker minus its final `-leg` token
     (`tec-nba-champ-2026-07-01-ny` → `tec-nba-champ-2026-07-01`). Legs of
-    the same event share this key."""
-    return ticker.rsplit("-", 1)[0] if "-" in ticker else ticker
+    the same event share this key.
+
+    audit-68 FIX: a multi-leg PM event's legs are ALPHABETIC team/candidate
+    codes (ny, sa, car, dem, …). A trailing PURE-DIGIT token is a DATE
+    component (`aec-nhl-car-veg-2026-06-06`), NOT an outcome leg — such slugs
+    are single-market-per-event binaries (both sides already in the slug). The
+    old unconditional rsplit merged two different game DATES of the same
+    matchup (`…-06-06` + `…-06-09`) into a phantom 2-leg event whose two ~0.50
+    mids passed the sum-to-1 gate → a false-binary mis-pairing of unrelated
+    dates. Treat a digit-trailing slug as its own (single-leg) event so the
+    classifier's 'exactly 2 legs' test correctly rejects it (the real
+    finals binary still comes through the proper multi-leg series, e.g.
+    `tec-nhl-scw`). See decisions.md."""
+    if "-" not in ticker:
+        return ticker
+    head, last = ticker.rsplit("-", 1)
+    if last.isdigit():           # trailing date component, not an outcome leg
+        return ticker
+    return head
 
 
 def pm_binary_event_tickers(markets) -> set[str]:
