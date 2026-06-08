@@ -114,6 +114,18 @@ def install(settings: Settings, *, log_file: Path | None = None) -> None:
     file_handler.setFormatter(fmt)
     root.addHandler(file_handler)
 
+    # audit-67-followup-10: quiet httpx/httpcore per-request INFO logging.
+    # httpx logs every HTTP request completion at INFO ("HTTP Request: GET …
+    # 404 Not Found"). On the Polymarket.US REST path a handful of CPI-ladder
+    # slugs stream on WS but 404 on the /v1/order-book endpoint, so the
+    # book-sanity sampler floods the session log with thousands of benign 404
+    # lines (3,218 observed in one session) that bury real signal. The 404 is
+    # already handled (swallowed) by the client; the per-request line is pure
+    # noise. Real transport failures still surface via the client's own
+    # error logging + alerts, and via httpx's own WARNING+ records.
+    for _noisy in ("httpx", "httpcore"):
+        logging.getLogger(_noisy).setLevel(logging.WARNING)
+
     _INSTALLED = True
 
 

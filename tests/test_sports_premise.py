@@ -81,3 +81,37 @@ def test_accrual_and_adverse_empty():
     adv = sports_model_adverse_selection()
     assert adv["n_fills"] == 0
     assert adv["mean_adverse_per_contract"] is None
+
+
+def test_premise_uses_pregame_not_postgame_mid():
+    """audit-67-followup-10 contamination fix: the premise must score the
+    PRE-GAME mid, not the in-play/post-game mid. Seed ONE market with an early
+    pre-game snapshot (mid 0.55) and a late in-play snapshot (mid 0.97, near
+    the YES outcome). The OLD code joined MAX(as_of) → used 0.97 →
+    Brier(mid)=(0.97-1)^2=0.0009 (a spurious "market is near-perfect"). The
+    fix joins MIN(as_of) → uses 0.55 → Brier(mid)=(0.55-1)^2=0.2025."""
+    ticker = "KXMLBGAME-26JUN05SEADET-SEA"
+    with db.cursor() as c:
+        c.execute(
+            "INSERT INTO sports_fair_odds (as_of, venue, market_ticker, league, "
+            "fair_p_yes, market_mid, n_books, sharp_used) VALUES (?,?,?,?,?,?,?,?)",
+            ("2026-06-05T13:00:00+00:00", "kalshi", ticker, "KXMLBGAME",
+             "0.53", "0.55", 3, 1))  # pre-game
+        c.execute(
+            "INSERT INTO sports_fair_odds (as_of, venue, market_ticker, league, "
+            "fair_p_yes, market_mid, n_books, sharp_used) VALUES (?,?,?,?,?,?,?,?)",
+            ("2026-06-05T16:30:00+00:00", "kalshi", ticker, "KXMLBGAME",
+             "0.54", "0.97", 3, 1))  # in-play, near-resolved
+        c.execute(
+            "INSERT INTO market_resolutions (market_ticker, event_ticker, "
+            "market_result, settlement_value_cents, settled_ts, source, ingested_ts) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (ticker, ticker.rsplit("-", 1)[0], "yes", 100,
+             "2026-06-05T17:00:00+00:00", "test", "2026-06-05T17:00:00+00:00"))
+    db.get_conn().commit()
+    v = sports_premise_validation()
+    assert v["n_settled"] == 1
+    # pre-game mid 0.55 on a YES outcome → ~0.2025; post-game 0.97 → ~0.0009.
+    assert v["brier_mid"] is not None and v["brier_mid"] > 0.10, (
+        f"brier_mid={v['brier_mid']} — must reflect the PRE-GAME mid (~0.20), "
+        f"not the contaminated in-play mid (~0.001)")

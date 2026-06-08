@@ -1834,25 +1834,41 @@ def sports_premise_validation(days: Optional[int] = None) -> dict:
     sharp line (the "liquid head is efficient" worry) and the clean universe is
     too efficient to pay. This is the gating read; CLV is downstream of it.
 
-    Uses the LATEST pre-settlement snapshot per resolved ticker. Returns a small
-    JSON-friendly dict. n_settled==0 → still accruing (games haven't resolved)."""
+    Uses the EARLIEST (pre-game) snapshot per resolved ticker — see the
+    contamination note below. Returns a small JSON-friendly dict.
+    n_settled==0 → still accruing (games haven't resolved).
+
+    audit-67-followup-10 CONTAMINATION FIX: this previously joined MAX(as_of)
+    (the LATEST snapshot per ticker). But the prefetcher keeps writing
+    snapshots into the live game, so the latest snapshot's `market_mid` is the
+    in-play / near-resolved price (~0.96/0.04), while `fair_p_yes` is the
+    honest, flat pre-game sharp line (~0.53). Scoring the pre-game sharp
+    forecast against a post-outcome mid made the market "win" almost always
+    (a spurious MARKET_EFFICIENT verdict). The premise question is strictly a
+    PRE-GAME one — does the pre-game sharp consensus predict the outcome better
+    than the pre-game market — so we take fair AND mid from the SAME earliest
+    (pre-game) snapshot. (A future refinement: pin to the last snapshot before
+    the odds event's `commence` once that's stored on sports_fair_odds; MIN is
+    a clean, schema-stable proxy because the first capture of an upcoming game
+    is always pre-game.)"""
     where = ""
     params: list = []
     if days is not None:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=int(days))).isoformat()
         where = "AND s.as_of >= ?"
         params.append(cutoff)
-    # Latest snapshot per ticker that has a binary settlement.
+    # EARLIEST (pre-game) snapshot per ticker — fair AND mid from the same
+    # consistent, uncontaminated pre-game as_of.
     sql = f"""
         SELECT s.market_ticker, s.league, s.fair_p_yes, s.market_mid,
                s.n_books, s.sharp_used, r.market_result
         FROM sports_fair_odds s
         JOIN market_resolutions r ON s.market_ticker = r.market_ticker
         JOIN (
-            SELECT market_ticker, MAX(as_of) AS max_as_of
+            SELECT market_ticker, MIN(as_of) AS pregame_as_of
             FROM sports_fair_odds GROUP BY market_ticker
-        ) latest
-          ON s.market_ticker = latest.market_ticker AND s.as_of = latest.max_as_of
+        ) pregame
+          ON s.market_ticker = pregame.market_ticker AND s.as_of = pregame.pregame_as_of
         WHERE r.market_result IN ('yes', 'no') {where}
     """
     try:
