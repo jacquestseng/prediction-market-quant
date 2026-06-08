@@ -1,5 +1,29 @@
 # Dashboard Overhaul v2 — performance, perception & a real visual makeover (2026-06-07)
 
+> **EXECUTED 2026-06-08** (branch `dashboard-overhaul-v2`). Plus two strategy
+> bugfixes found during verification: sports-premise pre-game contamination
+> (was scoring pre-game sharp vs post-game mid → false MARKET_EFFICIENT) and
+> the PM `/v1/order-book` 404 log-spam (httpx quieted to WARNING).
+> - **P1 perf** — DASHBOARD-only TTL memo (`_dash_list_positions`/`_dash_memoize`):
+>   list_positions ran 6×/render; per-poll cold render **/overview ~2.0s→0.56s
+>   standalone, ~1.0s live** (was 5–30s under write-burst contention), /positions
+>   ~0.5s, /risk ~0.1s. The headline "loads too slowly" complaint, fixed.
+> - **P2 marks** — 6 pure-SVG/CSS microcharts (`_pnl_sparkbar`, `_split_bar`/
+>   `_share_bar`, `_outcome_strip`, `_gate_meter`, `_edge_bullet`).
+> - **P3 cull** — killed the FLB CLV scatter (→ honest per-fill outcome strip),
+>   the Sortino-vs-broken-backtest false comparison, and all 6 share doughnuts
+>   (→ split bars). ~18 Chart.js canvases removed.
+> - **P4 Edge** — per-series CLV **bullet column** (shared scale, zero-line).
+> - **P5 makeover** — ATLAS-DENSE token re-skin (graphite + ONE indigo accent +
+>   hairline elevation + global tabular-nums + paper-grey/live-red); killed the
+>   header backdrop-blur, surface gradients, body wash, and all infinite
+>   @keyframes (the costly idle paint).
+> - **P6 polish** — value-change flash (only moved numbers pulse; page is still).
+> - **Audit** — full suite **1042 green**, **29/29 routes 200-OK** live.
+> - **Deferred (optional, not blocking the 3 asks):** P7 ⌘K command palette +
+>   density pass; P8 dedicated read-only WAL connection + runner-side
+>   sweep-transaction chunking (P1 already removed most contention exposure).
+
 Status: **PLAN** (not yet executed). This SUPERSEDES and goes far beyond the
 IA-rework plan (`dashboard_ia_rework_plan_2026-06-07.md`, executed). That
 plan fixed *information architecture* (16→9 tabs, merges, a Pulse command
