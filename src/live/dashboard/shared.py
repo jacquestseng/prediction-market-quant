@@ -113,46 +113,51 @@ _BUILD_LOADED_AT = _now_pt_str()
 # so the file stays small.
 _CUSTOM_CSS = """
 :root {
-  /* ── Overhaul: professional slate system. ONE sky accent; saturated
-     colour reserved for semantic P&L only (no gold, no glows, no display
-     serif). Surface elevation via lighter fills, not shadows. Token NAMES
-     unchanged so the whole component layer re-skins from here. ── */
-  --bg-0: #0b0e15;   /* app base (deep slate, not pure black) */
-  --bg-1: #131825;   /* surface / cards */
-  --bg-2: #1b2230;   /* raised / table header / inputs */
-  --bg-3: #273041;   /* hover / elevated */
-  --fg-0: #e9edf4;   /* primary text (not pure white) */
-  --fg-1: #9aa6ba;   /* secondary */
-  --fg-2: #6a7689;   /* muted labels / axis */
-  --fg-3: #4a5468;   /* faint */
-  --accent: #38bdf8; --accent-2: #0ea5e0;     /* the ONE accent (sky) */
-  --accent-soft: rgba(56,189,248,0.12);
-  --gold: #38bdf8; --gold-soft: rgba(56,189,248,0.12);  /* legacy alias → accent */
-  --good: #4ade80; --warn: #fbbf24; --bad: #f87171;     /* P&L semantics (text-on-dark) */
-  --good-soft: rgba(74,222,128,0.12); --bad-soft: rgba(248,113,113,0.13);
-  --border: #222a39; --border-strong: #313c50;
-  /* venue identity — Kalshi sky, Polymarket violet (distinct from P&L) */
-  --kalshi: #38bdf8; --polymarket: #a78bfa;
-  /* mode identity — paper cool/sky, live warm/red */
-  --paper: #38bdf8; --live: #f87171;
+  /* ── IA v2 P5 "ATLAS-DENSE": a Linear/Stripe-grade graphite system. ONE
+     indigo accent (institutional, not gamer-sky); saturated colour reserved
+     for semantic P&L ONLY. Elevation via HAIRLINES + a 1px catchlight, never
+     drop shadows or gradients. Token NAMES unchanged so the whole component
+     layer re-skins from these values alone. ── */
+  --bg-0: #0a0a0c;   /* app base — near-black, warm-neutral graphite */
+  --bg-1: #141417;   /* surface / cards (flat — no gradient) */
+  --bg-2: #1a1a1f;   /* raised / table header / inputs */
+  --bg-3: #232329;   /* hover / elevated / popover */
+  --bg-sunken: #0f0f12;  /* wells: chart interiors, detail rows */
+  --fg-0: #ededf0;   /* primary text */
+  --fg-1: #a1a1aa;   /* secondary */
+  --fg-2: #6e6e78;   /* muted labels / axis */
+  --fg-3: #45454e;   /* faint / gridlines */
+  --accent: #6366f1; --accent-2: #818cf8;     /* the ONE accent — indigo */
+  --accent-soft: rgba(99,102,241,0.12);
+  --gold: #6366f1; --gold-soft: rgba(99,102,241,0.12);  /* legacy alias → accent */
+  --good: #34d399; --warn: #fbbf24; --bad: #f87171;     /* P&L semantics (one notch desaturated) */
+  --good-soft: rgba(52,211,153,0.12); --bad-soft: rgba(248,113,113,0.13);
+  --border: #232328; --border-strong: #313139;
+  --line: #232328; --line-strong: #313139;   /* hairline aliases (microcharts) */
+  /* venue identity — Kalshi blue, Polymarket violet (distinct from indigo accent) */
+  --kalshi: #60a5fa; --polymarket: #a78bfa;
+  /* mode identity — paper is NEUTRAL GREY ("off-duty"); live is the ONLY
+     warm chrome in the app (you can never mistake the mode — P6.d). */
+  --paper: #a1a1aa; --live: #f87171;
   --font-display: 'Geist', -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-ui: 'Geist', -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, "SF Mono", Menlo, monospace;
   --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px;
-  --space-5: 22px; --radius: 9px; --radius-sm: 6px;
+  --space-5: 22px; --radius: 10px; --radius-sm: 6px;
   --shadow-sm: 0 1px 2px 0 rgba(0,0,0,0.30);
-  --shadow-md: 0 6px 18px -8px rgba(0,0,0,0.5);
+  --shadow-md: 0 12px 32px -12px rgba(0,0,0,0.6);   /* the ONE drop shadow — popovers only */
   --shadow-glow: none;
 }
+/* P5: tabular figures GLOBALLY — columns never jitter on refresh (the single
+   biggest 'premium' tell in a trading UI). */
+* { font-variant-numeric: tabular-nums; }
 * { box-sizing: border-box; }
 html { background: var(--bg-0); }
 html, body { color: var(--fg-0); margin: 0; padding: 0; }
-/* One very faint top wash for depth — restrained (no "everything glows"). */
+/* P5: flat canvas — no radial wash (it tinted everything sky + was a fixed-
+   attachment repaint). Depth comes from hairlines + the 1px catchlight. */
 body {
-  background:
-    radial-gradient(1200px 520px at 50% -10%, rgba(56,189,248,0.04), transparent 60%),
-    var(--bg-0);
-  background-attachment: fixed;
+  background: var(--bg-0);
   font-family: var(--font-ui);
   font-size: 13px;
   letter-spacing: -0.003em;
@@ -168,10 +173,10 @@ h1, h2, h3, .brand, .kpi-value, .section-title, .hero-num {
 }
 /* Sticky header (hypermodern) */
 .app-header {
+  /* P5: solid bg, NO backdrop-filter blur — the blur was the single most
+     expensive repaint and it re-ran on every 5s soft-refresh swap. */
   position: sticky; top: 0; z-index: 50;
-  background: rgba(9,11,17,0.82);
-  backdrop-filter: blur(16px) saturate(1.3);
-  -webkit-backdrop-filter: blur(16px) saturate(1.3);
+  background: var(--bg-0);
   border-bottom: 1px solid var(--border);
   padding: 9px 24px;
 }
@@ -194,9 +199,11 @@ h1, h2, h3, .brand, .kpi-value, .section-title, .hero-num {
   font-size: 11px; font-weight: 500;
 }
 .health-beacon .pulse {
-  display: inline-block; width: 8px; height: 8px; border-radius: 50%;
-  background: var(--good); animation: pulse 2s ease-in-out infinite;
-  box-shadow: 0 0 10px currentColor;
+  /* P5: static solid dot — no infinite animation, no glow. A thing that
+     blinks forever becomes invisible AND keeps the idle GPU busy. Colour
+     carries the state; the beacon is always in the same pixels. */
+  display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+  background: var(--good);
 }
 .health-beacon.warn .pulse { background: var(--warn); }
 .health-beacon.bad .pulse { background: var(--bad); }
@@ -212,14 +219,17 @@ h1, h2, h3, .brand, .kpi-value, .section-title, .hero-num {
   color: var(--fg-2); font-size: 12px; opacity: 0.5;
 }
 .global-search input.with-icon { padding-left: 30px; }
-/* Surfaces */
+/* Surfaces — P5: FLAT fill + a 1px inset catchlight = the "lift" (Linear/
+   Vercel signature). No gradient, no drop shadow at rest. */
 .surface {
-  background: linear-gradient(180deg, var(--bg-1), #0d111a);
-  border: 1px solid var(--border); border-radius: 12px; transition: border-color 140ms;
+  background: var(--bg-1);
+  border: 1px solid var(--border); border-radius: 12px;
+  box-shadow: inset 0 1px 0 0 rgba(255,255,255,0.025);
+  transition: border-color 140ms;
 }
 .surface:hover { border-color: var(--border-strong); }
 .surface-2 { background: var(--bg-2); border: 1px solid var(--border); border-radius: 10px; }
-.surface-elev { background: linear-gradient(180deg, var(--bg-1), #0d111a); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow-md); }
+.surface-elev { background: var(--bg-1); border: 1px solid var(--border-strong); border-radius: 12px; box-shadow: var(--shadow-md); }
 /* Nav */
 .nav-bar {
   background: var(--bg-1); border: 1px solid var(--border); border-radius: 10px;
@@ -313,7 +323,7 @@ table.pmq tbody tr:hover td { background: var(--accent-soft); }
 .mode-banner { padding: 11px 16px; border-radius: 10px; font-weight: 600; display: flex; align-items: center; justify-content: space-between; transition: all 200ms; }
 .mode-banner:hover { box-shadow: var(--shadow-glow); }
 .mode-paper { background: rgba(74,222,128,0.06); border: 1px solid rgba(74,222,128,0.25); color: var(--good); }
-.mode-live { background: rgba(248,113,113,0.15); border: 1px solid rgba(248,113,113,0.5); color: var(--bad); animation: pulse 1.6s ease-in-out infinite; }
+.mode-live { background: rgba(248,113,113,0.15); border: 1px solid rgba(248,113,113,0.55); color: var(--bad); font-weight: 700; }
 .mode-demo { background: rgba(251,191,36,0.10); border: 1px solid rgba(251,191,36,0.35); color: var(--warn); }
 .mode-backtest { background: rgba(56,189,248,0.08); border: 1px solid rgba(56,189,248,0.25); color: var(--accent); }
 /* Code/pre */
@@ -1381,8 +1391,8 @@ def _layout(title: str, body_html: str, *, active_path: str = "/overview",
     var C = Chart.defaults;
     C.font.family = "'Geist', ui-sans-serif, system-ui, sans-serif";
     C.font.size = 11;
-    C.color = '#6a7689';
-    C.borderColor = 'rgba(148,163,184,0.10)';
+    C.color = '#6e6e78';
+    C.borderColor = 'rgba(99,102,241,0.08)';
     C.maintainAspectRatio = false;
     C.devicePixelRatio = Math.max(2, window.devicePixelRatio || 1);
     C.animation.duration = 240;
@@ -1396,10 +1406,10 @@ def _layout(title: str, body_html: str, *, active_path: str = "/overview",
     C.elements.arc.borderWidth = 0;
     C.plugins.legend.display = false;
     var T = C.plugins.tooltip;
-    T.backgroundColor = '#1b2230';
-    T.borderColor = '#313c50';
+    T.backgroundColor = '#232329';
+    T.borderColor = '#313139';
     T.borderWidth = 1;
-    T.titleColor = '#9aa6ba';
+    T.titleColor = '#a1a1aa';
     T.bodyColor = '#e9edf4';
     T.padding = 9;
     T.cornerRadius = 6;
@@ -3856,7 +3866,7 @@ def _edge_bullet(value: float, *, lo: "Optional[float]" = None,
 # blue + green + amber + magenta + violet + emerald + orange + cyan.
 # Index 0 is "primary trend" (used for the headline series), index 1 is
 # "secondary" (used for backtest comparison), then categorical from 2.
-_CHART_PALETTE = ["#38bdf8", "#4ade80", "#fbbf24", "#f472b6", "#a78bfa",
+_CHART_PALETTE = ["#6366f1", "#4ade80", "#fbbf24", "#f472b6", "#a78bfa",
                   "#34d399", "#fb923c", "#22d3ee"]
 
 
