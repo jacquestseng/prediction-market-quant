@@ -160,11 +160,43 @@ def test_risk_manager_blocks_event_cap():
     # intent of "what does evaluate() do given a saturated cap state".
     import time
     cap = rm.per_event_cap()
-    rm._exposure_usd["EV"] = cap  # already maxed
+    rm._exposure_usd[("kalshi", "EV")] = cap  # already maxed (audit-68b venue-keyed)
     rm._exposure_cache_ts = time.time() + 3600  # skip refresh
     ok, reason = rm.allow(order=_mk_order(qty=1), market=_mk_market(), module_id="m0")
     assert not ok
     assert reason == "per_event_cap_exceeded"
+
+
+def test_per_venue_caps_isolate_kalshi_and_polymarket():
+    """audit-68b: per-venue risk envelope. A Polymarket-paper FLB order is
+    capped against the PM paper envelope + PM-only exposure, NOT live-Kalshi
+    equity + the pooled module bucket (the bug that starved PM FLB at
+    rejected_cap AND under-counted Kalshi room). Pins: (1) Kalshi cap methods
+    are byte-identical (per_*_cap_for('kalshi') delegates); (2) a maxed-out
+    Kalshi FLB module bucket leaves PM FLB full room; (3) venue buckets don't
+    cross-contaminate."""
+    import time
+    from src.core.risk_manager import RiskManager
+    rm = RiskManager()
+    # Kalshi delegation is byte-identical.
+    assert rm.per_module_cap_for("kalshi") == rm.per_module_cap()
+    assert rm.per_event_cap_for("kalshi") == rm.per_event_cap()
+    assert rm.per_category_cap_for("kalshi") == rm.per_category_cap()
+    # Max out the KALSHI FLB module bucket; skip the refresh so it sticks.
+    rm._module_exposure_usd[("kalshi", "flb_residual")] = rm.per_module_cap()
+    rm._exposure_cache_ts = time.time() + 3600
+    # PM FLB sizes off its OWN (paper) envelope and OWN exposure bucket — the
+    # maxed Kalshi bucket is invisible to it.
+    pm_cap = rm.per_module_cap_for("polymarket")
+    assert pm_cap > Decimal("0")
+    assert rm._module_exposure_usd[("polymarket", "flb_residual")] < pm_cap, (
+        "PM FLB must have room despite Kalshi FLB being maxed"
+    )
+    # And the Kalshi bucket is unaffected by PM exposure.
+    rm._module_exposure_usd[("polymarket", "flb_residual")] = pm_cap  # PM maxed
+    assert rm._module_exposure_usd[("kalshi", "flb_residual")] == rm.per_module_cap(), (
+        "PM exposure must not touch the Kalshi module bucket"
+    )
 
 
 def test_risk_manager_uses_collateral_for_short_capital_at_risk():

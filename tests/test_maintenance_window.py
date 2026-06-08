@@ -58,6 +58,10 @@ def _mk_runner(*, trading_active: bool, exchange_active: bool = True):
     runner.risk.per_event_cap = MagicMock(return_value=Decimal("0"))
     runner.risk.per_module_cap = MagicMock(return_value=Decimal("0"))
     runner.risk.per_category_cap = MagicMock(return_value=Decimal("0"))
+    # audit-68b: the runner sizer now calls the per-venue cap methods.
+    runner.risk.per_event_cap_for = MagicMock(return_value=Decimal("0"))
+    runner.risk.per_module_cap_for = MagicMock(return_value=Decimal("0"))
+    runner.risk.per_category_cap_for = MagicMock(return_value=Decimal("0"))
     runner.risk._exposure_usd = defaultdict(lambda: Decimal("0"))
     runner.risk._module_exposure_usd = defaultdict(lambda: Decimal("0"))
     runner.risk._category_exposure_usd = defaultdict(lambda: Decimal("0"))

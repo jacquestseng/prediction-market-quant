@@ -48,14 +48,14 @@ def _edge_headline(rep: dict) -> str:
     tot_ct = sum(int(s.get("contracts", 0) or 0) for s in per_series)
     wr = (sum(float(s.get("win_rate", 0.0) or 0.0) * int(s.get("contracts", 0) or 0)
               for s in per_series) / tot_ct) if tot_ct else None
-    wk_vals = [float(w.get("clv_per_contract", 0.0) or 0.0) for w in weekly]
-    wk_spark = (_spark_html(wk_vals, color=("#4ade80" if (wk_vals and wk_vals[-1] >= 0) else "#f87171"))
-                if len(wk_vals) >= 2 else "")
     tu = trend.upper()
     ttone = "good" if ("UP" in tu or "STABLE" in tu) else ("bad" if ("DECAY" in tu or "DOWN" in tu) else "")
+    # audit-68 (operator request): removed the weekly-CLV line graph under the
+    # CLV value (a noisy 4-point wiggle at n<100). The Weekly-trend stat + the
+    # per-series bullet column below carry the decay verdict.
     return _kpi_strip([
         _stat("CLV / contract", f"${avg:+.4f}", sub="allowlisted settlement edge",
-              tone=("good" if avg >= 0 else "bad"), spark=wk_spark),
+              tone=("good" if avg >= 0 else "bad")),
         _stat("Net CLV (90d)", f"${tot:+,.2f}", sub=f"{n} settled · {tot_ct} ct",
               tone=("good" if tot >= 0 else "bad")),
         _stat("Prove-or-bury", f"{n} / 100", sub="settled toward n≥100"),

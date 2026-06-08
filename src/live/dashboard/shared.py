@@ -681,6 +681,9 @@ tr.detail-row > td { background: var(--bg-2); font-size: 11px; padding: 10px 14p
 .table-filter:focus { outline: none; border-color: var(--accent); }
 /* cap bar wrapper */
 .cap-bar-wrap { margin: 2px 0; }
+/* client-side nav loading hint (audit-68) */
+body.pmq-navigating { cursor: progress; }
+body.pmq-navigating #pmq-content { opacity: 0.55; transition: opacity 90ms ease; }
 /* P6: value-change flash — only the numbers that MOVED pulse on each poll
    (the page is otherwise still). Runs ONCE per change, no idle GPU cost. */
 .flash-up { animation: pmqFlashUp 700ms ease-out; }
@@ -1443,7 +1446,7 @@ def _layout(title: str, body_html: str, *, active_path: str = "/overview",
       </div>
     </div>
   </div>
-  <div style="max-width: 1500px; margin: 0 auto; padding: 16px 24px;">
+  <div id="pmq-content" style="max-width: 1500px; margin: 0 auto; padding: 16px 24px;">
     <nav class="nav-bar mb-4">
       {nav_html}
     </nav>
@@ -1467,6 +1470,57 @@ def _layout(title: str, body_html: str, *, active_path: str = "/overview",
   </div>
   {_filter_persistence_script()}
   {_table_interactions_script()}
+  <script>
+  /* audit-68: client-side navigation — intercept top-nav + paper/live
+     mode-toggle clicks and swap the content region instead of a full page
+     reload. No re-download of CSS / Tailwind / Chart.js / fonts, no white
+     flash → tab switches and paper↔live switching feel instant (the
+     operator's 'takes too long' complaint). Falls back to a real navigation
+     on any error. */
+  (function(){{
+    var SWAP = ['pmq-header', 'pmq-content'];
+    var inFlight = false;
+    function reactivate(root){{
+      if (!root) return;
+      root.querySelectorAll('script').forEach(function(old){{
+        var s = document.createElement('script');
+        for (var i = 0; i < old.attributes.length; i++) s.setAttribute(old.attributes[i].name, old.attributes[i].value);
+        s.textContent = old.textContent;
+        old.parentNode.replaceChild(s, old);
+      }});
+    }}
+    function go(url, push){{
+      if (inFlight) return;
+      inFlight = true;
+      document.body.classList.add('pmq-navigating');
+      fetch(url, {{ cache: 'no-store' }}).then(function(r){{
+        if (!r.ok) throw new Error('http ' + r.status);
+        return r.text();
+      }}).then(function(t){{
+        var doc = new DOMParser().parseFromString(t, 'text/html');
+        SWAP.forEach(function(id){{
+          var fresh = doc.getElementById(id), here = document.getElementById(id);
+          if (fresh && here){{ here.replaceWith(fresh); reactivate(fresh); }}
+        }});
+        if (push) history.pushState({{}}, '', url);
+        window.scrollTo(0, 0);
+      }}).catch(function(){{ window.location.href = url; }})
+      .then(function(){{ inFlight = false; document.body.classList.remove('pmq-navigating'); }});
+    }}
+    document.addEventListener('click', function(e){{
+      if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      var a = e.target.closest && e.target.closest('a');
+      if (!a) return;
+      if (!(a.closest('.nav-bar') || a.closest('.mode-toggle'))) return;
+      var href = a.getAttribute('href');
+      if (!href || href.charAt(0) === '#') return;
+      var url = href.charAt(0) === '?' ? (window.location.pathname + href) : href;
+      e.preventDefault();
+      go(url, true);
+    }});
+    window.addEventListener('popstate', function(){{ go(window.location.pathname + window.location.search, false); }});
+  }})();
+  </script>
   <script>
   (function(){{
     let pending = null;
@@ -2532,10 +2586,27 @@ def _bankroll_dynamic_usd(mode: Optional[str] = None) -> Decimal:
     # Live also clamps to venue balance as a safety against unexpected
     # venue cash drops.
     cum = Decimal("0")
+    # audit-68: in PAPER/backtest, EXCLUDE disabled modules from the
+    # compounding P&L. A parked/quarantined module (e.g. sports_model's
+    # −$1,217 in-play wreckage, disabled audit-68) must not collapse the
+    # paper bankroll the operator tests ACTIVE strategies against (it was
+    # dragging $1000 → the $1 floor, making every paper cap useless). Live
+    # uses the venue balance directly, so this is a paper-display fix only —
+    # it never touches live cap math. Mirrors the runner's per-venue paper
+    # envelope (PM-paper caps already ignore other modules' P&L).
+    _disabled_mods: set = set()
+    if effective_mode in ("paper", "backtest"):
+        try:
+            from src.core.kill_criteria import load_disabled_modules
+            _disabled_mods = set(load_disabled_modules().keys())
+        except Exception:
+            _disabled_mods = set()
     try:
         for p in _dash_list_positions(
             include_closed=True, mode_filter=effective_mode,
         ):
+            if getattr(p, "module_id", None) in _disabled_mods:
+                continue
             if p.realised_pnl_usd is not None:
                 cum += p.realised_pnl_usd
             # Audit-23.14: include partial-close P&L from still-open
@@ -2550,6 +2621,8 @@ def _bankroll_dynamic_usd(mode: Optional[str] = None) -> Decimal:
         # Fallback to daily_pnl table if positions module errors
         rows = _daily_pnl_rows_filtered(mode=effective_mode)
         for r in rows:
+            if r.get("module_id") in _disabled_mods:
+                continue
             try:
                 cum += Decimal(str(r.get("realized_pnl_dollars") or 0))
             except (TypeError, ArithmeticError):
@@ -3522,22 +3595,14 @@ def _pulse_banner(mode: str) -> str:
         wtd, mtd = _wtd_mtd_pnl(mode=mode)
     except Exception:
         wtd, mtd = 0.0, 0.0
-    # cheap weekly CLV sparkline (defensive)
-    clv_spark = ""
-    try:
-        from src.core.analytics import flb_decay_report
-        rep = flb_decay_report(mode=mode, days=90) or {}
-        wk = [float(w.get("clv_per_contract", 0.0))
-              for w in (rep.get("weekly") or [])]
-        if len(wk) >= 2:
-            clv_spark = _spark_html(wk, color="#4ade80" if wk[-1] >= 0 else "#f87171")
-    except Exception:
-        clv_spark = ""
+    # audit-68 (operator request): the weekly-CLV line graph under the CLV
+    # value was removed — at n<100 it's a noisy 4-point wiggle that reads as
+    # signal it isn't. The number + tone carries the edge; the slope/decay
+    # verdict lives on the Edge tab's per-series breakdown.
     edge = _kpi_strip([
         _stat("FLB CLV / ct", (f"${clv_per:+.4f}" if clv_per is not None else "—"),
               sub="allowlisted · 30d",
-              tone=("good" if (clv_per or 0) >= 0 else "bad"),
-              spark=clv_spark),
+              tone=("good" if (clv_per or 0) >= 0 else "bad")),
         _stat("forward-test gate", f"{gate_n} / {gate_thr}",
               sub=("PASSES" if gate_passes else "accruing"),
               tone=("good" if gate_passes else "warn")),

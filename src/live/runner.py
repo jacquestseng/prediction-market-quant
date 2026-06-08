@@ -3981,13 +3981,18 @@ class Runner:
         SAFETY_FACTOR = Decimal("0.8")
         if price <= Decimal("0") or price >= Decimal("1"):
             return 0
-        per_event = self.risk.per_event_cap()
-        per_module = self.risk.per_module_cap()
-        per_category = self.risk.per_category_cap()
-        used_event = self.risk._exposure_usd[market.event_ticker]
-        used_module = self.risk._module_exposure_usd[module_id]
+        # audit-68b: per-venue caps. A PM-paper order is sized against the PM
+        # paper envelope ($1000) + PM-only exposure, NOT live-Kalshi equity +
+        # the pooled module bucket (which starved PM FLB at rejected_cap).
+        # Kalshi is byte-identical (per_*_cap_for("kalshi") delegates).
+        venue = getattr(market, "venue", "kalshi") or "kalshi"
+        per_event = self.risk.per_event_cap_for(venue)
+        per_module = self.risk.per_module_cap_for(venue)
+        per_category = self.risk.per_category_cap_for(venue)
+        used_event = self.risk._exposure_usd[(venue, market.event_ticker)]
+        used_module = self.risk._module_exposure_usd[(venue, module_id)]
         used_category = self.risk._category_exposure_usd[
-            market.category or "uncategorized"
+            (venue, market.category or "uncategorized")
         ]
         # Audit-33 (2026-05-23): include outstanding-order overhang in
         # the headroom calculation. Pre-fix the sizer used filled-only

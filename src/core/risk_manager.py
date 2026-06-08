@@ -693,8 +693,10 @@ class RiskManager:
             # convention: EVENT-DATE-STRIKE).
             parts = p.market_ticker.split("-")
             event = "-".join(parts[:-1]) if len(parts) > 1 else p.market_ticker
-            self._exposure_usd[event] += notional_abs
-            self._module_exposure_usd[p.module_id] += notional_abs
+            # audit-68b: venue-key (see _refresh_exposure_rollups).
+            pv = getattr(p, "venue", "kalshi") or "kalshi"
+            self._exposure_usd[(pv, event)] += notional_abs
+            self._module_exposure_usd[(pv, p.module_id)] += notional_abs
             # Category lookup is best-effort — positions don't carry
             # it directly. Default 'uncategorized' (American spelling
             # — must match the key used in evaluate() at line 1000 and
@@ -703,7 +705,7 @@ class RiskManager:
             # the American key the cap check used, so the hydrated
             # exposure was permanently invisible to the per-category
             # cap until the next refresh cycle.
-            self._category_exposure_usd["uncategorized"] += notional_abs
+            self._category_exposure_usd[(pv, "uncategorized")] += notional_abs
             # MTM book — sign by net YES qty, with avg cost.
             if p.avg_fill_price is not None and p.net_yes != 0:
                 self._open_position[(p.venue, p.market_ticker)] = (
@@ -965,6 +967,31 @@ class RiskManager:
         return (self.dynamic_equity() * Decimal(str(self.settings.per_module_cap_pct))).quantize(
             Decimal("0.01")
         )
+
+    # audit-68b: per-venue cap basis. Kalshi DELEGATES to the unchanged
+    # equity-based methods above (byte-identical live behaviour). A non-Kalshi
+    # venue (Polymarket) sizes off its OWN dynamic bankroll — for PM-paper that
+    # is the paper notional ($1000) + PM-only realised, so live-Kalshi FLB
+    # exposure no longer caps paper-PM FLB (and vice-versa). Paired with the
+    # venue-keyed exposure buckets, this completes the per-venue risk envelope
+    # (audit-56c) — no longer "latent" now that FLB paper-quotes PM daily.
+    def per_event_cap_for(self, venue: str) -> Decimal:
+        if venue == "kalshi":
+            return self.per_event_cap()
+        return (self._dynamic_bankroll_for(venue)
+                * Decimal(str(self.settings.per_event_cap_pct))).quantize(Decimal("0.01"))
+
+    def per_category_cap_for(self, venue: str) -> Decimal:
+        if venue == "kalshi":
+            return self.per_category_cap()
+        return (self._dynamic_bankroll_for(venue)
+                * Decimal(str(self.settings.per_category_cap_pct))).quantize(Decimal("0.01"))
+
+    def per_module_cap_for(self, venue: str) -> Decimal:
+        if venue == "kalshi":
+            return self.per_module_cap()
+        return (self._dynamic_bankroll_for(venue)
+                * Decimal(str(self.settings.per_module_cap_pct))).quantize(Decimal("0.01"))
 
     def daily_loss_cap(self) -> Decimal:
         """Daily loss cap = 10% of bankroll (audit-24 P9; was 5%).
@@ -1468,12 +1495,19 @@ class RiskManager:
                 )
             if not event:
                 event = p.market_ticker
-            new_event[event] += notional_abs
-            new_mod[p.module_id] += notional_abs
+            # audit-68b: VENUE-KEY the exposure buckets. The caps are
+            # per-venue (a Kalshi-live FLB position and a Polymarket-paper FLB
+            # position must NOT share the per-module envelope — that pooling
+            # starved paper-PM FLB AND under-counted live-Kalshi room). Cap
+            # READS scope to the order's venue; the cap BASIS is per-venue too
+            # (per_*_cap_for(venue)). Kalshi stays byte-identical.
+            pv = getattr(p, "venue", "kalshi") or "kalshi"
+            new_event[(pv, event)] += notional_abs
+            new_mod[(pv, p.module_id)] += notional_abs
             cat = self._market_categories.get(
                 (p.venue, p.market_ticker), "uncategorized"
             )
-            new_cat[cat] += notional_abs
+            new_cat[(pv, cat)] += notional_abs
         # Atomic swap so a cap check mid-rebuild never sees a half-built
         # state.
         self._exposure_usd = new_event
@@ -1774,15 +1808,17 @@ class RiskManager:
         # piece is the session-19 fix for multi-quote-same-market cap
         # breaches — without it, 100 in-flight orders can collectively
         # push fills past cap.
-        effective_event = (
-            self._exposure_usd[market.event_ticker] + outstanding_event + notional
-        )
-        if effective_event > self.per_event_cap():
+        # audit-68b: venue-scoped exposure reads + per-venue cap basis (Kalshi
+        # byte-identical via per_*_cap_for("kalshi")).
+        _ev_used = self._exposure_usd[(order_venue, market.event_ticker)]
+        _ev_cap = self.per_event_cap_for(order_venue)
+        effective_event = _ev_used + outstanding_event + notional
+        if effective_event > _ev_cap:
             reasons.append(
                 f"per_event_cap_exceeded: ${effective_event:.2f} "
-                f"(filled ${self._exposure_usd[market.event_ticker]:.2f} + "
+                f"(filled ${_ev_used:.2f} + "
                 f"open ${outstanding_event:.2f} + new ${notional:.2f}) "
-                f"would exceed cap ${self.per_event_cap():.2f} on "
+                f"would exceed cap ${_ev_cap:.2f} on "
                 f"event_ticker={market.event_ticker}"
             )
 
@@ -1797,26 +1833,25 @@ class RiskManager:
         outstanding_category = self._outstanding_category_notional(
             category=category_key, venue=order_venue,
         )
-        effective_category = (
-            self._category_exposure_usd[category_key]
-            + outstanding_category + notional
-        )
-        if effective_category > self.per_category_cap():
+        _cat_used = self._category_exposure_usd[(order_venue, category_key)]
+        _cat_cap = self.per_category_cap_for(order_venue)
+        effective_category = _cat_used + outstanding_category + notional
+        if effective_category > _cat_cap:
             reasons.append(
                 f"per_category_cap_exceeded: category={category_key} "
                 f"effective ${effective_category:.2f} "
-                f"(filled ${self._category_exposure_usd[category_key]:.2f} + "
+                f"(filled ${_cat_used:.2f} + "
                 f"open ${outstanding_category:.2f} + new ${notional:.2f}) "
-                f"would exceed cap ${self.per_category_cap():.2f}"
+                f"would exceed cap ${_cat_cap:.2f}"
             )
 
-        effective_module = (
-            self._module_exposure_usd[module_id] + outstanding_module + notional
-        )
-        if effective_module > self.per_module_cap():
+        _mod_used = self._module_exposure_usd[(order_venue, module_id)]
+        _mod_cap = self.per_module_cap_for(order_venue)
+        effective_module = _mod_used + outstanding_module + notional
+        if effective_module > _mod_cap:
             reasons.append(
                 f"per_module_cap_exceeded: module={module_id} "
-                f"effective ${effective_module:.2f} > cap ${self.per_module_cap():.2f}"
+                f"effective ${effective_module:.2f} > cap ${_mod_cap:.2f}"
             )
 
         # Audit-67-followup-3: the persistent-zero-fill-retry suppression branch
