@@ -795,6 +795,62 @@ def _mode_banner_html() -> str:
 # Routes that accept the standard mode/venue/period filters via query
 # string. The filter bar is rendered ONLY on these routes (others are
 # config / dossier views where filters don't apply).
+
+# ── IA v2 Phase 1: dashboard read-path memoization ──────────────────────
+# cProfile of /overview: list_positions() runs ~6× per render (~1.4s each,
+# 76% of wallclock) because ~5 helpers each rebuild the snapshot from the DB.
+# A tiny TTL memo collapses those to ONE compute per ~2s window. This is
+# DASHBOARD-ONLY — it never wraps the core list_positions the runner relies
+# on for fresh exposure. The 2s TTL is well under the 5s soft-refresh so live
+# data still updates every poll. Thread-safe; cached values are read-only
+# snapshots (callers iterate / consolidate, never mutate in place).
+import threading as _threading
+import time as _time
+
+_DASH_CACHE: "dict[str, tuple]" = {}
+_DASH_CACHE_LOCK = _threading.Lock()
+_DASH_CACHE_TTL = 2.0  # seconds (< the 5s poll → recomputes once per poll)
+
+
+def _dash_cached(key: str, producer):
+    """TTL memo for the dashboard render path. Computes outside the lock so
+    concurrent renders don't serialize (a rare miss double-computes — fine)."""
+    now = _time.monotonic()
+    with _DASH_CACHE_LOCK:
+        hit = _DASH_CACHE.get(key)
+        if hit is not None and (now - hit[0]) < _DASH_CACHE_TTL:
+            return hit[1]
+    val = producer()
+    with _DASH_CACHE_LOCK:
+        _DASH_CACHE[key] = (_time.monotonic(), val)
+    return val
+
+
+def _dash_list_positions(**kwargs):
+    """TTL-memoized list_positions for the DASHBOARD render path ONLY (never
+    the runner). Collapses the ~6 per-render snapshot rebuilds to one compute
+    per ~2s — the single biggest dashboard perf win (cProfile: 4.6s/6.0s)."""
+    from src.core.positions import list_positions
+    key = "lp:" + ",".join(f"{k}={kwargs[k]}" for k in sorted(kwargs))
+    return _dash_cached(key, lambda: list_positions(**kwargs))
+
+
+def _dash_memoize(fn):
+    """Decorator: TTL-memoize a DASHBOARD read helper that's called multiple
+    times per render (e.g. by both _pulse_banner and the page body). Keyed on
+    name+args; 2s TTL so live data still refreshes each poll. Never apply to a
+    runner/core function — dashboard read path only."""
+    import functools
+
+    @functools.wraps(fn)
+    def _wrapped(*args, **kwargs):
+        key = (fn.__name__ + ":" + repr(args) + ":"
+               + repr(tuple(sorted(kwargs.items()))))
+        return _dash_cached(key, lambda: fn(*args, **kwargs))
+
+    return _wrapped
+
+
 _FILTERABLE_ROUTES = frozenset({
     "/overview", "/now", "/positions", "/fills", "/funnel", "/performance",
     "/markets", "/trace", "/risk", "/system", "/alerts", "/analyze",
@@ -2053,6 +2109,7 @@ def _fmt_pt_short(ts_str: Optional[str]) -> str:
     return pt.strftime("%m-%d %H:%M")
 
 
+@_dash_memoize
 def _clv_summary(
     *, mode: Optional[str] = None, days: int = 30,
     module_id: Optional[str] = None,
@@ -2266,6 +2323,7 @@ def _daily_pnl_rows_filtered(
     return list(by_date_module.values())
 
 
+@_dash_memoize
 def _equity_curve_data(
     days: int = 14, mode: Optional[str] = None,
 ) -> tuple[list[str], list[float], dict[str, list[float]]]:
@@ -2434,8 +2492,7 @@ def _bankroll_dynamic_usd(mode: Optional[str] = None) -> Decimal:
     # venue cash drops.
     cum = Decimal("0")
     try:
-        from src.core.positions import list_positions
-        for p in list_positions(
+        for p in _dash_list_positions(
             include_closed=True, mode_filter=effective_mode,
         ):
             if p.realised_pnl_usd is not None:
@@ -2497,6 +2554,7 @@ def _bankroll_dynamic_usd(mode: Optional[str] = None) -> Decimal:
     return v
 
 
+@_dash_memoize
 def _equity_components(mode: Optional[str] = None) -> dict:
     """Audit-23.13: shared equity calc used by /now, /positions, /performance.
 
@@ -2534,7 +2592,7 @@ def _equity_components(mode: Optional[str] = None) -> dict:
     effective_mode = (mode or s.mode or "paper").lower()
     is_live = effective_mode in ("live", "demo")
     bankroll = float(_bankroll_dynamic_usd(mode=effective_mode))
-    open_positions = consolidated_view(list_positions(
+    open_positions = consolidated_view(_dash_list_positions(
         include_closed=False, mode_filter=effective_mode,
     ))
     unrealised = sum(
@@ -2580,6 +2638,7 @@ def _equity_components(mode: Optional[str] = None) -> dict:
     }
 
 
+@_dash_memoize
 def _risk_metrics_overview_card(mode: str, days: int) -> str:
     """Audit-23.18 F19: Overview KPI card showing BOTH Sortino AND Sharpe
     of the best-performing module side-by-side. Operator wants to see
@@ -2961,6 +3020,7 @@ def _resting_orders_count() -> int:
         return 0
 
 
+@_dash_memoize
 def _reconciliation_drift_summary() -> Optional[dict]:
     """Audit-23.13: latest reconciliation row per source, with drift
     parsed from the `drift` text column. Returns None if no row.
@@ -3194,6 +3254,7 @@ def _alert_summary_24h() -> dict:
     return out
 
 
+@_dash_memoize
 def _gate_progress() -> dict:
     """Audit-23.13: forward-test promotion-gate progress per module
     for the /now gate-progress KPI. Surfaces intra-day movement on

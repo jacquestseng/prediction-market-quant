@@ -169,7 +169,7 @@ def _page_now(query: dict | None = None) -> str:
     from src.core.positions import (
         list_positions, positions_summary, consolidated_view,
     )
-    open_positions = consolidated_view(list_positions(
+    open_positions = consolidated_view(_dash_list_positions(
         include_closed=False, mode_filter=flt_mode,
     ))
     unreal_total = sum(

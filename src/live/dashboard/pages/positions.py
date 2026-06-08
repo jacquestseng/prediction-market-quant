@@ -1044,7 +1044,7 @@ def _page_positions(query: dict | None = None) -> str:
     page_filter = ""  # filled below after positions are loaded
 
     # Pull all positions once; split into views by membership
-    positions = list_positions(
+    positions = _dash_list_positions(
         mode_filter=flt_mode or None,
         venue_filter=flt_venue or None,
         module_filter=flt_module or None,

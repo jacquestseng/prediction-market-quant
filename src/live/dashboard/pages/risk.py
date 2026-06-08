@@ -81,8 +81,7 @@ def _page_risk(query: dict | None = None) -> str:
     # position contributes |notional| (cost basis) to the per-event /
     # per-category / per-module rollup. This matches what RiskManager
     # actually checks against (event_ticker, category, module_id).
-    from src.core.positions import list_positions
-    positions = list_positions(
+    positions = _dash_list_positions(
         include_closed=False, mode_filter=flt_mode or None,
     )
     by_event: dict[str, float] = {}
