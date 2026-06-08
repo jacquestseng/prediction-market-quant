@@ -255,6 +255,15 @@ def _clean_volatile_tables():
                     c.execute(f"DELETE FROM {tbl}")
             except Exception:
                 pass
+        # IA v2 P1: clear the dashboard read-path TTL memo so a prior test's
+        # _clv_summary / list_positions / gate result can't leak into the next
+        # test within the 2s TTL (the memo is keyed on args, not DB content —
+        # correct for the 5s-poll dashboard, but tests mutate the DB faster).
+        try:
+            from src.live.dashboard import shared as _sh
+            _sh._DASH_CACHE.clear()
+        except Exception:
+            pass
 
     _truncate_all()
     yield

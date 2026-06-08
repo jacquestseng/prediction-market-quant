@@ -308,12 +308,10 @@ def _page_risk(query: dict | None = None) -> str:
 
     # Category exposure doughnut (visual share-of-risk)
     if by_category:
-        body += _doughnut_block(
-            chart_id="risk-cat",
+        body += _share_bar(
             title="Exposure share · category",
             labels=list(by_category.keys()),
             data=[round(v, 2) for v in by_category.values()],
-            height=200,
         )
 
     # Daily P&L bar — last 14d, colored gain/loss for trend awareness

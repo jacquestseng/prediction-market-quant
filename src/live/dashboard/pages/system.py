@@ -210,8 +210,7 @@ def _page_system(_query: dict | None = None) -> str:
     except Exception:
         sev_rows = []
     if sev_rows:
-        body += _doughnut_block(
-            chart_id="sys-alerts-sev",
+        body += _share_bar(
             title="Alert severity · last 30d",
             labels=[r["severity"] for r in sev_rows],
             data=[r["n"] for r in sev_rows],

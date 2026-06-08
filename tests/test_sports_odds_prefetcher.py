@@ -19,8 +19,18 @@ from src.data.odds.provider import FileOddsProvider
 from src.data.sports_model_probs import FileModelProbProvider
 from src.live.sports_odds_prefetcher import prefetch_sports_probs
 
-_SEA = "KXWNBAGAME-26JUN07SEADAL-SEA"
-_DAL = "KXWNBAGAME-26JUN07SEADAL-DAL"
+# Date-relative fixtures (audit-67-followup-10): these hardcoded 26JUN07,
+# so a calendar rollover pushed the game out of the prefetcher's
+# upcoming-game lookahead window and the matcher processed nothing
+# (matched=0 AND unmatched=0). Derive the ticker datecode AND the odds
+# commence from ONE near-future datetime so they always align and stay
+# "upcoming."
+from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+_GAME_DT = _dt.now(_tz.utc) + _td(hours=4)
+_DATECODE = _GAME_DT.strftime("%y%b%d").upper()              # e.g. 26JUN08
+_COMMENCE = _GAME_DT.strftime("%Y-%m-%dT%H:%M:%SZ")
+_SEA = f"KXWNBAGAME-{_DATECODE}SEADAL-SEA"
+_DAL = f"KXWNBAGAME-{_DATECODE}SEADAL-DAL"
 
 
 def _seed_mids():
@@ -36,7 +46,8 @@ def _seed_mids():
         db.get_conn().commit()
 
 
-def _odds_file(tmp_path, commence="2026-06-07T23:30:00Z"):
+def _odds_file(tmp_path, commence=None):
+    commence = commence or _COMMENCE
     payload = {"basketball_wnba": [{
         "id": "w1", "sport_key": "basketball_wnba", "commence_time": commence,
         "home_team": "Seattle Storm", "away_team": "Dallas Wings",
@@ -86,7 +97,7 @@ def test_prefetch_no_match_writes_nothing_and_counts_unmatched(tmp_path):
     # Odds event for a DIFFERENT WNBA game → Kalshi SEA/DAL event is unmatched.
     payload = {"basketball_wnba": [{
         "id": "w2", "sport_key": "basketball_wnba",
-        "commence_time": "2026-06-07T23:30:00Z",
+        "commence_time": _COMMENCE,
         "home_team": "Atlanta Dream", "away_team": "Chicago Sky",
         "bookmakers": [{"key": "pinnacle", "markets": [{"key": "h2h", "outcomes": [
             {"name": "Atlanta Dream", "price": 1.8},

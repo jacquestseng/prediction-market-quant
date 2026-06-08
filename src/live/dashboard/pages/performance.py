@@ -200,54 +200,19 @@ def _page_performance(query: dict | None = None) -> str:
     if labels and per_module:
         body += _pnl_attribution_stacked_html(labels, per_module)
 
-    # Sortino comparison bar — live vs backtest, per module.
-    # Audit-25: pull module list from registry (matches the rest of
-    # /performance) and skip modules with no settled fills + no backtest.
-    # Pre-audit the chart painted zero-bars for 5 modules even when 4
-    # of them had no data, dominating screen space with noise.
-    try:
-        from src.strategies.registry import all_module_ids as _amids
-        _mod_list = _amids()
-    except Exception:
-        _mod_list = ("flb_residual", "lip_mm",
-                     "cross_venue_retail_fade")
-    sort_labels = []
-    sort_live = []
-    sort_bt = []
-    for mid in _mod_list:
-        m = _per_module_metrics(mid, days=30, mode=flt_mode or None)
-        bt = _backtest_status(mid)
-        has_live = m is not None and (m.get("sortino") is not None)
-        has_bt = bt is not None and (
-            bt.get("sortino") is not None or bt.get("sharpe") is not None)
-        if not has_live and not has_bt:
-            continue
-        sort_labels.append(mid)
-        sort_live.append(round(m.get("sortino") or 0, 3) if m else 0)
-        sort_bt.append(round(bt.get("sortino") or bt.get("sharpe") or 0, 3) if bt else 0)
-    if sort_labels:
-        body += _chart_block(
-            chart_id="perf-sortino-cmp",
-            title="Sortino · live (30d) vs backtest",
-            height=220, chart_kind="bar",
-            labels=sort_labels,
-            datasets=[
-                {"label": "live (30d)", "data": sort_live,
-                 "backgroundColor": _palette_translucent(0, 0.6),
-                 "borderColor": _palette_color(0), "borderWidth": 1},
-                {"label": "backtest", "data": sort_bt,
-                 "backgroundColor": _palette_translucent(1, 0.4),
-                 "borderColor": _palette_color(1), "borderWidth": 1},
-            ],
-            y_format="",
-            x_title="module", y_title="annualised Sortino",
-        )
+    # IA v2 P3: the "Sortino · live (30d) vs backtest" comparison bar was
+    # KILLED. The backtest leg is structurally broken/meaningless on this
+    # project's own terms (no sortino field emitted; removed from the
+    # forward-test gate in audit-23.8), so plotting real-live against
+    # broken-backtest MANUFACTURED a false comparison — the eye reads "two
+    # comparable bars," a lie. Live per-module Sortino is already in the
+    # per-module cards below; no chart needed.
 
     # Per-module summary cards.
     # Audit-25: only render cards for modules with actual live fills in
     # the 30d window. Inactive modules (capital=0 / disabled / no fills)
     # collapse to a one-line footer below the grid.
-    body += '<div class="section-title">Per-module risk-adjusted <span class="caption">last 30d · live vs backtest comparison</span></div>'
+    body += '<div class="section-title">Per-module risk-adjusted <span class="caption">live · last 30d (Sortino / Sharpe / Calmar)</span></div>'
     cards: list[str] = []
     _perf_all = (
         "lip_mm", "flb_residual",

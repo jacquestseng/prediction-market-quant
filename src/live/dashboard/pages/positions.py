@@ -1493,12 +1493,10 @@ def _page_positions(query: dict | None = None) -> str:
             venue_labels.append(
                 f'{venue} ({counts["open"]} open / {counts["closed"]} closed)'
             )
-        body += _doughnut_block(
-            chart_id="pos-venue-split",
+        body += _share_bar(
             title="Positions by venue",
             labels=venue_labels,
             data=venue_data,
-            height=180,
         )
 
     # The actual table(s) per view

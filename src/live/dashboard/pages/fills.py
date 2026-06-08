@@ -156,20 +156,18 @@ def _page_fills(query: dict | None = None) -> str:
         by_venue_agg[v] = by_venue_agg.get(v, 0) + (r["n"] or 0)
     if by_venue_agg and len(by_venue_agg) > 1:
         body += '<div class="grid grid-cols-1 md:grid-cols-2 gap-3 mb-4">'
-        body += _doughnut_block(
-            chart_id="fills-by-venue",
+        body += _share_bar(
             title="Fills by venue",
             labels=list(by_venue_agg.keys()),
             data=list(by_venue_agg.values()),
         )
-        # Module doughnut alongside
+        # Module split alongside
         if by_mod and len(by_mod) > 1:
             mod_agg: dict[str, int] = {}
             for r in by_mod:
                 m = r["module_id"] or "unknown"
                 mod_agg[m] = mod_agg.get(m, 0) + (r["n"] or 0)
-            body += _doughnut_block(
-                chart_id="fills-by-module",
+            body += _share_bar(
                 title="Fills by module",
                 labels=list(mod_agg.keys()),
                 data=list(mod_agg.values()),
@@ -181,8 +179,7 @@ def _page_fills(query: dict | None = None) -> str:
         for r in by_mod:
             m = r["module_id"] or "unknown"
             mod_agg[m] = mod_agg.get(m, 0) + (r["n"] or 0)
-        body += _doughnut_block(
-            chart_id="fills-by-module",
+        body += _share_bar(
             title="Fills by module · share",
             labels=list(mod_agg.keys()),
             data=list(mod_agg.values()),

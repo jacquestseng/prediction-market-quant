@@ -3716,6 +3716,142 @@ def _spark_html(values: list[float], *, height: int = 24, color: str = "#38bdf8"
     )
 
 
+# ── IA v2 P2: the microchart vocabulary ─────────────────────────────────
+# Pure SVG/CSS marks (NO Chart.js → soft-refresh-safe, ~0 render cost, no
+# per-5s canvas churn). Same mark = same meaning on every tab. These replace
+# the ~18 culled Chart.js canvases (doughnuts, the CLV scatter, the broken-
+# backtest charts). See notes/dashboard_overhaul_v2_plan.md Part II.
+
+def _pnl_sparkbar(values: list, *, height: int = 28, width: "Optional[int]" = None,
+                  pos: str = "#34d399", neg: str = "#f87171") -> str:
+    """Signed-value bars off a zero baseline (green up / red down). The
+    workhorse: daily P&L, per-module contribution, fill cadence, alert counts.
+    Pre-attentive red/green-day pattern; beats a Chart.js bar at this size."""
+    vals = [float(v or 0) for v in values]
+    if not vals:
+        return '<span class="mono" style="color:var(--fg-3);font-size:11px;">— no data —</span>'
+    n = len(vals)
+    w = width or max(60, n * 6)
+    h = height
+    mx = max((abs(v) for v in vals), default=1.0) or 1.0
+    bw = w / n
+    mid = h / 2
+    bars = []
+    for i, v in enumerate(vals):
+        x = i * bw
+        bh = (abs(v) / mx) * (h / 2 - 1)
+        y = (mid - bh) if v >= 0 else mid
+        bars.append(
+            f'<rect x="{x:.1f}" y="{y:.1f}" width="{max(1.0, bw - 1):.1f}" '
+            f'height="{max(0.6, bh):.1f}" fill="{pos if v >= 0 else neg}" rx="0.5"/>')
+    base = (f'<line x1="0" y1="{mid:.1f}" x2="{w}" y2="{mid:.1f}" '
+            f'stroke="var(--line,#232328)" stroke-width="0.5"/>')
+    return (f'<svg width="{w}" height="{h}" viewBox="0 0 {w} {h}" '
+            f'style="vertical-align:middle;">{base}{"".join(bars)}</svg>')
+
+
+def _split_bar(segments: list, *, height: int = 8) -> str:
+    """A 100%-width labeled split bar — replaces 2–3 slice doughnuts (which
+    force a legend lookup and use angle, the hardest perceptual channel).
+    segments = [(label, value, color), ...]."""
+    segs = [(l, float(v or 0), c) for l, v, c in segments if (v or 0) > 0]
+    if not segs:
+        return '<span class="mono" style="color:var(--fg-3);font-size:11px;">— empty —</span>'
+    total = sum(v for _, v, _ in segs) or 1.0
+    parts = "".join(
+        f'<div style="width:{v / total * 100:.1f}%;background:{c};height:100%;" '
+        f'title="{html.escape(str(l))}: {v / total * 100:.0f}%"></div>'
+        for l, v, c in segs)
+    legend = " · ".join(
+        f'<span style="color:{c};">●</span> {html.escape(str(l))} '
+        f'{v / total * 100:.0f}%' for l, v, c in segs)
+    return (f'<div style="display:flex;height:{height}px;border-radius:{height}px;'
+            f'overflow:hidden;border:1px solid var(--line,#232328);">{parts}</div>'
+            f'<div class="mono" style="color:var(--fg-2);margin-top:3px;'
+            f'font-size:10.5px;">{legend}</div>')
+
+
+def _share_bar(*, labels: list, data: list, title: str = "") -> str:
+    """Adapter: a share/proportion DOUGHNUT → a labeled 100% split bar. Length
+    beats angle perceptually (Cleveland) and it's self-describing (no legend
+    lookup). Replaces the _doughnut_block share charts (IA v2 P3)."""
+    segs = [(l, float(v or 0), _palette_color(i))
+            for i, (l, v) in enumerate(zip(labels, data))]
+    head = (f'<div class="section-title" style="margin-top:0;">{html.escape(title)}</div>'
+            if title else "")
+    return (f'<div class="surface" style="padding:12px;margin-bottom:14px;">'
+            f'{head}{_split_bar(segs)}</div>')
+
+
+def _outcome_strip(outcomes: list, *, dot: int = 10) -> str:
+    """One dot per settled fill in time order (oldest→newest): green=win,
+    red=loss, size ∝ contracts. The honest small-n picture — the one fat red
+    dot IS the outlier. Degrades gracefully where a doughnut/scatter fakes
+    precision. outcomes = [(won: bool, contracts: int, label: str), ...]."""
+    if not outcomes:
+        return '<span class="mono" style="color:var(--fg-3);font-size:11px;">— no settled fills —</span>'
+    mx = max((abs(c) for _, c, _ in outcomes), default=1) or 1
+    cells = []
+    for won, ct, label in outcomes:
+        d = 3 + (abs(ct) / mx) * (dot - 3)
+        color = "#34d399" if won else "#f87171"
+        cells.append(
+            f'<span title="{html.escape(str(label))}" style="display:inline-flex;'
+            f'width:{dot}px;height:{dot}px;align-items:center;justify-content:center;">'
+            f'<span style="width:{d:.0f}px;height:{d:.0f}px;border-radius:50%;'
+            f'background:{color};"></span></span>')
+    return (f'<div style="display:flex;flex-wrap:wrap;gap:1px;align-items:center;">'
+            f'{"".join(cells)}</div>')
+
+
+def _gate_meter(n: int, threshold: int, *, positive: "Optional[bool]" = None,
+                days: "Optional[int]" = None, min_days: "Optional[int]" = None,
+                height: int = 10) -> str:
+    """Forward-test gate meter: n/threshold progress + a positivity light +
+    an optional settlement-day pip. Color = pass/block; encodes the compound
+    AND-condition so the FAILING leg is visible."""
+    frac = min(1.0, (n / threshold)) if threshold else 0.0
+    n_ok = n >= threshold
+    days_ok = (days is None) or (min_days is None) or (days >= min_days)
+    passing = n_ok and (positive is True) and days_ok
+    color = "var(--good)" if passing else ("var(--warn)" if frac > 0 else "var(--fg-3)")
+    legs = [f"{n}/{threshold}" + (" ✓" if n_ok else "")]
+    if positive is not None:
+        legs.append("CLV+" if positive else "CLV−")
+    if days is not None and min_days is not None:
+        legs.append(f"{days}/{min_days}d" + (" ✓" if days_ok else ""))
+    return (f'<div class="cap-bar-wrap"><div style="height:{height}px;'
+            f'border-radius:{height}px;background:var(--bg-2);overflow:hidden;'
+            f'border:1px solid var(--line,#232328);"><div style="height:100%;'
+            f'width:{frac * 100:.0f}%;background:{color};"></div></div>'
+            f'<div class="mono" style="color:var(--fg-2);margin-top:2px;'
+            f'font-size:10.5px;">{" · ".join(legs)}</div></div>')
+
+
+def _edge_bullet(value: float, *, lo: "Optional[float]" = None,
+                 scale: "Optional[float]" = None, width: int = 130) -> str:
+    """Per-series CLV bullet vs $0: bar right(green)/left(red) from a centered
+    zero line + a CI-lower tick. Zero-crossing + confidence are POSITIONAL, so
+    'negative and sure' vs 'positive but thin n' are distinct shapes. $/ct."""
+    sc = scale or max(0.30, abs(value) * 1.4, (abs(lo) * 1.4 if lo is not None else 0))
+    cx = width / 2
+
+    def _px(v):
+        return cx + max(-cx, min(cx, (v / sc) * cx))
+
+    color = "var(--good)" if value >= 0 else "var(--bad)"
+    xa, xb = (cx, _px(value)) if value >= 0 else (_px(value), cx)
+    bar = (f'<rect x="{min(xa, xb):.1f}" y="5" width="{abs(xb - xa):.1f}" '
+           f'height="6" fill="{color}" rx="1"/>')
+    zline = (f'<line x1="{cx:.1f}" y1="0" x2="{cx:.1f}" y2="16" '
+             f'stroke="var(--line-strong,#313139)" stroke-width="1"/>')
+    tick = ('' if lo is None else
+            f'<line x1="{_px(lo):.1f}" y1="2" x2="{_px(lo):.1f}" y2="14" '
+            f'stroke="var(--fg-1)" stroke-width="1.5"/>')
+    return (f'<svg width="{width}" height="16" viewBox="0 0 {width} 16" '
+            f'style="vertical-align:middle;">{zline}{bar}{tick}</svg>')
+
+
 # Single-source palette for all charts. Keep colour-blind friendly:
 # blue + green + amber + magenta + violet + emerald + orange + cyan.
 # Index 0 is "primary trend" (used for the headline series), index 1 is
