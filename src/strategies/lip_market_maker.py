@@ -1699,7 +1699,10 @@ def _make_lip_mm(runner: object) -> "LIPMarketMaker":
         adverse_estimate_fn=lambda: runner.risk.adverse.average_realised(
             venue="kalshi"
         ),
-        position_fn=runner.risk.positions.net_yes,
+        # Two-book split (2026-06-08): when lip_mm is paper-overridden
+        # under a live runner it reads the off-mode net_yes book so its
+        # simulated inventory never mixes with the live operating book.
+        position_fn=runner.risk.net_yes_book_for_module("lip_mm").net_yes,
         aggregate_position_fn=runner._lip_aggregate_position_cached,
         event_position_fn=runner._lip_event_position_cached,
         incentive_fn=lambda t: runner._lip_incentives.get(t),

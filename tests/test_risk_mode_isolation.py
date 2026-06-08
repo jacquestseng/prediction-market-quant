@@ -12,9 +12,12 @@ false CRITICAL reconciliation/stop-loss alerts.
 
 The fix (``RiskManager._is_off_mode_fill`` + the guard in
 ``record_fill``) keeps a paper-override module's fills out of the live
-risk books while still updating ``self.positions`` (PositionBook) so
-paper modules retain ``net_yes()`` self-awareness. These tests pin both
-sides of that contract.
+risk books. 2026-06-08 extends this with a TWO-BOOK split: a
+paper-override module's net_yes() self-awareness lives in a separate
+``_positions_offmode`` book so it never pollutes (and is never polluted
+by) the operating book a live module reads — the active bug being that
+flb_residual (live) and flb_underconfident (paper) share the KXTRUMP*
+universe. These tests pin both sides of that contract.
 """
 from __future__ import annotations
 
@@ -124,17 +127,58 @@ def test_paper_override_fill_does_not_trip_live_kill_switch():
     assert rm.kill_switch_active() is False
 
 
-def test_paper_override_fill_still_tracked_in_position_book():
-    """Weather self-awareness is preserved: the shared PositionBook still
-    sees the paper fill (FLB never shares a ticker, so net_yes stays
-    mode-pure)."""
+def test_paper_override_fill_tracked_in_offmode_book_not_operating():
+    """Two-book split (2026-06-08): a paper-override module keeps its
+    net_yes() self-awareness in the OFF-MODE book, and is kept OUT of the
+    operating book a live module reads. This supersedes the old
+    "shared PositionBook / FLB never shares a ticker" assumption — which
+    is now false (flb_residual live + flb_underconfident paper share the
+    KXTRUMP* universe), the bug this split fixes."""
     rm = _live_rm()
     f = _mk_fill(side="no", action="buy", price="0.35", qty=30, simulated=True)
     rm.record_fill(
         fill=f, market=_mk_market(), module_id="weather_ensemble",
         mid_at_fill=Decimal("0.30"),
     )
-    assert rm.positions.net_yes(_WX_TICKER) == -30
+    # Self-awareness preserved in the off-mode book the paper module reads.
+    assert rm._positions_offmode.net_yes(_WX_TICKER) == -30
+    # And ISOLATED from the operating book a live module (flb_residual) reads.
+    assert rm.positions.net_yes(_WX_TICKER) == 0
+    # The wiring helper routes the paper-override module to the off-mode book
+    # and the live module to the operating book.
+    assert rm.net_yes_book_for_module("weather_ensemble") is rm._positions_offmode
+    assert rm.net_yes_book_for_module("flb_residual") is rm.positions
+
+
+def test_live_and_paper_modules_on_same_ticker_do_not_mix_net_yes():
+    """The ACTIVE bug the two-book split fixes: flb_residual (live) and
+    flb_underconfident (paper) both trade the KXTRUMP* universe. A live
+    fill and a paper fill on the SAME ticker must NOT sum into one
+    net_yes() — the live module's concentration / direction guards must
+    see only the live position."""
+    reset_settings_cache()
+    rm = RiskManager(settings=load_settings(override_mode="live"))
+    rm._module_mode_overrides = {"flb_underconfident": "paper"}
+    ticker = "KXTRUMPMENTION-26JUN07-FOO"
+    mkt = _mk_market(ticker)
+    # Live FLB: BUY NO 20 → net_yes -20 (operating book).
+    rm.record_fill(
+        fill=_mk_fill(side="no", action="buy", price="0.90", qty=20,
+                      ticker=ticker, simulated=False),
+        market=mkt, module_id="flb_residual", mid_at_fill=Decimal("0.90"),
+    )
+    # Paper flb_underconfident: BUY NO 15 on the SAME ticker (off-mode book).
+    rm.record_fill(
+        fill=_mk_fill(side="no", action="buy", price="0.60", qty=15,
+                      ticker=ticker, simulated=True),
+        market=mkt, module_id="flb_underconfident", mid_at_fill=Decimal("0.60"),
+    )
+    # Operating book = ONLY the live -20 (not the mixed -35).
+    assert rm.positions.net_yes(ticker) == -20
+    # Off-mode book = ONLY the paper -15.
+    assert rm._positions_offmode.net_yes(ticker) == -15
+    # The live MTM book reflects only the live fill.
+    assert rm._open_position[("kalshi", ticker)][0] == -20
 
 
 def test_live_module_fill_updates_live_books_under_live_runner():

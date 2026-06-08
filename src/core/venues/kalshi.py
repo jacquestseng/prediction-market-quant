@@ -710,7 +710,7 @@ class KalshiClient:
         data = await self._write(_go, op="create_order")
         return data["order_id"]
 
-    async def cancel_order(self, order_id: str) -> None:
+    async def cancel_order(self, order_id: str) -> dict:
         # Audit-37: V2 path is `/portfolio/events/orders/{order_id}` per
         # research/kalshi_docs/api_reference/cancel_order_v2.md. The
         # legacy V1 path `/portfolio/orders/{order_id}` still works on
@@ -719,12 +719,24 @@ class KalshiClient:
         # a forward-compatibility migration, not an active break. Single
         # cancels were confirmed working on legacy in live logs through
         # 2026-05-23.
+        #
+        # Audit (2026-06-08): RETURN the V2 response
+        # `{order_id, client_order_id, reduced_by}` so the caller can
+        # tell whether the order was actually resting (reduced_by ==
+        # remaining qty) versus already FILLED on the venue (reduced_by
+        # == 0). The smart cancel-replace path uses this to avoid marking
+        # a just-filled order 'cancelled', which erased its exposure from
+        # the cap accounting during the WS fill-notification window and
+        # let KXWNBAGAME-26JUN08SEALV reach 53 ct / 2.5x the per-event
+        # cap. `reduced_by` is the count of contracts the cancel actually
+        # removed from the resting book.
         async def _go() -> Any:
             return await self.delete(
                 f"/portfolio/events/orders/{order_id}"
             )
 
-        await self._write(_go, op="cancel_order")
+        resp = await self._write(_go, op="cancel_order")
+        return resp if isinstance(resp, dict) else {}
 
     async def batch_create_orders(self, orders: list[Order]) -> list[str]:
         # Audit P0-2 follow-up: every order in the batch must carry

@@ -190,6 +190,13 @@ class FLBResidualStrategy(Strategy):
         best_sibling_edge_fn: Optional[Callable[[str, str], Optional[float]]] = None,
         pm_binary_ticker_fn: Optional[Callable[[str], bool]] = None,
         bankroll_fn: Optional[Callable[[], Decimal]] = None,
+        # 2026-06-08 (fragility #2): venue-aware bankroll basis. When
+        # wired (runner.risk._dynamic_bankroll_for), a NON-Kalshi market
+        # (Polymarket) sizes its per-ticker/aggregate ceilings off that
+        # venue's OWN bankroll instead of Kalshi dynamic_equity. Kalshi
+        # ALWAYS uses bankroll_fn() (byte-identical live path); None keeps
+        # the pre-split single-basis behaviour for tests/backtests.
+        venue_bankroll_fn: Optional[Callable[[str], Decimal]] = None,
         # __init__ defaults are kept synced to the PRODUCTION caps in
         # `config.py` (audit-59 reverted audit-32's 5%/35% back to
         # 5%/25% — see CLAUDE.md Section E). The PRODUCTION runtime is
@@ -293,6 +300,7 @@ class FLBResidualStrategy(Strategy):
         # with dynamic bankroll. When None (tests), fall back to the
         # class-level integer constants.
         self.bankroll_fn = bankroll_fn
+        self.venue_bankroll_fn = venue_bankroll_fn
         self.per_event_cap_pct = per_event_cap_pct
         self.per_module_cap_pct = per_module_cap_pct
         # Audit-24 P11: per-ticker quote-rate limit to dampen the
@@ -308,16 +316,36 @@ class FLBResidualStrategy(Strategy):
         # short enough we won't miss the next 5¢ move).
         self._last_emit_ts: dict[str, float] = {}
 
-    def _per_ticker_cap_contracts(self) -> int:
+    def _venue_bankroll(self, venue: str) -> Optional[float]:
+        """Bankroll basis for the sizing ceilings, venue-aware
+        (fragility #2, 2026-06-08). Kalshi ALWAYS uses bankroll_fn()
+        (dynamic_equity) so the live-money path is byte-identical; a
+        non-Kalshi market (Polymarket) uses venue_bankroll_fn(venue) —
+        its OWN venue bankroll — so an FLB-on-PM ceiling reflects the PM
+        paper envelope ($1000), not Kalshi equity. Returns None when no
+        bankroll source is wired (tests/backtests → static fallback)."""
+        if venue != "kalshi" and self.venue_bankroll_fn is not None:
+            try:
+                v = self.venue_bankroll_fn(venue)
+                return float(v) if v is not None else None
+            except Exception:
+                return None
+        if self.bankroll_fn is None:
+            return None
+        try:
+            return float(self.bankroll_fn() or 0)
+        except Exception:
+            return None
+
+    def _per_ticker_cap_contracts(self, venue: str = "kalshi") -> int:
         """Audit-24: bankroll-relative per-ticker cap. Pre-audit-24 this
         was a static 12-contract hardcap. Now it derives from the
-        per-event cap dollars + assumed avg favorite price.
+        per-event cap dollars + assumed avg favorite price. venue
+        defaults to 'kalshi' so existing no-arg callers + the live Kalshi
+        path are byte-identical.
         """
-        if self.bankroll_fn is None:
-            return int(self.MAX_PER_TICKER_CONTRACTS)
-        try:
-            bankroll = float(self.bankroll_fn() or 0)
-        except Exception:
+        bankroll = self._venue_bankroll(venue)
+        if bankroll is None:
             return int(self.MAX_PER_TICKER_CONTRACTS)
         if bankroll <= 0:
             return int(self.MAX_PER_TICKER_CONTRACTS)
@@ -327,16 +355,14 @@ class FLBResidualStrategy(Strategy):
         # Ceiling at a sane upper bound to catch a runaway bankroll_fn.
         return max(1, min(cap, 500))
 
-    def _aggregate_cap_contracts(self) -> int:
+    def _aggregate_cap_contracts(self, venue: str = "kalshi") -> int:
         """Audit-24: bankroll-relative aggregate cap. Defense-in-depth
         ceiling — should bind only when the runner's per-module cap
         rollup misfires. Scales with module cap dollars × headroom.
+        venue defaults to 'kalshi' (byte-identical for existing callers).
         """
-        if self.bankroll_fn is None:
-            return int(self.MAX_AGGREGATE_CONTRACTS)
-        try:
-            bankroll = float(self.bankroll_fn() or 0)
-        except Exception:
+        bankroll = self._venue_bankroll(venue)
+        if bankroll is None:
             return int(self.MAX_AGGREGATE_CONTRACTS)
         if bankroll <= 0:
             return int(self.MAX_AGGREGATE_CONTRACTS)
@@ -826,7 +852,7 @@ class FLBResidualStrategy(Strategy):
             effective_position = (
                 abs(existing_net_yes) + abs(outstanding_on_ticker)
             )
-            if effective_position >= self._per_ticker_cap_contracts():
+            if effective_position >= self._per_ticker_cap_contracts(market.venue):
                 return ()
 
         # Audit-23.13: aggregate-position ceiling. Defense-in-depth
@@ -844,7 +870,7 @@ class FLBResidualStrategy(Strategy):
             except Exception:
                 aggregate_abs = 0
             # Audit-24: bankroll-relative — see _aggregate_cap_contracts.
-            if aggregate_abs >= self._aggregate_cap_contracts():
+            if aggregate_abs >= self._aggregate_cap_contracts(market.venue):
                 return ()
 
         # Quote at favorite_bid + MIN_TICK (kalshi-flb canonical post
@@ -941,10 +967,9 @@ class FLBResidualStrategy(Strategy):
         # before the proof milestone.
         desired_size: int | None = None
         if self.bankroll_fn is not None:
-            try:
-                bankroll = float(self.bankroll_fn() or 0)
-            except Exception:
-                bankroll = 0.0
+            # Venue-aware basis (fragility #2): Kalshi → dynamic_equity
+            # (byte-identical); PM → its own paper envelope.
+            bankroll = self._venue_bankroll(market.venue) or 0.0
             price_f = float(quote_price)
             edge_f = max(0.0, float(fav_edge_lo_after_fee))
             # Audit-59 B1: shared fractional-Kelly sizing (src/core/sizing.py),
@@ -956,7 +981,7 @@ class FLBResidualStrategy(Strategy):
             if n is not None:
                 # Per-ticker headroom: subtract already-filled +
                 # outstanding so we never desire past the ticker cap.
-                ticker_cap = self._per_ticker_cap_contracts()
+                ticker_cap = self._per_ticker_cap_contracts(market.venue)
                 already = 0
                 if self.position_fn is not None:
                     try:
@@ -1342,6 +1367,9 @@ def _make_flb_residual(runner: object) -> "FLBResidualStrategy":
         # closure keeps the money gate in lockstep with the watchlist set.
         pm_binary_ticker_fn=lambda t: t in getattr(runner, "_pm_binary_tickers", frozenset()),
         bankroll_fn=runner.risk.dynamic_equity,
+        # fragility #2: PM markets size their ceilings off the PM venue
+        # bankroll; Kalshi keeps dynamic_equity (byte-identical).
+        venue_bankroll_fn=runner.risk._dynamic_bankroll_for,
         # Audit-33: drop the stale-fallback defaults — read the dataclass
         # field directly so any future cap raise propagates without a
         # parallel update here. Pre-fix the fallbacks were 0.05/0.25
@@ -1378,12 +1406,17 @@ def _make_flb_underconfident(runner: object) -> "FLBResidualStrategy":
     return FLBResidualStrategy(
         module_id="flb_underconfident",
         capital_allocation=0.05,
-        position_fn=runner.risk.positions.net_yes,
+        # Two-book split (2026-06-08): a paper-override module reads the
+        # OFF-MODE net_yes book so its simulated fills never inflate (and
+        # are never inflated by) flb_residual's LIVE book — the two share
+        # the KX...MENTION / KXTRUMP* universe.
+        position_fn=runner.risk.net_yes_book_for_module("flb_underconfident").net_yes,
         # module-scoped aggregate (uncached — low emit frequency on a small,
         # politics-only paper book; keeps the hard-ceiling on ITS own book,
         # not flb_residual's).
         aggregate_position_fn=lambda: runner._module_aggregate_position("flb_underconfident"),
         bankroll_fn=runner.risk.dynamic_equity,
+        venue_bankroll_fn=runner.risk._dynamic_bankroll_for,
         per_event_cap_pct=s.per_event_cap_pct,
         per_module_cap_pct=s.per_module_cap_pct,
         # audit-66c band-extension overrides:

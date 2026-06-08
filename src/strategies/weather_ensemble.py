@@ -1455,7 +1455,9 @@ def _make_weather_ensemble(runner: object) -> "WeatherEnsembleStrategy":
         module_id="weather_ensemble",
         capital_allocation=0.05,
         provider=make_default_provider(),
-        position_fn=runner.risk.positions.net_yes,
+        # Two-book split (2026-06-08): paper-override module → off-mode
+        # net_yes book (mode-pure self-awareness, isolated from live).
+        position_fn=runner.risk.net_yes_book_for_module("weather_ensemble").net_yes,
         aggregate_position_fn=_agg,
         outstanding_qty_fn=_outstanding,
         best_sibling_edge_fn=_best_sibling,

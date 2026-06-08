@@ -1239,6 +1239,22 @@ class Runner:
                     "position_book_hydrated",
                     extra={"venue": "kalshi", "n_tickers": n_kalshi},
                 )
+            # 2026-06-08 (fragility #3): also hydrate FLB's Polymarket
+            # positions into the operating net_yes book so FLB-on-PM
+            # inventory self-awareness (concentration / direction guard)
+            # survives a restart instead of starting cold. PM slugs are
+            # namespace-disjoint from Kalshi tickers, so this can't
+            # perturb Kalshi net_yes. PM fills are in-mode (PM venue
+            # default == POLYMARKET_MODE) so they live in the operating
+            # book, consistent with record_fill's routing.
+            n_pm = self.risk.positions.hydrate_from_db(
+                mode=str(self.settings.polymarket_mode), venue="polymarket",
+            )
+            if n_pm:
+                logger.info(
+                    "position_book_hydrated",
+                    extra={"venue": "polymarket", "n_tickers": n_pm},
+                )
         except Exception as exc:
             logger.warning(
                 "position_book_hydrate_failed",
@@ -3733,27 +3749,74 @@ class Runner:
             # resting orders existed (one close-price OK, one stale).
             # Now: cancel stales first, THEN decide whether to skip
             # placement.
+            # Map each stale order_id → its ordered qty so we can compare
+            # against Kalshi's reduced_by (contracts actually removed).
+            _stale_qty = {oid: q for (oid, _lp, q) in _resting_rows}
             for _stale in stale_ids:
                 try:
-                    await self.client.cancel_order(_stale)
-                    with db.cursor() as _c:
-                        _c.execute(
-                            "UPDATE orders SET status='cancelled' "
-                            "WHERE kalshi_order_id = ?",
-                            (_stale,),
-                        )
-                    logger.info(
-                        "cancel_before_replace",
-                        extra={
-                            "ticker": qr.market_ticker,
-                            "module_id": primary_module,
-                            "side": qr_side, "action": qr_action,
-                            "cancelled_order_id": _stale,
-                        },
+                    _resp = await self.client.cancel_order(_stale)
+                    # CRITICAL (2026-06-08 KXWNBAGAME 53-ct breach):
+                    # only mark the order 'cancelled' when Kalshi confirms
+                    # it was actually resting (reduced_by >= its qty). If
+                    # reduced_by < qty the order had already (partly)
+                    # FILLED on the venue — the fill WS message may not
+                    # have landed yet. Marking such an order 'cancelled'
+                    # erases its filled contracts from BOTH the
+                    # outstanding-order count (no longer 'submitted') and,
+                    # until the lagged fill is recorded, the filled
+                    # rollup — so the next order sizes against phantom
+                    # headroom and the position blows past the per-event
+                    # cap. Leave it 'submitted' instead: its exposure
+                    # keeps counting, and db.update_order_status_on_fill
+                    # flips it to 'filled' once fills cover the qty (or
+                    # reconcile sweeps a true zombie). Ambiguous responses
+                    # (reduced_by missing) fail SAFE = leave 'submitted'.
+                    try:
+                        _rb = _resp.get("reduced_by") if isinstance(_resp, dict) else None
+                        _reduced = int(_rb) if _rb is not None else None
+                    except (TypeError, ValueError):
+                        _reduced = None
+                    _oqty = int(_stale_qty.get(_stale) or 0)
+                    _fully_cancelled = (
+                        _reduced is not None and _oqty > 0 and _reduced >= _oqty
                     )
+                    if _fully_cancelled:
+                        with db.cursor() as _c:
+                            _c.execute(
+                                "UPDATE orders SET status='cancelled' "
+                                "WHERE kalshi_order_id = ?",
+                                (_stale,),
+                            )
+                        logger.info(
+                            "cancel_before_replace",
+                            extra={
+                                "ticker": qr.market_ticker,
+                                "module_id": primary_module,
+                                "side": qr_side, "action": qr_action,
+                                "cancelled_order_id": _stale,
+                                "reduced_by": _reduced,
+                            },
+                        )
+                    else:
+                        # Order already (partly) filled, or reduced_by
+                        # unknown — do NOT erase its exposure.
+                        logger.warning(
+                            "cancel_before_replace_order_already_filling",
+                            extra={
+                                "ticker": qr.market_ticker,
+                                "module_id": primary_module,
+                                "order_id": _stale,
+                                "reduced_by": _reduced,
+                                "ordered_qty": _oqty,
+                                "note": "kept 'submitted' so its exposure "
+                                        "keeps counting until the fill is "
+                                        "recorded (cap-erasure guard)",
+                            },
+                        )
                 except Exception as _exc:
                     # Stale order may already be cancelled / filled —
-                    # warn but don't block the new placement.
+                    # warn but don't block the new placement. Do NOT mark
+                    # it cancelled here either (same erasure risk).
                     logger.warning(
                         "cancel_before_replace_failed",
                         extra={
