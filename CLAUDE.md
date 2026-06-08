@@ -142,7 +142,7 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of audit-23.18 (2026-05-13):
 
 - **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq`. Polymarket added as second venue per revised P5.
-- **~57,000 LOC src + 22,000 LOC tests, 1045 tests (all passing, 0 skips) as of audit-68** (dashboard IA rework + v2 ATLAS-DENSE overhaul + sports-premise/PM-404 bugfixes). Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~60s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
+- **~57,000 LOC src + 22,000 LOC tests, 1061 tests (all passing, 0 skips) as of audit-69** (live cap-breach root-cause + FLB paper/live + PM/Kalshi separation hardening + a 6-agent leakage-audit sweep). Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~75s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
 - **Modules** (current optimized config — see `flb_config.py` + `lip_mm_config.py` for tuned constants):
   - **Module 0 lip_mm** — Kalshi-only market maker. Post-at-inside with AS-derived ceiling + skew floor (NOT canonical Avellaneda-Stoikov — see `lip_mm_canonical_form` memory). Cap=15 per market, hard ceiling 2×cap, aggregate 100. **Audit-23.15 EV gates**: two-sided rebate gate (single-sided fills back off to no-rebate score), cross-strike correlation guard (`event_position_fn`), annualized-return gate `MIN_LIP_ANNUALIZED_RETURN_PCT=2%`, realistic `LIP_QUALIFYING_FRACTION=0.65` discount on rebate accrual, hard horizon `MAX_HORIZON_DAYS=45`. Excluded series: sports player props (KXMLBHR/HIT/KS/etc), in-play (KXNHLFIRSTGOAL, KXNBASPREAD), intraday crypto/index, news-driven (KXLLM*, KXALBUMEQUIV), and all daily/weekly/monthly oil+gas (KXAAAGASD/M, KXWTID/M, KXBRENT*).
   - **Module 5 flb_residual** — favorite-longshot residual; **session-19 canonical form: always BUY the favorite side** (no SELL paths). Tuned: favorite band `[0.75, 0.97]`, longshot `[0.03, 0.25]` (audit-26 widened from [0.78, 0.97] / [0.01, 0.22]), max TTR 30d, Kelly 0.25, edge floor $0.003, min annualized EV 5%, min TTR 60min. Per-ticker cap 12, aggregate 200. **Audit-23.16**: per-Bürgi-band realised win rate tracking via `analytics.flb_band_breakdown` — surfaces band-specific underperformance before aggregate kill criterion trips. **Audit-59: STRUCTURE-based universe ALLOWLIST** (`ALLOWED_SERIES_PREFIXES`) — FLB trades a Kalshi series only if research-backed (binary politics + binary sports MATCH) AND not denylisted; the fix for the audit-58 −$40.64 out-of-scope-universe leak. See Section J + `notes/flb_universe_decision_2026-06-01.md`. **Audit-60/61: allowlist = the research-backed binary universe** (26 prefixes after audit-61's soccer removal) — verified binary head-to-head sports GAME/MATCH winners (KXNCAABBGAME [142 tickers, the big one], KXMLBGAME, KXIIHFGAME, KXNCAASBGAME, KXVBAGAME, KXGBLGAME, KXT20MATCH, KXATPDOUBLES, KXWTADOUBLES, KXCHESSMATCH, KXBOXING) + binary politics (KXHOUSERACE, D-vs-R). Each verified 2-leg-per-event. **Audit-61 REMOVED the 3-way soccer GAME series (KXCONMEBOLLIBGAME + KXINTLFRIENDLYGAME — audit-59 mislabels — and KXISLGAME, an audit-60 add): they are home/away/TIE markets, so a draw settles the "favorite" leg to 0 and the Bürgi binary residual is undefined — the exact multi-outcome leak the allowlist exists to close. Only re-add a soccer series after confirming a draw-free knockout 2-leg structure (`test_three_way_soccer_game_series_not_allowlisted` guards this).** Denylist still wins; KXWTAMATCH stays deliberately excluded. The allowlist is now ALSO applied at the runner watchlist stage (`_build_watchlist._is_flb_eligible`) so discovery slots aren't spent on markets `on_orderbook` would reject. **NOTE the real FLB volume ceiling is the per_module 25% cap on the ~$380 bankroll (~4–5 concurrent events), NOT the allowlist — raise bankroll to scale volume.** **Audit-67-followup-5: INTEGRITY-RISK lower-tier tennis (KXITFMATCH, KXITFWMATCH, KXATPCHALLENGERMATCH, KXWTACHALLENGERMATCH) REMOVED from the allowlist AND denylisted (allowlist now 31 prefixes: −4 integrity-tennis, +4 clean major-league games via audit-67-followup-6).** These are the documented match-fixing tiers (ITIA); FLB buys the favorite, so a thrown favorite is *informed* adverse selection. Stat-backed: on settled live fills the CLEAN universe (ex these) is +$52.92/96% market-win ($1.96/mkt) vs the integrity tier +$17.60/88% ($0.70/mkt) — the edge is NOT carried by the toxic tier; removal RAISES quality and makes the prove-or-bury verdict trustworthy. Main-tour KXATPMATCH stays (clean top tier, +$17.45/100%). **Audit-67-followup-6 CORRECTED the followup-5 "no clean replacement" claim** — that was the SECOND `market_mids` discovery miss; NBA/NHL/NFL game-winners ARE listed (verified via REST `GET /series`). The clean US major-pro + top-college game winners (KXNBAGAME/KXNHLGAME/KXNFLGAME/KXNCAAFGAME) were ADDED, and `runner._build_watchlist` now probes every allowlisted series by `series_ticker` so FLB discovers its whole universe volume-rank-independent. Authoritative discovery source = REST series probe, NEVER `market_mids`. **Audit-68: EXCLUDED KXTRUMPMENTION** (denylisted via the hyphenated `KXTRUMPMENTION-` prefix — spares the POSITIVE sibling KXTRUMPMENTIONB) — the ONLY negative-CLV allowlisted series, net −$6.05 / −$0.0747/ct over n=24 (win-often/lose-big toxic; informed adverse selection on Trump-mention favorites). Other mention series stay allowlisted ON WATCH. See decisions.md.
@@ -489,6 +489,72 @@ MM earned $0 actual rebate at $100 bankroll" — not a test, but
 load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
+
+- **audit-69 (2026-06-08)** — **Live cap-breach root-cause + FLB
+  paper/live + PM/Kalshi separation hardening, then a 6-agent
+  leakage-audit sweep that found 5 sibling issues — all fixed. FLB
+  backtest byte-identical (n_markets=2644, hit 0.9785); 1061 tests green;
+  merged to `main` + deployed (`pmq restart`).** The operator caught a
+  LIVE FLB position at **53 contracts / ~$48 vs a $23 per-event cap
+  (2.5×)** on KXWNBAGAME-26JUN08SEALV.
+  - **ROOT CAUSE (real money) = cancel-replace exposure erasure.** The
+    smart cancel-before-replace (`runner._handle_quote_request`) marked an
+    order `status='cancelled'` UNCONDITIONALLY after `cancel_order()`. A
+    resting FLB maker order that had ALREADY FILLED on Kalshi (fill WS not
+    yet arrived) was thus erased from BOTH the outstanding-order count
+    (no longer `submitted`) AND — until the lagged fill landed — the
+    filled rollup, so the next order sized against phantom headroom and
+    breached the cap. The cap MATH was correct; this was FILL-TIME
+    accounting. Same class audit-67-followup-3 fixed in `reconcile_orders`;
+    the live cancel-replace path still had it. FIX: `kalshi.cancel_order`
+    returns the V2 `{…, reduced_by}`; the runner marks `cancelled` only on
+    `reduced_by >= qty` (confirmed full cancel) — already-filled/ambiguous
+    leaves it `submitted` so exposure keeps counting (fail-safe).
+  - **Separation fixes (the audit the operator asked for):** (1) **Two-book
+    PositionBook split** — `RiskManager.positions` (operating/live) +
+    `_positions_offmode` (paper-override); `record_fill` routes
+    `apply_fill` by `_is_off_mode_fill`, `net_yes_book_for_module()` wires
+    each strategy to its book. Fixes the ACTIVE bug where flb_residual
+    (live) + flb_underconfident (paper) share the KXTRUMP*/MENTION universe
+    so `net_yes(ticker)` was live+paper MIXED, corrupting FLB's live
+    concentration/direction guards. (2) **PM-paper hydration** into the
+    operating book (FLB-PM net_yes survives restart). (3) **FLB venue-aware
+    sizing ceiling** (`venue_bankroll_fn`): PM ceilings size off the PM
+    envelope, Kalshi off `dynamic_equity` (byte-identical).
+  - **Leakage sweep (6 read-only agents → 5 fixes, all sibling
+    accounting-desync classes):** **(A)** REST `_backfill_missing_fills`
+    flipped a partially-filled order wholesale to `'filled'`, orphaning the
+    resting remainder from cap accounting → now routes through
+    `db.update_order_status_on_fill`. **(B)** The runner's kill-switch
+    cancel handler used the AGGREGATE `kill_switch_active()` then cancelled
+    LIVE Kalshi orders, so a PM-paper phantom drawdown (~$100 on the $1000
+    paper bankroll) could flatten the live Kalshi book → now cancels each
+    venue only when THAT venue tripped (`_kalshi_killed`/`_pm_killed`).
+    **(C)** `record_fill` ran BEFORE `insert_fill`'s trade_id dedup and has
+    no idempotency, so a duplicate WS user_fill double-counted the
+    PERSISTENT daily-loss kill-switch accumulator → `insert_fill` now
+    returns a `was_new` bool and the Kalshi + PM live fill handlers gate
+    `record_fill` (and the LIP-shadow credit) on it. **(D)**
+    `_module_aggregate_position` filtered by the global `settings.mode`, so
+    a paper-override module's aggregate hard-ceiling cap saw 0 and never
+    bound → now uses the module's EFFECTIVE mode (byte-identical for
+    flb_residual). +the PM partial-fill `update_order_status` made
+    partial-fill-safe (latent until PM-live).
+  - **Verdict on the big picture: SOUND.** The six audits confirmed P&L is
+    single-source + sign-correct on every gate/kill path, the mode
+    write-gates are defense-in-depth, the per-venue envelope (audit-68c) is
+    fully closed, fill dedup / reconcile-drift / migrations / singleton
+    locks are correct, and the cap MATH is consistent across all sites. The
+    only **REAL-money** finding beyond the headline breach was **(B)** (a
+    PM-paper trip flattening the live book — now fixed). Documented as
+    SAFE/by-design or LATENT (pre-PM-live): the equity-feedback-near-
+    settlement loop is self-limiting (a $0.97 favorite's cap reopens by only
+    ~5% of its unrealised gain ≈ 0 extra contracts); the per-category
+    correlated-tail (Kalshi collapses ~21 leagues into one "Sports") is a
+    granularity gap bounded by the per-event + 10% daily-loss kill switch,
+    deferred to a bankroll-gated per-league/settlement-day governor (see
+    audit-67-followup-7). The live 53-ct position was partial-flattened to
+    20 ct ($18.14, under cap) via a manual IOC.
 
 - **audit-68c (2026-06-08)** — **5 operator-reported issues, deep-diagnosed
   (read-only agent + traces) then fixed. 1045 tests green; FLB backtest +
