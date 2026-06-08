@@ -2586,47 +2586,49 @@ def _bankroll_dynamic_usd(mode: Optional[str] = None) -> Decimal:
     # Live also clamps to venue balance as a safety against unexpected
     # venue cash drops.
     cum = Decimal("0")
-    # audit-68: in PAPER/backtest, EXCLUDE disabled modules from the
-    # compounding P&L. A parked/quarantined module (e.g. sports_model's
-    # −$1,217 in-play wreckage, disabled audit-68) must not collapse the
-    # paper bankroll the operator tests ACTIVE strategies against (it was
-    # dragging $1000 → the $1 floor, making every paper cap useless). Live
-    # uses the venue balance directly, so this is a paper-display fix only —
-    # it never touches live cap math. Mirrors the runner's per-venue paper
-    # envelope (PM-paper caps already ignore other modules' P&L).
-    _disabled_mods: set = set()
     if effective_mode in ("paper", "backtest"):
+        # audit-68: PAPER/backtest cum = the pre-aggregated daily_pnl ROLLUP
+        # (mode+module aware), EXCLUDING disabled modules. Two fixes in one:
+        #  (1) a parked/quarantined module (sports_model's −$1,217 in-play
+        #      paper wreckage, disabled audit-68) no longer collapses the
+        #      paper bankroll to the $1 floor (which made every paper cap
+        #      useless) — it's excluded;
+        #  (2) PERF — this replaces `list_positions(include_closed=True)`,
+        #      which loaded that parked module's THOUSANDS of closed paper
+        #      fills (~3s) and made /overview?mode=paper take ~7s. The rollup
+        #      is a single pre-aggregated read; verified to match the old
+        #      position-sum to the cent. Live uses the venue balance below, so
+        #      this is a paper-display fix only — it never touches live caps.
+        _disabled_mods: set = set()
         try:
             from src.core.kill_criteria import load_disabled_modules
             _disabled_mods = set(load_disabled_modules().keys())
         except Exception:
             _disabled_mods = set()
-    try:
-        for p in _dash_list_positions(
-            include_closed=True, mode_filter=effective_mode,
-        ):
-            if getattr(p, "module_id", None) in _disabled_mods:
-                continue
-            if p.realised_pnl_usd is not None:
-                cum += p.realised_pnl_usd
-            # Audit-23.14: include partial-close P&L from still-open
-            # positions. Closed positions emit None here (realised_pnl
-            # already covers it). KXAPRPOTUS sold 2 of 8 at $0.25 vs
-            # $0.26 cost → −$0.02 that Kalshi credits to cash
-            # immediately; without this the bot's bankroll diverges
-            # from venue cash by exactly that amount.
-            elif p.partial_realised_pnl_usd is not None:
-                cum += p.partial_realised_pnl_usd
-    except Exception:
-        # Fallback to daily_pnl table if positions module errors
-        rows = _daily_pnl_rows_filtered(mode=effective_mode)
-        for r in rows:
-            if r.get("module_id") in _disabled_mods:
-                continue
-            try:
-                cum += Decimal(str(r.get("realized_pnl_dollars") or 0))
-            except (TypeError, ArithmeticError):
-                continue
+        try:
+            for r in _daily_pnl_rows_filtered(mode=effective_mode):
+                if r.get("module_id") in _disabled_mods:
+                    continue
+                try:
+                    cum += Decimal(str(r.get("realized_pnl_dollars") or 0))
+                except (TypeError, ArithmeticError):
+                    continue
+        except Exception:
+            cum = Decimal("0")
+    else:
+        # LIVE/demo: position-load (few live positions → fast) for an accurate
+        # cum incl. partial closes (audit-23.14 — used only on the configured-
+        # cap path below; the uncapped path uses venue balance directly).
+        try:
+            for p in _dash_list_positions(
+                include_closed=True, mode_filter=effective_mode,
+            ):
+                if p.realised_pnl_usd is not None:
+                    cum += p.realised_pnl_usd
+                elif p.partial_realised_pnl_usd is not None:
+                    cum += p.partial_realised_pnl_usd
+        except Exception:
+            cum = Decimal("0")
     if effective_mode in ("live", "demo"):
         # Audit-24: when KALSHI_BANKROLL_USD_LIVE is UNSET, use venue
         # cash directly (no self-imposed cap). When SET, the legacy

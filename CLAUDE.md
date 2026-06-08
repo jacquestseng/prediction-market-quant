@@ -142,7 +142,7 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of audit-23.18 (2026-05-13):
 
 - **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq`. Polymarket added as second venue per revised P5.
-- **~57,000 LOC src + 22,000 LOC tests, 1044 tests (all passing, 0 skips) as of audit-68** (dashboard IA rework + v2 ATLAS-DENSE overhaul + sports-premise/PM-404 bugfixes). Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~60s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
+- **~57,000 LOC src + 22,000 LOC tests, 1045 tests (all passing, 0 skips) as of audit-68** (dashboard IA rework + v2 ATLAS-DENSE overhaul + sports-premise/PM-404 bugfixes). Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~60s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
 - **Modules** (current optimized config — see `flb_config.py` + `lip_mm_config.py` for tuned constants):
   - **Module 0 lip_mm** — Kalshi-only market maker. Post-at-inside with AS-derived ceiling + skew floor (NOT canonical Avellaneda-Stoikov — see `lip_mm_canonical_form` memory). Cap=15 per market, hard ceiling 2×cap, aggregate 100. **Audit-23.15 EV gates**: two-sided rebate gate (single-sided fills back off to no-rebate score), cross-strike correlation guard (`event_position_fn`), annualized-return gate `MIN_LIP_ANNUALIZED_RETURN_PCT=2%`, realistic `LIP_QUALIFYING_FRACTION=0.65` discount on rebate accrual, hard horizon `MAX_HORIZON_DAYS=45`. Excluded series: sports player props (KXMLBHR/HIT/KS/etc), in-play (KXNHLFIRSTGOAL, KXNBASPREAD), intraday crypto/index, news-driven (KXLLM*, KXALBUMEQUIV), and all daily/weekly/monthly oil+gas (KXAAAGASD/M, KXWTID/M, KXBRENT*).
   - **Module 5 flb_residual** — favorite-longshot residual; **session-19 canonical form: always BUY the favorite side** (no SELL paths). Tuned: favorite band `[0.75, 0.97]`, longshot `[0.03, 0.25]` (audit-26 widened from [0.78, 0.97] / [0.01, 0.22]), max TTR 30d, Kelly 0.25, edge floor $0.003, min annualized EV 5%, min TTR 60min. Per-ticker cap 12, aggregate 200. **Audit-23.16**: per-Bürgi-band realised win rate tracking via `analytics.flb_band_breakdown` — surfaces band-specific underperformance before aggregate kill criterion trips. **Audit-59: STRUCTURE-based universe ALLOWLIST** (`ALLOWED_SERIES_PREFIXES`) — FLB trades a Kalshi series only if research-backed (binary politics + binary sports MATCH) AND not denylisted; the fix for the audit-58 −$40.64 out-of-scope-universe leak. See Section J + `notes/flb_universe_decision_2026-06-01.md`. **Audit-60/61: allowlist = the research-backed binary universe** (26 prefixes after audit-61's soccer removal) — verified binary head-to-head sports GAME/MATCH winners (KXNCAABBGAME [142 tickers, the big one], KXMLBGAME, KXIIHFGAME, KXNCAASBGAME, KXVBAGAME, KXGBLGAME, KXT20MATCH, KXATPDOUBLES, KXWTADOUBLES, KXCHESSMATCH, KXBOXING) + binary politics (KXHOUSERACE, D-vs-R). Each verified 2-leg-per-event. **Audit-61 REMOVED the 3-way soccer GAME series (KXCONMEBOLLIBGAME + KXINTLFRIENDLYGAME — audit-59 mislabels — and KXISLGAME, an audit-60 add): they are home/away/TIE markets, so a draw settles the "favorite" leg to 0 and the Bürgi binary residual is undefined — the exact multi-outcome leak the allowlist exists to close. Only re-add a soccer series after confirming a draw-free knockout 2-leg structure (`test_three_way_soccer_game_series_not_allowlisted` guards this).** Denylist still wins; KXWTAMATCH stays deliberately excluded. The allowlist is now ALSO applied at the runner watchlist stage (`_build_watchlist._is_flb_eligible`) so discovery slots aren't spent on markets `on_orderbook` would reject. **NOTE the real FLB volume ceiling is the per_module 25% cap on the ~$380 bankroll (~4–5 concurrent events), NOT the allowlist — raise bankroll to scale volume.** **Audit-67-followup-5: INTEGRITY-RISK lower-tier tennis (KXITFMATCH, KXITFWMATCH, KXATPCHALLENGERMATCH, KXWTACHALLENGERMATCH) REMOVED from the allowlist AND denylisted (allowlist now 31 prefixes: −4 integrity-tennis, +4 clean major-league games via audit-67-followup-6).** These are the documented match-fixing tiers (ITIA); FLB buys the favorite, so a thrown favorite is *informed* adverse selection. Stat-backed: on settled live fills the CLEAN universe (ex these) is +$52.92/96% market-win ($1.96/mkt) vs the integrity tier +$17.60/88% ($0.70/mkt) — the edge is NOT carried by the toxic tier; removal RAISES quality and makes the prove-or-bury verdict trustworthy. Main-tour KXATPMATCH stays (clean top tier, +$17.45/100%). **Audit-67-followup-6 CORRECTED the followup-5 "no clean replacement" claim** — that was the SECOND `market_mids` discovery miss; NBA/NHL/NFL game-winners ARE listed (verified via REST `GET /series`). The clean US major-pro + top-college game winners (KXNBAGAME/KXNHLGAME/KXNFLGAME/KXNCAAFGAME) were ADDED, and `runner._build_watchlist` now probes every allowlisted series by `series_ticker` so FLB discovers its whole universe volume-rank-independent. Authoritative discovery source = REST series probe, NEVER `market_mids`. **Audit-68: EXCLUDED KXTRUMPMENTION** (denylisted via the hyphenated `KXTRUMPMENTION-` prefix — spares the POSITIVE sibling KXTRUMPMENTIONB) — the ONLY negative-CLV allowlisted series, net −$6.05 / −$0.0747/ct over n=24 (win-often/lose-big toxic; informed adverse selection on Trump-mention favorites). Other mention series stay allowlisted ON WATCH. See decisions.md.
@@ -176,7 +176,7 @@ Python venv lives at `venv/` (Windows). Install deps:
 pip install -r requirements.txt
 ```
 
-Test command: `venv/Scripts/python.exe -m pytest tests/ -q` (1044 tests; ~60s on a typical Windows dev box). pytest is installed in the venv. There is no lint or build step — keep it that way unless ruff catches a real bug class. `conftest.py` redirects `db.DB_PATH` to a per-session tmp file so tests never touch `db/pmq.sqlite`. The `_clean_volatile_tables` autouse fixture truncates ALL tables (enumerated from `sqlite_master`, not a hand-list) between tests so a record_fill in one test doesn't pollute another.
+Test command: `venv/Scripts/python.exe -m pytest tests/ -q` (1045 tests; ~60s on a typical Windows dev box). pytest is installed in the venv. There is no lint or build step — keep it that way unless ruff catches a real bug class. `conftest.py` redirects `db.DB_PATH` to a per-session tmp file so tests never touch `db/pmq.sqlite`. The `_clean_volatile_tables` autouse fixture truncates ALL tables (enumerated from `sqlite_master`, not a hand-list) between tests so a record_fill in one test doesn't pollute another.
 
 `research/datasets/becker/` is a separately-managed third-party project (uv + Make based) with its own `pyproject.toml`, `Makefile`, and `data/` cache. Treat it as a vendored dataset/tool, not part of this project's build. Its commands (`uv sync`, `make setup`, `make index`, `make analyze`) only apply inside that subdirectory.
 
@@ -213,6 +213,8 @@ These caps are checked by `src/core/risk_manager.py` before any Order leaves a s
 - Daily-loss kill switch: **10%** of dynamic equity (trips on a 2-loss day; bounds tail risk regardless of per_module).
 
 Natural ordering: per_event (5%) < per_category (15%) < per_module (25%) so each cap actually binds in some scenario. **Audit-59 (2026-06-01)** reverted audit-32's widening (5/20/35): the widening assumed FLB was a proven edge, but FLB is net-negative live + the audit-59 structural allowlist now constrains its universe, so aggregate concentration is tightened back to the conservative level. per_event 5% is UNCHANGED (it bounded every audit-58 outlier loser). Re-widen to 5/20/35 only with a proven net-positive FLB edge over n≥100 settled live.
+
+**Audit-68c: caps are now PER-VENUE.** The exposure buckets (`_exposure_usd`/`_module_exposure_usd`/`_category_exposure_usd`) are keyed by `(venue, key)`, and `per_event/module/category_cap_for(venue)` size each venue independently. **Kalshi delegates to the equity-based methods above (byte-identical — same 5/15/25% of `dynamic_equity`).** A non-Kalshi venue (Polymarket) sizes off its OWN `_dynamic_bankroll_for(venue)` — for PM-paper that is the paper notional ($1000) — so live-Kalshi FLB exposure no longer pools with / starves paper-PM FLB (and vice-versa). This completes the audit-56c per-venue risk envelope (it was "latent until PM-live" but FLB paper-quotes PM today). The runner sizer (`_max_contracts_under_caps`) + `evaluate()` both read the venue-scoped bucket + per-venue cap basis.
 
 Other primitives:
 - Inventory skew: Avellaneda-Stoikov with gamma=0.1, sigma estimated from a
@@ -487,6 +489,42 @@ MM earned $0 actual rebate at $100 bankroll" — not a test, but
 load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
+
+- **audit-68c (2026-06-08)** — **5 operator-reported issues, deep-diagnosed
+  (read-only agent + traces) then fixed. 1045 tests green; FLB backtest +
+  Kalshi live cap MATH unchanged.**
+  - **PM FLB wasn't accumulating (stuck at 2 fills, all else `rejected_cap`):**
+    ROOT CAUSE = the per-module cap POOLED live-Kalshi FLB ($93.81) + paper-PM
+    FLB ($22.08) into ONE bucket vs a Kalshi-equity cap ($114). FIX = completed
+    the **per-venue risk envelope** (audit-56c, no longer "latent" now that FLB
+    paper-quotes PM daily): exposure buckets are now **VENUE-KEYED**
+    (`_exposure_usd`/`_module_exposure_usd`/`_category_exposure_usd` keyed by
+    `(venue, key)`), and `per_event/module/category_cap_for(venue)` size PM off
+    its OWN paper envelope ($1000 → $250 module) while **Kalshi DELEGATES to the
+    unchanged equity methods (byte-identical)**. Result: PM FLB has a $250
+    envelope independent of Kalshi (was blocked); live-Kalshi FLB counts only
+    Kalshi exposure (restores its TRUE 25% — was reduced ~$22 by PM-paper).
+    `evaluate()` + the runner sizer both venue-scoped. +regression test; 4
+    MagicMock-risk tests updated.
+  - **Dashboard PAPER stats were all wrong (bankroll $1, caps $2):** the paper
+    bankroll pooled ALL paper modules' P&L and parked sports_model's −$1,217
+    in-play wreckage collapsed it to the $1 floor. FIX = `_bankroll_dynamic_usd`
+    paper path now sums the pre-aggregated **daily_pnl rollup EXCLUDING disabled
+    modules** (verified == the old position-sum). Two wins: bankroll $1 → $982
+    (caps usable again) AND /overview?mode=paper ~7s → ~2.5s (no longer loads
+    the parked module's thousands of closed paper fills). Live unchanged (venue
+    balance).
+  - **Tab / paper↔live switching too slow:** client-side navigation — nav +
+    mode-toggle clicks now fetch+swap the content region (`#pmq-content`)
+    instead of a full page reload (no CSS/Chart.js/font re-download, no flash).
+    (The periodic universe-sweep write-burst contention is a separate,
+    documented runner-side perf item.)
+  - **Removed the weekly-CLV line graph** under the CLV value (Pulse + Edge) —
+    a noisy 4-point wiggle at n<100 (operator request).
+  - **KXEOWEEK "unresolved" trade = NOT a bug (Kalshi-side):** the `-2`
+    "Above-2 executive orders, wk 5/24-5/30" market is `status=active` until
+    `expiration 2026-06-13` pending the official EO count; the `-0`/`-1` strikes
+    settled early. The bot can't settle what Kalshi hasn't.
 
 - **audit-68b (2026-06-08)** — **Executed the audit-68 direction: leave the
   cockpit, work on the edge. Three calls (full record in `notes/decisions.md`).
