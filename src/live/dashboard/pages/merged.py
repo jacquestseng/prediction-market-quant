@@ -66,27 +66,37 @@ def _edge_headline(rep: dict) -> str:
     ], cols=5)
 
 
-def _edge_series_tiles(per_series: list) -> str:
-    """Per-series CLV small-multiples — a scannable color-coded tile grid so
-    strong (ATP) vs weak/negative (e.g. boxing) series read at a glance."""
+def _edge_series_bullets(per_series: list) -> str:
+    """Per-series CLV BULLET column (IA v2 P4) — a small-multiple where zero is
+    a vertical line down the whole column, so losing series poke LEFT of it
+    (unmissable in one downward scan). Shared scale across series so bar
+    lengths are honestly comparable. Beats the old tile grid: zero-crossing is
+    positional, not a colour you have to read."""
     series = sorted(per_series or [], key=lambda s: s.get("clv_per_contract", 0.0),
                     reverse=True)
     if not series:
         return '<div class="empty">no settled per-series data yet</div>'
-    tiles = []
+    # ONE shared scale so every bullet is comparable (honest small-multiple).
+    scale = max([0.30] + [abs(float(s.get("clv_per_contract", 0.0) or 0.0)) * 1.25
+                          for s in series])
+    rows = []
     for s in series:
         clv = float(s.get("clv_per_contract", 0.0) or 0.0)
         wr = float(s.get("win_rate", 0.0) or 0.0)
-        tone = "bad" if clv < 0 else ("warn" if wr < 0.5 else "good")
         name = str(s.get("series", ""))
-        tiles.append(
-            f'<div class="series-tile {tone}">'
-            f'<div class="st-name" title="{html.escape(name)}">{html.escape(name)}</div>'
-            f'<div class="st-val {tone}">${clv:+.3f}</div>'
-            f'<div class="st-sub">{int(s.get("contracts", 0) or 0)} ct · {wr*100:.0f}% win</div>'
-            f'</div>'
-        )
-    return f'<div class="tile-grid">{"".join(tiles)}</div>'
+        flag = (' <span class="pill bad" style="font-size:9px;">neg</span>' if clv < 0
+                else (' <span class="pill warn" style="font-size:9px;">low win</span>'
+                      if wr < 0.5 else ""))
+        rows.append([
+            f'<span class="mono">{html.escape(name)}</span>{flag}',
+            _edge_bullet(clv, scale=scale),
+            f'<span class="mono {"pnl-pos" if clv >= 0 else "pnl-neg"}">${clv:+.3f}</span>',
+            str(int(s.get("contracts", 0) or 0)),
+            f'{wr*100:.0f}%',
+        ])
+    tbl = _table(rows, ["series", ("CLV/ct vs $0", "bar right=profit / left=loss · zero line shared"),
+                        "CLV/ct", "ct", "win%"], num_cols={2, 3, 4})
+    return tbl
 
 
 def _page_edge(query: dict | None = None) -> str:
@@ -115,7 +125,7 @@ def _page_edge(query: dict | None = None) -> str:
         + _edge_headline(rep)
         + '<div class="section-title" id="edge-decay">Per-series edge'
           ' <span class="caption">the edge lives in thin sports; weak / negative series are exclusion candidates</span></div>'
-        + _edge_series_tiles(rep.get("per_series") or [])
+        + _edge_series_bullets(rep.get("per_series") or [])
         + _merged_section("Sports-model premise",
                           "does the sharp consensus beat the market? (paper)",
                           _premise_section(), anchor="edge-premise")

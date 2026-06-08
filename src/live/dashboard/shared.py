@@ -681,6 +681,12 @@ tr.detail-row > td { background: var(--bg-2); font-size: 11px; padding: 10px 14p
 .table-filter:focus { outline: none; border-color: var(--accent); }
 /* cap bar wrapper */
 .cap-bar-wrap { margin: 2px 0; }
+/* P6: value-change flash — only the numbers that MOVED pulse on each poll
+   (the page is otherwise still). Runs ONCE per change, no idle GPU cost. */
+.flash-up { animation: pmqFlashUp 700ms ease-out; }
+.flash-down { animation: pmqFlashDown 700ms ease-out; }
+@keyframes pmqFlashUp { 0% { background: var(--good-soft); } 100% { background: transparent; } }
+@keyframes pmqFlashDown { 0% { background: var(--bad-soft); } 100% { background: transparent; } }
 /* merged-tab in-page jump nav */
 .section-jump { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 12px; }
 .section-jump .jump-link {
@@ -1552,6 +1558,29 @@ def _layout(title: str, body_html: str, *, active_path: str = "/overview",
       el.textContent = 'live · ' + age + 's since last update';
     }}
     setInterval(updatePollAge, 500);
+    var FLASH_SEL = '#pmq-main .kpi-value, #pmq-main td.num, #pmq-main .hero-num, #pmq-main .pnl-pos, #pmq-main .pnl-neg';
+    function snapshotValues() {{
+      var map = {{}};
+      document.querySelectorAll(FLASH_SEL).forEach(function(el, i){{
+        map[i] = el.textContent.trim();
+      }});
+      return map;
+    }}
+    function flashChanged(prev) {{
+      if (!prev) return;
+      document.querySelectorAll(FLASH_SEL).forEach(function(el, i){{
+        var was = prev[i];
+        var now = el.textContent.trim();
+        if (was === undefined || was === now) return;
+        var pn = parseFloat(String(now).replace(/[^0-9.\\-]/g, ''));
+        var pw = parseFloat(String(was).replace(/[^0-9.\\-]/g, ''));
+        var cls = (!isNaN(pn) && !isNaN(pw)) ? (pn >= pw ? 'flash-up' : 'flash-down') : 'flash-up';
+        el.classList.remove('flash-up', 'flash-down');
+        void el.offsetWidth;
+        el.classList.add(cls);
+        setTimeout((function(e){{ return function(){{ e.classList.remove('flash-up', 'flash-down'); }}; }})(el), 720);
+      }});
+    }}
     function captureUIState() {{
       var open = [];
       document.querySelectorAll('details.collapse-section[open]').forEach(function(d){{
@@ -1617,6 +1646,7 @@ def _layout(title: str, body_html: str, *, active_path: str = "/overview",
         // expanded ladders, open collapsibles, and applied table sorts don't
         // reset on every 5s poll.
         const uiState = captureUIState();
+        const prevVals = snapshotValues();  // P6: for the value-change flash
         preserveFocus(() => {{
           for (const id of SWAP_IDS) {{
             const fresh = doc.getElementById(id);
@@ -1628,6 +1658,7 @@ def _layout(title: str, body_html: str, *, active_path: str = "/overview",
           }}
         }});
         restoreUIState(uiState);
+        flashChanged(prevVals);  // P6: pulse only the numbers that moved
         pulseLive();
         lastSuccess = Date.now();
         consecutiveFailures = 0;
