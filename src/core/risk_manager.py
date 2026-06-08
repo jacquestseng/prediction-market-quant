@@ -507,7 +507,21 @@ class RiskManager:
 
     def __init__(self, settings: Optional[Settings] = None) -> None:
         self.settings = settings or get_settings()
+        # Operating-mode net_yes book: live Kalshi + in-mode PM fills.
+        # Consumed by LIVE modules' position_fn (flb_residual).
         self.positions = PositionBook()
+        # Off-mode (paper-override) net_yes book (2026-06-08). A
+        # paper-override module under a live runner (flb_underconfident,
+        # weather_ensemble, sports_model) keeps its OWN self-awareness
+        # here so its simulated fills never pollute the operating book.
+        # Pre-split, net_yes(ticker) summed live + paper fills whenever a
+        # live and a paper-override module shared a ticker — which is
+        # ACTIVE: flb_residual (live) and flb_underconfident (paper) both
+        # trade the KX...MENTION / KXTRUMP* universe, so FLB's live
+        # concentration/direction guards saw a mode-mixed inventory.
+        # In a fully-paper runner every module is in-mode, so this book
+        # stays empty and behaviour is identical to the single-book past.
+        self._positions_offmode = PositionBook()
         # Persisted across restarts: the rolling 50-fill window is the
         # signal feeding widen_spread(). Cold-restarting it means the
         # first 50 post-restart fills have no widening — a real cost
@@ -2054,6 +2068,44 @@ class RiskManager:
             self.adverse.settle_realised(mid_lookup)
         return len(mid_lookup)
 
+    def net_yes_book_for_module(self, module_id: str) -> "PositionBook":
+        """Return the net_yes book a module's position_fn should read.
+
+        Operating book (self.positions) for an in-mode module (live
+        flb_residual on a live runner); off-mode book
+        (self._positions_offmode) for a paper-override module under a
+        live/demo runner (flb_underconfident / weather_ensemble /
+        sports_model). This is the read side of the two-book split — it
+        keeps each module's inventory self-awareness mode-pure so a paper
+        module's simulated fills can't inflate a live module's
+        concentration / direction guards (and vice-versa).
+
+        Resolved once at wiring time (per-run modes are static).
+        venue='kalshi' basis: every paper-override module is Kalshi-only,
+        and PM (paper) shares the operating book but is namespace-disjoint
+        from Kalshi tickers. In a fully-paper runner every module is
+        in-mode, so this always returns self.positions (single-book
+        behaviour, unchanged)."""
+        venue_default = str(self.settings.mode)
+        try:
+            from src.core.module_modes import (
+                effective_mode_for_module, load_module_modes,
+            )
+            # Use the SAME override source as _is_off_mode_fill (the
+            # injected/cached self._module_mode_overrides, lazily loaded
+            # from logs/module_modes.json) so the read side and the
+            # write side agree on which book a module owns.
+            if self._module_mode_overrides is None:
+                self._module_mode_overrides = load_module_modes()
+            eff = effective_mode_for_module(
+                module_id=module_id, venue_default_mode=venue_default,
+                overrides=self._module_mode_overrides,
+            )
+            is_off = eff != venue_default
+        except Exception:
+            is_off = False
+        return self._positions_offmode if is_off else self.positions
+
     def _is_off_mode_fill(
         self, *, fill: Fill, market: Market, module_id: str
     ) -> bool:
@@ -2112,7 +2164,17 @@ class RiskManager:
         module_id: str,
         mid_at_fill: Decimal,
     ) -> None:
-        self.positions.apply_fill(fill)
+        # Route the in-memory net_yes book by the fill's effective mode so
+        # a paper-override module's simulated fills NEVER pollute the
+        # operating-mode book a LIVE module (flb_residual) reads for its
+        # concentration / direction-conflict guards. self.positions =
+        # operating-mode book; self._positions_offmode = paper-override
+        # book. _off_mode is reused below to gate the live risk-control
+        # state (MTM/kill-switch/daily-PnL/cross-venue).
+        _off_mode = self._is_off_mode_fill(
+            fill=fill, market=market, module_id=module_id,
+        )
+        (self._positions_offmode if _off_mode else self.positions).apply_fill(fill)
         # Cache the market category so the exposure rebuilder can
         # attribute per-category exposure correctly. Without this the
         # rebuilder defaults to "uncategorized" for everything.
@@ -2173,33 +2235,16 @@ class RiskManager:
         # loop, and fired 17 false CRITICAL reconciliation/stop-loss
         # alerts. The DB `fills` rows are already mode-stamped
         # (paper/simulated); this keeps the in-memory live books
-        # consistent. self.positions (PositionBook) is intentionally still
-        # updated above so paper modules keep net_yes() self-awareness —
-        # it is hydrated live-only at startup, FLB never shares a ticker
-        # with a paper module, and the only aggregate live consumer
-        # (reconcile) reads a live-only DB view.
-        if self._is_off_mode_fill(fill=fill, market=market, module_id=module_id):
-            # Audit-56 defense-in-depth: the per-ticker net_yes() the
-            # PositionBook still serves to paper modules is only mode-pure
-            # because no live module shares a ticker with a paper-override
-            # module (FLB excludes the weather series). If that invariant
-            # ever breaks (a future live module on a weather series, or a
-            # paper override on an FLB-eligible series), net_yes() would
-            # silently mix modes. Surface it loudly rather than assume.
-            _venue = getattr(fill, "venue", getattr(market, "venue", "kalshi")) or "kalshi"
-            _live_qty, _ = self._open_position.get((_venue, fill.market_ticker), (0, Decimal("0")))
-            if _live_qty != 0:
-                logger.warning(
-                    "off_mode_fill_on_live_held_ticker",
-                    extra={
-                        "module_id": module_id,
-                        "ticker": fill.market_ticker,
-                        "live_net_yes": _live_qty,
-                        "note": "paper-override fill on a ticker with a live "
-                                "position — per-ticker net_yes() mode-purity "
-                                "invariant violated; investigate",
-                    },
-                )
+        # consistent. The off-mode fill's net_yes() self-awareness was
+        # already routed to self._positions_offmode above, so a
+        # paper-override module sharing a ticker with a live module
+        # (flb_residual + flb_underconfident on the KXTRUMP* universe) no
+        # longer corrupts the operating book. The prior
+        # "off_mode_fill_on_live_held_ticker" warning that guarded the
+        # single-book mode-purity invariant is retired — with separate
+        # books the shared-ticker case is structurally safe (it would now
+        # false-alarm on every legitimate paper fill).
+        if _off_mode:
             logger.debug(
                 "record_fill_live_risk_skipped_off_mode",
                 extra={
