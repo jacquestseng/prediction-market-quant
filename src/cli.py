@@ -1206,6 +1206,22 @@ def cmd_enable_module(args) -> int:
         return 1
     enable_module(args.module)
     print(f"Re-enabled '{args.module}'. Log a rationale in notes/decisions.md.")
+    # audit-69d: a module with manifest default_enabled=False is ALSO cut at
+    # the code level (weather_ensemble / sports_model). Removing it from
+    # disabled_modules.json is NOT enough — the runner skips it until the
+    # manifest is edited. Warn so the operator isn't surprised it stays off.
+    try:
+        from src.strategies.registry import ALL_MANIFESTS
+        m = next((x for x in ALL_MANIFESTS if x.module_id == args.module), None)
+        if m is not None and not getattr(m, "default_enabled", True):
+            print(
+                f"  WARNING: '{args.module}' has default_enabled=False in its "
+                f"manifest (a code-level cut/park). The runner will STILL skip "
+                f"it until you set default_enabled=True in its MANIFEST — "
+                f"re-enabling requires a validated reason + a code change."
+            )
+    except Exception:
+        pass
     return 0
 
 

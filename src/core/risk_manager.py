@@ -1649,6 +1649,13 @@ class RiskManager:
         from src.strategies.lip_mm_config import OUTSTANDING_ORDER_TTL_SECONDS
         return OUTSTANDING_ORDER_TTL_SECONDS
 
+    # Grace window during which a just-placed 'submitted' order counts
+    # toward caps even before its kalshi_order_id write-back lands (closes
+    # the audit-69d cap-undercount window on a failed/locked write-back).
+    # 120s comfortably covers the write-back + WS-fill-backfill path while
+    # being short enough that a stray never-confirmed row ages out quickly.
+    _OUTSTANDING_ORDER_GRACE_SECONDS = 120
+
     def _outstanding_order_notional(
         self,
         *,
@@ -1701,13 +1708,32 @@ class RiskManager:
         from src.core import db
         try:
             with db.cursor() as c:
+                # 2026-06-08 (audit-69d CRITICAL): also count a JUST-PLACED
+                # order whose kalshi_order_id write-back hasn't landed. A
+                # real order can be live on the venue (create_order
+                # returned an id) while the local row still has
+                # kalshi_order_id=NULL — db.update_order_status silently
+                # swallows an OperationalError (DB lock) on the write-back,
+                # so the id may never land until reconcile (≤5min). Without
+                # this grace clause that live order's exposure was INVISIBLE
+                # to the cap check for that whole window → a maker GTC could
+                # fill past the per-event/module cap. Counting `ts >= grace`
+                # closes the window (conservative: a failed-PLACEMENT row,
+                # marked 'failed' by the runner, isn't 'submitted' so it
+                # isn't counted; a never-confirmed zombie ages out of the
+                # grace window and is swept by reconcile within 6h).
+                from datetime import datetime, timedelta, timezone
+                grace_cutoff = (
+                    datetime.now(timezone.utc)
+                    - timedelta(seconds=self._OUTSTANDING_ORDER_GRACE_SECONDS)
+                ).isoformat()
                 base_sql = (
                     "SELECT side, action, limit_price, qty, venue "
                     "  FROM orders "
                     " WHERE status = 'submitted' "
-                    "   AND kalshi_order_id IS NOT NULL "
+                    "   AND (kalshi_order_id IS NOT NULL OR ts >= ?) "
                 )
-                params: list = []
+                params: list = [grace_cutoff]
                 if event_ticker is not None:
                     if venue == "polymarket":
                         # PM market_ticker == event_ticker (slug) — exact match
@@ -2432,12 +2458,19 @@ class RiskManager:
                 cap_for_market = Decimal(abs(pos_qty)) * (Decimal("1") - pos_cost)
             else:
                 cap_for_market = Decimal("0")
-            # Note: this overrides any prior accumulated delta for the
-            # same key — but multiple markets sharing one outcome
-            # (rare but possible) need the SUM across markets, not the
-            # max. For now we collapse to the latest market's capital
-            # since each (outcome, venue, module) typically maps to
-            # one market.
+            # ASSIGN (not +=) is CORRECT here: cap_for_market is the
+            # CUMULATIVE capital-at-risk of THIS market's current net
+            # position (recomputed from _open_position on every fill), not
+            # a per-fill delta — so accumulating would double-count a
+            # multi-fill single-market position. The key omits the ticker,
+            # but OutcomeMappingTable enforces a 1:1 outcome_id↔ticker
+            # mapping, so two distinct markets can never share one
+            # (outcome_id, venue, module) key; there is no multi-market-
+            # per-outcome case to SUM. (audit-69d: the prior comment
+            # claimed a sum was needed — it was not, and a `+=` would have
+            # introduced a real double-count. If Stage-2 cross-venue ever
+            # relaxes the 1:1 mapping, re-key this dict by ticker and sum
+            # across tickers in cross_venue_outcome_lock_check instead.)
             self._outcome_position_usd[key] = cap_for_market.quantize(Decimal("0.01"))
 
         # Daily P&L: a fill's *immediate* mark-to-market vs the mid is

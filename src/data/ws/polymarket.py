@@ -615,6 +615,16 @@ class PolymarketWS:
             # already expects from Kalshi's user_fills.
             payload = {
                 "order_id": order_id,
+                # audit-69d: deterministic per-execution dedup id. PM's WS
+                # order-update carries no trade/fill id, so the runner's
+                # _on_pm_fill stored trade_id=NULL and the uq_fills_trade_id
+                # partial index never protected against a WS
+                # retransmission/snapshot-replay double-count (latent until
+                # PM-live). (order_id, cumulative-filled) uniquely
+                # identifies THIS fill-state and is identical on any
+                # resend, so the DB dedup now catches it even if the
+                # in-memory _order_fills_seen high-water is lost on restart.
+                "trade_id": f"{order_id}:{filled}",
                 "client_order_id": order.get("clientOrderId"),
                 "market_slug": order.get("marketSlug") or order.get("market_slug"),
                 "side": order.get("side"),  # "buy" / "sell"

@@ -501,7 +501,7 @@ def _page_analyze(query: dict | None = None) -> str:
     )
     body += '</div>'
 
-    return _layout("Analyze", body, active_path="/analyze", refresh_seconds=60)
+    return _layout("Analyze", body, active_path="/analyze", active_mode=flt_mode, refresh_seconds=60)
 
 
 # ---- /positions ----------------------------------------------------------

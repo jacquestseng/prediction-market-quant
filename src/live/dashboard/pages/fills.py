@@ -90,7 +90,7 @@ def _page_fills(query: dict | None = None) -> str:
             'pipeline is actually empty — see <a href="/system">/system</a>.'
             '</div>'
         )
-        return _layout("Fills", body, active_path="/fills", refresh_seconds=30)
+        return _layout("Fills", body, active_path="/fills", active_mode=flt_mode, refresh_seconds=30)
 
     # KPIs
     n_real = sum(1 for r in rows if not r["simulated"])
@@ -228,7 +228,7 @@ def _page_fills(query: dict | None = None) -> str:
         fr, ["ts", "mode", "venue", "module", "ticker", "side+action", "qty", "px", "fee", "kind"],
         num_cols={6, 7, 8},
     )
-    return _layout("Fills", body, active_path="/fills", refresh_seconds=30)
+    return _layout("Fills", body, active_path="/fills", active_mode=flt_mode, refresh_seconds=30)
 
 
 
