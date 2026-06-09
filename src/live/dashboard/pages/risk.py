@@ -461,7 +461,7 @@ def _page_risk(query: dict | None = None) -> str:
         f'</div>'
     )
 
-    return _layout("Risk", body, active_path="/risk", refresh_seconds=15)
+    return _layout("Risk", body, active_path="/risk", active_mode=flt_mode, refresh_seconds=15)
 
 
 

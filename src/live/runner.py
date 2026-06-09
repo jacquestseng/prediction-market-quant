@@ -943,6 +943,27 @@ class Runner:
         for _manifest in ALL_MANIFESTS:
             if _manifest.module_id in self._disabled_modules:
                 continue
+            # audit-69d: honor the manifest's default_enabled=False as a
+            # CODE-LEVEL cut (weather_ensemble cut, sports_model parked).
+            # Pre-fix the runner only consulted logs/disabled_modules.json,
+            # so a LOST/RESET disabled_modules.json would silently re-
+            # instantiate a cut module — defeating the "durable IN CODE"
+            # intent stated next to those manifests. Re-enabling a
+            # default_enabled=False module is a deliberate manifest edit
+            # (it requires a validated breakthrough anyway). cross_venue
+            # skeletons set default_enabled=True + an internal enabled=False
+            # guard, so they are unaffected.
+            if not getattr(_manifest, "default_enabled", True):
+                logger.info(
+                    "strategy_skipped_default_disabled",
+                    extra={
+                        "module_id": _manifest.module_id,
+                        "note": "manifest default_enabled=False — code-level "
+                                "cut/park; not instantiated regardless of "
+                                "disabled_modules.json",
+                    },
+                )
+                continue
             try:
                 _strat = _manifest.make(self)
             except Exception as exc:
@@ -4118,14 +4139,22 @@ class Runner:
         # risk return MagicMock-typed values that don't compare in
         # min(); fail-open to 0 keeps tests + degraded code paths
         # working (the worst case is back to pre-fix behaviour).
+        # audit-69d: include outstanding-CATEGORY overhang too. evaluate()
+        # (risk_manager) subtracts _outstanding_category_notional from the
+        # per-category headroom, but the sizer only did event+module — so on
+        # a saturated category the sizer over-allocated contracts that
+        # evaluate() then rejected (rejected_cap spam + cooldown). Mirror the
+        # audit-33 event/module fix at the category level.
+        _cat_key = market.category or "uncategorized"
         try:
             _oe = self.risk._outstanding_order_notional(
-                event_ticker=market.event_ticker,
-                venue=getattr(market, "venue", "kalshi") or "kalshi",
+                event_ticker=market.event_ticker, venue=venue,
             )
             _om = self.risk._outstanding_order_notional(
-                module_id=module_id,
-                venue=getattr(market, "venue", "kalshi") or "kalshi",
+                module_id=module_id, venue=venue,
+            )
+            _oc = self.risk._outstanding_category_notional(
+                category=_cat_key, venue=venue,
             )
             outstanding_event = (
                 _oe if isinstance(_oe, Decimal) else Decimal(str(_oe))
@@ -4133,13 +4162,17 @@ class Runner:
             outstanding_module = (
                 _om if isinstance(_om, Decimal) else Decimal(str(_om))
             )
+            outstanding_category = (
+                _oc if isinstance(_oc, Decimal) else Decimal(str(_oc))
+            )
         except Exception:
             outstanding_event = Decimal("0")
             outstanding_module = Decimal("0")
+            outstanding_category = Decimal("0")
         rooms = [
             per_event - used_event - outstanding_event,
             per_module - used_module - outstanding_module,
-            per_category - used_category,
+            per_category - used_category - outstanding_category,
         ]
         room = min(rooms)
         if room <= Decimal("0"):

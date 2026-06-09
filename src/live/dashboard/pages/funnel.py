@@ -366,7 +366,7 @@ def _page_funnel(query: dict | None = None) -> str:
             '<a href="/system">/system</a> and <a href="/markets">/markets</a>.'
             '</div>'
         )
-        return _layout("Funnel", body, active_path="/funnel", refresh_seconds=30)
+        return _layout("Funnel", body, active_path="/funnel", active_mode=flt_mode, refresh_seconds=30)
 
     # KPI strip
     total_sig = sum(e.get("signals", 0) for e in funnel.values())
@@ -504,7 +504,7 @@ def _page_funnel(query: dict | None = None) -> str:
         '</div>'
     )
 
-    return _layout("Funnel", body, active_path="/funnel", refresh_seconds=20)
+    return _layout("Funnel", body, active_path="/funnel", active_mode=flt_mode, refresh_seconds=20)
 
 
 # ---- /analyze — Audit-23.16 strategy breakdowns -------------------------

@@ -1311,21 +1311,45 @@ def update_order_status(
     """
     if not client_order_id:
         return
-    with cursor() as c:
+    # 2026-06-08 (audit-69d): a swallowed OperationalError here used to
+    # SILENTLY drop the kalshi_order_id write-back, leaving the order row
+    # NULL while the order was live on the venue — invisible to the cap
+    # rollup. RETRY the locked write (transient under WAL contention) and
+    # LOG loudly if it ultimately fails, instead of `except: pass`. The
+    # `_outstanding_order_notional` grace window is the safety net that
+    # still counts the order's exposure in the meantime.
+    import time as _time
+    last_exc: Optional[Exception] = None
+    for _attempt in range(3):
         try:
-            if kalshi_order_id is not None:
-                c.execute(
-                    "UPDATE orders SET status = ?, kalshi_order_id = COALESCE(kalshi_order_id, ?) "
-                    " WHERE client_order_id = ?",
-                    (status, kalshi_order_id, client_order_id),
-                )
-            else:
-                c.execute(
-                    "UPDATE orders SET status = ? WHERE client_order_id = ?",
-                    (status, client_order_id),
-                )
-        except sqlite3.OperationalError:
-            pass
+            with cursor() as c:
+                if kalshi_order_id is not None:
+                    c.execute(
+                        "UPDATE orders SET status = ?, kalshi_order_id = COALESCE(kalshi_order_id, ?) "
+                        " WHERE client_order_id = ?",
+                        (status, kalshi_order_id, client_order_id),
+                    )
+                else:
+                    c.execute(
+                        "UPDATE orders SET status = ? WHERE client_order_id = ?",
+                        (status, client_order_id),
+                    )
+            return
+        except sqlite3.OperationalError as exc:
+            last_exc = exc
+            _time.sleep(0.05 * (_attempt + 1))
+    from src.core.logging import get_logger as _gl
+    _gl(__name__).error(
+        "update_order_status_failed",
+        extra={
+            "client_order_id": client_order_id,
+            "status": status,
+            "kalshi_order_id": kalshi_order_id,
+            "err": str(last_exc),
+            "note": "order may be live on venue with NULL kalshi_order_id "
+                    "until reconcile backfills; cap rollup grace-window covers it",
+        },
+    )
 
 
 def mark_orders_cancelled_by_kalshi_id(order_ids: list[str]) -> int:
