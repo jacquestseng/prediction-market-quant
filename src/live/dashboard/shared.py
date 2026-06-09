@@ -1492,6 +1492,18 @@ def _layout(title: str, body_html: str, *, active_path: str = "/overview",
     function go(url, push){{
       if (inFlight) return;
       inFlight = true;
+      // 2026-06-08 fix: pushState OPTIMISTICALLY (before the fetch), and
+      // raise a shared flag the soft-refresh poll respects. Pre-fix
+      // pushState ran AFTER the fetch resolved, so while a nav was in
+      // flight window.location still pointed at the OLD tab — a
+      // concurrent poll (a separate IIFE with its own inFlight) then
+      // fetched + swapped the OLD tab's content, randomly bouncing the
+      // user back to the previous tab (usually Pulse, the landing). With
+      // location authoritative immediately + the poll paused during a
+      // nav, that race is closed. On fetch failure the catch does a full
+      // navigation to the same url, so the optimistic pushState self-heals.
+      window.__pmqNavigating = true;
+      if (push) history.pushState({{}}, '', url);
       document.body.classList.add('pmq-navigating');
       fetch(url, {{ cache: 'no-store' }}).then(function(r){{
         if (!r.ok) throw new Error('http ' + r.status);
@@ -1502,10 +1514,9 @@ def _layout(title: str, body_html: str, *, active_path: str = "/overview",
           var fresh = doc.getElementById(id), here = document.getElementById(id);
           if (fresh && here){{ here.replaceWith(fresh); reactivate(fresh); }}
         }});
-        if (push) history.pushState({{}}, '', url);
         window.scrollTo(0, 0);
       }}).catch(function(){{ window.location.href = url; }})
-      .then(function(){{ inFlight = false; document.body.classList.remove('pmq-navigating'); }});
+      .then(function(){{ inFlight = false; window.__pmqNavigating = false; document.body.classList.remove('pmq-navigating'); }});
     }}
     document.addEventListener('click', function(e){{
       if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
@@ -1686,15 +1697,30 @@ def _layout(title: str, body_html: str, *, active_path: str = "/overview",
       }});
     }}
     async function tick() {{
-      if (inFlight || paused) return;
+      // Skip while a client-side nav is in flight (2026-06-08): a poll
+      // that swaps #pmq-content during a tab change would fight the nav
+      // and could restore the previous tab. The nav re-renders fresh
+      // content itself; the poll resumes on the next interval.
+      if (inFlight || paused || window.__pmqNavigating) return;
       inFlight = true;
+      // Capture the URL we poll so we can discard the swap if the user
+      // navigated away while the fetch was in flight (defensive belt to
+      // the __pmqNavigating guard).
+      const polledUrl = window.location.pathname + window.location.search;
       try {{
-        const r = await fetch(window.location.pathname + window.location.search, {{
+        const r = await fetch(polledUrl, {{
           cache: 'no-store',
           headers: {{ 'X-Pmq-Soft-Refresh': '1' }}
         }});
         if (!r.ok) throw new Error('http ' + r.status);
         const text = await r.text();
+        // The user navigated (or started navigating) while we were
+        // fetching — drop this stale poll result rather than swap the
+        // wrong tab's content in.
+        if (window.__pmqNavigating ||
+            polledUrl !== (window.location.pathname + window.location.search)) {{
+          return;
+        }}
         const doc = new DOMParser().parseFromString(text, 'text/html');
         // IA Phase 7: preserve interactive state across the region swap so
         // expanded ladders, open collapsibles, and applied table sorts don't

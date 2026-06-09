@@ -2435,20 +2435,35 @@ class Runner:
         ('live') returned 0 and the module's aggregate hard-ceiling cap
         (`aggregate_position_fn`) never bound. Byte-identical for the live
         module (flb_residual → 'live').
+
+        2026-06-08b: also NET cross-module same-ticker legs (a
+        manual_flatten offsetting this module) via `_group_net_positions`
+        so the aggregate ceiling reflects the module's NET economic
+        position — e.g. after flattening the WNBA short 53→20, FLB's
+        aggregate counts 20 for that ticker, not the gross 53. Byte-
+        identical when no offsetting leg shares a ticker (the common
+        case). A netted ticker is attributed to its dominant module, so
+        we sum the netted positions whose dominant module is this one.
         """
         from src.core.positions import list_positions
+        from src.core.risk_manager import _group_net_positions
         try:
             from src.core.module_modes import effective_mode_for_module
             eff_mode = effective_mode_for_module(
                 module_id=module_id,
                 venue_default_mode=str(self.settings.mode),
             )
-            positions = list_positions(
-                module_filter=module_id,
+            # All same-mode positions (not module-filtered) so an
+            # offsetting manual_flatten on a shared ticker is netted in.
+            all_positions = list_positions(
                 mode_filter=eff_mode,
                 include_closed=False,
             )
-            return sum(abs(int(p.net_yes or 0)) for p in positions)
+            return sum(
+                abs(int(p.net_yes or 0))
+                for p in _group_net_positions(all_positions)
+                if p.module_id == module_id
+            )
         except Exception:
             return 0
 

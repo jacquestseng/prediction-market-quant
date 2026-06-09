@@ -105,11 +105,86 @@ def test_module_aggregate_uses_effective_mode():
     )
     # Ensure the list_positions call uses eff_mode, not settings.mode.
     idx = RUNNER_SRC.find("def _module_aggregate_position")
-    seg = RUNNER_SRC[idx: idx + 1600]
+    seg = RUNNER_SRC[idx: idx + 2600]
     assert "mode_filter=eff_mode" in seg
 
 
 # ---- A: backfill is partial-fill-safe -----------------------------------
+
+def test_reconcile_kalshi_settlement_lag_is_warning_not_critical(monkeypatch):
+    """audit-69c: the BOT resolved a market to flat (b==0 + a
+    market_resolution exists) but Kalshi still shows the position open
+    (k!=0) — Kalshi-side settlement lag (it clears the account after the
+    market determines). Must be a WARNING, not the recurring CRITICAL the
+    operator saw on KXWNBAGAME-…NYCONN-CONN / KXTRUMPNBAFINALS-…-DJT."""
+    import asyncio
+
+    from src.core import reconcile as rec
+
+    T = "KXNBAFIN-settlelag-1"
+    with db.cursor() as c:
+        c.execute(
+            "INSERT INTO fills (ts,mode,module_id,market_ticker,side,action,"
+            "qty,fill_price,fee,simulated,venue,trade_id) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("2026-06-09T01:00:00+00:00", "live", "flb_residual", T, "yes",
+             "buy", 17, "0.90", "0", 0, "kalshi", "tid-settlelag-1"),
+        )
+        c.execute(
+            "INSERT INTO market_resolutions (market_ticker,market_result,"
+            "settled_ts,source,ingested_ts) VALUES (?,?,?,?,?)",
+            (T, "yes", "2026-06-09T01:09:00+00:00", "ws",
+             "2026-06-09T01:09:30+00:00"),
+        )
+
+    class _FakeClient:
+        async def get(self, path, params=None):
+            return {"market_positions": [{"ticker": T, "position_fp": "17.00"}]}
+
+    crit: list[str] = []
+    warned: list[str] = []
+    monkeypatch.setattr("src.live.alerts.critical",
+                        lambda code, msg=None, **kw: crit.append(code))
+    monkeypatch.setattr("src.live.alerts.warn",
+                        lambda code, msg=None, **kw: warned.append(code))
+    # Bot's OPEN view is flat (the market is resolved → excluded).
+    asyncio.run(rec.reconcile_positions(_FakeClient(), bot_positions={}))
+    assert "reconciliation_settlement_lag" in warned, (
+        f"expected settlement-lag WARNING, got warned={warned} crit={crit}")
+    assert "reconciliation_position_drift" not in crit, (
+        f"bot-resolved + Kalshi-pending must NOT be CRITICAL, got crit={crit}")
+
+
+def test_reconcile_genuine_drift_still_critical(monkeypatch):
+    """Guard the other side: Kalshi holds a position the bot has NOT
+    resolved (no market_resolution) → still a genuine CRITICAL drift."""
+    import asyncio
+
+    from src.core import reconcile as rec
+
+    T = "KXGENUINE-1"
+    with db.cursor() as c:
+        c.execute(
+            "INSERT INTO fills (ts,mode,module_id,market_ticker,side,action,"
+            "qty,fill_price,fee,simulated,venue,trade_id) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("2026-06-09T01:00:00+00:00", "live", "flb_residual", T, "yes",
+             "buy", 9, "0.50", "0", 0, "kalshi", "tid-genuine-1"),
+        )
+
+    class _FakeClient:
+        async def get(self, path, params=None):
+            return {"market_positions": [{"ticker": T, "position_fp": "9.00"}]}
+
+    crit: list[str] = []
+    monkeypatch.setattr("src.live.alerts.critical",
+                        lambda code, msg=None, **kw: crit.append(code))
+    monkeypatch.setattr("src.live.alerts.warn", lambda code, msg=None, **kw: None)
+    # Kalshi shows 9, bot view flat, NO resolution → genuine drift.
+    asyncio.run(rec.reconcile_positions(_FakeClient(), bot_positions={}))
+    assert "reconciliation_position_drift" in crit, (
+        f"unresolved Kalshi-held drift must be CRITICAL, got crit={crit}")
+
 
 def test_reconcile_backfill_partial_fill_safe():
     recon = Path(PROJECT_ROOT, "src", "core", "reconcile.py").read_text(encoding="utf-8")

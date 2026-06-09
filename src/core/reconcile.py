@@ -586,8 +586,27 @@ async def reconcile_positions(
         # in that case, so it's a WARNING (cuts the recurring post-
         # settlement CRITICAL noise), not a CRITICAL. It self-heals on the
         # next settlement ingest.
-        genuine = [d for d in bot_drifts if d[1] != 0]
-        settled_lag = [d for d in bot_drifts if d[1] == 0]
+        # 2026-06-08: settlement-lag is benign in BOTH timing directions:
+        #   • k == 0: Kalshi cleared the account but the bot's fill-sum
+        #     hasn't been zeroed by a resolution yet (the followup-8 case).
+        #   • b == 0 AND a market_resolution exists: the BOT settled the
+        #     market to flat (so list_positions excludes it) but Kalshi
+        #     hasn't yet cleared the lingering account position post-
+        #     determination. The bot is correct/ahead; Kalshi self-heals on
+        #     its own settlement. (Two real cases 2026-06-09:
+        #     KXWNBAGAME-…NYCONN-CONN K=-27 bot=0 [resolved 'no'] and
+        #     KXTRUMPNBAFINALS-…-DJT K=17 bot=0 [resolved 'yes'] fired
+        #     recurring CRITICALs every 5 min.)
+        # A drift is GENUINE (money-relevant CRITICAL) only when Kalshi
+        # holds a real position AND the bot has NOT resolved it to flat.
+        genuine = []
+        settled_lag = []
+        for d in bot_drifts:
+            _t, _k, _b, _delta = d
+            if _k == 0 or (_b == 0 and _t in settled_tickers):
+                settled_lag.append(d)
+            else:
+                genuine.append(d)
         if genuine:
             # Surface up to 5 worst (by absolute drift) in the message.
             genuine.sort(key=lambda d: -abs(d[3]))
