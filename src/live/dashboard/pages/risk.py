@@ -87,7 +87,12 @@ def _page_risk(query: dict | None = None) -> str:
     by_event: dict[str, float] = {}
     by_module: dict[str, float] = {}
     by_category: dict[str, float] = {}
-    for p in positions:
+    # 2026-06-08: net opposing same-(venue,ticker,mode) legs (a
+    # manual_flatten offsetting a strategy position) so this page matches
+    # the RiskManager rollup — pre-fix it SUMMED both legs (showed ~$51
+    # for an $18 net WNBA event).
+    from src.core.risk_manager import _group_net_positions
+    for p in _group_net_positions(positions):
         # Audit-23.14.1: collateral-aware capital-at-risk per CLAUDE.md
         # §E risk plumbing + audit-23.13 risk_manager fix. notional_usd
         # is sum of (signed_qty × yes_eq_price); abs() of that for a

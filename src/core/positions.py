@@ -1009,15 +1009,27 @@ def consolidated_view(positions: list[Position]) -> list[Position]:
             (r.partial_realised_pnl_usd or Decimal("0") for r in rows),
             Decimal("0"),
         )
-        # Weighted avg_fill_price by |signed contribution|. When net=0
-        # use weighted-by-|qty| over all fills (fallback).
-        denom = sum(abs(r.net_yes) for r in rows)
-        if denom > 0:
+        # avg_fill_price for the OPEN remainder, average-cost (2026-06-08).
+        # Pre-fix this weighted by |net_yes| of EVERY row INCLUDING an
+        # offsetting close (a manual_flatten long against a strategy
+        # short), so the denominator was the GROSS contracts (e.g. 86)
+        # not the net (20) — pulling the displayed avg toward the close
+        # price (showed NO avg $0.9042 / $18.08 for a position whose true
+        # average-cost basis is $0.9068 / $18.14, matching Kalshi). Fix:
+        # average only the DOMINANT-direction (open) legs — under
+        # average-cost the close removes qty at that avg, leaving it
+        # unchanged. Byte-identical when all rows share the net's sign.
+        dom_rows = [
+            r for r in rows
+            if r.net_yes != 0 and (r.net_yes > 0) == (net_yes > 0)
+        ]
+        dom_denom = sum(abs(r.net_yes) for r in dom_rows)
+        if net_yes != 0 and dom_denom > 0:
             avg_fill = (
                 sum(
                     Decimal(abs(r.net_yes)) * (r.avg_fill_price or Decimal("0"))
-                    for r in rows
-                ) / Decimal(denom)
+                    for r in dom_rows
+                ) / Decimal(dom_denom)
             ).quantize(Decimal("0.0001"))
         else:
             qdenom = sum(r.n_contracts_traded for r in rows)

@@ -1097,15 +1097,25 @@ async def enforce_caps(client: KalshiClient) -> int:
         bankroll * Decimal(str(s.per_event_cap_pct))
     ).quantize(Decimal("0.01"))
 
-    # Filled exposure per event (cost-basis collateral)
+    # Filled exposure per event (cost-basis collateral). 2026-06-08: net
+    # opposing same-(venue,ticker) legs first (a manual_flatten long
+    # offsetting a strategy short) so this backstop sees the venue's NET
+    # exposure — pre-fix it SUMMED both legs ($48 + $3 = $51 for an $18
+    # net position) and could cancel legitimate resting quotes on a
+    # partially-flattened event it wrongly judged over-cap. Reuses the
+    # canonical netting + capital-at-risk from risk_manager (local import
+    # avoids a module-load cycle).
+    from src.core.risk_manager import (
+        _capital_at_risk_from_position,
+        _group_net_positions,
+    )
     filled_by_event: dict[str, Decimal] = {}
-    for p in list_positions(include_closed=False, mode_filter="live"):
-        qty = abs(int(p.net_yes or 0))
-        avg = Decimal(str(p.avg_fill_price or 0))
-        col = (
-            qty * avg if int(p.net_yes or 0) >= 0
-            else qty * (Decimal("1") - avg)
-        )
+    for p in _group_net_positions(
+        list_positions(include_closed=False, mode_filter="live")
+    ):
+        col = _capital_at_risk_from_position(p)
+        if col <= 0:
+            continue
         ev = _event_from_ticker(p.market_ticker)
         filled_by_event[ev] = filled_by_event.get(ev, Decimal("0")) + col
 

@@ -23,7 +23,7 @@ from __future__ import annotations
 import json
 import math
 import os
-from collections import defaultdict, deque
+from collections import defaultdict, deque, namedtuple
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -303,6 +303,82 @@ def _capital_at_risk_from_position(p) -> Decimal:
         return (Decimal(p.net_yes) * avg).quantize(Decimal("0.01"))
     # Short YES (long NO): cash spent = qty × (1 - yes_eq_price)
     return (Decimal(-p.net_yes) * (Decimal("1") - avg)).quantize(Decimal("0.01"))
+
+
+# Synthetic netted position for the cap/MTM rollups (2026-06-08). Carries
+# exactly the fields _capital_at_risk_from_position + the rollups read.
+_NetPos = namedtuple(
+    "_NetPos",
+    ["market_ticker", "venue", "module_id", "net_yes",
+     "avg_fill_price", "event_ticker"],
+)
+
+
+def _group_net_positions(positions):
+    """Net OPPOSING legs on the same (venue, ticker) before they hit the
+    cap + MTM rollups (2026-06-08 audit).
+
+    The exposure rollups credit ``_capital_at_risk_from_position`` PER
+    position. capital-at-risk is always positive, so two opposite-side
+    legs on the same ticker — most commonly a ``manual_flatten`` long
+    offsetting a strategy short (every operator flatten creates one) —
+    were SUMMED, inflating exposure (e.g. flb_residual −53 ($48) +
+    manual_flatten +33 ($3.30) = $51 for a position whose NET is 20 NO ≈
+    $18). The venue nets these (Kalshi's event_exposure_dollars nets);
+    the bot's caps + MTM book must too, or the per-event/module cap
+    over-counts and the MTM `_open_position` write (keyed by (venue,
+    ticker)) last-write-wins one leg instead of the net.
+
+    Behaviour: a (venue, ticker) with NO opposing legs (the overwhelming
+    common case — single position, or same-direction) passes through
+    UNCHANGED → byte-identical caps/MTM. A ticker WITH opposing legs is
+    netted at AVERAGE-COST (matching Kalshi): the net qty carries the
+    dominant-direction legs' weighted-avg yes-equivalent price, attributed
+    to the dominant module. Fully-flat (net 0) yields nothing.
+    """
+    # Group by (venue, ticker, MODE). Mode is in the key so a live and a
+    # paper position on the same ticker (a dashboard mode_filter=None view)
+    # are NEVER netted against each other. The RiskManager callers pass
+    # single-mode-per-venue position sets, so this is byte-identical there.
+    groups: dict = defaultdict(list)
+    for p in positions:
+        groups[(
+            (getattr(p, "venue", "kalshi") or "kalshi"),
+            p.market_ticker,
+            getattr(p, "mode", None),
+        )].append(p)
+    for (pv, ticker, _pmode), plist in groups.items():
+        has_long = any(p.net_yes > 0 for p in plist)
+        has_short = any(p.net_yes < 0 for p in plist)
+        if not (has_long and has_short):
+            # No opposing legs → unchanged (byte-identical).
+            for p in plist:
+                yield p
+            continue
+        net_yes_total = sum(p.net_yes for p in plist)
+        if net_yes_total == 0:
+            continue  # fully flat across modules → zero exposure
+        dom = [
+            p for p in plist
+            if p.net_yes != 0 and (p.net_yes > 0) == (net_yes_total > 0)
+        ]
+        dom_qty = sum(abs(p.net_yes) for p in dom)
+        if dom_qty == 0:
+            continue
+        num = sum(
+            Decimal(abs(p.net_yes)) * (p.avg_fill_price or Decimal("0"))
+            for p in dom
+        )
+        dom_avg = (num / Decimal(dom_qty)).quantize(Decimal("0.0001"))
+        rep = max(dom, key=lambda p: abs(p.net_yes))
+        yield _NetPos(
+            market_ticker=ticker,
+            venue=pv,
+            module_id=rep.module_id,
+            net_yes=net_yes_total,
+            avg_fill_price=dom_avg,
+            event_ticker=getattr(rep, "event_ticker", None),
+        )
 
 
 # ---- position book ---------------------------------------------------------
@@ -690,7 +766,11 @@ class RiskManager:
                            "error": f"{type(exc).__name__}: {exc}"},
                 )
                 continue
-        for p in seen_positions:
+        # 2026-06-08: net opposing same-(venue,ticker) legs (e.g. a
+        # manual_flatten offsetting a strategy short) before crediting the
+        # caps + MTM book — otherwise the two legs are SUMMED, inflating
+        # exposure and last-write-wins the MTM position.
+        for p in _group_net_positions(seen_positions):
             # Audit-22b P0: cap rollup MUST use capital-at-risk (cash
             # spent for buy / collateral committed for sell), NOT the
             # YES-equivalent notional from p.notional_usd. Pre-fix the
@@ -1473,7 +1553,10 @@ class RiskManager:
             # Don't block evaluate() on a transient DB error — fall back
             # to the existing rollups (may be stale but non-zero).
             return
-        for p in positions:
+        # 2026-06-08: net opposing same-(venue,ticker) legs (manual_flatten
+        # offsetting a strategy position) so the caps reflect the venue's
+        # NET exposure, not the SUM of both legs.
+        for p in _group_net_positions(positions):
             # Audit-22b P0: use capital-at-risk, not yes-eq notional.
             # See _hydrate_exposure_from_db for the failure mode this
             # closes (MIAKSTOWERS28 cap breach via 6× under-counting).
