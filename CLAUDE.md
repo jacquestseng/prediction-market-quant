@@ -142,7 +142,7 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of audit-23.18 (2026-05-13):
 
 - **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq`. Polymarket added as second venue per revised P5.
-- **~57,000 LOC src + 22,000 LOC tests, 1065 tests (all passing, 0 skips) as of audit-69b** (live cap-breach root-cause + FLB paper/live + PM/Kalshi separation hardening + a 6-agent leakage-audit sweep + cross-module same-ticker netting fix). Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~90s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
+- **~57,000 LOC src + 22,000 LOC tests, 1067 tests (all passing, 0 skips) as of audit-69c** (live cap-breach root-cause + FLB paper/live + PM/Kalshi separation hardening + a 6-agent leakage-audit sweep + cross-module same-ticker netting + reconcile settlement-lag severity + dashboard nav-race fix). Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~90s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
 - **Modules** (current optimized config — see `flb_config.py` + `lip_mm_config.py` for tuned constants):
   - **Module 0 lip_mm** — Kalshi-only market maker. Post-at-inside with AS-derived ceiling + skew floor (NOT canonical Avellaneda-Stoikov — see `lip_mm_canonical_form` memory). Cap=15 per market, hard ceiling 2×cap, aggregate 100. **Audit-23.15 EV gates**: two-sided rebate gate (single-sided fills back off to no-rebate score), cross-strike correlation guard (`event_position_fn`), annualized-return gate `MIN_LIP_ANNUALIZED_RETURN_PCT=2%`, realistic `LIP_QUALIFYING_FRACTION=0.65` discount on rebate accrual, hard horizon `MAX_HORIZON_DAYS=45`. Excluded series: sports player props (KXMLBHR/HIT/KS/etc), in-play (KXNHLFIRSTGOAL, KXNBASPREAD), intraday crypto/index, news-driven (KXLLM*, KXALBUMEQUIV), and all daily/weekly/monthly oil+gas (KXAAAGASD/M, KXWTID/M, KXBRENT*).
   - **Module 5 flb_residual** — favorite-longshot residual; **session-19 canonical form: always BUY the favorite side** (no SELL paths). Tuned: favorite band `[0.75, 0.97]`, longshot `[0.03, 0.25]` (audit-26 widened from [0.78, 0.97] / [0.01, 0.22]), max TTR 30d, Kelly 0.25, edge floor $0.003, min annualized EV 5%, min TTR 60min. Per-ticker cap 12, aggregate 200. **Audit-23.16**: per-Bürgi-band realised win rate tracking via `analytics.flb_band_breakdown` — surfaces band-specific underperformance before aggregate kill criterion trips. **Audit-59: STRUCTURE-based universe ALLOWLIST** (`ALLOWED_SERIES_PREFIXES`) — FLB trades a Kalshi series only if research-backed (binary politics + binary sports MATCH) AND not denylisted; the fix for the audit-58 −$40.64 out-of-scope-universe leak. See Section J + `notes/flb_universe_decision_2026-06-01.md`. **Audit-60/61: allowlist = the research-backed binary universe** (26 prefixes after audit-61's soccer removal) — verified binary head-to-head sports GAME/MATCH winners (KXNCAABBGAME [142 tickers, the big one], KXMLBGAME, KXIIHFGAME, KXNCAASBGAME, KXVBAGAME, KXGBLGAME, KXT20MATCH, KXATPDOUBLES, KXWTADOUBLES, KXCHESSMATCH, KXBOXING) + binary politics (KXHOUSERACE, D-vs-R). Each verified 2-leg-per-event. **Audit-61 REMOVED the 3-way soccer GAME series (KXCONMEBOLLIBGAME + KXINTLFRIENDLYGAME — audit-59 mislabels — and KXISLGAME, an audit-60 add): they are home/away/TIE markets, so a draw settles the "favorite" leg to 0 and the Bürgi binary residual is undefined — the exact multi-outcome leak the allowlist exists to close. Only re-add a soccer series after confirming a draw-free knockout 2-leg structure (`test_three_way_soccer_game_series_not_allowlisted` guards this).** Denylist still wins; KXWTAMATCH stays deliberately excluded. The allowlist is now ALSO applied at the runner watchlist stage (`_build_watchlist._is_flb_eligible`) so discovery slots aren't spent on markets `on_orderbook` would reject. **NOTE the real FLB volume ceiling is the per_module 25% cap on the ~$380 bankroll (~4–5 concurrent events), NOT the allowlist — raise bankroll to scale volume.** **Audit-67-followup-5: INTEGRITY-RISK lower-tier tennis (KXITFMATCH, KXITFWMATCH, KXATPCHALLENGERMATCH, KXWTACHALLENGERMATCH) REMOVED from the allowlist AND denylisted (allowlist now 31 prefixes: −4 integrity-tennis, +4 clean major-league games via audit-67-followup-6).** These are the documented match-fixing tiers (ITIA); FLB buys the favorite, so a thrown favorite is *informed* adverse selection. Stat-backed: on settled live fills the CLEAN universe (ex these) is +$52.92/96% market-win ($1.96/mkt) vs the integrity tier +$17.60/88% ($0.70/mkt) — the edge is NOT carried by the toxic tier; removal RAISES quality and makes the prove-or-bury verdict trustworthy. Main-tour KXATPMATCH stays (clean top tier, +$17.45/100%). **Audit-67-followup-6 CORRECTED the followup-5 "no clean replacement" claim** — that was the SECOND `market_mids` discovery miss; NBA/NHL/NFL game-winners ARE listed (verified via REST `GET /series`). The clean US major-pro + top-college game winners (KXNBAGAME/KXNHLGAME/KXNFLGAME/KXNCAAFGAME) were ADDED, and `runner._build_watchlist` now probes every allowlisted series by `series_ticker` so FLB discovers its whole universe volume-rank-independent. Authoritative discovery source = REST series probe, NEVER `market_mids`. **Audit-68: EXCLUDED KXTRUMPMENTION** (denylisted via the hyphenated `KXTRUMPMENTION-` prefix — spares the POSITIVE sibling KXTRUMPMENTIONB) — the ONLY negative-CLV allowlisted series, net −$6.05 / −$0.0747/ct over n=24 (win-often/lose-big toxic; informed adverse selection on Trump-mention favorites). Other mention series stay allowlisted ON WATCH. See decisions.md.
@@ -489,6 +489,49 @@ MM earned $0 actual rebate at $100 bankroll" — not a test, but
 load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
+
+- **audit-69c (2026-06-08)** — **4 operator-reported issues: rounding
+  vs Kalshi, `_module_aggregate_position` netting, dashboard tab reverting,
+  2 critical alerts. FLB backtest byte-identical; 1067 tests (+2).**
+  - **Rounding vs Kalshi — DIAGNOSED, deliberately NOT plumbed.** Root
+    cause: Kalshi reports FRACTIONAL fill counts (`count_fp` e.g. "2.09"
+    on a maker buy — likely a maker-rebate-as-fractional-contract credit)
+    and the bot rounds them to integer `qty` (Fill.quantity is int), so a
+    market with a fractional fill shows a sub-$1 (sub-1%) exposure diff vs
+    Kalshi. VERIFIED: WNBA + UFC (integer positions) match Kalshi REST
+    `market_exposure_dollars` EXACTLY — the "$18.20" the operator saw was
+    Kalshi's UI MARK value (20×$0.91), a different metric than cost-basis
+    exposure ($18.14, which == Kalshi REST). The diffs are immaterial to
+    risk (caps are conservative) and reconcile already tolerates them
+    (rounds `position_fp`). A full fractional-contract refactor of the
+    Fill/Order/positions/risk/caps stack is unjustified for sub-$1 and
+    risky on the live-money path → declined. (Offer standing: a read-only
+    dashboard overlay of Kalshi's authoritative per-position exposure
+    would tie the view out exactly, if wanted.)
+  - **`_module_aggregate_position` — NETTED.** It summed a module's gross
+    legs (counted the WNBA short 53, not the post-flatten net 20). Now
+    routes through `_group_net_positions` so the aggregate hard-ceiling
+    reflects the NET economic position (byte-identical when no offsetting
+    leg shares a ticker).
+  - **Dashboard tab randomly reverting to Pulse — FIXED (race).** The
+    client-side nav `go()` and the soft-refresh poll `tick()` are separate
+    IIFEs with independent `inFlight` flags. `go()` called
+    `history.pushState` AFTER its fetch resolved, so during a nav
+    `window.location` still pointed at the OLD tab — a concurrent poll
+    fetched + swapped the OLD tab's content, bouncing the user back
+    (usually to Pulse, the landing). Fix: pushState OPTIMISTICALLY at the
+    start of `go()` + a shared `window.__pmqNavigating` flag the poll
+    respects + the poll discards a swap whose URL no longer matches.
+  - **2 critical alerts — FIXED (severity) + cleared.** Both were
+    `reconciliation_position_drift` where the BOT had resolved the market
+    to flat (b==0 + a `market_resolution`) but Kalshi still showed the
+    position open (k!=0) — Kalshi-side settlement-lag (it clears the
+    account after determination), NOT a real drift. The severity split
+    only treated `k==0` as benign; extended it to also treat
+    `b==0 AND ticker in settled_tickers` as WARNING. Downgraded the 7
+    stale false-criticals (KXWNBAGAME-…NYCONN-CONN, KXTRUMPNBAFINALS-…-DJT)
+    to warning → 0 critical. +2 regression tests (settlement-lag→WARNING,
+    unresolved-Kalshi-held→still CRITICAL).
 
 - **audit-69b (2026-06-08)** — **Operator caught a position-math
   discrepancy → root-caused a cross-module same-ticker NETTING bug in the
