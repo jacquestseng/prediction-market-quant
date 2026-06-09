@@ -280,7 +280,15 @@ class PolymarketWS:
         self._ws_private = await websockets.connect(
             WS_PRIVATE_URL,
             additional_headers=list(headers.items()),
-            ping_interval=20, ping_timeout=20,
+            # 2026-06-08: ping_timeout 20s→60s to match connect_public
+            # (audit-67-followup-9). The PRIVATE socket (user fills) was
+            # still on 20s and was dropping with `1011 keepalive ping
+            # timeout` on a quiet socket — a missed pong killing a healthy
+            # connection. The app-level no-message watchdog is the real
+            # death detector; the 60s library timeout just stops the
+            # spurious keepalive drops. Critical before PM-live (this
+            # socket carries fills → record_fill → the kill switch).
+            ping_interval=20, ping_timeout=60,
             max_size=4 * 1024 * 1024,
         )
         self._last_priv_msg_ts = time.monotonic()
