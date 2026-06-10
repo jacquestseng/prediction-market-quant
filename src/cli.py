@@ -1969,8 +1969,11 @@ def cmd_violations(args) -> int:
     # this account. Delegate to `RiskManager.dynamic_equity()` so
     # the CLI is by construction equal to the runner.
     try:
+        # 2026-06-10: risk_capital_base (cash + cost-collateral, NO
+        # unrealised) is the cap base the runner now enforces — keep the CLI
+        # display by-construction equal to it (was dynamic_equity).
         from src.core.risk_manager import RiskManager as _RM
-        bankroll = float(_RM(settings=s).dynamic_equity())
+        bankroll = float(_RM(settings=s).risk_capital_base())
     except Exception:
         bankroll = float(s.bankroll_for(mode_used))
     per_event_cap = bankroll * float(s.per_event_cap_pct)

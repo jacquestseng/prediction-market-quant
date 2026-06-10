@@ -92,9 +92,13 @@ def test_violations_no_positions_exit_zero():
 
 def test_violations_bankroll_sourced_from_runner_dynamic_equity(monkeypatch):
     """Audit-46 regression: `pmq violations` must source the displayed
-    bankroll from `RiskManager.dynamic_equity()` — exactly what the
-    runner enforces caps against — NOT the static `bankroll_for(mode)`
-    config fallback.
+    bankroll from the runner's CAP BASE — exactly what the runner enforces
+    caps against — NOT the static `bankroll_for(mode)` config fallback.
+
+    2026-06-10: the cap base moved from ``dynamic_equity`` (cash + collateral
+    + UNREALISED) to ``risk_capital_base`` (cash + cost-collateral, NO
+    unrealised) — see RiskManager.risk_capital_base. This test now pins the
+    CLI to that method so the displayed headroom stays equal to the runner.
 
     Pre-fix the audit-35 implementation called `p.mtm_usd` (a non-
     existent attribute), so the try block silently raised and bankroll
@@ -104,7 +108,7 @@ def test_violations_bankroll_sourced_from_runner_dynamic_equity(monkeypatch):
     making decisions against bogus headroom numbers.
 
     This test pins the contract: cmd_violations MUST call into
-    RiskManager.dynamic_equity. Bypasses the early-return-on-no-
+    RiskManager.risk_capital_base. Bypasses the early-return-on-no-
     positions path by stubbing list_positions.
     """
     from decimal import Decimal
@@ -114,17 +118,17 @@ def test_violations_bankroll_sourced_from_runner_dynamic_equity(monkeypatch):
     captured: dict = {"called": False}
 
     class _SpyRM(_rm_mod.RiskManager):
-        def dynamic_equity(self):  # type: ignore[override]
+        def risk_capital_base(self):  # type: ignore[override]
             captured["called"] = True
             return Decimal("777.77")
 
     monkeypatch.setattr(_rm_mod, "RiskManager", _SpyRM, raising=True)
     # The early-return-on-no-positions path skips the bankroll header,
-    # but RiskManager.dynamic_equity() is called BEFORE the positions
+    # but RiskManager.risk_capital_base() is called BEFORE the positions
     # query. Even with an empty positions table the spy must fire.
     _cli.cmd_violations(args=type("A", (), {})())
     assert captured["called"], (
-        "cmd_violations did NOT call RiskManager.dynamic_equity; the "
+        "cmd_violations did NOT call RiskManager.risk_capital_base; the "
         "CLI bankroll source has drifted from the runner."
     )
 
