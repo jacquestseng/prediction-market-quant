@@ -1085,37 +1085,6 @@ async def enforce_caps(client: KalshiClient) -> int:
     if not resting:
         return 0
 
-    # Bankroll for cap math.
-    # Audit-54: source from the REAL live Kalshi cash balance, not
-    # ``s.bankroll_for("live")`` — with KALSHI_BANKROLL_USD_LIVE unset the
-    # latter returns the $1000 cold-start fallback, so this proactive
-    # cap-breach sweep computed per-event caps 2-3x too large (vs real
-    # ~$456 equity) and under-cancelled breaching resting orders. This
-    # matches the runner's order-time cap basis (dynamic equity ≈ cash).
-    # Audit-54b: when the REAL live balance is available it ALREADY
-    # reflects settled realised P&L (the venue settles winnings into cash),
-    # so we must NOT re-add cum_realised — that double-counts (the runner's
-    # dynamic_bankroll deliberately doesn't re-add it either). Only the
-    # static cold-start fallback (bankroll_for) needs +cum, since it's a
-    # fixed config number with no P&L baked in.
-    _bal = db.latest_live_balance_usd(venue="kalshi")
-    if _bal is not None:
-        bankroll = _bal
-    else:
-        cum = Decimal("0")
-        try:
-            for p in list_positions(include_closed=True, mode_filter="live"):
-                if p.realised_pnl_usd is not None:
-                    cum += p.realised_pnl_usd
-                elif p.partial_realised_pnl_usd is not None:
-                    cum += p.partial_realised_pnl_usd
-        except Exception:
-            pass
-        bankroll = Decimal(str(s.bankroll_for("live"))) + cum
-    per_event_cap = (
-        bankroll * Decimal(str(s.per_event_cap_pct))
-    ).quantize(Decimal("0.01"))
-
     # Filled exposure per event (cost-basis collateral). 2026-06-08: net
     # opposing same-(venue,ticker) legs first (a manual_flatten long
     # offsetting a strategy short) so this backstop sees the venue's NET
@@ -1137,6 +1106,38 @@ async def enforce_caps(client: KalshiClient) -> int:
             continue
         ev = _event_from_ticker(p.market_ticker)
         filled_by_event[ev] = filled_by_event.get(ev, Decimal("0")) + col
+    total_collateral = sum(filled_by_event.values(), Decimal("0"))
+
+    # Bankroll for cap math — MUST match the runner's order-time cap base
+    # (risk_capital_base = cash + cost-basis collateral, NO unrealised) so the
+    # two enforcers agree. 2026-06-10: pre-fix the sweep used PURE cash
+    # (latest_live_balance, which is AVAILABLE cash AFTER the venue locked
+    # collateral) while the gate used dynamic_equity — so the sweep flagged +
+    # cancelled resting orders on positions that were WITHIN the gate's cap
+    # (recurring false-flag churn, 13 events/3 days). The venue balance
+    # already reflects settled realised P&L (audit-54b: don't re-add cum), so
+    # cash + open cost-collateral == initial bankroll + realised P&L == the
+    # deploy-invariant risk_capital_base.
+    _bal = db.latest_live_balance_usd(venue="kalshi")
+    if _bal is not None:
+        bankroll = _bal + total_collateral
+    else:
+        # Cold-start fallback (no live balance): the static config number has
+        # no P&L baked in, so add cum realised; collateral is already implicit
+        # in that config base, so do NOT also add total_collateral here.
+        cum = Decimal("0")
+        try:
+            for p in list_positions(include_closed=True, mode_filter="live"):
+                if p.realised_pnl_usd is not None:
+                    cum += p.realised_pnl_usd
+                elif p.partial_realised_pnl_usd is not None:
+                    cum += p.partial_realised_pnl_usd
+        except Exception:
+            pass
+        bankroll = Decimal(str(s.bankroll_for("live"))) + cum
+    per_event_cap = (
+        bankroll * Decimal(str(s.per_event_cap_pct))
+    ).quantize(Decimal("0.01"))
 
     # Group resting orders by event
     resting_by_event: dict[str, list[dict]] = {}

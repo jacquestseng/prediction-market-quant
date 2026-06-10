@@ -588,3 +588,38 @@ Removed the superseded chess prefetcher (src/live/sports_prefetcher.py + test).
 Runner runs the odds prefetch every 90 min (credit-conscious). NEXT: let the paper
 forward-test accrue; verify the 6 best-guess WNBA codes; extend leagues as they list;
 relax REQUIRE_MODEL_FAVORITE + tune EDGE_FLOOR after the edge is confirmed; add PM.
+
+## 2026-06-10 — live FLB cap-breach class fixed (audit-70)
+DECISION: root-cause + fix the recurring per-event cap breach (operator caught
+KXATPMATCH-26JUN08GRIVAN-VAN at 60 ct / ~$54 vs ~$18 cap = 3.6×; 13 ≥1.5×
+breaches/3 days). THREE compounding defects, all fixed + deployed:
+ (1) INVISIBLE held exposure — the cached `_exposure_usd` rebuilt from
+     list_positions() silently swallowed DB errors under WAL contention, so a
+     held event's per-event bucket read ~$0 and the cap gave full headroom.
+     Fix: `_apply_inmemory_exposure_floor` (re-arms event/module/category from
+     the in-memory net_yes book) + retry/log instead of silent return + sizer
+     refresh parity.
+ (2) PROCYCLICAL cap basis — caps were % of dynamic_equity (incl. UNREALISED),
+     so a winning favorite inflated its own cap. Fix: `risk_capital_base()` =
+     cash + cost-collateral (NO unrealised), applied to the 3 cap methods +
+     reconcile sweep + dashboard/cli display. Operator endorsed the math (Kelly
+     mark-to-market is correct only for a LIQUID book; FLB is hold-to-settlement
+     + negatively-skewed, so the redeployable/realised base is correct, and a
+     per-event cap must not be inflated by that event's own paper gain).
+ (3) GATE/SWEEP basis mismatch — sweep on cash, gate on equity → false-flag
+     churn. Fix: sweep now uses cash + total_collateral == risk_capital_base.
+DEEP AUDIT of the fix (6 subagents total): SOUND, 0 breaches since restart, no
+HIGH/CRITICAL introduced, dynamic_equity byte-identical. Two residual holes in
+the new floor found + fixed same-PR: cold-cache event key (restart window) and
+module/category buckets unfloored — both closed by carrying venue/event/module/
+category metadata on the in-memory `_Position` (record_fill + hydrate) and
+flooring all three buckets, operating-book-only.
+CLEANUP: deleted 3 phantom fills (subagent repro harness wrote to the live DB).
+FOLLOW-UPS (latent, FLB-only-live, NOT breach-critical, deliberately deferred):
+ - per-category rollup-write-key vs evaluate-read-key (uncategorized↔Sports).
+ - migrate FLB/weather/lip `bankroll_fn` dynamic_equity → risk_capital_base
+   (coherence only; cap already clamps, ~$6 effect today).
+ - floor `<= 0` trigger misses a stale-LOW (non-empty under-count) bucket;
+   kept <=0 to keep the normal path byte-identical.
+ - stale NULL-id 'submitted' order rows are all PAPER (sims never get a
+   kalshi_order_id) → not a live overhang gap; runner owns their lifecycle.

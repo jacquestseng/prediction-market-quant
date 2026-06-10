@@ -4115,6 +4115,17 @@ class Runner:
         # the pooled module bucket (which starved PM FLB at rejected_cap).
         # Kalshi is byte-identical (per_*_cap_for("kalshi") delegates).
         venue = getattr(market, "venue", "kalshi") or "kalshi"
+        # 2026-06-10 (cap-breach fix): refresh the exposure rollups before
+        # sizing. Pre-fix the sizer read the CACHED _exposure_usd with no
+        # refresh while evaluate() (the gate) refreshed — so the sizer could
+        # size against a stale/empty per-event bucket that evaluate() then
+        # (correctly) rejected, OR, when both read the same stale bucket, both
+        # let an over-cap order through (the GRIVAN breach). Both now read the
+        # same fresh, floor-armed rollup.
+        try:
+            self.risk._maybe_refresh_exposure()
+        except Exception:
+            pass
         per_event = self.risk.per_event_cap_for(venue)
         per_module = self.risk.per_module_cap_for(venue)
         per_category = self.risk.per_category_cap_for(venue)

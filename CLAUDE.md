@@ -490,6 +490,69 @@ load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
 
+- **audit-70 (2026-06-10)** — **Live FLB cap-breach class root-caused +
+  fixed + deep multi-agent audit of the fix. FLB backtest byte-identical
+  (n_markets=2644, hit 0.9785); 1085 tests (+11); deployed (`pmq restart`).**
+  Operator caught FLB filling KXATPMATCH-26JUN08GRIVAN-VAN to **60 ct / ~$54
+  vs an ~$18 per-event cap (3.6×)**, part of a recurring class (**13 ≥1.5×
+  breaches / 3 days, 7 on 06-10** — KXTRUMPKENNEDYNAME repeatedly). Three
+  parallel read-only subagents root-caused **three compounding defects**, all
+  fixed:
+  - **(1) Invisible held exposure (the catastrophic one).** Both the runner
+    sizer (`_max_contracts_under_caps`) and the gate (`evaluate`) read a cached
+    `_exposure_usd` rebuilt from `list_positions()`, whose `except Exception:
+    return` **silently swallowed DB errors** under WAL write-burst contention
+    (both breach orders fired *seconds after a watchlist rebuild*). A held
+    event's bucket could read ~$0 → the per-event cap handed out full headroom.
+    FIX: `risk_manager._apply_inmemory_exposure_floor` floors any held
+    event/module/category bucket from the **in-memory net_yes book** (updated
+    synchronously in `record_fill`, never DB-dependent); the rebuild now
+    **retries 3× + LOGS** on failure (no silent return) and doesn't bump the
+    cache TTL so the next call retries; the sizer now calls
+    `_maybe_refresh_exposure()` like the gate.
+  - **(2) Procyclical cap basis (the recurring breaches).** Caps were
+    `% of dynamic_equity` (cash + collateral + **unrealised P&L**), so a
+    winning favorite inflated the very cap meant to bound it (worst near
+    settlement). FIX: new **`risk_capital_base()` = cash + cost-collateral, NO
+    unrealised** — the correct base for an illiquid hold-to-settlement
+    negatively-skewed book (unrealised isn't redeployable; a per-event cap must
+    not be inflated by that event's own paper gain). Deploy-invariant (keeps
+    audit-24 P7's benefit) but no procyclical loop; mirrors the daily-loss kill
+    switch's cash basis. The 3 cap methods + the reconcile sweep + the `/risk`
+    dashboard + `pmq violations` all repointed to it. **Operator confirmed the
+    math choice** (Kelly mark-to-market is right for a *liquid* book; this book
+    isn't). FLB Kelly `bankroll_fn` deliberately left on `dynamic_equity`
+    (Kelly proposes, the corrected cap disposes — over-proposing is harmless;
+    coherence follow-up noted).
+  - **(3) Gate/sweep basis mismatch.** Gate capped on equity (~$22), the
+    reconcile sweep judged on cash (~$15) → it flagged + cancelled resting
+    orders on positions *within* the gate's cap (the alert/churn). FIX: the
+    sweep now uses `cash + total_collateral` == `risk_capital_base`.
+  - **Deep audit of the fix (3 more parallel subagents + adversarial review):**
+    verdict **SOUND, keep deployed, 0 breaches since the 19:13 UTC restart, no
+    CRITICAL/HIGH introduced, `dynamic_equity` byte-identical**. They found the
+    new per-event-only floor had two residual holes — both **fixed in the same
+    PR**: (a) the floor resolved the event via `_market_event_tickers`, **cold
+    right after a restart**, so it armed a wrong self-event key the gate never
+    reads (hole in its own scenario); (b) the **per-module / per-category
+    buckets weren't floored** (FLB runs at ~90% of its module cap → a per-module
+    breach vector). FIX: the in-memory `_Position` now carries
+    `venue`/`event_ticker`/`module_id`/`category` (set in `record_fill` +
+    `hydrate_from_db`), and the floor re-arms **all three buckets** with
+    metadata-resolved keys that survive a cold cache, **operating-book-only**
+    (a paper-override leg can't inflate a live bucket). De-escalated: agent's
+    "Kalshi-live stale NULL-id order" was actually **paper** (paper sims never
+    get a `kalshi_order_id` — expected, not a live overhang gap).
+  - **Cleanup:** removed 3 phantom `fills` rows an investigating subagent's
+    repro harness accidentally wrote to the live DB (`db.DB_PATH` resolves at
+    import, ignoring the temp override) — on the already-settled GRIVAN market,
+    no cap impact.
+  - **Documented follow-ups (latent / FLB-only-live, not breach-critical):**
+    per-category rollup-write-key vs evaluate-read-key (uncategorized↔Sports
+    timing); migrate FLB/weather/lip `bankroll_fn` to `risk_capital_base` for
+    coherence; floor `<= 0` trigger doesn't catch a stale-LOW (non-empty)
+    bucket. See `notes/decisions.md`.
+
 - **audit-69d (2026-06-08)** — **9-domain orchestrated audit (parallel
   read-only finders + adversarial verification of every finding) → 8
   confirmed issues, all fixed. FLB backtest byte-identical; 1074 tests

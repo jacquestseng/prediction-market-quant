@@ -389,6 +389,16 @@ class _Position:
     yes_contracts: int = 0  # signed: positive = long YES, negative = short YES
     realised_pnl: Decimal = Decimal("0")
     last_mid: Optional[Decimal] = None
+    # 2026-06-10 (cap-breach fix): carry the cap-bucket metadata so
+    # _apply_inmemory_exposure_floor can re-arm the per-event / per-module /
+    # per-category buckets with the SAME keys evaluate()/the sizer read, even
+    # when the _market_event_tickers cache is cold (the post-restart window
+    # where the floor previously resolved the wrong event key). Populated in
+    # record_fill (authoritative) and hydrate_from_db (restart).
+    venue: Optional[str] = None
+    event_ticker: Optional[str] = None
+    module_id: Optional[str] = None
+    category: Optional[str] = None
 
 
 class PositionBook:
@@ -408,6 +418,24 @@ class PositionBook:
         else:
             # buying NO is equivalent to selling YES on the YES leg
             p.yes_contracts -= signed_qty
+
+    def tag(
+        self, ticker: str, *, venue: Optional[str] = None,
+        event_ticker: Optional[str] = None, module_id: Optional[str] = None,
+        category: Optional[str] = None,
+    ) -> None:
+        """Attach cap-bucket metadata to a held ticker (2026-06-10). Only
+        overwrites a field when a non-None value is supplied, so an untagged
+        apply_fill never wipes known metadata."""
+        p = self._pos[ticker]
+        if venue is not None:
+            p.venue = venue
+        if event_ticker is not None:
+            p.event_ticker = event_ticker
+        if module_id is not None:
+            p.module_id = module_id
+        if category is not None:
+            p.category = category
 
     def net_yes(self, ticker: str) -> int:
         return self._pos[ticker].yes_contracts
@@ -436,7 +464,7 @@ class PositionBook:
             with db.cursor() as c:
                 c.execute(
                     "SELECT f.market_ticker, f.side, f.action, f.qty, "
-                    "       r.market_result "
+                    "       f.event_ticker, f.module_id, r.market_result "
                     "  FROM fills f "
                     "  LEFT JOIN market_resolutions r "
                     "    ON r.market_ticker = f.market_ticker "
@@ -457,7 +485,16 @@ class PositionBook:
             signed = qty if r["action"] == "buy" else -qty
             if r["side"] == "no":
                 signed = -signed
-            self._pos[ticker].yes_contracts += signed
+            p = self._pos[ticker]
+            p.yes_contracts += signed
+            # 2026-06-10: carry cap-bucket metadata so the exposure floor
+            # resolves the right (venue, event/module) keys immediately at
+            # restart, before any book update warms _market_event_tickers.
+            p.venue = venue
+            if r["event_ticker"]:
+                p.event_ticker = r["event_ticker"]
+            if r["module_id"]:
+                p.module_id = r["module_id"]
             tickers_seen.add(ticker)
         # Drop entries that net to zero (manually closed pre-restart)
         for t in list(self._pos.keys()):
@@ -843,6 +880,8 @@ class RiskManager:
         self._hydrate_exposure_from_db()
         self._exposure_cache_ts = 0.0
         self._bankroll_cache = None  # type: ignore[assignment]
+        self._equity_cache = None  # type: ignore[assignment]
+        self._cap_base_cache = None  # type: ignore[assignment]
         logger.info(
             "risk_rehydrated_from_db",
             extra={"n_open_positions": len(self._open_position)},
@@ -1016,10 +1055,24 @@ class RiskManager:
         if cached is not None and (now - cached[0] < self._BANKROLL_CACHE_TTL_SECONDS):
             return cached[1]
         cash = self.dynamic_bankroll()
-        # Sum open-position MTM. In paper/backtest there's no real
-        # cash collateral but the MTM math still applies.
+        collateral_sum, unrealised_sum = self._open_positions_collateral_unrealised()
+        v = (cash + collateral_sum + unrealised_sum).quantize(Decimal("0.01"))
+        if v < Decimal("1"):
+            v = Decimal("1")
+        self._equity_cache = (now, v)
+        return v
+
+    def _open_positions_collateral_unrealised(self) -> tuple[Decimal, Decimal]:
+        """Cost-basis collateral and unrealised P&L of open positions, summed.
+
+        Factored out of dynamic_equity (2026-06-10) so the RISK-CAP base
+        (``risk_capital_base``) can use cost-collateral WITHOUT the
+        unrealised term while ``dynamic_equity`` (Kelly mark-to-market
+        wealth) keeps both. Byte-identical to the prior inline loop.
+        """
         from src.core.positions import list_positions, consolidated_view
-        positions_mtm = Decimal("0")
+        collateral_sum = Decimal("0")
+        unrealised_sum = Decimal("0")
         try:
             mode = (self.settings.mode or "").lower()
             opens = consolidated_view(list_positions(
@@ -1033,32 +1086,71 @@ class RiskManager:
                         collateral = Decimal(qty) * px
                     else:
                         collateral = Decimal(qty) * (Decimal("1") - px)
-                    unreal = p.unrealised_pnl_usd or Decimal("0")
-                    positions_mtm += collateral + unreal
+                    collateral_sum += collateral
+                    unrealised_sum += (p.unrealised_pnl_usd or Decimal("0"))
                 except (TypeError, ValueError, ArithmeticError):
                     continue
         except Exception:
-            positions_mtm = Decimal("0")
-        v = (cash + positions_mtm).quantize(Decimal("0.01"))
+            return (Decimal("0"), Decimal("0"))
+        return (collateral_sum, unrealised_sum)
+
+    def risk_capital_base(self) -> Decimal:
+        """RISK-CAP bankroll base = cash + cost-basis collateral, EXCLUDING
+        unrealised P&L (2026-06-10 cap-breach fix).
+
+        The mathematically correct base for per-event/module/category
+        CONCENTRATION CAPS on an ILLIQUID, hold-to-settlement, negatively-
+        skewed binary book (FLB), distinct from ``dynamic_equity`` (which
+        adds unrealised for Kelly mark-to-market wealth):
+
+          * Unrealised P&L is NOT redeployable wealth — positions are held
+            to resolution, so a paper mark you can't liquidate must not size
+            new (correlated) bets. Using it over-bets into the left tail.
+          * A per-EVENT cap must be INDEPENDENT of that event's own position
+            value: letting a favorite's unrealised gain inflate equity →
+            inflate that event's cap → admit MORE of the same event directly
+            subverts the cap's purpose (the procyclical loop behind the
+            recurring live cap breaches). Verified: 13 ≥1.5× breaches /3 days.
+
+        Deploy-invariant (= initial bankroll + realised P&L), so it keeps the
+        audit-24 P7 benefit (caps don't shrink as cash locks into collateral)
+        WITHOUT the unrealised inflation. Mirrors the daily-loss kill switch,
+        which is deliberately kept on cash (never equity) for the same reason.
+        The reconcile cap-breach sweep uses the SAME base so the two
+        enforcers agree (was: gate on equity, sweep on cash → false-flag
+        churn). Cached on the equity TTL.
+        """
+        import time as _time
+        now = _time.time()
+        cached = getattr(self, "_cap_base_cache", None)
+        if cached is not None and (now - cached[0] < self._BANKROLL_CACHE_TTL_SECONDS):
+            return cached[1]
+        cash = self.dynamic_bankroll()
+        collateral_sum, _unrealised = self._open_positions_collateral_unrealised()
+        v = (cash + collateral_sum).quantize(Decimal("0.01"))
         if v < Decimal("1"):
             v = Decimal("1")
-        self._equity_cache = (now, v)
+        self._cap_base_cache = (now, v)
         return v
 
     def per_event_cap(self) -> Decimal:
-        # Audit-24 P7: switched to dynamic_equity. Pre-fix used cash —
-        # caps shrank with deployment, preventing compounding.
-        return (self.dynamic_equity() * Decimal(str(self.settings.per_event_cap_pct))).quantize(
+        # 2026-06-10: cap base = risk_capital_base (cash + cost-collateral,
+        # NO unrealised) — see risk_capital_base() for why a concentration
+        # cap must not be inflated by hold-to-settlement paper gains.
+        # (Was dynamic_equity since audit-24 P7; the deploy-invariance that
+        # motivated P7 is preserved, only the procyclical unrealised term
+        # is dropped.)
+        return (self.risk_capital_base() * Decimal(str(self.settings.per_event_cap_pct))).quantize(
             Decimal("0.01")
         )
 
     def per_category_cap(self) -> Decimal:
-        return (self.dynamic_equity() * Decimal(str(self.settings.per_category_cap_pct))).quantize(
+        return (self.risk_capital_base() * Decimal(str(self.settings.per_category_cap_pct))).quantize(
             Decimal("0.01")
         )
 
     def per_module_cap(self) -> Decimal:
-        return (self.dynamic_equity() * Decimal(str(self.settings.per_module_cap_pct))).quantize(
+        return (self.risk_capital_base() * Decimal(str(self.settings.per_module_cap_pct))).quantize(
             Decimal("0.01")
         )
 
@@ -1541,17 +1633,37 @@ class RiskManager:
         # leaving PM-live position growth unbounded by per-event/category/
         # module caps. Byte-identical for the current Kalshi-live/PM-paper
         # config (Kalshi@live + PM@paper-with-no-fills == the old set).
-        try:
-            positions = []
-            for _venue in self._RISK_VENUES:
-                for _p in list_positions(
-                    include_closed=False, mode_filter=self._venue_mode(_venue),
-                ):
-                    if (_p.venue or "kalshi") == _venue:
-                        positions.append(_p)
-        except Exception:
-            # Don't block evaluate() on a transient DB error — fall back
-            # to the existing rollups (may be stale but non-zero).
+        positions = None
+        _last_exc: Optional[BaseException] = None
+        for _attempt in range(3):
+            try:
+                positions = []
+                for _venue in self._RISK_VENUES:
+                    for _p in list_positions(
+                        include_closed=False, mode_filter=self._venue_mode(_venue),
+                    ):
+                        if (_p.venue or "kalshi") == _venue:
+                            positions.append(_p)
+                break
+            except Exception as exc:  # noqa: BLE001
+                positions = None
+                _last_exc = exc
+        if positions is None:
+            # 2026-06-10 (cap-breach fix): the DB read failed — WAL
+            # write-burst contention (heavy market_mids persistence on the
+            # loop during a watchlist rebuild) is the documented culprit, and
+            # both live cap-breach orders fired seconds after a rebuild.
+            # Pre-fix this SILENTLY returned, leaving the cap gate trusting a
+            # possibly-stale rollup with NO signal it was stale. Now: (1) LOG
+            # it so it's diagnosable, (2) DON'T bump _exposure_cache_ts so the
+            # next _maybe_refresh_exposure RETRIES immediately instead of
+            # trusting the snapshot for the full 5s TTL, and (3) still re-arm
+            # the in-memory exposure FLOOR against the previous rollup so a
+            # freshly-held event can't be invisible even while reads fail.
+            logger.warning(
+                "exposure_rollup_refresh_failed", extra={"err": repr(_last_exc)},
+            )
+            self._apply_inmemory_exposure_floor()
             return
         # 2026-06-08: net opposing same-(venue,ticker) legs (manual_flatten
         # offsetting a strategy position) so the caps reflect the venue's
@@ -1610,6 +1722,13 @@ class RiskManager:
         self._exposure_usd = new_event
         self._category_exposure_usd = new_cat
         self._module_exposure_usd = new_mod
+        # 2026-06-10 (cap-breach fix): floor any held event the DB rebuild
+        # reported as empty. Runs on the FRESH new_event, so a successful read
+        # that silently DROPPED a held position (the GRIVAN invisible-exposure
+        # breach) is re-armed before the next cap check. No-op on the normal
+        # path (a present non-zero bucket is left exactly as cost-basis built
+        # it), so byte-identical when list_positions is complete.
+        self._apply_inmemory_exposure_floor()
         # Audit-22 E2: prune _latest_mid and _market_categories of
         # tickers we no longer hold a position on. Without this, both
         # dicts accumulated entries forever — every market ever quoted
@@ -1630,6 +1749,97 @@ class RiskManager:
             }
         import time as _time
         self._exposure_cache_ts = _time.time()
+
+    def _apply_inmemory_exposure_floor(self) -> None:
+        """Guarantee every held event/module/category has a non-zero exposure
+        bucket (2026-06-10 cap-breach fix + audit follow-up).
+
+        Root cause of the GRIVAN 3.6× live breach: ``list_positions()`` (a DB
+        read on the hot cap-check path) transiently returned WITHOUT a held
+        position under WAL write-burst contention, so the per-event/module/
+        category buckets read ~$0 and BOTH the runner sizer and ``evaluate()``
+        handed out full headroom on a position already at cap. The in-memory
+        net_yes book is updated synchronously in ``record_fill`` on the event
+        loop and NEVER depends on a DB read, so it is the authoritative live
+        record of what we hold.
+
+        Re-arms ALL THREE caps (per-event, per-module, per-category) — the
+        follow-up audit showed flooring only per-event left the per-module cap
+        (FLB runs near it) breachable by the same DB drop. Each held position
+        carries its own ``venue``/``event_ticker``/``module_id``/``category``
+        metadata (set in record_fill + hydrate_from_db), so the floor resolves
+        the SAME keys ``evaluate()`` looks up even when the ``_market_*`` caches
+        are cold (the post-restart window where the prior per-event-only floor
+        resolved a wrong self-event key and silently failed).
+
+        Operating book ONLY (``self.positions``): the rollup loads each venue at
+        its operating mode, so an off-mode (paper-override) position must NOT be
+        credited into a live venue bucket (it isn't in the live rollup) — that
+        would wrongly BLOCK a live trade. Floors ONLY a bucket the rebuild
+        reported ``<= 0`` for something we hold; a present non-zero bucket is
+        left exactly as the cost-basis rebuild computed it, so the normal path
+        is byte-identical. Price proxy = latest mid (≈ cost for a stable
+        favorite); conservative $1/contract bound when no mid is known.
+        """
+        ev_held: dict[tuple, Decimal] = {}
+        mod_held: dict[tuple, Decimal] = {}
+        cat_held: dict[tuple, Decimal] = {}
+        try:
+            items = list(self.positions.all_positions().items())
+        except Exception:  # noqa: BLE001
+            return
+        for ticker, pos in items:
+            ny = int(getattr(pos, "yes_contracts", 0) or 0)
+            if ny == 0:
+                continue
+            # Resolve keys from the position's own metadata first (correct even
+            # with a cold _market_* cache), then the caches, then conservative
+            # fallbacks — mirroring the rollup's key precedence.
+            venue = getattr(pos, "venue", None)
+            if not venue:
+                for v in self._RISK_VENUES:
+                    if (v, ticker) in self._market_event_tickers or (v, ticker) in self._latest_mid:
+                        venue = v
+                        break
+                venue = venue or "kalshi"
+            event = (
+                getattr(pos, "event_ticker", None)
+                or self._market_event_tickers.get((venue, ticker))
+                or ticker  # conservative self-event key (over-aggregates)
+            )
+            mid = self._latest_mid.get((venue, ticker))
+            try:
+                m = Decimal(str(mid)) if mid is not None else None
+            except (TypeError, ValueError, ArithmeticError):
+                m = None
+            if m is not None and Decimal("0") < m < Decimal("1"):
+                car = Decimal(abs(ny)) * (m if ny > 0 else (Decimal("1") - m))
+            else:
+                car = Decimal(abs(ny))  # conservative $1/contract bound
+            ev_held[(venue, event)] = ev_held.get((venue, event), Decimal("0")) + car
+            module_id = getattr(pos, "module_id", None)
+            if module_id:
+                mod_held[(venue, module_id)] = mod_held.get((venue, module_id), Decimal("0")) + car
+            category = (
+                getattr(pos, "category", None)
+                or self._market_categories.get((venue, ticker))
+                or "uncategorized"
+            )
+            cat_held[(venue, category)] = cat_held.get((venue, category), Decimal("0")) + car
+
+        def _floor(bucket: dict, held: dict, kind: str) -> None:
+            for key, floor in held.items():
+                if floor > 0 and bucket.get(key, Decimal("0")) <= 0:
+                    bucket[key] = floor.quantize(Decimal("0.01"))
+                    logger.warning(
+                        "exposure_floor_applied",
+                        extra={"kind": kind, "venue": key[0], "key": key[1],
+                               "floor_usd": str(floor)},
+                    )
+
+        _floor(self._exposure_usd, ev_held, "event")
+        _floor(self._module_exposure_usd, mod_held, "module")
+        _floor(self._category_exposure_usd, cat_held, "category")
 
     def _maybe_refresh_exposure(self) -> None:
         """Refresh the exposure rollups if cache is older than TTL."""
@@ -2300,6 +2510,13 @@ class RiskManager:
         ev = getattr(market, "event_ticker", None)
         if ev:
             self._market_event_tickers[(venue_for_cat, fill.market_ticker)] = ev
+        # 2026-06-10: tag the in-memory position with its cap-bucket metadata
+        # so _apply_inmemory_exposure_floor re-arms the right (venue, event/
+        # module/category) keys even when the _market_* caches are cold.
+        (self._positions_offmode if _off_mode else self.positions).tag(
+            fill.market_ticker, venue=venue_for_cat, event_ticker=ev,
+            module_id=module_id, category=cat,
+        )
         # Bust the exposure cache so the next evaluate() refreshes
         # rollups from positions.list_positions(). Session-19 fix:
         # the prior implementation did `_exposure[event] += sign × notional`
@@ -2314,6 +2531,12 @@ class RiskManager:
         # an extra 5% × ($50/bankroll) of loss could slip through the
         # daily-loss kill switch in that window.
         self._bankroll_cache = None  # type: ignore[assignment]
+        # 2026-06-10: also bust the equity / cap-base caches so the
+        # per-event/module/category caps (now on risk_capital_base) and
+        # Kelly equity reflect the just-realised P&L immediately, not up
+        # to 60s late. Pairs with the _exposure_cache_ts bust above.
+        self._equity_cache = None  # type: ignore[assignment]
+        self._cap_base_cache = None  # type: ignore[assignment]
         # Tag the AS record with ticker so settle_adverse_realised() can
         # look up mid_5min_later. Backwards-compat: older record_fill
         # path didn't tag, those records are skipped on settle (logged

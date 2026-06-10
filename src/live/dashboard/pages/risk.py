@@ -69,13 +69,17 @@ def _page_risk(query: dict | None = None) -> str:
         per_event_pct = 0.05
         per_category_pct = 0.25
         per_module_pct = 0.20
-    # Audit-25: caps are pct × DYNAMIC EQUITY (matches engine /
-    # `RiskManager.dynamic_equity()`). Daily-loss cap stays on cash
-    # (`bankroll`) per audit-24 P7 — a sudden MTM drop shouldn't
-    # make the kill threshold un-trippable.
-    per_event_cap = equity * per_event_pct
-    per_category_cap = equity * per_category_pct
-    per_module_cap = equity * per_module_pct
+    # 2026-06-10 (cap-breach fix): caps are pct × RISK_CAPITAL_BASE =
+    # cash + cost-basis collateral, EXCLUDING unrealised P&L (matches the
+    # engine's RiskManager.risk_capital_base / the reconcile sweep). The
+    # unrealised term was dropped because a hold-to-settlement paper mark
+    # isn't redeployable wealth and a per-event cap must not be inflated by
+    # that event's own paper gain (the procyclical loop behind the live cap
+    # breaches). Daily-loss cap stays on cash per audit-24 P7.
+    cap_base = equity - unrealised
+    per_event_cap = cap_base * per_event_pct
+    per_category_cap = cap_base * per_category_pct
+    per_module_cap = cap_base * per_module_pct
 
     # Open exposure from list_positions — canonical source. Each open
     # position contributes |notional| (cost basis) to the per-event /
