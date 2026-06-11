@@ -352,8 +352,16 @@ class FLBResidualStrategy(Strategy):
         per_event_dollars = bankroll * self.per_event_cap_pct
         cap = int(per_event_dollars / float(self._AVG_FAVORITE_PRICE_FOR_CAPS))
         # Floor at 1 so degenerate small bankrolls don't deadlock at 0.
-        # Ceiling at a sane upper bound to catch a runaway bankroll_fn.
-        return max(1, min(cap, 500))
+        # Ceiling: ABSOLUTE backstop against a runaway/poisoned bankroll_fn.
+        # Audit-72 tightened 500 → 60: during the cap-breach incident every
+        # risk layer (per-event/module/category caps, Kelly, AND this cap)
+        # multiplied the SAME poisoned bankroll basis ($1000 fallback on a
+        # ~$300 account), so no layer was independent — 46-50-ct positions
+        # filled against a ~27-ct intent. 60 ≈ 2.5× the legitimate cap at
+        # the current bankroll; it only binds when the basis is inflated.
+        # OPERATOR: raise this constant deliberately as bankroll grows
+        # (~$50 of per-event headroom per +$1000 bankroll at 5%).
+        return max(1, min(cap, 60))
 
     def _aggregate_cap_contracts(self, venue: str = "kalshi") -> int:
         """Audit-24: bankroll-relative aggregate cap. Defense-in-depth
@@ -371,7 +379,11 @@ class FLBResidualStrategy(Strategy):
             module_dollars * self._AGGREGATE_CAP_HEADROOM
             / float(self._AVG_FAVORITE_PRICE_FOR_CAPS)
         )
-        return max(10, min(cap, 5000))
+        # Audit-72: absolute backstop tightened 5000 → 400 (same rationale
+        # as the per-ticker clamp — an absolute bound that does NOT scale
+        # with a possibly-poisoned bankroll basis; ~2.4× the legitimate
+        # aggregate at the current bankroll). OPERATOR: raise with bankroll.
+        return max(10, min(cap, 400))
 
     def domain_filter(self, market: Market) -> bool:
         # Skip Le 2026 opposite-bias categories for FLB-flavored signals.

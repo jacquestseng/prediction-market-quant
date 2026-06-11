@@ -1126,22 +1126,13 @@ class Runner:
         except Exception:
             logger.exception("calibrator_pm_inflator_seed_failed")
 
-        # Sanity-check the cap math before starting. If the per-event cap
-        # is too tight relative to plausible quote notionals (e.g.,
-        # bankroll set very low), every quote will risk-block at startup.
-        # Fail-fast with a clear message instead of silent risk-blocking
-        # for hours. The threshold (cap > $5) is chosen so a single
-        # contract at any legal price can fit.
-        per_event_cap = self.risk.per_event_cap()
+        # NOTE (audit-72): the per_event_cap sanity check that used to sit
+        # here was MOVED to after the cold-start balance seed below. With
+        # the fail-closed bankroll (balance unknown → $1, never the $1000
+        # default), checking caps BEFORE the synchronous balance fetch
+        # would spuriously refuse startup whenever the heartbeat tail is
+        # stale/poisoned — the seed is what makes the cap basis real.
         active_bankroll = self.settings.bankroll_for(self.settings.mode)
-        if per_event_cap < Decimal("5"):
-            raise SystemExit(
-                f"per_event_cap=${per_event_cap:.2f} is too tight for any quote "
-                f"to fit (bankroll=${active_bankroll:.2f} for mode={self.settings.mode}, "
-                f"per_event_cap_pct={self.settings.per_event_cap_pct:.4f}). "
-                f"Increase KALSHI_BANKROLL_USD_{self.settings.mode.upper()} (or "
-                f"KALSHI_BANKROLL_USD) or KALSHI_CAP_EVENT_PCT in .env."
-            )
 
         # Bankroll-vs-actual-balance sanity check. Audit-10.5: uses
         # mode-appropriate bankroll. Only meaningful for live/demo —
@@ -1184,6 +1175,16 @@ class Runner:
                             "cold_start_seed": True,
                         },
                     )
+                    # Audit-72: bust the bankroll/equity/cap-base TTL
+                    # caches — anything during init that touched
+                    # dynamic_bankroll() before this seed (strategy
+                    # bankroll_fn, exposure hydration) cached a value
+                    # computed off the PRE-seed heartbeat tail. The cap
+                    # sanity check below must read the just-seeded truth.
+                    # (Same idiom as record_fill's cache bust.)
+                    self.risk._bankroll_cache = None
+                    self.risk._equity_cache = None
+                    self.risk._cap_base_cache = None
                 except Exception:
                     logger.debug("cold_start_balance_seed_failed")
             # Audit-21 P5 / live-deployment H9: ratio check escalates
@@ -1215,6 +1216,32 @@ class Runner:
             raise
         except Exception:
             pass
+
+        # Sanity-check the cap math before starting. If the per-event cap
+        # is too tight relative to plausible quote notionals (e.g.,
+        # bankroll set very low), every quote will risk-block at startup.
+        # Fail-fast with a clear message instead of silent risk-blocking
+        # for hours. The threshold (cap > $5) is chosen so a single
+        # contract at any legal price can fit.
+        #
+        # Audit-72: moved here from BEFORE the balance fetch/seed above —
+        # with the fail-closed bankroll (balance unknown → $1, never the
+        # $1000 default) the cap basis is only meaningful after the
+        # synchronous cold-start seed has landed. If the seed itself
+        # failed (REST down at startup), this check correctly refuses to
+        # start a live runner that cannot know its own balance.
+        per_event_cap = self.risk.per_event_cap()
+        if per_event_cap < Decimal("5"):
+            raise SystemExit(
+                f"per_event_cap=${per_event_cap:.2f} is too tight for any quote "
+                f"to fit (bankroll=${active_bankroll:.2f} for mode={self.settings.mode}, "
+                f"per_event_cap_pct={self.settings.per_event_cap_pct:.4f}). "
+                f"If mode is live/demo this usually means the venue balance "
+                f"could not be fetched at startup (fail-closed) — check REST "
+                f"health. Otherwise increase "
+                f"KALSHI_BANKROLL_USD_{self.settings.mode.upper()} (or "
+                f"KALSHI_BANKROLL_USD) or KALSHI_CAP_EVENT_PCT in .env."
+            )
 
         # Audit-23.13: clean up orphaned paper-mode 'submitted' orders
         # from prior runner sessions. The paper sim's order queue is
@@ -5314,10 +5341,62 @@ class Runner:
             # independent — own modes, own caps, own balance. Surfacing
             # only Kalshi (the prior behaviour) hid PM funding state and
             # made cross-venue P&L attribution impossible.
+            #
+            # Audit-72 (cap-breach root cause): a FAILED Kalshi balance
+            # fetch is now recorded as None — NEVER as $0. The old
+            # `except: bal_k = Decimal("0")` wrote `kalshi_balance_usd: "0"`
+            # into the heartbeat, latest_live_balance_usd returned that 0
+            # verbatim, and dynamic_bankroll's `> 0` test silently swapped
+            # in the $1000 settings default — DOUBLING the cap basis on a
+            # ~$300 account. Every breach order (46-53 ct vs a ~27-ct cap)
+            # fired within ~2 min of a zero-balance heartbeat. Failure and
+            # "genuinely $0" must stay distinguishable all the way down:
+            # only the WRITER knows which one happened.
+            bal_k: Optional[Decimal] = None
             try:
                 bal_k = await self.client.get_balance()
-            except Exception:
-                bal_k = Decimal("0")
+            except Exception as exc:
+                logger.warning(
+                    "heartbeat_balance_fetch_failed",
+                    extra={
+                        "venue": "kalshi",
+                        "error": f"{type(exc).__name__}: {exc}",
+                    },
+                )
+                # One retry — transient REST hiccups (timeout under
+                # event-loop load, rate-limit burst) are the common case.
+                try:
+                    bal_k = await self.client.get_balance()
+                except Exception as exc2:
+                    logger.warning(
+                        "heartbeat_balance_fetch_failed_retry",
+                        extra={
+                            "venue": "kalshi",
+                            "error": f"{type(exc2).__name__}: {exc2}",
+                        },
+                    )
+            # Escalate after sustained blindness: 5 consecutive failed
+            # heartbeats (~5 min) means caps are running on the last-known
+            # balance — the operator should know before it goes stale.
+            if bal_k is None:
+                self._balance_fetch_fail_streak = (
+                    getattr(self, "_balance_fetch_fail_streak", 0) + 1
+                )
+                if self._balance_fetch_fail_streak == 5:
+                    try:
+                        from src.live import alerts as _alerts
+                        _alerts.critical(
+                            code="kalshi_balance_feed_blind",
+                            message=(
+                                "Kalshi balance fetch has failed 5 consecutive "
+                                "heartbeats — caps/Kelly are sizing on the "
+                                "last-known balance. Check REST health."
+                            ),
+                        )
+                    except Exception:
+                        pass
+            else:
+                self._balance_fetch_fail_streak = 0
             bal_p: Optional[Decimal] = None
             if self._pm_enabled and self.pm_client is not None:
                 try:
@@ -5329,7 +5408,8 @@ class Runner:
                 f"n_markets={len(self.ws.tickers)} n_open_orders={n_orders} "
                 f"books_60s={n_books} trades_60s={n_trades} sigs_60s={n_signals} "
                 f"fills_60s={n_fills} pnl={self._cum_pnl_usd:.2f} "
-                f"K=${bal_k:.2f} P=${(bal_p if bal_p is not None else 0):.2f}"
+                f"K={('$%.2f' % bal_k) if bal_k is not None else '?(fetch failed)'} "
+                f"P=${(bal_p if bal_p is not None else 0):.2f}"
             )
             print(line, flush=True)
             logger.info(
@@ -5342,7 +5422,7 @@ class Runner:
                     "n_signals_last_60s": n_signals,
                     "n_fills_last_60s": n_fills,
                     "pnl_usd": str(self._cum_pnl_usd),
-                    "kalshi_balance_usd": str(bal_k),
+                    "kalshi_balance_usd": (str(bal_k) if bal_k is not None else None),
                     "polymarket_balance_usd": (str(bal_p) if bal_p is not None else None),
                 },
             )
@@ -5350,7 +5430,15 @@ class Runner:
             # `balance_cents` is the COMBINED (K+P) total; per-venue is in
             # raw_json so dashboards can split. Schema kept stable for
             # back-compat with existing heartbeat readers.
-            combined_cents = int((bal_k + (bal_p or Decimal("0"))) * Decimal(100))
+            #
+            # Audit-72: when the Kalshi fetch failed, balance_cents is None
+            # so latest_live_balance_usd's `WHERE balance_cents IS NOT NULL`
+            # skips the row entirely and the cap basis keeps reading the
+            # most recent GOOD row. A failure row must never look like data.
+            combined_cents = (
+                int((bal_k + (bal_p or Decimal("0"))) * Decimal(100))
+                if bal_k is not None else None
+            )
             try:
                 # Audit-23.13: per-venue WS state in heartbeat raw_json
                 # so the dashboard can show distinct Kalshi/PM pills
@@ -5375,7 +5463,9 @@ class Runner:
                         "n_book_updates_last_60s": n_books,
                         "n_public_trades_last_60s": n_trades,
                         "n_signals_last_60s": n_signals,
-                        "kalshi_balance_usd": str(bal_k),
+                        "kalshi_balance_usd": (
+                            str(bal_k) if bal_k is not None else None
+                        ),
                         "polymarket_balance_usd": (
                             str(bal_p) if bal_p is not None else None
                         ),

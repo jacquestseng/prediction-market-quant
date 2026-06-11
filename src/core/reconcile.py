@@ -1122,19 +1122,22 @@ async def enforce_caps(client: KalshiClient) -> int:
     if _bal is not None:
         bankroll = _bal + total_collateral
     else:
-        # Cold-start fallback (no live balance): the static config number has
-        # no P&L baked in, so add cum realised; collateral is already implicit
-        # in that config base, so do NOT also add total_collateral here.
-        cum = Decimal("0")
-        try:
-            for p in list_positions(include_closed=True, mode_filter="live"):
-                if p.realised_pnl_usd is not None:
-                    cum += p.realised_pnl_usd
-                elif p.partial_realised_pnl_usd is not None:
-                    cum += p.partial_realised_pnl_usd
-        except Exception:
-            pass
-        bankroll = Decimal(str(s.bankroll_for("live"))) + cum
+        # Audit-72: balance UNKNOWN → SKIP this sweep cycle rather than
+        # act on the env-config default (the old fallback used
+        # bankroll_for("live") = $1000 — the same fail-OPEN class as the
+        # dynamic_bankroll cap-basis poisoning). A fantasy bankroll is
+        # wrong in BOTH directions here: inflated → the sweep silently
+        # tolerates real breaches; deflated → it cancels valid resting
+        # quotes (the audit-70 churn). The sweep re-runs in 5 minutes;
+        # post-audit-72 the balance feed records failures as NULL, so
+        # `None` means there is NO good heartbeat row at all — which the
+        # runner's cold-start seed makes effectively impossible while the
+        # bot is up.
+        logger.warning(
+            "enforce_caps_skipped_balance_unknown",
+            extra={"detail": "no live balance row — sweep deferred"},
+        )
+        return 0
     per_event_cap = (
         bankroll * Decimal(str(s.per_event_cap_pct))
     ).quantize(Decimal("0.01"))

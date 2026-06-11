@@ -2194,37 +2194,50 @@ def latest_live_balance_usd(
     if key is None:
         return None
     v = raw.get(key)
-    if v is None:
-        # Audit-24 P6: fallback — older heartbeats wrote balance_cents
-        # without raw_json keys. For Kalshi-only callers, look back
-        # through recent heartbeats to find one with the venue key
-        # populated. Bounded scan (10 rows) so we don't degrade on
-        # pathological cases.
+    primary: Optional[Decimal] = None
+    if v is not None:
         try:
-            with cursor() as c:
-                c.execute(
-                    "SELECT raw_json FROM heartbeats "
-                    "WHERE balance_cents IS NOT NULL "
-                    "ORDER BY id DESC LIMIT 10"
-                )
-                for r in c.fetchall():
+            primary = Decimal(str(v))
+        except Exception:
+            primary = None
+        # Audit-72: a negative primary value is garbage, not a balance —
+        # treat it as missing (fall to the lookback) rather than letting
+        # it poison the cap basis downstream. 0 IS a genuine balance.
+        if primary is not None and primary < 0:
+            primary = None
+    if primary is not None:
+        return primary
+    # Audit-24 P6: fallback — older heartbeats wrote balance_cents
+    # without raw_json keys (and post-audit-72, garbage values land
+    # here too). For Kalshi-only callers, look back through recent
+    # heartbeats to find one with a usable venue value. Bounded scan
+    # (10 rows) so we don't degrade on pathological cases.
+    try:
+        with cursor() as c:
+            c.execute(
+                "SELECT raw_json FROM heartbeats "
+                "WHERE balance_cents IS NOT NULL "
+                "ORDER BY id DESC LIMIT 10"
+            )
+            for r in c.fetchall():
+                try:
+                    raw_b = _json.loads(r["raw_json"] or "{}")
+                except Exception:
+                    continue
+                v_b = raw_b.get(key)
+                if v_b is not None:
                     try:
-                        raw_b = _json.loads(r["raw_json"] or "{}")
+                        d_b = Decimal(str(v_b))
                     except Exception:
                         continue
-                    v_b = raw_b.get(key)
-                    if v_b is not None:
-                        try:
-                            return Decimal(str(v_b))
-                        except Exception:
-                            continue
-        except Exception:
-            pass
-        return None
-    try:
-        return Decimal(str(v))
+                    # Audit-72: skip negative garbage in lookback —
+                    # a real balance is never < 0 (0 IS genuine).
+                    if d_b < 0:
+                        continue
+                    return d_b
     except Exception:
-        return None
+        pass
+    return None
 
 
 def alerts_recent(limit: int = 50) -> list[sqlite3.Row]:

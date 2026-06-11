@@ -953,13 +953,54 @@ class RiskManager:
                 # Realised P&L is already reflected IN venue cash
                 # (cash settled to the account), so we don't add it
                 # again. Just use the venue balance.
+                #
+                # Audit-72 (cap-breach ROOT CAUSE): the old else-branch
+                # here substituted settings.bankroll_usd ($1000 default)
+                # whenever the venue balance read None OR ZERO — a
+                # fail-OPEN fallback that DOUBLED the cap basis on a ~$300
+                # account every time a balance fetch failed (the heartbeat
+                # used to record failures as $0). risk_capital_base,
+                # dynamic_equity, every per-event/module/category cap, the
+                # FLB per-ticker contract cap, and Kelly sizing ALL key off
+                # this number, so one phantom $1000 inflated every risk
+                # layer simultaneously (46-53-ct orders passed a ~27-ct
+                # cap). Live money must fail CLOSED:
+                #   * balance known & > 0  → use it (and remember it);
+                #   * balance known & == 0 → $0 (the $1 floor below blocks
+                #     new risk — correct for an empty/fully-deployed
+                #     account);
+                #   * balance UNKNOWN      → last good value this process
+                #     saw, else $1 (no new risk until the feed recovers —
+                #     the heartbeat loop alerts CRITICAL after 5 straight
+                #     failures). NEVER an env-configured constant.
                 if live_bal is not None and live_bal > Decimal("0"):
                     v = live_bal.quantize(Decimal("0.01"))
+                    self._last_good_live_balance_usd = v
+                elif live_bal is not None:
+                    # Venue-confirmed $0 — fail closed via the $1 floor.
+                    v = live_bal.quantize(Decimal("0.01"))
                 else:
-                    # Cold-start fallback before first heartbeat lands —
-                    # use the global bankroll_usd default to avoid
-                    # caps degenerating to 0.
-                    v = self.settings.bankroll_usd.quantize(Decimal("0.01"))
+                    last_good = getattr(
+                        self, "_last_good_live_balance_usd", None
+                    )
+                    if last_good is not None:
+                        v = last_good
+                        logger.warning(
+                            "dynamic_bankroll_using_last_good_balance",
+                            extra={"last_good_usd": str(last_good)},
+                        )
+                    else:
+                        v = Decimal("1")
+                        logger.error(
+                            "dynamic_bankroll_balance_unknown_fail_closed",
+                            extra={
+                                "detail": (
+                                    "no venue balance available and no "
+                                    "last-good value — bankroll floored "
+                                    "to $1 (new risk blocked)"
+                                ),
+                            },
+                        )
             else:
                 # Legacy capped path
                 configured = configured_raw.quantize(Decimal("0.01"))
@@ -1224,10 +1265,29 @@ class RiskManager:
             live_bal = db.latest_live_balance_usd(venue=venue)
             if live_bal is not None and live_bal > Decimal("0"):
                 v = live_bal.quantize(Decimal("0.01"))
+                _lg = getattr(self, "_last_good_venue_balance_usd", None)
+                if _lg is None:
+                    _lg = {}
+                    self._last_good_venue_balance_usd = _lg
+                _lg[venue] = v
+            elif live_bal is not None:
+                # Venue-confirmed $0 — fail closed via the $1 floor below.
+                v = live_bal.quantize(Decimal("0.01"))
             else:
-                # Cold-start fallback before the venue's first balance
-                # heartbeat lands — avoid caps degenerating to 0.
-                v = self.settings.bankroll_usd.quantize(Decimal("0.01"))
+                # Audit-72: balance UNKNOWN → fail CLOSED (same class as
+                # the Kalshi dynamic_bankroll fix — the old $1000 default
+                # substitute was a fail-OPEN cap inflation). Last good
+                # value for THIS venue, else $1 (no new risk).
+                _lg = getattr(self, "_last_good_venue_balance_usd", None) or {}
+                last_good = _lg.get(venue)
+                if last_good is not None:
+                    v = last_good
+                else:
+                    v = Decimal("1")
+                    logger.error(
+                        "venue_bankroll_balance_unknown_fail_closed",
+                        extra={"venue": venue},
+                    )
         else:
             v = (self.settings.bankroll_for("paper") + cum_realised).quantize(
                 Decimal("0.01")

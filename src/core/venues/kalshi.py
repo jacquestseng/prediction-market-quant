@@ -481,13 +481,28 @@ class KalshiClient:
 
         Per research/kalshi_docs/specs/openapi.yaml: /portfolio/balance
         currently returns balance as integer cents on the legacy field.
-        We convert to dollars at the boundary."""
+        We convert to dollars at the boundary.
+
+        Audit-72: a response missing BOTH balance fields now RAISES
+        instead of silently returning $0. A fabricated $0 from a
+        malformed/empty 2xx body is indistinguishable from a genuinely
+        empty account downstream — and a phantom $0 was one of the two
+        silent zero-paths feeding the cap-basis poisoning behind the
+        recurring live cap breaches (the heartbeat recorded $0, then
+        dynamic_bankroll's `> 0` test swapped in the $1000 default,
+        DOUBLING every cap). Callers already handle exceptions; a true
+        $0 account still returns Decimal(0) from a well-formed body."""
         data = await self.get("/portfolio/balance")
         # The legacy field is `balance` in cents; the V2 dollar field
         # may also appear. Prefer the dollar field if present.
         if "balance_dollars" in data:
             return to_decimal(data["balance_dollars"])
-        return Decimal(int(data.get("balance", 0))) / Decimal(100)
+        if "balance" not in data:
+            raise ValueError(
+                "GET /portfolio/balance response has neither "
+                f"'balance_dollars' nor 'balance' (keys: {sorted(data)[:6]})"
+            )
+        return Decimal(int(data["balance"])) / Decimal(100)
 
     async def get_event(self, event_ticker: str) -> dict:
         """GET /events/{event_ticker}. Returns the raw event payload.
