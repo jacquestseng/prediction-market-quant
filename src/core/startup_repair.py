@@ -35,6 +35,7 @@ the correct world.
 from __future__ import annotations
 
 import logging
+import os
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Optional
@@ -49,6 +50,35 @@ from src.core.reconcile import (
 
 
 logger = logging.getLogger(__name__)
+
+
+def _drift_tolerance_contracts() -> int:
+    """Max per-ticker open-market position drift treated as benign rounding.
+
+    audit-71: A small (≤ this) magnitude drift on a ticker the bot ALREADY
+    holds a position on is the documented fractional-fill rounding artifact
+    (audit-69c). Kalshi reports FRACTIONAL fill counts (`count_fp` e.g. 3.30,
+    4.51, plus sub-0.5 maker-rebate credits that round to 0); the bot rounds
+    EACH fill to an int before summing, while Kalshi sums THEN rounds — an
+    off-by-≤1 that is immaterial to risk (≈ one contract, sub-$1) but, pre-fix,
+    HARD-BLOCKED startup via the open-market drift refusal (rc=86 +
+    STOP_FOR_USER.md). A sub-dollar rounding diff on an open market should not
+    keep the whole bot down. We now tolerate it (WARNING, non-blocking).
+
+    Still BLOCKS (operator must investigate) when:
+      * the bot is entirely FLAT on the ticker (b==0, k!=0) — that is NOT a
+        rounding artifact (rounding needs existing fills to round); it's a
+        genuinely missed position the bot is blind to (the KXWTI class), OR
+      * the magnitude exceeds the tolerance — a material multi-contract
+        divergence that rounding alone cannot explain.
+
+    Override with PMQ_STARTUP_DRIFT_TOLERANCE_CONTRACTS (default 1). Set to 0
+    to restore the strict pre-audit-71 "any open-market drift blocks" behaviour.
+    """
+    try:
+        return max(0, int(os.environ.get("PMQ_STARTUP_DRIFT_TOLERANCE_CONTRACTS", "1")))
+    except (ValueError, TypeError):
+        return 1
 
 
 async def _fetch_all_resting(client: KalshiClient) -> list[dict]:
@@ -167,6 +197,7 @@ async def run_startup_repair(
         "settlements_ingested": 0,   # audit-59
         "position_drift_rows": 0,
         "blocking_drift_rows": 0,    # audit-59: drift on still-OPEN markets
+        "tolerated_drift_rows": 0,   # audit-71: benign fractional-rounding drift
         "sample_drift": "",
     }
 
@@ -322,8 +353,10 @@ async def run_startup_repair(
         except Exception:
             settled_tickers = set()
         all_tickers = set(kalshi_pos) | set(bot_pos)
+        tol = _drift_tolerance_contracts()
         drift_rows: list[tuple[str, int, int]] = []
         blocking_rows: list[tuple[str, int, int]] = []
+        tolerated_rows: list[tuple[str, int, int]] = []
         for t in all_tickers:
             k = kalshi_pos.get(t, 0)
             b = bot_pos.get(t, 0)
@@ -331,19 +364,45 @@ async def run_startup_repair(
                 drift_rows.append((t, k, b))
                 if k != 0 and t not in settled_tickers:
                     # Kalshi still holds a position the bot disagrees on,
-                    # AND the bot has no settlement for it → genuine open
-                    # drift → block. (A settled ticker is the benign
-                    # REST-lag case above.)
-                    blocking_rows.append((t, k, b))
+                    # AND the bot has no settlement for it → candidate
+                    # open-market divergence. (A settled ticker is the
+                    # benign REST-lag case above.)
+                    #
+                    # audit-71: distinguish a genuinely-missed position from
+                    # the immaterial fractional-rounding off-by-≤1 (audit-69c).
+                    # Rounding requires existing fills to round, so a ticker
+                    # the bot is FLAT on (b==0) is never rounding — it's a
+                    # blind-spot missed position → always block. Otherwise a
+                    # within-tolerance magnitude diff on a held position is
+                    # benign rounding (WARNING, non-blocking); a larger diff
+                    # still blocks.
+                    bot_blind = b == 0
+                    if bot_blind or abs(k - b) > tol:
+                        blocking_rows.append((t, k, b))
+                    else:
+                        tolerated_rows.append((t, k, b))
         summary["position_drift_rows"] = len(drift_rows)
         summary["blocking_drift_rows"] = len(blocking_rows)
+        summary["tolerated_drift_rows"] = len(tolerated_rows)
         if drift_rows:
             sample = ", ".join(
                 f"{t}: K={k} bot={b}" for t, k, b in drift_rows[:3]
             )
             summary["sample_drift"] = sample
-        settled_only = drift_rows and not blocking_rows
-        if settled_only:
+        if tolerated_rows:
+            logger.warning(
+                "startup_repair_rounding_drift_tolerated",
+                extra={
+                    "n_tolerated": len(tolerated_rows),
+                    "tolerance_contracts": tol,
+                    "sample": ", ".join(
+                        f"{t}: K={k} bot={b}" for t, k, b in tolerated_rows[:3]
+                    ),
+                },
+            )
+        # settled or rounding-tolerated rows only (no genuine blocking drift)
+        nonblocking_only = drift_rows and not blocking_rows
+        if nonblocking_only and not tolerated_rows:
             logger.warning(
                 "startup_repair_settled_drift_nonblocking",
                 extra={

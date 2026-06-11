@@ -181,6 +181,19 @@ def test_polymarket_orders_unaffected_by_kalshi_status():
     )
 
 
+@pytest.fixture(autouse=True)
+def _isolate_stop_for_user(monkeypatch, tmp_path):
+    """Audit-71: `_diagnose()` short-circuits to the STOP_FOR_USER banner if
+    a real project-root STOP_FOR_USER.md exists — so these tests (which assert
+    the STOPPED / pause / normal branches) flake whenever the live operator is
+    actually halted. Point `state_writer.PROJECT_ROOT` at a clean tmp dir so
+    the stop-sentinel check is isolated from the working tree. `_diagnose`
+    reads PROJECT_ROOT at call-time; HEALTH_PATH/STATE_PATH were bound at
+    import, so this affects only the stop-file lookup."""
+    from src.live import state_writer
+    monkeypatch.setattr(state_writer, "PROJECT_ROOT", tmp_path)
+
+
 def _write_fresh_health(monkeypatch):
     """Audit-58 A3: _diagnose() now reports STOPPED first if the supervisor
     isn't heartbeating. These pause tests assume the bot IS running, so seed

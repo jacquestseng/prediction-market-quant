@@ -9,6 +9,38 @@ weekly report or backtest JSON that motivated the decision.
 
 ---
 
+## 2026-06-11 · audit-71 · startup-repair false-block fix + autostart cred fix
+
+Operator found the bot STOPPED and refusing to restart. Root cause: a
+1-contract fractional-rounding drift (audit-69c) on today's WNBA market was
+hard-blocking `startup_repair` (rc=86 / STOP_FOR_USER.md), and the forensic
+repair tool had nothing to fix (no missing fill — pure round-each-vs-round-sum
+off-by-one, ~$0.20).
+
+**Decisions:**
+1. **Tolerate rounding-scale open-market drift in `startup_repair`** (env
+   `PMQ_STARTUP_DRIFT_TOLERANCE_CONTRACTS`, default 1). Benign only when the
+   bot HOLDS a position (`b != 0`) and `abs(k-b) <= tol`; still BLOCKS on a
+   flat-bot missed position (`b == 0`) or a larger magnitude. Rationale: a
+   sub-dollar rounding diff must not wedge the whole live bot down, but a
+   genuinely-missed position (blind exposure) must still force investigation.
+2. **Fix the autostart credential gap.** The `pmq supervisor` scheduled task
+   launched the supervisor with NO credentials (logon tasks don't source the
+   interactive `$PROFILE` that loads `.env.master`). New self-sufficient
+   launcher `scripts/run-supervisor.ps1` + repointed `install-autostart.ps1`.
+   **ACTION FOR OPERATOR: run `scripts/install-autostart.ps1` in an ELEVATED
+   PowerShell once** (re-registering the `RunLevel Highest` task needs admin)
+   to adopt the launcher — until then autostart still uses the old cred-less
+   action.
+3. **Brought the bot up DETACHED** via `Start-Process` of the launcher (not a
+   foreground `pmq start`, which dies with its shell). Verified authenticated,
+   WS up on both venues, drift tolerated, STATE = All systems normal.
+
+Changes are on `main`, working tree only (not committed) — the running bot
+loaded them at process start. Recommend committing.
+
+---
+
 ## 2026-06-08 · audit-68 · de-risk FLB, park sports_model, fix PM classifier
 
 The audit-68 direction (leave the dashboard, work on the edge). Three calls:

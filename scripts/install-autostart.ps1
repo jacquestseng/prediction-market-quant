@@ -4,7 +4,7 @@
 # Usage:
 #   .\scripts\install-autostart.ps1
 #
-# Run interactively in PowerShell. Requires no admin rights — the task
+# Run interactively in PowerShell. Requires no admin rights - the task
 # is registered under the current user, runs at logon, with 3 retries
 # on failure (5-minute interval).
 
@@ -15,18 +15,29 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$ROOT = Split-Path -Parent $PSScriptRoot
-$PY   = Join-Path $ROOT "venv\Scripts\python.exe"
+$ROOT     = Split-Path -Parent $PSScriptRoot
+$PY       = Join-Path $ROOT "venv\Scripts\python.exe"
+$LAUNCHER = Join-Path $ROOT "scripts\run-supervisor.ps1"
 
 if (-not (Test-Path $PY)) {
-    Write-Error "python not found at $PY — set up the venv first."
+    Write-Error "python not found at $PY - set up the venv first."
     exit 1
 }
 
-# If a task with this name already exists, replace it (–Force).
+# If a task with this name already exists, replace it (-Force).
+#
+# Audit-71: the task runs the self-sufficient launcher (scripts\run-supervisor.ps1)
+# via powershell.exe rather than python.exe directly. A logon-triggered task does
+# NOT source the interactive $PROFILE, so it never gets the .env.master secrets
+# the supervisor needs to authenticate - the launcher loads them itself. The old
+# action ("python -m src.live.supervisor") silently started a credential-less
+# supervisor that could not authenticate (the bot would start then fail).
+# -NoProfile: the launcher self-loads .env.master, so it does NOT need the
+# interactive $PROFILE - and skipping it avoids any user-profile parse errors
+# derailing the credential-less scheduled-task launch.
 $Action  = New-ScheduledTaskAction `
-    -Execute $PY `
-    -Argument "-m src.live.supervisor" `
+    -Execute "powershell.exe" `
+    -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -NonInteractive -File `"$LAUNCHER`"" `
     -WorkingDirectory $ROOT
 
 $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME

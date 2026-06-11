@@ -671,6 +671,78 @@ def test_startup_repair_settled_drift_is_non_blocking():
     assert summary["ok"] is True, summary
 
 
+def test_startup_repair_fractional_rounding_drift_is_non_blocking():
+    """Audit-71: a ≤1-contract open-market drift on a ticker the bot ALREADY
+    holds a position on is the fractional-fill rounding artifact (audit-69c)
+    — Kalshi sums fractional count_fp then rounds (e.g. -13) while the bot
+    rounds each fill then sums (-12). It is immaterial (~$1) and must NOT
+    hard-block startup. The exact 2026-06-11 KXWNBAGAME scenario."""
+    import asyncio
+    from src.core.startup_repair import run_startup_repair
+
+    # Bot net_yes = -12 (a 12-contract NO/short FLB position).
+    _insert_fill_raw(
+        ticker="KXWNBAGAME-26JUN11LVPDX-PDX", module="flb_residual",
+        action="sell", side="yes", qty=12, fill_price="0.23",
+        ts="2026-06-11T04:15:00Z", trade_id="round-drift-1",
+    )
+    # Kalshi's authoritative position is -13 (sum-then-round of the
+    # fractional fills) → a 1-contract drift.
+    client = _FakeKalshiClient(
+        resting=[], fills=[],
+        positions=[{"ticker": "KXWNBAGAME-26JUN11LVPDX-PDX",
+                    "position_fp": "-13.00"}],
+        settlements=[],
+    )
+    summary = asyncio.run(run_startup_repair(client))
+    assert summary["position_drift_rows"] >= 1, summary
+    assert summary["tolerated_drift_rows"] >= 1, summary
+    assert summary["blocking_drift_rows"] == 0, summary
+    # NON-blocking → the supervisor will start the runner.
+    assert summary["ok"] is True, summary
+
+
+def test_startup_repair_material_drift_still_blocks():
+    """Audit-71: a drift LARGER than the rounding tolerance cannot be
+    explained by fractional rounding → still blocks (operator investigates
+    a possibly genuinely-missed fill)."""
+    import asyncio
+    from src.core.startup_repair import run_startup_repair
+
+    _insert_fill_raw(
+        ticker="KXMATERIAL-1", module="flb_residual",
+        action="sell", side="yes", qty=12, fill_price="0.23",
+        ts="2026-06-11T04:15:00Z", trade_id="material-drift-1",
+    )
+    # Kalshi shows -15 vs bot -12 → 3-contract diff, > tolerance(1).
+    client = _FakeKalshiClient(
+        resting=[], fills=[],
+        positions=[{"ticker": "KXMATERIAL-1", "position_fp": "-15.00"}],
+        settlements=[],
+    )
+    summary = asyncio.run(run_startup_repair(client))
+    assert summary["blocking_drift_rows"] >= 1, summary
+    assert summary["ok"] is False, summary
+
+
+def test_startup_repair_bot_flat_one_contract_still_blocks():
+    """Audit-71: even a 1-contract diff blocks when the bot is ENTIRELY FLAT
+    on the ticker (b==0). Rounding requires existing fills to round; a
+    position the bot has no fills for is a genuine blind-spot (KXWTI class),
+    not a rounding artifact."""
+    import asyncio
+    from src.core.startup_repair import run_startup_repair
+
+    client = _FakeKalshiClient(
+        resting=[], fills=[],
+        positions=[{"ticker": "KXBLIND-ONE-1", "position_fp": "1.00"}],
+        settlements=[],
+    )
+    summary = asyncio.run(run_startup_repair(client))
+    assert summary["blocking_drift_rows"] >= 1, summary
+    assert summary["ok"] is False, summary
+
+
 def _insert_fill_raw(
     *, ticker: str, module: str, action: str, side: str, qty: int,
     fill_price: str, ts: str, kalshi_order_id: str = "kal-x",
