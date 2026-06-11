@@ -9,6 +9,39 @@ weekly report or backtest JSON that motivated the decision.
 
 ---
 
+## 2026-06-11 · audit-72 · cap-breach TRUE root cause: balance-feed poisoning
+
+Operator caught two NEW live cap breaches (50 ct & 46 ct vs ~27-ct cap)
+after audits 69/70 — those fixed real but different (exposure-side) bugs;
+the basis-side leak survived. Root cause: failed Kalshi balance fetches
+were recorded as $0 heartbeats → `dynamic_bankroll`'s `> 0` test silently
+swapped in the $1000 env default → the cap basis DOUBLED ($540→$1120) →
+caps oscillated $27↔$56 with the good/poisoned heartbeat alternation.
+Proof: every breach order fired ≤2 min after a zero-balance heartbeat.
+
+**Decisions:**
+1. **Live bankroll fails CLOSED, never open.** Balance unknown → last-good
+   process value, else $1 floor (blocks new risk + CRITICAL alert after 5
+   straight failures). The $1000 cold-start substitute is GONE from every
+   live path (dynamic_bankroll, _dynamic_bankroll_for, enforce_caps).
+   Rationale: a sizing basis must never exceed what the venue last
+   confirmed; halting new risk is always cheaper than doubling caps.
+2. **Failure ≠ zero, everywhere.** Only the WRITER knows whether $0 is
+   real: get_balance raises on malformed bodies; the heartbeat writes
+   None on failure; a venue-confirmed $0 floors the bankroll to $1
+   (empty account = no new risk).
+3. **One basis-independent backstop.** FLB absolute contract clamps
+   tightened (60/ticker, 400 aggregate) since every other layer
+   multiplies the same bankroll number. Operator raises these
+   deliberately as bankroll grows.
+4. **Breach positions left to settle** (both 26JUN11 markets resolve in
+   hours; trimming costs > bounded residual tail on 0.88-0.90 favorites).
+
+1098 tests green (+10, incl. an end-to-end pin of the incident's exact
+poisoned-heartbeat shape). FLB backtest byte-identical (2644 / 0.9761).
+
+---
+
 ## 2026-06-11 · audit-71 · startup-repair false-block fix + autostart cred fix
 
 Operator found the bot STOPPED and refusing to restart. Root cause: a

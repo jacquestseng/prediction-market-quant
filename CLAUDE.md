@@ -490,6 +490,59 @@ load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
 
+- **audit-72 (2026-06-11)** — **Cap-breach TRUE root cause found + fixed:
+  balance-feed poisoning of the cap basis. 1098 tests (+10); FLB backtest
+  byte-identical (n=2644, hit 0.9761).** Operator caught two NEW live FLB
+  breaches (KXATPMATCH-26JUN11MEDBOO-BOO 50 ct/$44.78; KXTRUMPMENTIONB-26JUN11-250
+  46 ct/$38.64 vs a ~$27 per-event cap) — proving audits 69/70 fixed real but
+  DIFFERENT bugs (exposure-side), while the basis-side leak survived.
+  - **ROOT CAUSE (proven from the DB):** the heartbeat loop recorded a FAILED
+    Kalshi balance fetch as a REAL $0 (`except: bal_k = Decimal("0")` →
+    `kalshi_balance_usd: "0"`, balance_cents 7000 = PM's $70).
+    `latest_live_balance_usd` returned that 0 verbatim (its lookback fired only
+    on a MISSING key), and `dynamic_bankroll`'s `live_bal > 0` test silently
+    substituted **settings.bankroll_usd ($1000 default)** — fail-OPEN, DOUBLING
+    `risk_capital_base` (~$540 → ~$1120) → per-event cap ~$27 → ~$56. EVERY
+    risk layer (per-event/module/category caps, the FLB per-ticker contract
+    cap via bankroll_fn, Kelly) multiplies this ONE number — no layer was
+    independent. **Timeline proof:** each breach order fired ≤2 min after a
+    zero-balance heartbeat (21:54:52 hb→21:56:27 46-ct fill; 22:13:03→22:15:46
+    and 22:40:36→22:41:53 13-ct adds), while 25-26-ct orders were
+    rejected_cap minutes earlier on the honest basis — the cap oscillated with
+    the good/poisoned heartbeat alternation. ~6-30% of heartbeats had failing
+    fetches (reason silently swallowed; now logged).
+  - **FAIL-CLOSED FIX, layered** (each alone would have prevented it):
+    (1) `get_balance` raises on a malformed body — no fabricated $0 (the
+    second silent zero-path: `data.get("balance", 0)`); (2) heartbeat fetch
+    failure → None + one retry + WARNING w/ exception + CRITICAL alert after 5
+    consecutive failures; `balance_cents` NULL so failure rows are invisible
+    to balance reads; (3) `latest_live_balance_usd` treats negative garbage as
+    missing (primary falls to lookback, lookback skips it; 0 stays genuine);
+    (4) `dynamic_bankroll` + `_dynamic_bankroll_for` (PM): balance unknown →
+    **last-good process value, else $1 floor (new risk blocked) — NEVER the
+    env default**; venue-confirmed $0 → $1 floor (empty account = no new
+    risk); (5) `enforce_caps` sweep SKIPS the cycle on unknown balance (a
+    fantasy bankroll is wrong in both directions: inflated tolerates breaches,
+    deflated cancel-churns); (6) startup: per_event_cap sanity check MOVED
+    after the cold-start balance seed + bankroll/equity/cap-base caches busted
+    post-seed (anything in init that warmed them pre-seed cached fantasy);
+    (7) **FLB absolute clamps tightened 500→60/ticker, 5000→400 aggregate** —
+    the only basis-INDEPENDENT contract bound (binds only on a runaway basis;
+    operator raises deliberately with bankroll growth).
+  - **Cleared-up confusions:** the "per-ticker cap 12" in older docs is the
+    pre-audit-24 static fallback — the real cap is bankroll-derived (and was
+    therefore poisoned too, computing ~66). `risk_blocks` empty since 06-09 is
+    BY DESIGN (the runner sizer pre-gate intercepts + persists rejected_cap
+    ORDER rows; risk_blocks only gets execution-level rejections).
+  - +10 regression tests (`tests/test_audit_72_cap_basis.py`) incl. an
+    end-to-end pin: the incident's exact poisoned-heartbeat shape must never
+    inflate `per_event_cap`, and the real 46-ct/$38.64 breach order must not
+    fit under it.
+  - **The two breach positions were left to settle** (both 26JUN11 markets
+    resolve within hours; crossing the spread to trim costs more than the
+    bounded residual tail on ~0.88-0.90 favorites). The bot was DOWN during
+    the fix window (no new risk).
+
 - **audit-71 (2026-06-11)** — **Startup-repair false-block fix (bot was DOWN)
   + autostart credential-bootstrap fix. 1088 tests (+3); FLB backtest +
   strategy logic byte-identical; bot brought back up DETACHED.** The operator
