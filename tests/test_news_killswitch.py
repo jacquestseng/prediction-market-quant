@@ -226,3 +226,85 @@ def test_seen_titles_dedup_on_repeat():
         assert "Trump indicted|https://x/a" in ks._seen_titles
 
     asyncio.new_event_loop().run_until_complete(run())
+
+
+# ---- audit-76: 0-cancel matches must NOT push (only real cancels alert) ----
+
+class _FakeResp:
+    text = "<rss></rss>"  # _parse_rss is monkeypatched, content irrelevant
+
+    def raise_for_status(self):
+        pass
+
+
+class _FakeHttpx:
+    def __init__(self, *a, **k):
+        pass
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+    async def get(self, url):
+        return _FakeResp()
+
+
+def _drive_poll(monkeypatch, *, orders):
+    """Run one poll with a headline that matches ticker 'X'; the client's
+    /portfolio/orders returns `orders` (drives n_cancel). Returns
+    (critical_codes, warn_codes)."""
+    from src.live import news_killswitch as nk
+
+    monkeypatch.setattr(nk.httpx, "AsyncClient", _FakeHttpx)
+    monkeypatch.setattr(
+        nk, "_parse_rss",
+        lambda xml: [nk._Headline(title="any headline", link="http://x/1")],
+    )
+    # Force the match deterministically — this test is about the ALERT GATING
+    # (n_cancel>0 → critical, 0 → no push), not the keyword matcher (covered by
+    # its own tests). Avoids order-dependence on the stopword tables / persisted
+    # pause file.
+    monkeypatch.setattr(nk, "_matches", lambda *a, **k: ["X"])
+    monkeypatch.setattr(nk.NewsKillswitch, "_save_pause_state", lambda self: None)
+    crit, warned = [], []
+    monkeypatch.setattr(nk.alerts, "critical",
+                        lambda code, msg=None, **kw: crit.append(code))
+    monkeypatch.setattr(nk.alerts, "warn",
+                        lambda code, msg=None, **kw: warned.append(code))
+
+    class _Client:
+        async def get(self, *a, **k):
+            return {"orders": orders}
+
+        async def batch_cancel_orders(self, ids):
+            return {"cancelled": len(ids)}
+
+    ks = nk.NewsKillswitch(
+        client=_Client(),  # type: ignore[arg-type]
+        watches_provider=lambda: [
+            nk._MarketWatch(market_ticker="X", title="trump indicted court",
+                            keywords=("trump", "indicted", "court")),
+        ],
+        feeds=("http://fake",),
+    )
+    asyncio.new_event_loop().run_until_complete(ks._poll_once())
+    return crit, warned
+
+
+def test_news_zero_cancel_match_does_not_push(monkeypatch):
+    """A match on a market we hold NO orders on (cancel=0) must NOT emit a
+    warn/critical alert (it pushed ~1/5min before — 8000+ no-op fires)."""
+    crit, warned = _drive_poll(monkeypatch, orders=[])
+    assert "news_killswitch_fired" not in crit
+    assert "news_killswitch_fired" not in warned, (
+        f"0-cancel news match must not alert/push, got warned={warned}")
+
+
+def test_news_real_cancel_fires_critical(monkeypatch):
+    """When the killswitch actually cancels a resting order, it IS a real
+    protective event → CRITICAL push (bypasses throttle)."""
+    crit, warned = _drive_poll(monkeypatch, orders=[{"order_id": "o1"}])
+    assert "news_killswitch_fired" in crit, (
+        f"a real cancel must fire CRITICAL, got crit={crit} warned={warned}")

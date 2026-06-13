@@ -435,20 +435,33 @@ class NewsKillswitch:
                     # operator. Zero-cancel matches (defensive pause
                     # without active exposure) stay WARN to avoid
                     # noise during the news-aggregator background.
-                    last_alert = self._last_alert_ts.get(ticker, 0.0)
-                    if now_mono - last_alert >= PER_MARKET_ALERT_COOLDOWN_SECONDS:
-                        self._last_alert_ts[ticker] = now_mono
-                        state_dirty = True
-                        _emit = (
-                            alerts.critical if n_cancel > 0
-                            else alerts.warn
-                        )
-                        _emit(
-                            "news_killswitch_fired",
-                            f"News '{h.title[:80]}' matched market {ticker}; "
-                            f"cancelled {n_cancel} orders, paused {RE_QUOTE_PAUSE_SECONDS}s",
-                            ticker=ticker, headline=h.title, link=h.link,
-                            n_cancel=n_cancel,
+                    if n_cancel > 0:
+                        # REAL protective action: resting orders were pulled
+                        # mid-thesis on a news match. CRITICAL (bypasses throttle)
+                        # so every actual cancel reaches you — these are rare and
+                        # worth a push. Still cooldown-gated per ticker.
+                        last_alert = self._last_alert_ts.get(ticker, 0.0)
+                        if now_mono - last_alert >= PER_MARKET_ALERT_COOLDOWN_SECONDS:
+                            self._last_alert_ts[ticker] = now_mono
+                            state_dirty = True
+                            alerts.critical(
+                                "news_killswitch_fired",
+                                f"News '{h.title[:80]}' CANCELLED {n_cancel} "
+                                f"order(s) on {ticker}; paused "
+                                f"{RE_QUOTE_PAUSE_SECONDS}s",
+                                ticker=ticker, headline=h.title, link=h.link,
+                                n_cancel=n_cancel,
+                            )
+                    else:
+                        # audit-76: a 0-cancel match is a market we hold NO orders
+                        # on — the 60s defensive pause above still applied, but
+                        # there is nothing to notify. DEBUG-log only (was
+                        # alerts.warn, which PUSHED ~1/5min: 8000+ no-op fires of
+                        # pure phone + alerts-table noise that drowned real
+                        # CRITICALs). The protective pause is unchanged.
+                        logger.debug(
+                            "news_killswitch_pause_no_orders ticker=%s headline=%s",
+                            ticker, h.title[:80],
                         )
                     n_actions += 1
                 # Audit-37: persist pause state to disk so a runner
