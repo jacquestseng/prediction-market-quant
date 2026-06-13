@@ -25,13 +25,19 @@ param(
 $ErrorActionPreference = "Stop"
 
 $ROOT  = Split-Path -Parent $PSScriptRoot
-$PY    = Join-Path $ROOT "venv\Scripts\python.exe"
+# audit-76: use pythonw.exe (WINDOWLESS) so the 5-min scheduled run does NOT pop
+# a console window each time — the "a terminal opens and immediately closes"
+# the operator saw. The probe is stdlib-only and writes no required console
+# output (it ntfy-pushes / logs to stderr), so a windowless interpreter is fine.
+$PY    = Join-Path $ROOT "venv\Scripts\pythonw.exe"
 $PROBE = Join-Path $ROOT "scripts\health_probe.py"
 
-# Fall back to the system python if the project venv isn't present (the probe
-# is stdlib-only, so any Python 3 works — important on a second device).
+# Fall back to console python, then system python, if pythonw/venv isn't present
+# (the probe is stdlib-only, so any Python 3 works — important on a second device).
+if (-not (Test-Path $PY)) { $PY = Join-Path $ROOT "venv\Scripts\python.exe" }
 if (-not (Test-Path $PY)) {
-    $sys = (Get-Command python -ErrorAction SilentlyContinue).Source
+    $sys = (Get-Command pythonw -ErrorAction SilentlyContinue).Source
+    if (-not $sys) { $sys = (Get-Command python -ErrorAction SilentlyContinue).Source }
     if ($sys) { $PY = $sys } else { Write-Error "No python found (venv or PATH)."; exit 1 }
 }
 if (-not (Test-Path $PROBE)) { Write-Error "Probe not found at $PROBE"; exit 1 }

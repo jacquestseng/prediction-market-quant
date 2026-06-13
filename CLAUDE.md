@@ -581,6 +581,20 @@ load-bearing for any LIP-related work).
     redundant with the JS soft-refresh poll (in-place swaps every POLL_MS +
     self-heal reload after 5 fetch failures). The meta-refresh also reloaded
     mid-client-nav, which is the most likely "switches tab" trigger.
+  - **Terminal-flash (operator: "a terminal opens and immediately closes")
+    ROOT-CAUSED + fixed:** the `pmq health probe` scheduled task ran
+    `python.exe` (a CONSOLE app) every 5 min interactively → Windows popped a
+    console window for ~1s each run. Switched the task to `venv\Scripts\
+    pythonw.exe` (windowless; probe is stdlib-only, no required console output);
+    `install-health-probe.ps1` now prefers pythonw (fallback python/system).
+    Re-registered; verified the action executable is pythonw.
+  - **Operational soundness sweep (post order-fix):** order path verified sound —
+    7d live FLB statuses: rejected_cap 61% (cap correctly binding + 30s re-quote
+    churn, NOT a bug), rejected_post_only 18% (the now-fixed class, dropping),
+    filled 7%, 0 zombie orders (no stale submitted w/o kalshi_order_id), reconcile
+    drift=0, killcheck 0/3, no error/exception spam in the runner log. The
+    post-only-cross was the ONE real order defect; everything else is the design
+    working.
   - **Dashboard fixes (operator: "graphs wrong with deposits + flash/revert"):**
     Verified the chart DATA is correct (equity curve is fills-based / deposit-
     immune; KPIs reconcile; server returns the right tab per route; charts are
