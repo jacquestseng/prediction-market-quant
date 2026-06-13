@@ -495,6 +495,27 @@ load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
 
+- **audit-76 (2026-06-13)** — **Unattended-ops setup: autostart enabled +
+  health-probe fixed/installed + ntfy alerting wired. Ops-only; no strategy/
+  money-path change.**
+  - Operator ran `install-autostart.ps1` (task `pmq supervisor` now Ready/enabled
+    — unattended restart after reboot/crash).
+  - **Fixed two bugs in `scripts/install-health-probe.ps1`** that made it
+    un-runnable: (1) a PowerShell nested-quote parser error on the "Test it now"
+    hint line (extracted the `$testHint` subexpression); (2) `-RepetitionDuration
+    ([TimeSpan]::MaxValue)` → `P99999999DT...` which Task Scheduler rejects as
+    out-of-range → now `New-TimeSpan -Days 3650` (10y ≈ indefinite). Task
+    `pmq health probe` now registers Ready (runs `health_probe.py` every 5 min).
+  - **Wired ntfy alerting (was unconfigured everywhere).** `health_probe.py`
+    reads the topic from `os.environ` only, and the scheduled task runs
+    `python.exe` directly (no `$PROFILE`, so it never loads `.env.master`) — so a
+    topic in `.env.master` alone wouldn't reach it. Added `NTFY_TOPIC_CRITICAL`/
+    `NTFY_TOPIC` to `.env.master` (the bot's own run-supervisor-launched alerts)
+    AND baked `--topic` into the probe task args (env-independent). Verified: probe
+    runs `OK - heartbeat fresh` against the live bot; a test push was accepted by
+    ntfy.sh. **Operator's one remaining manual step: install the ntfy app + subscribe
+    to the topic** (printed at setup time; also in `.env.master`).
+
 - **audit-75 (2026-06-13)** — **FLB sports game-start cutoff hardened (fail-CLOSED
   category fallback) + drawdown measurement-artifact corrected. FLB backtest
   byte-identical (n_markets=2644, hit 0.9785); 1109 tests (+8); committed `main`.**

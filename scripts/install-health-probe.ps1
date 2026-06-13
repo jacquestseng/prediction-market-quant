@@ -44,9 +44,11 @@ $Action = New-ScheduledTaskAction -Execute $PY -Argument ($argList -join " ") -W
 
 # Every 5 minutes, indefinitely, starting at the next logon.
 $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+# NOTE: [TimeSpan]::MaxValue → P99999999DT... which Task Scheduler rejects as
+# out-of-range. Use a long finite duration (10y) = effectively indefinite.
 $Trigger.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date) `
     -RepetitionInterval (New-TimeSpan -Minutes 5) `
-    -RepetitionDuration ([TimeSpan]::MaxValue)).Repetition
+    -RepetitionDuration (New-TimeSpan -Days 3650)).Repetition
 
 $Settings = New-ScheduledTaskSettingsSet `
     -StartWhenAvailable `
@@ -67,5 +69,6 @@ Register-ScheduledTask `
 
 Write-Host "Registered '$TaskName' — runs every 5 min." -ForegroundColor Green
 Write-Host "Probe target: $(if ($HealthPath) { $HealthPath } else { Join-Path $ROOT 'health.json' })"
-Write-Host "Test it now:  & `"$PY`" `"$PROBE`" $(if ($HealthPath) { "--health `"$HealthPath`"" })"
+$testHint = if ($HealthPath) { "--health `"$HealthPath`"" } else { "" }
+Write-Host "Test it now:  & `"$PY`" `"$PROBE`" $testHint"
 Write-Host "Remove it:    Unregister-ScheduledTask -TaskName '$TaskName' -Confirm:`$false"
