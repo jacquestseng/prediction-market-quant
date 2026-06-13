@@ -103,8 +103,22 @@ def _page_now(query: dict | None = None) -> str:
 
     label_prefix = "Live" if is_live else "Paper"
     today_sub = "real-money" if is_live else "settled fills only"
+    # audit-76: lifetime realised P&L anchors the WINDOWED cards. Today/WTD/MTD
+    # were being read as total profit (e.g. MTD +$53 while lifetime is ~$0 —
+    # the operator "broke even then deposited $160"). A deposit is NOT P&L (it
+    # raises cash/equity, shown in those cards); this is the true settled-fill
+    # trading result so the windowed positives can't masquerade as total gains.
+    try:
+        lifetime_pnl = sum(
+            float(r.get("realized_pnl_dollars") or 0.0)
+            for r in _daily_pnl_rows_filtered(mode=flt_mode)
+        )
+    except Exception:
+        lifetime_pnl = 0.0
     active_pnl_row = (
-        _pnl_card(f"{label_prefix} · Today", today_pnl_active, sub=today_sub)
+        _pnl_card(f"{label_prefix} · Total", lifetime_pnl,
+                  sub="lifetime realised · deposits NOT counted")
+        + _pnl_card(f"{label_prefix} · Today", today_pnl_active, sub=today_sub)
         + _pnl_card(f"{label_prefix} · WTD", wtd_active, sub="week-to-date")
         + _pnl_card(f"{label_prefix} · MTD", mtd_active, sub="month-to-date")
     )
@@ -901,8 +915,10 @@ def _page_now(query: dict | None = None) -> str:
     for mid in _active_mids:
         mtoday = today_pnl_by_mod.get(mid, 0.0)
         m = _per_module_metrics(mid, days=14, mode=flt_mode)
+        # audit-76: keep the cumulative series for the 14d total below, but the
+        # tiny inline sparkline was removed (operator request — low-info noise
+        # on the flb_residual/module cards; the 14d $ figure already shows it).
         pnl_series = _module_pnl_series(mid, mode=flt_mode)
-        spark = _spark_html(pnl_series)
         # Audit-23.7: 14d realized $P&L is the operator's at-a-glance
         # profitability signal that doesn't depend on Sortino sample size.
         # _module_pnl_series returns a CUMULATIVE list of floats, so the
@@ -997,10 +1013,8 @@ def _page_now(query: dict | None = None) -> str:
             f'<div class="font-medium mono text-sm">{html.escape(mid)}</div>'
             f'<div class="kpi-value text-base {tone}">${mtoday:+.2f}</div>'
             f'</div>'
-            f'<div class="flex items-center justify-between">'
             f'{metric_line}'
-            f'<div>{spark}</div>'
-            f'</div></div>'
+            f'</div>'
         )
     modules_html = (
         '<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 mb-2">'

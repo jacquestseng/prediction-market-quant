@@ -906,7 +906,23 @@ def _mode_toggle_html(active_path: str = "", active_mode: str = "") -> str:
     the active class because it replaced the toggle HTML without it,
     and the filter-persistence script doesn't re-fire per swap.
     Now the active state survives every refresh.
+
+    audit-76: MODE-INDEPENDENT tabs render the SAME data for paper & live —
+    Markets (order books / mids, filtered by VENUE not mode), Ops (global
+    system health / alerts / logs), and trace. A paper/live toggle there did
+    nothing but mislead the operator into thinking the view was mode-scoped.
+    Render an inert placeholder so its absence is intentional, not a bug.
     """
+    _p = (active_path or "").rstrip("/")
+    _MODE_INDEPENDENT = ("/markets", "/ops", "/system", "/alerts", "/logs",
+                         "/trace")
+    if any(_p == mp or _p.startswith(mp + "/") for mp in _MODE_INDEPENDENT):
+        return (
+            '<span class="mode-toggle-disabled" title="This view is identical '
+            'for paper and live — the mode filter does not apply here.">'
+            '<span class="mode-toggle-btn-disabled">paper · live</span>'
+            '</span>'
+        )
     m = (active_mode or "").lower()
     if m not in ("paper", "live", "demo"):
         try:

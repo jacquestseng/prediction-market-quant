@@ -560,6 +560,22 @@ load-bearing for any LIP-related work).
     were the audit-56 false-trip bug, since fixed) → unproven by a real −10% day
     but correct insurance; its notification IS worth pushing (rare, high-signal),
     and now won't be lost in drift noise.
+  - **Dashboard fixes (operator: "graphs wrong with deposits + flash/revert"):**
+    Verified the chart DATA is correct (equity curve is fills-based / deposit-
+    immune; KPIs reconcile; server returns the right tab per route; charts are
+    SVG, no NaN). Real issues fixed: (1) **misleading P&L** — Pulse showed only
+    WINDOWED Today/WTD/MTD (e.g. MTD +$53) with NO lifetime figure, read as total
+    profit while LIFETIME live realised is ~breakeven (−$5.29; operator "broke
+    even then deposited $160"). Added a **"Total" lifetime-realised card**
+    (deposits explicitly NOT counted) anchoring the windowed ones. (2) **Removed
+    the per-module mini P&L sparkline** on the Pulse module cards (low-info; the
+    14d-$ is already shown). (3) **Mode toggle hidden on MODE-INDEPENDENT tabs**
+    (Markets = venue-filtered book/mids; Ops = global system/alerts/logs; trace)
+    — it did nothing there but implied the view was mode-scoped; now an inert
+    "paper · live" placeholder. (4) **Nav flash** — the client nav fell back to a
+    full-page reload (white flash) on any fetch failure; now retries once first
+    (kills transient-contention flashes). Dashboard smoke (30 routes) + full
+    suite green.
   - **Deposit/cap re-verification (operator added funds):** caps confirmed = exact
     5/15/25% of the LIVE venue balance, recomputed in real time, no breaches;
     balance feed healthy (Kalshi/PM tracked separately). Caught live evidence the
