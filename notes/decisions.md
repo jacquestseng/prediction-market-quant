@@ -9,6 +9,40 @@ weekly report or backtest JSON that motivated the decision.
 
 ---
 
+## 2026-06-13 · audit-74 · FLB drawdown is benign; no entry-path change; deep-project-audit workflow removed
+
+**Operator observation:** FLB rarely buys the local low, and odds don't
+steadily converge to the favorite (lots of intra-event volatility) — is this
+correct/accounted for, and is adverse selection trackable/solvable?
+
+**Finding (measured on `price_history`, 63 recent live FLB fills):** the
+drawdown is EXPECTED and benign. FLB is a maker, hold-to-settlement capture of
+the static favorite-longshot mispricing — not a convergence trade — so realised
+P&L = settlement − entry − fees and the intra-trade path is mark-to-market
+noise. 72% of sports fills (44% politics) cheapen after entry; max DD mean
+−4.8¢/median −1.5¢ (sports). The one path-cost that matters, adverse selection,
+is currently ABSENT: +5-min post-fill drift is POSITIVE (sports +0.45¢, politics
++1.06¢) — healthy-maker signature, not toxic fills. Already tracked
+(`AdverseSelectionTracker` rolling 50-fill, widens spread per P1) and the
+settlement CLV is the long-horizon truth metric. Drawdowns don't trip
+caps/kill-switch (audit-70 cash basis).
+
+**Decision 1 — NO change to the live FLB entry path.** Data shows no toxicity
+to fix; FLB is the proven alpha (Section J). A sports game-start entry cutoff
+(à la sports_model audit-67-f5) would trim the heavy-tailed sports DD variance
+but is held as an evidence-gated future change, not done on a hunch.
+
+**Decision 2 — REMOVED the `deep-project-audit` workflow** (`.claude/workflows/
+deep-project-audit.js`). 8-auditor fan-out + adversarial verify reliably fails
+to finish within budget at this project's size; targeted manual audits complete
+for a fraction of the tokens. Recoverable from git.
+
+**Also:** trade-correctness check CLEAN (only flb_residual live; all post-
+denylist fills on allowlisted series; 0 active leaks); CLAUDE.md changelog
+trimmed −830 lines; ~21 MB stale logs reclaimed. 1103 tests green.
+
+---
+
 ## 2026-06-13 · audit-73b · cap sizing reviewed → NO CHANGE; forward Sharpe surfaced; db-compact
 
 **Cap decision (operator asked "optimize caps now"): DO NOTHING — deliberate.**
