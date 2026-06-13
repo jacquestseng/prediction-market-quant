@@ -115,9 +115,25 @@ def _page_now(query: dict | None = None) -> str:
         )
     except Exception:
         lifetime_pnl = 0.0
+    # audit-76: the "Total" card shows realised + UNREALISED, because that is the
+    # number that reconciles with equity − deposits. Realised ALONE (e.g. −$5.29)
+    # read as a loss while equity sat ABOVE deposits — the gap is open positions'
+    # unrealised gain (e.g. +$5.76), which settles into realised over time.
+    # (_dash_list_positions is memoized, so this shares the equity-card
+    # computation below — no extra DB cost.)
+    try:
+        from src.core.positions import consolidated_view as _cv_total
+        _open_for_total = _cv_total(_dash_list_positions(
+            include_closed=False, mode_filter=flt_mode))
+        unreal_for_total = sum(
+            (float(p.unrealised_pnl_usd or 0) for p in _open_for_total), 0.0)
+    except Exception:
+        unreal_for_total = 0.0
+    total_pnl = lifetime_pnl + unreal_for_total
     active_pnl_row = (
-        _pnl_card(f"{label_prefix} · Total", lifetime_pnl,
-                  sub="lifetime realised · deposits NOT counted")
+        _pnl_card(f"{label_prefix} · Total P&L", total_pnl,
+                  sub=(f"realised ${lifetime_pnl:+,.2f} + open "
+                       f"${unreal_for_total:+,.2f} · = equity − deposits"))
         + _pnl_card(f"{label_prefix} · Today", today_pnl_active, sub=today_sub)
         + _pnl_card(f"{label_prefix} · WTD", wtd_active, sub="week-to-date")
         + _pnl_card(f"{label_prefix} · MTD", mtd_active, sub="month-to-date")
