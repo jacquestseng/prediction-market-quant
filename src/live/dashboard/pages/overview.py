@@ -1210,7 +1210,7 @@ def _page_now(query: dict | None = None) -> str:
     # users were noticing mid/MTM lag of "up to 10s" which when combined
     # with the 15s mid-persist cadence gave ~25s total lag.
     # Audit-23.18 F17: active_path swapped /now → /overview (canonical).
-    return _layout("Pulse", body, active_path="/overview",
+    return _layout("Overview", body, active_path="/overview",
                    refresh_seconds=5, active_mode=flt_mode or "")
 
 

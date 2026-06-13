@@ -79,23 +79,16 @@ def _premise_section() -> str:
     </div>
     """
 
-    leagues = rep.get("per_league") or []
-    lg_rows = [[
-        f'<span class="mono">{html.escape(str(l.get("league","")))}</span>',
-        str(l.get("n", 0)),
-        (f'{l["brier_fair"]:.4f}' if isinstance(l.get("brier_fair"), (int, float)) else "—"),
-        (f'{l["brier_mid"]:.4f}' if isinstance(l.get("brier_mid"), (int, float)) else "—"),
-        (f'{l["fair_better_pct"]:.0f}%' if isinstance(l.get("fair_better_pct"), (int, float)) else "—"),
-    ] for l in leagues]
-    lg_table = (_table(lg_rows, ["league", "n", "brier fair", "brier mid", "fair better"], num_cols={1, 2, 3, 4})
-                if lg_rows else '<div class="empty"><div class="empty-title">No settled sports games yet</div>premise accrues as sharp-anchored markets settle. Read this BEFORE trusting CLV.</div>')
-
+    # audit-76: removed the "By league" table (operator: not useful) — it only
+    # ever had ≤2 leagues (sports_model is paper + parked with few settled games),
+    # so it was a weak, near-empty divider. The headline verdict + Brier KPIs
+    # carry the premise read.
     note = (
         '<div class="chart-hint">Read the premise FIRST: if the de-vigged sharp '
         'consensus does not beat the market mid on Brier, the sports_model edge is '
         'not there — no amount of CLV rescues a wrong premise. sports_model is PAPER.</div>'
     )
-    return kpis + note + '<div class="section-title">By league</div>' + lg_table
+    return kpis + note
 
 
 def _pnl_span(v: float, *, money: bool = False, per_ct: bool = False) -> str:

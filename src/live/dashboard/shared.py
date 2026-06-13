@@ -748,16 +748,20 @@ details.collapse-section > summary:hover { color: var(--fg-0); }
 # Old routes stay live as drilldowns / bookmark aliases (router) but
 # leave the top nav. Grouped: MONITOR (capital + edge + safety) | OPERATE
 # (what's running + flow + universe + process).
+# audit-76 (operator naming review): Pulse→Overview (clearer + matches the
+# /overview route + the operator's mental model), Flow→Activity (fills + the
+# why-not funnel = the bot's order activity), Ops→Operations (no abbreviation).
+# Routes unchanged (bookmarks/aliases still work).
 _NAV_ITEMS = [
-    ("/overview", "Pulse", "monitor"),       # command center + GO/WATCH/STOP
+    ("/overview", "Overview", "monitor"),    # command center + GO/WATCH/STOP
     ("/positions", "Positions", "monitor"),
     ("/edge", "Edge", "monitor"),            # MERGED: performance+analyze+edge
     ("/risk", "Risk", "monitor"),
     ("/venues", "Venues", "monitor"),
-    ("/flow", "Flow", "operate"),            # MERGED: fills+funnel
+    ("/flow", "Activity", "operate"),        # MERGED: fills+funnel
     ("/markets", "Markets", "operate"),
     ("/strategies", "Strategies", "operate"),  # MERGED: strategies+gates
-    ("/ops", "Ops", "operate"),              # MERGED: system+alerts+logs
+    ("/ops", "Operations", "operate"),       # MERGED: system+alerts+logs
 ]
 # Audit-23.13: /backtests removed from primary nav (still accessible
 # via direct URL for manual research). The Becker dataset is K-canonical
@@ -1479,7 +1483,7 @@ def _layout(title: str, body_html: str, *, active_path: str = "/overview",
     </main>
     <footer class="mt-12 pt-5 border-t text-xs mono" style="color:var(--fg-2); border-color:var(--border);">
       pmq · build <code>{_BUILD_VERSION}</code> loaded {_BUILD_LOADED_AT}
-      <span class="ml-3">·</span> keyboard: g+(n=pulse, o=positions, e=edge, r=risk, v=venues, f=flow, k=markets, g=strategies, s=ops) · / focuses search
+      <span class="ml-3">·</span> keyboard: g+(n=overview, o=positions, e=edge, r=risk, v=venues, f=activity, k=markets, g=strategies, s=operations) · / focuses search
       <span class="ml-3">·</span> <span id="pmq-poll-age">live · 0s</span>
       <br><span class="text-xs" style="color:var(--fg-2); opacity:0.6;">
       CLAUDE.md P1–P6 · all writes gated through src/core/execution.py
@@ -1575,8 +1579,8 @@ def _layout(title: str, body_html: str, *, active_path: str = "/overview",
       if (e.key === 'g') {{ pending = Date.now(); return; }}
       if (pending && Date.now() - pending < 1500) {{
         // IA-rework: 9 primary tabs.
-        // Monitor: n=pulse, o=positions, e=edge, r=risk, v=venues
-        // Operate: f=flow, k=markets, g=strategies, s=ops
+        // Monitor: n=overview, o=positions, e=edge, r=risk, v=venues
+        // Operate: f=activity, k=markets, g=strategies, s=operations
         // t=trace (header search target)
         const map = {{ n: '/overview', o: '/positions', e: '/edge', r: '/risk',
                        v: '/venues', f: '/flow', k: '/markets',

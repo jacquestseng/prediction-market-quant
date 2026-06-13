@@ -240,7 +240,7 @@ def _page_flow(query: dict | None = None) -> str:
         + _merged_section("Funnel", "risk-rejected orders + why-no-fills",
                           _safe_main(_page_funnel, q), anchor="flow-funnel")
     )
-    return _layout("Flow", body, active_path="/flow")
+    return _layout("Activity", body, active_path="/flow")
 
 
 def _page_ops(query: dict | None = None) -> str:
@@ -261,7 +261,7 @@ def _page_ops(query: dict | None = None) -> str:
         + _merged_section("Logs", "recent session log tail",
                           _safe_main(_page_logs, q), anchor="ops-logs")
     )
-    return _layout("Ops", body, active_path="/ops")
+    return _layout("Operations", body, active_path="/ops")
 
 
 __all__ = [_n for _n in dict(globals()) if not _n.startswith("__")]

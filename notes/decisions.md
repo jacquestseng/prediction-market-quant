@@ -51,20 +51,25 @@ sections.
 
 ---
 
-## 2026-06-13 · audit-76 · Funding scaled to ~$655; capital now opportunity-bound (don't add more); tax/legal documented
+## 2026-06-13 · audit-76 · Funding added; capital now opportunity-bound (don't add more); tax/legal documented
 
-**Deposits:** operator funded Kalshi from ~$411 → ~$655 (multiple $40 ACH
-deposits; KYC completed). Verified clean: caps = exact 5/15/25% of live balance,
-recomputed real-time, 0 breaches; balance feed healthy (Kalshi/PM tracked
-separately, no NULL/poisoning); audit-72 fail-closed guard confirmed working
-against live ConnectTimeout balance-fetch failures (no fake $0 / no $1000
-default). A 35-ct WNBA position grew 29→35 because the deposit raised the event
+**Deposits (CORRECTED framing — do NOT conflate cash / risk-capital-base /
+deposits):** operator added ~$160 via ACH ($40 tranches) + completed KYC. The
+three distinct numbers: **cash ~$411 → ~$558** (start → now; ACH deposits minus
+collateral deployed/trading), **risk_capital_base ~$655** (cash + cost-basis
+collateral = the CAP basis), **equity ~$662** (cash + positions MTM). $655 is NOT
+a deposit total — it's the cap basis. Verified clean: caps = exact 5/15/25% of the
+live basis, recomputed real-time, 0 breaches; balance feed healthy (Kalshi/PM
+tracked separately, no NULL/poisoning); audit-72 fail-closed guard confirmed
+working against live ConnectTimeout balance-fetch failures (no fake $0 / no $1000
+default). A 35-ct WNBA position grew 29→35 because the deposit raised the per-event
 cap ~$24→$33 — scaling working, within cap.
 
-**Decision — STOP adding capital for now.** At ~$655 FLB flipped from
-capital-constrained to OPPORTUNITY-constrained: rejected_cap fell from ~620 (2wk
-at $411) to ~0–1/hr; today it deployed only ~$17 across 3 events vs a $164 module
-cap. More capital would largely sit idle. **Do NOT pay the ~2% card fee.** If
+**Decision — STOP adding capital for now.** At ~$655 risk-capital-base FLB flipped
+from capital-constrained to OPPORTUNITY-constrained: rejected_cap fell from ~620
+(2wk at ~$411 cash) to ~0–1/hr; today it deployed only ~$17 across 3 events vs a
+$164 module cap. More capital would largely sit idle. **Do NOT pay the ~2% card
+fee.** If
 adding more later, use free ACH post-KYC. **Re-add signal:** rejected_cap climbs
 again on busy sports days (then caps bind and capital helps).
 

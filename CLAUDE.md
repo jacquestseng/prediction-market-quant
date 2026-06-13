@@ -581,6 +581,26 @@ load-bearing for any LIP-related work).
     redundant with the JS soft-refresh poll (in-place swaps every POLL_MS +
     self-heal reload after 5 fetch failures). The meta-refresh also reloaded
     mid-client-nav, which is the most likely "switches tab" trigger.
+  - **Dashboard naming + dedup + edge-divider analysis (operator review).**
+    Renamed nav (routes unchanged): **Pulse→Overview** (clearer + matches
+    /overview), **Flow→Activity** (fills + why-not funnel), **Ops→Operations**
+    (no abbreviation) — labels + page titles + keyboard-footer updated. Removed
+    the **"By league"** sports-premise table (≤2 leagues, weak divider) and the
+    **duplicate per-series table** (now headline bullets only; the decay section
+    is weekly-only) and the **per-module sparklines** on the Performance cards.
+    Hid the **>30d hold-time bucket** (FLB caps at 30d). Confirmed the dashboard
+    IS split (shared.py component/theme/JS library + 22 per-tab modules under
+    pages/ — no page-logic monolith). **Edge-divider deep analysis → NO tuning
+    changes** (anti-overfitting): only KXATPMATCH (15 mkts) + KXWNBAGAME (8 mkts)
+    have meaningful per-series samples (both +); KXPERSONMENTION −$0.157 is ONE
+    upset on 3 markets (watch, don't exclude); the 1-3d-good/3-7d-weak hold-time
+    split is within binomial noise at n=30 AND contradicts the Della Vedova
+    long-TTR prior (monitor, don't tune). >30d NOT opened (lockup throttles
+    throughput, unproven, one-variable discipline). Full record in decisions.md.
+    **Corrected the audit-76 deposit framing** (decisions.md + memory): the three
+    numbers are cash ~$411→$558, risk-capital-base ~$655 (the cap basis), equity
+    ~$662 — $655 is NOT a deposit total (~$160 ACH was added). FLB money path
+    untouched (dashboard/docs/analysis only).
   - **Edge tab — by-category + by-hold-time breakdowns, sections opened, dedup
     (operator).** Added INLINE realised-edge tables BY CATEGORY (Le domain) and
     BY HOLD-TIME (TTC bucket) — the operator wanted edge dividers beyond per-
