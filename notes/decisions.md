@@ -9,6 +9,37 @@ weekly report or backtest JSON that motivated the decision.
 
 ---
 
+## 2026-06-13 · audit-75 · Sports game-start cutoff hardened (fail-CLOSED category fallback); 12h kept; drawdown artifact corrected
+
+**Cutoff exists + KEEP 12h.** `CATEGORY_MIN_TTR_MINUTES = {Sports: 12h, Mentions:
+4h}` already blocks quoting within 12h of a sports match start (the toxic pre-event
+info window; raised 6h→12h in audit-34). Decision: keep 12h — no data contradicts
+it (live median hold ~26h, the floor rarely binds; +5min adverse drift positive).
+Re-optimising the VALUE needs per-fill deadline instrumentation we don't store;
+deferred as a data task.
+
+**FIXED a fail-OPEN gap (the real issue).** The 12h floor only applied if Kalshi's
+`m.category` hydrated as "Sports"; hydration is fail-open (transient /v2/events
+failure → category None cached for the process life), silently dropping a sports
+market to the 60-min global floor. NEW `flb_config.inferred_event_category()`
+infers Sports/Mentions from the allowlisted series prefix when category is missing
+— fail-CLOSED (can only raise the floor). Window mentions (KXTRUMPMENTION/PERSON)
+deliberately NOT inferred (no pre-event window). Wired into both floor sites in
+flb_residual. Section-J: FLB backtest byte-identical (n_markets=2644, hit 0.9785);
+1109 tests (+8).
+
+**Drawdown stat CORRECTED (operator caught it).** audit-74's "deep-drawdown sports
+fills won 100% (n=3)" was a measurement artifact: `price_history` stops tracking a
+market before settlement, so a losing favorite's collapse to 0 isn't captured —
+deep price_history drawdowns are dominated by winners-that-recovered. Honest
+picture: 9/80 settled sports fills lost (~11%, favorite-upsets, bounded by the
+per-event cap). Negative mean/median mark-drawdown is EXPECTED + benign (maker buys,
+price dips, holds to settlement); the real cost is the 11% upset tail, net-positive
+across the book (+$0.13/ct). Truth metric = realised settlement P&L / CLV, not
+price_history drawdown.
+
+---
+
 ## 2026-06-13 · audit-74 · FLB drawdown is benign; no entry-path change; deep-project-audit workflow removed
 
 **Operator observation:** FLB rarely buys the local low, and odds don't

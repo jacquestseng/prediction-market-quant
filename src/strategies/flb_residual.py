@@ -57,6 +57,7 @@ from src.strategies.flb_config import (
     CATEGORY_MIN_TTR_MINUTES,
     SIZING_EDGE_Z,
     edge_floor_for,
+    inferred_event_category,
     is_allowed_series,
     is_pm_allowed_series,
     is_excluded_series,
@@ -470,7 +471,11 @@ class FLBResidualStrategy(Strategy):
             # watchlist slot for an admissible market.
             mins = dt.total_seconds() / 60.0
             cat_floor = CATEGORY_MIN_TTR_MINUTES.get(
-                m.category or "", self.MIN_TIME_TO_RESOLUTION_MINUTES,
+                # audit-75: fall back to series-prefix inference when Kalshi's
+                # event category didn't hydrate (fail-CLOSED — can only raise the
+                # floor, never lower it). Closes the sports pre-event window gap.
+                m.category or inferred_event_category(m.ticker) or "",
+                self.MIN_TIME_TO_RESOLUTION_MINUTES,
             )
             effective_floor = max(
                 self.MIN_TIME_TO_RESOLUTION_MINUTES, cat_floor,
@@ -1153,7 +1158,10 @@ class FLBResidualStrategy(Strategy):
         # announcement, not gameplay — so they retain the 60-min floor.
         # See flb_config.CATEGORY_MIN_TTR_MINUTES for the rationale.
         cat_floor = CATEGORY_MIN_TTR_MINUTES.get(
-            market.category or "", self.MIN_TIME_TO_RESOLUTION_MINUTES,
+            # audit-75: series-prefix fallback when category didn't hydrate
+            # (fail-CLOSED — see flb_config.inferred_event_category).
+            market.category or inferred_event_category(market.ticker) or "",
+            self.MIN_TIME_TO_RESOLUTION_MINUTES,
         )
         effective_floor = max(self.MIN_TIME_TO_RESOLUTION_MINUTES, cat_floor)
         if minutes < effective_floor:

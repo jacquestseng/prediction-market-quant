@@ -208,3 +208,93 @@ def test_mentions_floor_lower_than_sports():
         CATEGORY_MIN_TTR_MINUTES["Sports"]
         > CATEGORY_MIN_TTR_MINUTES["Mentions"]
     )
+
+
+# ---- Audit-75: fail-CLOSED category fallback (category didn't hydrate) ----
+#
+# The runner hydrates m.category from Kalshi's event endpoint; that fetch is
+# fail-OPEN (transient failure → category=None cached for the process life), and
+# the pre-fix lookup `CATEGORY_MIN_TTR_MINUTES.get(m.category or "", 60)` then
+# silently dropped a SPORTS market to the 60-min global floor, re-opening the
+# toxic pre-event window. The fix infers the category from the allowlisted
+# series prefix when (and only when) category is missing.
+
+
+def _mk_market_ticker(*, ticker: str, close_in_hours: float,
+                      category: str | None, expected_in_hours: float):
+    now = datetime.now(timezone.utc)
+    close = now + timedelta(hours=close_in_hours)
+    eet = now + timedelta(hours=expected_in_hours)
+    return Market(
+        ticker=ticker, event_ticker="KXEVT", series_ticker="KX",
+        status="active",
+        yes_bid=Decimal("0.80"), yes_ask=Decimal("0.82"),
+        no_bid=Decimal("0.18"), no_ask=Decimal("0.20"),
+        last_price=Decimal("0.81"), volume=1000, open_interest=500,
+        fee_type="quadratic", category=category, venue="kalshi",
+        close_time=close, expiration_time=close,
+        raw={"expected_expiration_time": eet.isoformat().replace("+00:00", "Z")},
+    )
+
+
+def test_inferred_event_category_unit():
+    """Prefix inference: sports GAME/MATCH → Sports; hearing → Mentions;
+    window-mention / politics / unknown → None (no inference)."""
+    from src.strategies.flb_config import inferred_event_category as ic
+    assert ic("KXWNBAGAME-26JUN13INDCONN-CONN") == "Sports"
+    assert ic("KXATPMATCH-26JUN12BONDE-BON") == "Sports"
+    assert ic("KXMLBGAME-26JUN06-LAA") == "Sports"
+    assert ic("KXHEARINGMENTION-26JUN11-REGU") == "Mentions"
+    # window mentions are NOT inferred (no pre-event floor — news_killswitch)
+    assert ic("KXTRUMPMENTION-26JUN07-TRAN") is None
+    assert ic("KXPERSONMENTION-26JUN12-OUTD") is None
+    assert ic("KXHOUSERACE-26-CA06") is None
+    assert ic("") is None
+
+
+def test_sports_ticker_blocked_when_category_unhydrated():
+    """The core fix: a sports market 4h from match start with category=None
+    (hydration failure) must STILL be blocked by the 12h Sports floor via the
+    series-prefix fallback — not silently admitted on the 60-min global floor."""
+    m = _mk_market_ticker(ticker="KXWNBAGAME-26JUN13INDCONN-CONN",
+                          close_in_hours=14*24, category=None,
+                          expected_in_hours=4.0)
+    assert _strategy()._time_horizon_acceptable(m) is False
+
+
+def test_sports_ticker_admitted_when_category_unhydrated_and_far():
+    """Fallback only RAISES the floor: the same sports series 13h out (clears
+    12h) is still admitted with category=None."""
+    m = _mk_market_ticker(ticker="KXATPMATCH-26JUN13ABCDEF-ABC",
+                          close_in_hours=14*24, category=None,
+                          expected_in_hours=13.0)
+    assert _strategy()._time_horizon_acceptable(m) is True
+
+
+def test_hearing_mention_blocked_when_category_unhydrated():
+    """Scheduled-event mention (hearing) 3h out with category=None → 4h
+    Mentions floor applies via fallback."""
+    m = _mk_market_ticker(ticker="KXHEARINGMENTION-26JUN11-REGU",
+                          close_in_hours=24, category=None,
+                          expected_in_hours=3.0)
+    assert _strategy()._time_horizon_acceptable(m) is False
+
+
+def test_window_mention_not_raised_when_category_unhydrated():
+    """A WINDOW mention (KXTRUMPMENTION) with category=None must NOT be
+    inferred as Mentions — it keeps the 60-min global floor so the all-day
+    trading window is preserved (a 2h window market stays admitted)."""
+    m = _mk_market_ticker(ticker="KXTRUMPMENTION-26JUN07-TRAN",
+                          close_in_hours=2.0, category=None,
+                          expected_in_hours=2.0)
+    assert _strategy()._time_horizon_acceptable(m) is True
+
+
+def test_hydrated_category_takes_precedence_over_prefix():
+    """When Kalshi DOES hydrate the category, it wins (the prefix fallback is
+    only consulted on a falsy category) — byte-identical to pre-fix behaviour
+    for the normal live path."""
+    # sports ticker but category explicitly 'Sports' — same 12h floor, 4h blocked
+    m = _mk_market_ticker(ticker="KXWNBAGAME-X", close_in_hours=14*24,
+                          category="Sports", expected_in_hours=4.0)
+    assert _strategy()._time_horizon_acceptable(m) is False

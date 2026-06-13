@@ -569,6 +569,59 @@ CATEGORY_MIN_TTR_MINUTES = {
 }
 
 
+# ---- audit-75: FAIL-CLOSED category fallback for the TTR floor --------------
+#
+# CATEGORY_MIN_TTR_MINUTES is keyed on the LIVE Kalshi event category, which the
+# runner hydrates via KalshiClient._category_for_event (GET /v2/events, cached
+# per event). That hydration is fail-OPEN: a transient fetch failure caches
+# None for the process lifetime, and `CATEGORY_MIN_TTR_MINUTES.get(m.category
+# or "", 60)` then silently drops a SPORTS market to the 60-min global floor —
+# re-opening the toxic 0-3h pre-event info window the 12h Sports floor exists to
+# block (lineup/scratch/warmup adverse selection). audit-74 measured the gap as
+# latent (median hold 26h, no losses traced to it) but it is a real fail-open in
+# a safety guard.
+#
+# Fix: when the hydrated category is missing, INFER it from the allowlisted
+# series prefix. We already KNOW (via the allowlist) that KXWNBAGAME etc. are
+# event-driven sports. This can only RAISE the floor (more conservative), never
+# lower it — so it cannot admit a trade the category path would have blocked.
+#
+# Scope is deliberately narrow + unambiguous:
+#   - SPORTS: every allowlisted binary head-to-head GAME/MATCH winner. Their
+#     binding deadline is a scheduled match/game start; the 12h floor only binds
+#     within 12h of it (multi-day series are days out → unaffected).
+#   - Scheduled-event MENTIONS: ONLY KXHEARINGMENTION (hearing start = scheduled
+#     event, 4h floor). All-day WINDOW mentions (KXTRUMPMENTION / KXPERSONMENTION)
+#     are intentionally NOT here — they have no pre-event window and rely on
+#     news_killswitch; inferring "Mentions" for them would wrongly shrink their
+#     (profitable) trading window.
+SPORTS_SERIES_PREFIXES: tuple[str, ...] = (
+    "KXATPMATCH", "KXIPLFINALS", "KXIPLPLAYOFF", "KXWNBAGAME", "KXNCAABBGAME",
+    "KXMLBGAME", "KXNBAGAME", "KXNHLGAME", "KXNFLGAME", "KXNCAAFGAME",
+    "KXIIHFGAME", "KXNCAASBGAME", "KXVBAGAME", "KXGBLGAME", "KXT20MATCH",
+    "KXATPDOUBLES", "KXWTADOUBLES", "KXCHESSMATCH",
+)
+SCHEDULED_MENTION_SERIES_PREFIXES: tuple[str, ...] = ("KXHEARINGMENTION",)
+
+
+def inferred_event_category(market_ticker: str) -> Optional[str]:
+    """Fail-CLOSED category inference for the TTR-floor lookup, used ONLY when
+    Kalshi's event category did not hydrate (None/empty).
+
+    Returns 'Sports' / 'Mentions' for the event-driven allowlisted series whose
+    pre-event info window must be skipped; None otherwise (→ unchanged 60-min
+    global floor). Prefix-matched against the allowlisted sports/scheduled-mention
+    series, so it can only ever make the floor MORE conservative.
+    """
+    if not market_ticker:
+        return None
+    if any(market_ticker.startswith(p) for p in SPORTS_SERIES_PREFIXES):
+        return "Sports"
+    if any(market_ticker.startswith(p) for p in SCHEDULED_MENTION_SERIES_PREFIXES):
+        return "Mentions"
+    return None
+
+
 # ---- TIER-AWARE FILTER CHAIN (session-19 port from kalshi-flb) ----
 #
 # Ported from kalshi-flb/config/strategy.yaml after a deep audit of
