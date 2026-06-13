@@ -1762,8 +1762,16 @@ def _layout(title: str, body_html: str, *, active_path: str = "/overview",
         // reset on every 5s poll.
         const uiState = captureUIState();
         const prevVals = snapshotValues();  // P6: for the value-change flash
+        // audit-76: if a lazy-loaded forensic section is OPEN, do NOT swap
+        // pmq-main — swapping it replaces the section with a fresh COLLAPSED +
+        // UNLOADED one, which restoreUIState re-opens → re-fetches → the
+        // "loading…" FLASH every poll (the operator's "bugs when I open them").
+        // Keep refreshing the header/banner (live indicator stays fresh); resume
+        // pmq-main swaps once the section is collapsed.
+        const lazyOpen = !!document.querySelector('details[open] .lazy-body[data-loaded]');
+        const swapIds = lazyOpen ? SWAP_IDS.filter(id => id !== 'pmq-main') : SWAP_IDS;
         preserveFocus(() => {{
-          for (const id of SWAP_IDS) {{
+          for (const id of swapIds) {{
             const fresh = doc.getElementById(id);
             const here  = document.getElementById(id);
             if (fresh && here) {{
