@@ -506,6 +506,14 @@ load-bearing for any LIP-related work).
     ([TimeSpan]::MaxValue)` → `P99999999DT...` which Task Scheduler rejects as
     out-of-range → now `New-TimeSpan -Days 3650` (10y ≈ indefinite). Task
     `pmq health probe` now registers Ready (runs `health_probe.py` every 5 min).
+    **(3) the repetition was attached to an `-AtLogOn` trigger, so it only began
+    cycling at the NEXT logon — `NextRunTime` was blank and the probe was NOT
+    actually running.** Switched to a `-Once`-at-now trigger with the 5-min
+    repetition (+ `StartWhenAvailable` for reboots) so monitoring starts
+    immediately. Verified end-to-end: a forced stale-check pushes a "pmq HEALTH
+    ALERT" (30-min re-notify throttle de-spams; cleared on the next healthy run).
+    Note: the probe is SILENT while the bot is healthy — "no alert" is correct
+    unless the heartbeat actually goes stale.
   - **Wired ntfy alerting (was unconfigured everywhere).** `health_probe.py`
     reads the topic from `os.environ` only, and the scheduled task runs
     `python.exe` directly (no `$PROFILE`, so it never loads `.env.master`) — so a

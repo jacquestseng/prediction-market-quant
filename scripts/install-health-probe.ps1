@@ -42,13 +42,15 @@ if ($Topic)      { $argList += @("--topic", "$Topic") }
 
 $Action = New-ScheduledTaskAction -Execute $PY -Argument ($argList -join " ") -WorkingDirectory $ROOT
 
-# Every 5 minutes, indefinitely, starting at the next logon.
-$Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-# NOTE: [TimeSpan]::MaxValue → P99999999DT... which Task Scheduler rejects as
-# out-of-range. Use a long finite duration (10y) = effectively indefinite.
-$Trigger.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date) `
+# Run every 5 min STARTING NOW. A -Once trigger with an at-now start + an active
+# 10y repetition window begins immediately (vs the old `-AtLogOn` trigger whose
+# repetition only engaged at the NEXT logon — leaving NextRunTime blank and the
+# probe NOT cycling in the current session). StartWhenAvailable (Settings below)
+# resumes it after a reboot / missed run. NOTE: [TimeSpan]::MaxValue →
+# P99999999DT... which Task Scheduler rejects as out-of-range, hence 3650 days.
+$Trigger = New-ScheduledTaskTrigger -Once -At (Get-Date) `
     -RepetitionInterval (New-TimeSpan -Minutes 5) `
-    -RepetitionDuration (New-TimeSpan -Days 3650)).Repetition
+    -RepetitionDuration (New-TimeSpan -Days 3650)
 
 $Settings = New-ScheduledTaskSettingsSet `
     -StartWhenAvailable `
