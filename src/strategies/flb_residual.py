@@ -914,17 +914,23 @@ class FLBResidualStrategy(Strategy):
         quote_price = max(
             MIN_TICK, min(Decimal("0.99"), fav_bid + MIN_TICK)
         )
-        # audit-67-followup-9: PM forward-test fill unblock. On a 1¢-wide
-        # book fav_bid + MIN_TICK == fav_ask, so a post-only maker quote
-        # CROSSES → the post_only preflight rejects it. PM's in-band binaries
-        # are mostly 1¢-wide, so EVERY PM quote was rejected (0 resting orders
-        # → 0 forward-test fills). Cap the PM quote one tick BELOW the favorite
-        # ask so it rests as a genuine maker (leads/joins the bid) rather than
-        # crossing. PM-ONLY: the live Kalshi post-price (fav_bid + MIN_TICK) is
-        # unchanged — Kalshi keeps its slightly-better price + accepts the
-        # occasional benign post-only-cross. PM is paper; getting fills to
-        # MEASURE the edge is the point.
-        if market.venue == "polymarket" and fav_ask is not None:
+        # On a 1¢-wide book fav_bid + MIN_TICK == fav_ask, so a post-only maker
+        # quote CROSSES → the post_only preflight rejects it (no resting order,
+        # no fill). Cap the quote one tick BELOW the favorite ask so it ALWAYS
+        # rests as a genuine maker (improves/joins the bid) instead of crossing.
+        #   audit-67-followup-9 added this PM-ONLY (PM binaries are mostly
+        #   1¢-wide) and LEFT Kalshi at fav_bid+MIN_TICK on the assumption that
+        #   Kalshi 1¢-crossings were "occasional/benign".
+        #   audit-76: that assumption was wrong — live Kalshi had 178
+        #   rejected_post_only_preflight vs 85 fills (tight sports/mention books
+        #   1¢-wide → EVERY FLB quote crossed → no trades even with caps free).
+        #   This is the audit-67-f7 throughput lever, now GATED-CLEAR (FLB
+        #   crossed n≥100 clean +CLV, audit-73). The cap is STRICTLY BETTER:
+        #   on a ≥2¢ spread min(fav_bid+1¢, fav_ask−1¢) == fav_bid+1¢ (UNCHANGED,
+        #   keeps the cheaper price); on a 1¢ spread it posts at fav_bid (joins
+        #   the bid, cheaper than the ask it sees edge against) instead of being
+        #   rejected. Backtest is band-replay (ignores quote price) → unaffected.
+        if fav_ask is not None:
             quote_price = max(
                 MIN_TICK, min(quote_price, fav_ask - MIN_TICK)
             )

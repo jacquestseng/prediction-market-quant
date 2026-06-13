@@ -471,3 +471,48 @@ def test_is_flb_eligible_requires_pm_allowlist_for_polymarket():
     )
     assert s._is_flb_eligible(allowed) is True
     assert s._is_flb_eligible(blocked) is False
+
+
+# ---- audit-76: maker quote never crosses (tight-spread fill unblock) ------
+
+@pytest.mark.asyncio
+async def test_kalshi_tight_spread_quote_does_not_cross():
+    """On a 1¢-wide favorite book, fav_bid+1¢ == fav_ask, so the old Kalshi
+    quote crossed → post-only preflight rejected it → no trade (the live
+    'no trades even with caps free'). audit-76 caps the quote at fav_ask−1¢ on
+    Kalshi too, so it rests as a maker (joins the bid)."""
+    from src.core.domain import MIN_TICK
+    s = FLBResidualStrategy()
+    t = "KXATPMATCH-26JUN-TIGHT"
+    # YES favorite, 1¢ spread: yes_bid 0.84 / yes_ask 0.85 (no_bid = 1-0.85).
+    snap = OrderBookSnapshot(
+        ticker=t, ts=datetime.now(timezone.utc),
+        yes_dollars=((Decimal("0.84"), Decimal("100")),),
+        no_dollars=((Decimal("0.15"), Decimal("100")),),
+    )
+    sigs = list(await s.on_orderbook(snap, _market(t)))
+    assert len(sigs) >= 1, "tight-spread allowlisted favorite should still emit"
+    q = sigs[0].fair_value
+    yes_ask = Decimal("1") - Decimal("0.15")  # 0.85
+    assert q <= yes_ask - MIN_TICK, f"quote {q} crosses the ask {yes_ask}"
+
+
+@pytest.mark.asyncio
+async def test_kalshi_wide_spread_quote_unchanged():
+    """On a ≥2¢ spread the cap is a no-op: min(bid+1¢, ask−1¢) == bid+1¢, so FLB
+    keeps its cheaper bid-improving price (no behaviour change vs pre-audit-76)."""
+    from src.core.domain import MIN_TICK
+    s = FLBResidualStrategy()
+    t = "KXATPMATCH-26JUN-WIDE"
+    # YES favorite, 3¢ spread, SAME fav_ask (0.85) as the tight test so it
+    # clears the edge gate: yes_bid 0.82 / yes_ask 0.85 (no_bid = 1-0.85 = 0.15).
+    # bid+1¢ = 0.83 < ask−1¢ = 0.84 → min() picks bid+1¢ (the cheaper price).
+    snap = OrderBookSnapshot(
+        ticker=t, ts=datetime.now(timezone.utc),
+        yes_dollars=((Decimal("0.82"), Decimal("100")),),
+        no_dollars=((Decimal("0.15"), Decimal("100")),),
+    )
+    sigs = list(await s.on_orderbook(snap, _market(t)))
+    assert len(sigs) >= 1
+    assert sigs[0].fair_value == Decimal("0.82") + MIN_TICK, (
+        f"wide-spread quote should be bid+1¢ (0.83), got {sigs[0].fair_value}")

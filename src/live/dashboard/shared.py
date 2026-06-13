@@ -1394,7 +1394,12 @@ def _layout(title: str, body_html: str, *, active_path: str = "/overview",
 <head>
   <meta charset="utf-8">
   <title>{html.escape(title)} — pmq</title>
-  <meta http-equiv="refresh" content="60">
+  <!-- audit-76: REMOVED <meta http-equiv="refresh" content="60">. It full-page
+       reloaded every 60s — the periodic white FLASH the operator saw — and is
+       redundant: the JS soft-refresh poll below swaps data in-place every
+       POLL_MS without a reload, and self-heals via window.location.reload()
+       after 5 consecutive fetch failures. The meta-refresh only caused flashes
+       (and, after a client-side nav, could reload mid-transition). -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">

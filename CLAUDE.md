@@ -560,6 +560,27 @@ load-bearing for any LIP-related work).
     were the audit-56 false-trip bug, since fixed) → unproven by a real −10% day
     but correct insurance; its notification IS worth pushing (rare, high-signal),
     and now won't be lost in drift noise.
+  - **FLB "no trades even with caps free" ROOT-CAUSED + fixed (throughput lever).**
+    FLB was emitting signals but every order was `rejected_post_only_preflight`
+    (live: 178 such rejects vs 85 fills lifetime). Cause: FLB posts the maker
+    quote at `fav_bid + 1¢`, which on a 1¢-wide book (tight sports/mention
+    markets — most of the current in-band universe) EQUALS `fav_ask` → the
+    post-only guard correctly refuses to cross (FLB is maker-only, P2) → nothing
+    rests → no fills. audit-67-f9 had already fixed this for PM (cap the quote at
+    `fav_ask − 1¢`) but LEFT Kalshi crossing on the wrong assumption it was
+    "occasional/benign". audit-76 applies the same cap to Kalshi:
+    `quote = min(fav_bid+1¢, fav_ask−1¢)` — STRICTLY BETTER (≥2¢ spread →
+    `fav_bid+1¢`, UNCHANGED; 1¢ spread → posts at `fav_bid`, a real maker at a
+    cheaper price than the ask it sees edge against, instead of being rejected).
+    This is the audit-67-f7 throughput lever, now GATED-CLEAR (FLB crossed n≥100
+    clean +CLV, audit-73). **FLB backtest BYTE-IDENTICAL** (n_markets=2644, hit
+    0.9761 — backtest is band-replay, ignores the quote price); +2 regression
+    tests (tight-spread quote doesn't cross; wide-spread unchanged at bid+1¢).
+  - **Dashboard flash ACTUALLY fixed:** removed `<meta http-equiv="refresh"
+    content="60">` — it full-page-reloaded every 60s (the periodic white FLASH),
+    redundant with the JS soft-refresh poll (in-place swaps every POLL_MS +
+    self-heal reload after 5 fetch failures). The meta-refresh also reloaded
+    mid-client-nav, which is the most likely "switches tab" trigger.
   - **Dashboard fixes (operator: "graphs wrong with deposits + flash/revert"):**
     Verified the chart DATA is correct (equity curve is fills-based / deposit-
     immune; KPIs reconcile; server returns the right tab per route; charts are
