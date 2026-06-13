@@ -581,6 +581,21 @@ load-bearing for any LIP-related work).
     redundant with the JS soft-refresh poll (in-place swaps every POLL_MS +
     self-heal reload after 5 fetch failures). The meta-refresh also reloaded
     mid-client-nav, which is the most likely "switches tab" trigger.
+  - **Edge tab — by-category + by-hold-time breakdowns, sections opened, dedup
+    (operator).** Added INLINE realised-edge tables BY CATEGORY (Le domain) and
+    BY HOLD-TIME (TTC bucket) — the operator wanted edge dividers beyond per-
+    series. Opened the previously-collapsed sections: "Weekly decay detail" and
+    "Performance" now render OPEN inline (no click) — /performance is ~0.75s now
+    (audit-68 perf work), so the old lazy-load reason is gone. REMOVED the lazy
+    "Attribution" section (redundant: its per-domain/per-TTC are now the inline
+    tables, its per-band is in the open decay detail). Per-series note clarified
+    ("settled series only — CLV needs settlements" — explains why ~12 of ~26
+    allowlisted show). +`_edge_divider_table`/`_edge_breakdowns`; consistency
+    test updated to the new anchors (edge-cat/edge-ttc replace edge-attr).
+    Allowlist verified sound (the "few series" = dormant out-of-season leagues
+    + settled-only display, not a config issue); KXPERSONMENTION −$0.157/ct stays
+    the one on-watch negative. Sports premise reads MARKET_EFFICIENT correctly
+    (market-mid Brier 0.2395 < sharp 0.2568 → no edge → sports_model parked).
   - **Terminal-flash (operator: "a terminal opens and immediately closes")
     ROOT-CAUSED + fixed:** the `pmq health probe` scheduled task ran
     `python.exe` (a CONSOLE app) every 5 min interactively → Windows popped a

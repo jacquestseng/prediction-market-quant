@@ -476,7 +476,10 @@ def test_merged_tabs_compose_their_constituents():
     (anchors) + the in-page jump nav — i.e. the merge is lossless, not a
     silent drop of a sub-view."""
     edge = _dispatch("/edge")
-    for anchor in ("edge-perf", "edge-decay", "edge-attr"):
+    # audit-76: Attribution (edge-attr) removed as a separate lazy section — its
+    # per-domain/per-TTC content is now surfaced INLINE as edge-cat/edge-ttc, its
+    # per-band is in the (open) decay detail. Merge stays lossless.
+    for anchor in ("edge-perf", "edge-decay", "edge-cat", "edge-ttc"):
         assert f'id="{anchor}"' in edge, f"/edge missing section {anchor}"
     assert "section-jump" in edge
 

@@ -99,6 +99,57 @@ def _edge_series_bullets(per_series: list) -> str:
     return tbl
 
 
+def _edge_divider_table(*, title: str, sub: str, anchor: str,
+                        label_header: str, rows: list, label_key: str) -> str:
+    """audit-76: render a realised-edge breakdown (by category / hold-time / …)
+    as a sortable table: [divider, realised P&L/ct, net P&L, contracts, win%],
+    sorted by per-contract edge. Complements the per-SERIES CLV bullets with
+    aggregate dividers the operator asked for."""
+    title_html = (f'<div class="section-title" id="{anchor}">{title} '
+                  f'<span class="caption">{sub}</span></div>')
+    if not rows:
+        return title_html + '<div class="empty">no settled data yet</div>'
+    parsed = []
+    for r in rows:
+        ct = int(r.get("total_contracts", 0) or 0)
+        pnl = float(r.get("realised_pnl_dollars",
+                          r.get("realized_pnl_dollars", 0.0)) or 0.0)
+        per = r.get("avg_realised_per_contract")
+        per = float(per) if per is not None else (pnl / ct if ct else 0.0)
+        wr = r.get("win_rate")
+        parsed.append((str(r.get(label_key, "?")), per, pnl, ct, wr))
+    parsed.sort(key=lambda x: x[1], reverse=True)
+    trows = [[lab, f"${per:+.4f}", f"${pnl:+,.2f}", f"{ct:,}",
+              (f"{wr*100:.0f}%" if wr is not None else "—")]
+             for lab, per, pnl, ct, wr in parsed]
+    return title_html + _data_table(
+        trows, [label_header, "realised P&L/ct", "net P&L", "contracts", "win%"],
+        num_cols={1, 2, 3, 4}, sortable=True)
+
+
+def _edge_breakdowns(mode: str) -> str:
+    """By-category + by-hold-time (TTC) realised-edge tables for the Edge tab."""
+    from src.core.analytics import category_breakdown, ttc_bucket_breakdown
+    try:
+        cat = category_breakdown(mode=mode, days=90, exclude_lip_mm=True)
+    except Exception:
+        cat = []
+    try:
+        ttc = ttc_bucket_breakdown(mode=mode, days=90, exclude_lip_mm=True)
+    except Exception:
+        ttc = []
+    return (
+        _edge_divider_table(
+            title="Edge by category", anchor="edge-cat",
+            sub="realised edge per Le-2026 domain (politics / sports / …)",
+            label_header="category", rows=cat, label_key="domain")
+        + _edge_divider_table(
+            title="Edge by hold-time", anchor="edge-ttc",
+            sub="realised edge by time-to-resolution at fill (capital-lockup view)",
+            label_header="time to close", rows=ttc, label_key="bucket")
+    )
+
+
 def _page_edge(query: dict | None = None) -> str:
     """Edge — the single 'is the edge real, holding, and where from?' tab.
     Curated (IA Phase 4): headline → per-series small-multiples → sports
@@ -114,29 +165,36 @@ def _page_edge(query: dict | None = None) -> str:
     jump = _section_jump_nav([
         ("edge-head", "Edge"),
         ("edge-decay", "Per-series"),
+        ("edge-cat", "Category"),
+        ("edge-ttc", "Hold-time"),
         ("edge-premise", "Premise"),
         ("edge-perf", "Performance"),
-        ("edge-attr", "Attribution"),
     ])
+    # audit-76: the operator asked for edge by MORE than series — by category and
+    # by hold-time — and for the detail sections to be OPEN, not click-to-expand,
+    # and not redundant. So: surface by-category + by-hold-time realised-edge
+    # tables INLINE; open the decay detail + Performance; DROP the lazy
+    # "Attribution" (its per-band is in the decay detail, its per-domain/TTC are
+    # now these inline tables → it was redundant). /performance is ~0.75s now
+    # (audit-68 perf work), so open-inline is cheap (the old 9.5s lazy reason is
+    # gone).
     body = (
         jump
         + '<div class="section-title" id="edge-head" style="margin-top:0;">FLB edge'
           ' <span class="caption">allowlisted universe · 90d · the prove-or-bury read</span></div>'
         + _edge_headline(rep)
         + '<div class="section-title" id="edge-decay">Per-series edge'
-          ' <span class="caption">the edge lives in thin sports; weak / negative series are exclusion candidates</span></div>'
+          ' <span class="caption">settled series only (CLV needs settlements); the edge lives in thin'
+          ' sports — weak/negative series are exclusion candidates</span></div>'
         + _edge_series_bullets(rep.get("per_series") or [])
+        + _edge_breakdowns(mode)
         + _merged_section("Sports-model premise",
                           "does the sharp consensus beat the market? (paper)",
                           _premise_section(), anchor="edge-premise")
-        + _collapsible("Weekly + per-series detail", _flb_decay_section(),
-                       sub="full decay tables")
-        # Heavy forensics lazy-load on expand (mode carried through) so the
-        # Edge tab's initial render + 5s poll stays light.
-        + _lazy_collapsible("Performance", f"/performance?mode={mode}",
-                            sub="equity · P&L · risk-adjusted (forensic)", anchor="edge-perf")
-        + _lazy_collapsible("Attribution", f"/analyze?mode={mode}",
-                            sub="per-band / domain / fee / TTC (forensic)", anchor="edge-attr")
+        + _collapsible("Weekly decay detail", _flb_decay_section(),
+                       sub="full weekly + per-Bürgi-band tables", open=True)
+        + _collapsible("Performance", _safe_main(_page_performance, {"mode": mode}),
+                       sub="equity · P&L · risk-adjusted", open=True, anchor="edge-perf")
     )
     return _layout("Edge", body, active_path="/edge")
 
