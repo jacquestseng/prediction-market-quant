@@ -1505,18 +1505,32 @@ def _layout(title: str, body_html: str, *, active_path: str = "/overview",
       window.__pmqNavigating = true;
       if (push) history.pushState({{}}, '', url);
       document.body.classList.add('pmq-navigating');
-      fetch(url, {{ cache: 'no-store' }}).then(function(r){{
-        if (!r.ok) throw new Error('http ' + r.status);
-        return r.text();
-      }}).then(function(t){{
+      // audit-76: retry the in-place fetch ONCE before falling back to a full
+      // page reload. The fallback (window.location.href) is a white-flash
+      // reload; under transient server contention (the universe-sweep write
+      // burst) a single fetch can fail, so one retry kills most flashes while
+      // still self-healing on a real outage.
+      function swapFrom(t){{
         var doc = new DOMParser().parseFromString(t, 'text/html');
         SWAP.forEach(function(id){{
           var fresh = doc.getElementById(id), here = document.getElementById(id);
           if (fresh && here){{ here.replaceWith(fresh); reactivate(fresh); }}
         }});
         window.scrollTo(0, 0);
-      }}).catch(function(){{ window.location.href = url; }})
-      .then(function(){{ inFlight = false; window.__pmqNavigating = false; document.body.classList.remove('pmq-navigating'); }});
+      }}
+      function attempt(retries){{
+        return fetch(url, {{ cache: 'no-store' }}).then(function(r){{
+          if (!r.ok) throw new Error('http ' + r.status);
+          return r.text();
+        }}).then(swapFrom).catch(function(err){{
+          if (retries > 0) {{
+            return new Promise(function(res){{ setTimeout(res, 250); }})
+              .then(function(){{ return attempt(retries - 1); }});
+          }}
+          window.location.href = url;  // last resort: full reload
+        }});
+      }}
+      attempt(1).then(function(){{ inFlight = false; window.__pmqNavigating = false; document.body.classList.remove('pmq-navigating'); }});
     }}
     document.addEventListener('click', function(e){{
       if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
