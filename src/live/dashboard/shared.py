@@ -2490,21 +2490,31 @@ def _equity_curve_data(
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).date().isoformat()
     by_date_module: dict[str, dict[str, float]] = {}
     modules: set[str] = set()
+    # audit-76: carry the PRE-WINDOW cumulative as a baseline so the curve is
+    # cumulative-from-INCEPTION, not reset-to-0-at-the-window-start. Pre-fix the
+    # endpoint was the windowed sum (e.g. +$33 over 14d) which read as TOTAL
+    # profit even when lifetime realised is ~breakeven. Now the last point ==
+    # the true lifetime total (matches the Pulse "Total" card).
+    baseline: dict[str, float] = {}
+    baseline_total = 0.0
     for r in rows:
         date = r["date"]
-        if date < cutoff:
-            continue
         mid = r["module_id"] or "unknown"
         modules.add(mid)
+        pnl = float(r["realized_pnl_dollars"] or 0.0)
+        if date < cutoff:
+            baseline[mid] = baseline.get(mid, 0.0) + pnl
+            baseline_total += pnl
+            continue
         by_date_module.setdefault(date, {}).setdefault(mid, 0.0)
-        by_date_module[date][mid] += float(r["realized_pnl_dollars"] or 0.0)
+        by_date_module[date][mid] += pnl
     dates_sorted = sorted(by_date_module.keys())
     if not dates_sorted:
         return [], [], {}
-    cum: dict[str, float] = {m: 0.0 for m in modules}
+    cum: dict[str, float] = {m: baseline.get(m, 0.0) for m in modules}
     series: dict[str, list[float]] = {m: [] for m in modules}
     total_series: list[float] = []
-    cum_total = 0.0
+    cum_total = baseline_total
     for d in dates_sorted:
         for m in modules:
             cum[m] += by_date_module[d].get(m, 0.0)
