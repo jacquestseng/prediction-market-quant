@@ -39,7 +39,7 @@ instruction (no subagents). Synthesized into CLAUDE.md changelog (audit-73)
 - **organization-streamlining**: DB 2.48GB = ~94% in-retention data
   (freelist 6%); all pruners verified wired; no compaction urgency.
   Doc drift fixed (test counts, launch semantics, Section J FLB state).
-- **tests-quality**: 1102 tests green (+4 new in
+- **tests-quality**: 1103 tests green (+5 new in
   tests/test_audit_73_regressions.py); FLB backtest byte-identical on
   canonical args.
 

@@ -203,6 +203,7 @@ def cmd_prune_logs(args) -> int:
     session files live in logs/{live,paper,demo,backtest}/.
     """
     import time
+    from src.core.config import LOGS_DIR
     days = max(1, int(getattr(args, "days", 7) or 7))
     cutoff = time.time() - (days * 86400)
     # Audit-73: anchor to the project LOGS_DIR — a cwd-relative "logs"
@@ -2018,6 +2019,7 @@ def cmd_start_detached(args) -> int:
         return cmd_run_supervisor(args)
     import subprocess as _sub
     import time as _time
+    from src.core.config import LOGS_DIR
     from src.core.singleton_lock import _read_holder
     from src.live.supervisor import _pid_alive
 
@@ -2040,9 +2042,14 @@ def cmd_start_detached(args) -> int:
         return 0
 
     launcher = PROJECT_ROOT / "scripts" / "run-supervisor.ps1"
+    # NOTE: do NOT add DETACHED_PROCESS — it is incompatible with
+    # CREATE_NO_WINDOW and silently kills powershell.exe at startup
+    # (probe-verified). CREATE_NO_WINDOW gives the child its OWN hidden
+    # console (same as Start-Process -WindowStyle Hidden in
+    # start-bot.ps1), which survives this parent exiting.
     if sys.platform == "win32" and launcher.exists():
-        flags = (_sub.DETACHED_PROCESS | _sub.CREATE_NEW_PROCESS_GROUP
-                 | getattr(_sub, "CREATE_NO_WINDOW", 0))
+        flags = (getattr(_sub, "CREATE_NO_WINDOW", 0)
+                 | _sub.CREATE_NEW_PROCESS_GROUP)
         _sub.Popen(
             ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
              "-File", str(launcher)],
@@ -2054,8 +2061,8 @@ def cmd_start_detached(args) -> int:
         kw: dict = {"cwd": str(PROJECT_ROOT)}
         if sys.platform == "win32":
             kw["creationflags"] = (
-                _sub.DETACHED_PROCESS | _sub.CREATE_NEW_PROCESS_GROUP
-                | getattr(_sub, "CREATE_NO_WINDOW", 0))
+                getattr(_sub, "CREATE_NO_WINDOW", 0)
+                | _sub.CREATE_NEW_PROCESS_GROUP)
         else:
             kw["start_new_session"] = True
         _sub.Popen([sys.executable, "-m", "src.live.supervisor"],

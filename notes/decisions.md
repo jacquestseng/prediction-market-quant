@@ -23,8 +23,7 @@ positive CLV") fired.
    Kelly sizes off the 1.0σ (~84% one-sided) edge; the ENTRY GATE stays
    at the 1.96σ CI-lower edge — same trades, ~2× the size, caps still
    bind on top. J-protocol: backtest trade set/hit/P&L byte-identical
-   (only the time-annualized Sharpe drifted with period_end); 1102
-   tests green; +2 regression pins. The sizing-BASIS half (ask/quote
+   (only the time-annualized Sharpe drifted with period_end); 1103 tests green; +2 regression pins. The sizing-BASIS half (ask/quote
    consistency + FILL_REALISATION_HAIRCUT) is DEFERRED to a dedicated
    calibration session — it needs the haircut fitted to reproduce
    current sizes before relaxing.

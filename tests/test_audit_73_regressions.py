@@ -85,6 +85,39 @@ def test_metrics_io_honours_divergent_cents_on_yes_no_rows():
     assert _settlement_price_for("no", 92, 0.9) == pytest.approx(0.92)
 
 
+def test_cmd_start_detached_short_circuits_when_running(monkeypatch, tmp_path):
+    """Smoke the new `pmq start` path end-to-end through its imports.
+
+    The first deploy attempt of audit-73 crashed on a NameError
+    (function-local LOGS_DIR convention in cli.py) AFTER the stop had
+    already succeeded — leaving the bot down. No test imported the
+    function. This exercises the already-running short-circuit (no
+    spawn) with a real lockfile held by the current (alive) process."""
+    import argparse
+    from src import cli
+    from src.core import config as cfg
+    import subprocess
+
+    lock = tmp_path / "_supervisor.pid"
+    lock.write_text(f"{os.getpid()}:0", encoding="utf-8")
+    monkeypatch.setattr(cfg, "LOGS_DIR", tmp_path)
+
+    # Only intercept actual launcher spawns — _pid_alive shells out via
+    # subprocess.run(tasklist) on Windows, which must keep working.
+    real_popen = subprocess.Popen
+
+    def _no_spawn(cmd, *a, **k):
+        joined = " ".join(str(c) for c in cmd)
+        if "run-supervisor" in joined or "src.live.supervisor" in joined:
+            raise AssertionError(
+                "must not spawn when supervisor already runs")
+        return real_popen(cmd, *a, **k)
+    monkeypatch.setattr(subprocess, "Popen", _no_spawn)
+
+    rc = cli.cmd_start_detached(argparse.Namespace(foreground=False))
+    assert rc == 0
+
+
 def test_sports_model_adverse_selection_reads_fills():
     """Pre-audit-73 the query referenced fills.fill_time (a column that
     has never existed) and the bare except swallowed the
