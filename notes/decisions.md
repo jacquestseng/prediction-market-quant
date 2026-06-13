@@ -12,8 +12,12 @@ weekly report or backtest JSON that motivated the decision.
 ## 2026-06-13 · audit-73b · cap sizing reviewed → NO CHANGE; forward Sharpe surfaced; db-compact
 
 **Cap decision (operator asked "optimize caps now"): DO NOTHING — deliberate.**
-Basis today: risk_capital_base ≈ $460 → per-event $23 / per-category $69 /
-per-module $115 / daily-loss kill $46. Facts: FLB uses ~29% of its module
+Basis today (CORRECTED 06-13 after operator challenge — the original entry
+under-counted short collateral and put the kill switch on the wrong basis):
+risk_capital_base = $495.75 (cash $428.08 + cost-collateral $67.67) →
+per-event $24.79 / per-category $74.36 / per-module $123.94. Daily-loss
+kill = $42.81 (10% of CASH/dynamic_bankroll, deliberately NOT the cap
+basis — see below). Facts: FLB uses ~29% of its module
 cap; post-Lever-1 orders ($10–15) fit under per-event; caps bind only on
 accumulation in the best markets (their job — the outlier bound that capped
 every historical tail loss). The audit-32 re-widen gate (proven n≥100) is
