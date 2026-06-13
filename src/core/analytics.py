@@ -19,12 +19,16 @@ References:
 """
 from __future__ import annotations
 
+import logging
+import sqlite3
 from collections import defaultdict
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal
 from typing import Optional
 
 from src.core import db
+
+logger = logging.getLogger(__name__)
 
 
 # ---- Helpers --------------------------------------------------------------
@@ -1985,28 +1989,29 @@ def sports_model_adverse_selection(days: Optional[int] = None,
     params: list = []
     if days is not None:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=int(days))).isoformat()
-        where = "AND f.fill_time >= ?"
+        where = "AND f.ts >= ?"
         params.append(cutoff)
     sql = f"""
-        SELECT f.market_ticker, f.side, f.fill_price, f.fill_time, f.venue
+        SELECT f.market_ticker, f.side, f.fill_price, f.ts
         FROM fills f
         WHERE f.module_id = 'sports_model' {where}
-        ORDER BY f.fill_time
+        ORDER BY f.ts
     """
     try:
         with db.cursor() as c:
             c.execute(sql, params)
             fills = c.fetchall()
-    except Exception:
+    except sqlite3.Error:
+        logger.warning("sports_model_adverse_selection query failed", exc_info=True)
         fills = []
     realised: list[float] = []
     n_no_mid = 0
     for f in fills:
         fp = _as_float(f["fill_price"])
-        if fp is None or not f["fill_time"]:
+        if fp is None or not f["ts"]:
             continue
         try:
-            ft = datetime.fromisoformat(f["fill_time"])
+            ft = datetime.fromisoformat(f["ts"])
         except (TypeError, ValueError):
             continue
         target = (ft + timedelta(minutes=horizon_minutes)).isoformat()

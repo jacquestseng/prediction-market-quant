@@ -92,12 +92,20 @@ def _health_is_stale(health: dict) -> bool:
         return True
 
 
+# Audit-73: set by write_state(stopped=True) for the supervisor's FINAL
+# shutdown render — health.json is still fresh at that moment, so without
+# this the goodbye render would read "All systems normal".
+_FORCE_STOPPED = False
+
+
 def _supervisor_health() -> dict:
     """Return the supervisor health payload, or {} if missing/stale.
 
     Audit-58 A3: a stale file (supervisor not heartbeating) returns {} so
     every consumer (render header, _diagnose, uptime/PID lines) correctly
     treats the bot as STOPPED rather than rendering dead PID/uptime as live."""
+    if _FORCE_STOPPED:
+        return {}
     if not HEALTH_PATH.exists():
         return {}
     try:
@@ -498,6 +506,14 @@ def render() -> str:
     lines.append("")
     lines.append(f"_Auto-generated. Refreshed every 5 minutes by `src/live/supervisor.py`._")
     lines.append("")
+    # Audit-73: this file is rewritten ONLY while the supervisor is alive.
+    # When the bot dies hard the file freezes at its last (optimistic)
+    # render — make that failure mode self-describing.
+    lines.append("> ⚠️ **Staleness contract:** if the timestamp above is more "
+                 "than ~12 minutes old, the bot is DOWN and everything below "
+                 "is a snapshot from before it died. Run `pmq status` for "
+                 "live truth.")
+    lines.append("")
 
     # The headline
     lines.append("## If you read nothing else today")
@@ -711,8 +727,12 @@ def render() -> str:
     return "\n".join(lines)
 
 
-def write_state() -> Path:
+def write_state(*, stopped: bool = False) -> Path:
     """Write STATE.md atomically.
+
+    `stopped=True` (audit-73) forces the STOPPED rendering regardless of
+    health.json freshness — used for the supervisor's final shutdown
+    render so the on-disk file says the bot is down.
 
     Audit P1-3: pre-fix used `STATE_PATH.write_text(...)` which can
     leave a half-written file visible to a reader (the operator's
@@ -720,7 +740,13 @@ def write_state() -> Path:
     guarantees the reader sees either the old content or the full
     new content, never a half-written state.
     """
-    text = render()
+    global _FORCE_STOPPED
+    if stopped:
+        _FORCE_STOPPED = True
+    try:
+        text = render()
+    finally:
+        _FORCE_STOPPED = False
     # Audit-67-followup-4: per-writer-unique temp path. Two supervisor loops
     # (_emit_health + _operator_artifact_loop) can both call write_state from
     # separate executor threads; a SHARED ".tmp" path let one writer's

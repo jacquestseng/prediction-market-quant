@@ -94,6 +94,7 @@ CREATE TABLE IF NOT EXISTS fills (
 CREATE INDEX IF NOT EXISTS idx_fills_mode_ts ON fills(mode, ts);
 CREATE INDEX IF NOT EXISTS idx_fills_module_ts ON fills(module_id, ts);
 CREATE INDEX IF NOT EXISTS idx_fills_market ON fills(market_ticker);
+CREATE INDEX IF NOT EXISTS idx_fills_client_order_id ON fills(client_order_id);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_fills_dedupe
     ON fills(mode, market_ticker, client_order_id, ts, qty, fill_price);
 
@@ -693,18 +694,30 @@ def get_outstanding_order_tickers(*, venue: str = "kalshi") -> set[str]:
     are terminal. Only live/demo orders count — paper orders never
     leave the simulator.
     """
-    try:
-        conn = get_conn()
-        rows = conn.execute(
-            "SELECT DISTINCT market_ticker FROM orders "
-            "WHERE status = 'submitted' "
-            "  AND mode IN ('live','demo') "
-            "  AND COALESCE(venue, 'kalshi') = ?",
-            (venue,),
-        ).fetchall()
-        return {r["market_ticker"] for r in rows if r["market_ticker"]}
-    except Exception:
-        return set()
+    # Audit-73: a silent empty set on a transient DB error (WAL write-burst
+    # contention) would let the watchlist unsubscribe a resting-order ticker —
+    # the exact zombie-order class audit-44 closed. Retry once, then WARN.
+    for attempt in (1, 2):
+        try:
+            conn = get_conn()
+            rows = conn.execute(
+                "SELECT DISTINCT market_ticker FROM orders "
+                "WHERE status = 'submitted' "
+                "  AND mode IN ('live','demo') "
+                "  AND COALESCE(venue, 'kalshi') = ?",
+                (venue,),
+            ).fetchall()
+            return {r["market_ticker"] for r in rows if r["market_ticker"]}
+        except Exception:
+            # Contract (pinned by test_outstanding_order_subscription):
+            # never raise — the watchlist refresh must survive any DB
+            # hiccup. The retry + WARNING is the audit-73 addition.
+            if attempt == 2:
+                import logging as _logging
+                _logging.getLogger(__name__).warning(
+                    "get_outstanding_order_tickers failed after retry; "
+                    "returning empty set", exc_info=True)
+    return set()
 
 
 def _ensure_schema_columns(conn: sqlite3.Connection) -> None:

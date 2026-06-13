@@ -9,6 +9,39 @@ weekly report or backtest JSON that motivated the decision.
 
 ---
 
+## 2026-06-12 · audit-73 · FLB n≥100 PROVEN → Lever 1 (sizing z) pulled; ops/start hardening
+
+Full-project audit (single-context, resumed the interrupted 8-domain
+workflow's findings log). FLB on the CURRENT clean allowlist:
+**n=108 settled live fills / 41 markets / +$92.13 / +$0.1266 per ct /
+38-of-41 markets / weekly P&L rising 5 straight weeks (W20 $5.68 →
+W24 $35.77)** — the audit-67-f7 Lever-1 trigger ("n≥100-clean +
+positive CLV") fired.
+
+**Decisions:**
+1. **Lever 1 pulled HALF-WAY: `SIZING_EDGE_Z = 1.0`** (flb_config.py).
+   Kelly sizes off the 1.0σ (~84% one-sided) edge; the ENTRY GATE stays
+   at the 1.96σ CI-lower edge — same trades, ~2× the size, caps still
+   bind on top. J-protocol: backtest trade set/hit/P&L byte-identical
+   (only the time-annualized Sharpe drifted with period_end); 1102
+   tests green; +2 regression pins. The sizing-BASIS half (ask/quote
+   consistency + FILL_REALISATION_HAIRCUT) is DEFERRED to a dedicated
+   calibration session — it needs the haircut fitted to reproduce
+   current sizes before relaxing.
+2. **KXPERSONMENTION stays ON WATCH (not excluded).** Only negative
+   allowlisted series (−$6.28) but n=3 markets / 2 wins; the net is one
+   favorite-upset (WEAT −$12.16) — inherent FLB tail, not the
+   KXTRUMPMENTION documented win-often/lose-big pattern (n=24).
+   Re-judge at ~12-15 markets per the KXBOXING watch rule.
+3. **CLI `pmq start` now DETACHES by default** (+ new CLI `pmq restart`;
+   supervisor handles SIGBREAK; STATE.md carries a staleness contract +
+   final STOPPED render). Closes the 2026-06-11 bot-death class (CLI
+   foreground start dying with the shell). `--foreground` opt-in kept.
+4. **Operator actions outstanding**: elevated install-autostart.ps1 +
+   Enable-ScheduledTask (task is DISABLED w/ pre-audit-71 credential-less
+   action); install-health-probe.ps1 (never scheduled — no out-of-band
+   dead-bot push exists).
+
 ## 2026-06-11 · audit-72 · cap-breach TRUE root cause: balance-feed poisoning
 
 Operator caught two NEW live cap breaches (50 ct & 46 ct vs ~27-ct cap)

@@ -55,6 +55,7 @@ from src.strategies.flb_config import (
     TUNED_MIN_ANNUALIZED_EV_PCT,
     TUNED_MIN_TTR_MINUTES,
     CATEGORY_MIN_TTR_MINUTES,
+    SIZING_EDGE_Z,
     edge_floor_for,
     is_allowed_series,
     is_pm_allowed_series,
@@ -724,6 +725,21 @@ class FLBResidualStrategy(Strategy):
                 Decimal("1") - Decimal(str(cal.win_rate_ci_upper_95))
             ) - fav_ask
 
+        # Audit-73 (Lever 1, notes/flb_recalibration_plan_2026-06-07.md):
+        # SIZING edge at SIZING_EDGE_Z (1.0σ) — the ENTRY GATE below
+        # stays on the 1.96σ fav_edge_lo. Trigger fired 2026-06-12:
+        # n=108 settled clean-allowlist fills, +$0.127/ct, 38/41
+        # markets, 5 rising weeks. Same CI-flip convention as above.
+        _se = Decimal(str(cal.win_rate_se * SIZING_EDGE_Z))
+        if fav_side == "yes":
+            fav_edge_sizing = (
+                Decimal(str(cal.win_rate_mean)) - _se
+            ) - fav_ask
+        else:
+            fav_edge_sizing = (
+                Decimal("1") - (Decimal(str(cal.win_rate_mean)) + _se)
+            ) - fav_ask
+
         # audit-66c: Le-domain edge override (flb_underconfident PAPER module
         # ONLY — default False keeps live FLB byte-identical). The generic
         # calibrator under-applies Le's politics underconfidence at mid-range
@@ -739,6 +755,7 @@ class FLBResidualStrategy(Strategy):
             le_true = le_underconfident_true_prob(float(fav_ask))
             le_edge = (Decimal(str(le_true)) - fav_ask) * Decimal(str(LE_EDGE_HAIRCUT))
             fav_edge_lo = le_edge
+            fav_edge_sizing = le_edge  # Le path replaces gate AND sizing
             fav_true_wr = fav_ask + le_edge  # consistent with the haircut edge
 
         # Session-19: subtract per-contract maker fee BEFORE the edge
@@ -755,6 +772,7 @@ class FLBResidualStrategy(Strategy):
             fee_multiplier=getattr(market, "fee_multiplier", 1.0),
         )
         fav_edge_lo_after_fee = fav_edge_lo - per_contract_fee
+        fav_edge_sizing_after_fee = fav_edge_sizing - per_contract_fee
 
         # Audit-23.10: the Bayesian CI-lower edge is ALREADY a
         # conservative estimate (95% confidence the true edge is at
@@ -966,24 +984,26 @@ class FLBResidualStrategy(Strategy):
         #
         # Audit-67-followup-7 (deep EV/sizing/diversification audit): the EV /
         # annualized-EV / Kelly math is VERIFIED correct (no -EV trade is
-        # placeable). The KNOWN suboptimal-but-SAFE item is that this sizing
-        # uses the ask-based `fav_edge_lo_after_fee` with the quote-based
-        # `price_f` (the real maker fill is cheaper than the ask), so it
-        # UNDER-sizes — the dominant throughput leak, but conservative. Plus the
-        # edge fed to Kelly is the 1.96σ CI-lower (edge_lo). At n=70 clean +
-        # unproven + decaying, that conservatism is CORRECT and is deliberately
-        # left as-is. The staged optimization (relax the SIZING edge_lo z toward
-        # ~1.0σ + make the ask/quote sizing basis consistent → ~2x throughput)
-        # is GATED ON n>=100 proven + positive CLV. See
-        # notes/flb_recalibration_plan_2026-06-07.md. DO NOT pull these levers
-        # before the proof milestone.
+        # placeable). Audit-73 pulled the plan's Lever 1 HALF-WAY after its
+        # trigger fired (n=108 clean settled, +$0.127/ct, 38/41 markets,
+        # 5 rising weeks): Kelly now sizes off the SIZING_EDGE_Z=1.0σ edge
+        # (entry gate unchanged at 1.96σ). The OTHER half — the ask/quote
+        # sizing-basis consistency fix (size on wr − quote_price with a
+        # FILL_REALISATION_HAIRCUT) — remains DEFERRED to its own focused
+        # session: it needs the haircut calibrated to reproduce current
+        # sizes before being relaxed. See
+        # notes/flb_recalibration_plan_2026-06-07.md.
         desired_size: int | None = None
         if self.bankroll_fn is not None:
             # Venue-aware basis (fragility #2): Kalshi → dynamic_equity
             # (byte-identical); PM → its own paper envelope.
             bankroll = self._venue_bankroll(market.venue) or 0.0
             price_f = float(quote_price)
-            edge_f = max(0.0, float(fav_edge_lo_after_fee))
+            # Audit-73 Lever 1: Kelly sizes off the SIZING_EDGE_Z (1.0σ)
+            # edge; the entry gate above already required the 1.96σ edge
+            # to clear the floor, so every sized trade still passed the
+            # conservative gate.
+            edge_f = max(0.0, float(fav_edge_sizing_after_fee))
             # Audit-59 B1: shared fractional-Kelly sizing (src/core/sizing.py),
             # golden-test-pinned. Returns None on degenerate inputs.
             n = kelly_contracts(

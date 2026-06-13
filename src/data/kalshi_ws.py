@@ -799,7 +799,12 @@ class KalshiWS:
             # pipeline; other event_types are logged-only.
             event_type = (body.get("event_type") or "").lower()
             ticker = body.get("market_ticker")
-            logger.info(
+            # Audit-73: lifecycle chatter dominated supervisor.out.log
+            # (~22 MB/day). Only the settlement-relevant transitions are
+            # operator-actionable — everything else logs at DEBUG.
+            _lvl = (logger.info if event_type in ("determined", "settled")
+                    else logger.debug)
+            _lvl(
                 "ws_market_lifecycle",
                 extra={"ticker": ticker, "event_type": event_type},
             )

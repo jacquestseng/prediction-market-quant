@@ -202,10 +202,13 @@ def cmd_prune_logs(args) -> int:
     Audit-28: walks logs/ recursively (was top-level only); per-mode
     session files live in logs/{live,paper,demo,backtest}/.
     """
-    import pathlib, time
+    import time
     days = max(1, int(getattr(args, "days", 7) or 7))
     cutoff = time.time() - (days * 86400)
-    logs_dir = pathlib.Path("logs")
+    # Audit-73: anchor to the project LOGS_DIR — a cwd-relative "logs"
+    # could prune some OTHER directory's logs when pmq runs from
+    # elsewhere (this command deletes files).
+    logs_dir = LOGS_DIR
     if not logs_dir.exists():
         print(f"logs/ directory not found")
         return 1
@@ -685,8 +688,44 @@ def cmd_doctor(args) -> int:
             print(f"  supervisor lockfile: present but unreadable")
     else:
         print(f"  supervisor: not running (no lockfile at {lock})")
-    # Health.json freshness
-    health = Path("health.json")
+    # Audit-73: unattended-recovery checks. Two designed safety nets have
+    # repeatedly been found NOT installed (the autostart task was still
+    # pointing at the credential-less pre-audit-71 action and DISABLED;
+    # the out-of-band health probe was never scheduled) — so a dead bot
+    # neither restarts nor pushes an alert. Surface both here.
+    if sys.platform == "win32":
+        import subprocess as _sub
+        def _task_state(name: str) -> str:
+            try:
+                r = _sub.run(
+                    ["schtasks", "/Query", "/TN", name, "/FO", "LIST", "/V"],
+                    capture_output=True, text=True, timeout=10)
+                if r.returncode != 0:
+                    return "MISSING"
+                out = r.stdout or ""
+                state = "UNKNOWN"
+                for ln in out.splitlines():
+                    if ln.strip().lower().startswith("status:"):
+                        state = ln.split(":", 1)[1].strip()
+                if "disabled" in out.lower():
+                    state = "DISABLED"
+                if ("run-supervisor.ps1" not in out
+                        and "supervisor" in name.lower()):
+                    state += " (STALE ACTION — pre-audit-71, no credentials;"\
+                             " re-run scripts/install-autostart.ps1 elevated)"
+                return state
+            except Exception as exc:
+                return f"unqueryable ({exc})"
+        st = _task_state("pmq supervisor")
+        flag = "" if ("Ready" in st or "Running" in st) and "STALE" not in st \
+            else "  <-- WARN: no unattended restart after reboot/crash"
+        print(f"  autostart task 'pmq supervisor': {st}{flag}")
+        st2 = _task_state("pmq health probe")
+        flag2 = "" if ("Ready" in st2 or "Running" in st2) \
+            else "  <-- WARN: no out-of-band dead-bot push alert"
+        print(f"  health-probe task 'pmq health probe': {st2}{flag2}")
+    # Health.json freshness (audit-73: anchored to PROJECT_ROOT, not cwd)
+    health = PROJECT_ROOT / "health.json"
     if health.exists():
         age = (
             datetime.now(timezone.utc).timestamp() - health.stat().st_mtime
@@ -700,7 +739,7 @@ def cmd_doctor(args) -> int:
     # refresh path is wedged — surface it here AND force-refresh as a
     # side effect so the operator gets a fresh view from this command
     # even if the background path is broken.
-    state_md = Path("STATE.md")
+    state_md = PROJECT_ROOT / "STATE.md"
     if state_md.exists():
         s_age = (
             datetime.now(timezone.utc).timestamp() - state_md.stat().st_mtime
@@ -723,7 +762,10 @@ def cmd_doctor(args) -> int:
     # DB size — avoid emoji on Windows console (cp1252 chokes).
     try:
         sz = db.DB_PATH.stat().st_size / (1024 * 1024)
-        warn = " (>100MB; consider pmq predeploy to prune)" if sz > 100 else ""
+        # Audit-73: threshold aligned with the audit-67-f8 decision
+        # (2000MB) — the old 100MB fired permanently on legitimately
+        # in-retention data.
+        warn = " (>2000MB; consider pmq db-compact / prune)" if sz > 2000 else ""
         print(f"  db size: {sz:.1f} MB{warn}")
     except Exception as exc:
         print(f"  db size: unavailable ({exc})")
@@ -909,9 +951,15 @@ def cmd_db_compact(args) -> int:
     # check would refuse VACUUM forever until the operator manually
     # rm'd the file. Read the PID + verify it's alive (matching the
     # supervisor's own _acquire_supervisor_lock logic).
-    pid_path = LOGS_DIR / "_supervisor.pid"
-    if pid_path.exists():
-        from src.live.supervisor import _pid_alive
+    # Audit-73: check BOTH locks — an ORPHANED runner (supervisor dead,
+    # runner alive) used to pass a supervisor-only guard, letting VACUUM
+    # run under a live trading process.
+    from src.live.supervisor import _pid_alive
+    for _lock_name, _what in (("_supervisor.pid", "supervisor"),
+                              ("_runner.pid", "runner")):
+        pid_path = LOGS_DIR / _lock_name
+        if not pid_path.exists():
+            continue
         # Audit-63: parse via the canonical reader — the lockfile is
         # "pid:create_time" (audit-58 A2). The old int() threw on that →
         # pid=0 → this guard wrongly judged the supervisor DOWN, deleted its
@@ -923,7 +971,7 @@ def cmd_db_compact(args) -> int:
             pid = 0
         if pid and _pid_alive(pid):
             print(
-                "supervisor is running — VACUUM requires exclusive lock.\n"
+                f"{_what} is running — VACUUM requires exclusive lock.\n"
                 "stop it first: `pmq stop && pmq db-compact && pmq start`"
             )
             return 1
@@ -931,7 +979,7 @@ def cmd_db_compact(args) -> int:
         # see two contenders.
         try:
             pid_path.unlink()
-            print(f"  removed stale lockfile (pid={pid} not alive)")
+            print(f"  removed stale {_what} lockfile (pid={pid} not alive)")
         except OSError:
             pass
     sz_before = db.DB_PATH.stat().st_size / (1024 * 1024)
@@ -990,8 +1038,12 @@ def cmd_predeploy(args) -> int:
     # Detect running supervisor — DB-mutation steps will contend.
     # Audit-23.13: liveness-check the PID, not just file existence.
     supervisor_running = False
-    pid_path = LOGS_DIR / "_supervisor.pid"
-    if pid_path.exists():
+    # Audit-73: also treat an ORPHANED runner as "running" — its DB writes
+    # contend just as much as the supervisor's.
+    for _lock_name in ("_supervisor.pid", "_runner.pid"):
+        pid_path = LOGS_DIR / _lock_name
+        if not pid_path.exists():
+            continue
         from src.live.supervisor import _pid_alive
         # Audit-63: canonical "pid:create_time" parse (see db-compact guard).
         try:
@@ -999,7 +1051,9 @@ def cmd_predeploy(args) -> int:
             pid, _ct = _read_holder(pid_path)
         except Exception:
             pid = 0
-        supervisor_running = bool(pid and _pid_alive(pid))
+        if pid and _pid_alive(pid):
+            supervisor_running = True
+            break
     if supervisor_running:
         print(
             "\n  NOTE: supervisor is running. DB-mutation steps will "
@@ -1795,6 +1849,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sp.set_defaults(func=cmd_stop)
 
+    # Audit-73: `restart` existed only in the PowerShell profile wrapper —
+    # from any other shell `pmq restart` was an unknown command. Now the
+    # CLI provides it too: graceful stop, then detached start.
+    sp = sub.add_parser(
+        "restart",
+        help="stop the supervisor gracefully, then start it DETACHED",
+    )
+    sp.add_argument("--timeout", type=int, default=30,
+                    help="seconds to wait for graceful exit (default 30)")
+    sp.set_defaults(func=cmd_restart)
+
     sp = sub.add_parser(
         "flatten",
         help="paper-mode only: synthesize closing fills at current mid "
@@ -1879,11 +1944,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_run_supervisor)
     sp = sub.add_parser(
         "start",
-        help="alias for `pmq runner` (foreground). NOTE: PowerShell "
-             "users with profile.ps1 loaded get the BACKGROUND "
-             "wrapper instead — same name, different behavior.",
+        help="start the supervisor DETACHED (survives terminal close). "
+             "Use `pmq runner` or --foreground to watch logs live.",
     )
-    sp.set_defaults(func=cmd_run_supervisor)
+    sp.add_argument("--foreground", action="store_true",
+                    help="run attached to this shell (old behavior)")
+    sp.set_defaults(func=cmd_start_detached)
 
     return p
 
@@ -1922,11 +1988,113 @@ def cmd_run_supervisor(args) -> int:
         f"Ctrl+C to stop.",
         flush=True,
     )
+    # Audit-73: tell the supervisor NOT to redirect its stdout to
+    # supervisor.out.log — a "foreground" run that prints nothing looks
+    # idle and invites closing the terminal (which kills the bot).
+    env = dict(os.environ)
+    env["PMQ_SUPERVISOR_FOREGROUND"] = "1"
     try:
-        rc = _sub.call(cmd)
+        rc = _sub.call(cmd, env=env)
     except KeyboardInterrupt:
         return 0
     return rc
+
+
+def cmd_start_detached(args) -> int:
+    """`pmq start` — start the supervisor DETACHED from this shell.
+
+    Audit-73: the CLI `start` used to be a FOREGROUND alias of
+    `pmq runner` while the PowerShell profile wrapper of the same name
+    detached — the "same name, different behavior" trap. A bot started
+    via the CLI form silently died when the launching shell closed
+    (the 2026-06-11 incident; supervisor gets no SIGBREAK grace).
+    Now both paths detach. On Windows we spawn via
+    scripts/run-supervisor.ps1 (self-loads .env.master, so it works
+    from a credential-less shell and redirects output to
+    logs/supervisor.out.log); elsewhere the module is detached with
+    start_new_session.
+    """
+    if getattr(args, "foreground", False):
+        return cmd_run_supervisor(args)
+    import subprocess as _sub
+    import time as _time
+    from src.core.singleton_lock import _read_holder
+    from src.live.supervisor import _pid_alive
+
+    lock = LOGS_DIR / "_supervisor.pid"
+
+    def _live_holder():
+        try:
+            if lock.exists():
+                pid, _ct = _read_holder(lock)
+                if pid and _pid_alive(pid):
+                    return pid
+        except Exception:
+            pass
+        return None
+
+    existing = _live_holder()
+    if existing:
+        print(f"supervisor already running (pid {existing}) — nothing to do. "
+              f"Use `pmq restart` to cycle it.")
+        return 0
+
+    launcher = PROJECT_ROOT / "scripts" / "run-supervisor.ps1"
+    if sys.platform == "win32" and launcher.exists():
+        flags = (_sub.DETACHED_PROCESS | _sub.CREATE_NEW_PROCESS_GROUP
+                 | getattr(_sub, "CREATE_NO_WINDOW", 0))
+        _sub.Popen(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+             "-File", str(launcher)],
+            creationflags=flags,
+            stdin=_sub.DEVNULL, stdout=_sub.DEVNULL, stderr=_sub.DEVNULL,
+            close_fds=True,
+        )
+    else:
+        kw: dict = {"cwd": str(PROJECT_ROOT)}
+        if sys.platform == "win32":
+            kw["creationflags"] = (
+                _sub.DETACHED_PROCESS | _sub.CREATE_NEW_PROCESS_GROUP
+                | getattr(_sub, "CREATE_NO_WINDOW", 0))
+        else:
+            kw["start_new_session"] = True
+        _sub.Popen([sys.executable, "-m", "src.live.supervisor"],
+                   stdin=_sub.DEVNULL, stdout=_sub.DEVNULL,
+                   stderr=_sub.DEVNULL, close_fds=True, **kw)
+
+    print("launching supervisor detached...", flush=True)
+    deadline = _time.time() + 20
+    pid = None
+    while _time.time() < deadline:
+        pid = _live_holder()
+        if pid:
+            break
+        _time.sleep(1)
+    if pid:
+        print(f"supervisor started DETACHED (pid {pid}) — survives "
+              f"terminal close. Verify: pmq status")
+        return 0
+    print("supervisor did not confirm within 20s — check "
+          "logs/supervisor.out.log and `pmq status`.")
+    return 1
+
+
+def cmd_restart(args) -> int:
+    """Audit-73: graceful stop + detached start from any shell.
+
+    Mirrors the PowerShell profile's `pmq restart` (which additionally
+    cycles the dashboard — that part stays profile-only since the
+    dashboard is typically operator-launched)."""
+    import argparse as _ap
+    stop_args = _ap.Namespace(
+        timeout=getattr(args, "timeout", 30), no_fallback=False)
+    rc = cmd_stop(stop_args)
+    if rc != 0:
+        print("stop did not complete cleanly — aborting restart "
+              "(force-kill fallback already attempted).")
+        return rc
+    start_args = _ap.Namespace(foreground=False)
+    return cmd_start_detached(start_args)
 
 
 def cmd_violations(args) -> int:

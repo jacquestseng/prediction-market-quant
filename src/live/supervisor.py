@@ -1853,6 +1853,15 @@ def main() -> int:
         # only on Windows; SIGTERM doesn't exist there.
         if sys.platform == "win32":
             signal.signal(signal.SIGINT, lambda *_: _request_shutdown())
+            # Audit-73: console close / CTRL_BREAK delivers SIGBREAK on
+            # Windows. The runner already handles it (audit-58 A1); the
+            # supervisor didn't — so closing the launching console killed
+            # it HARD: no graceful stop, no lock release, no final STATE.
+            try:
+                signal.signal(signal.SIGBREAK,
+                              lambda *_: _request_shutdown())
+            except (AttributeError, ValueError):
+                pass
         else:
             for sig in (signal.SIGINT, signal.SIGTERM):
                 try:
@@ -1900,6 +1909,14 @@ def main() -> int:
         # `pmq start` can acquire it. _release is best-effort: if our
         # PID matches the lockfile contents, we delete it.
         _release_supervisor_lock()
+        # Audit-73: re-render STATE.md one final time AFTER the lock is
+        # gone, so the on-disk file shows "Bot STOPPED" instead of
+        # freezing at the last optimistic in-flight render. Best-effort.
+        try:
+            from src.live.state_writer import write_state
+            write_state(stopped=True)
+        except Exception:
+            pass
     return 0
 
 

@@ -39,8 +39,8 @@ def _settlement_price_for(
     """Map (market_result, value, fill_price) → YES-leg settlement price.
 
     Per the session-4 plan A.3 derivation table:
-      'yes'    -> 1.0
-      'no'     -> 0.0
+      'yes'    -> 1.0  (or value/100 when a synthetic row stores divergent cents)
+      'no'     -> 0.0  (same caveat)
       'scalar' -> value / 100
       'void'   -> fill_price (refund — net P&L = -fee)
       None     -> None (unsettled)
@@ -48,10 +48,18 @@ def _settlement_price_for(
     if market_result is None or pd.isna(market_result):
         return None
     r = str(market_result).lower()
-    if r == "yes":
-        return 1.0
-    if r == "no":
-        return 0.0
+    if r in ("yes", "no"):
+        canonical = 1.0 if r == "yes" else 0.0
+        # Audit-73: paper_autoclose synthesizes resolutions valued at the
+        # LAST MID (e.g. result='yes', cents=86). pnl.py / db_rollup use
+        # the cents verbatim, so honour divergent cents here too or the
+        # two P&L paths disagree on those rows. Real Kalshi binaries
+        # always settle 0/100 → byte-identical for every real row.
+        if settlement_value_cents is not None and not pd.isna(settlement_value_cents):
+            cents_price = float(settlement_value_cents) / 100.0
+            if abs(cents_price - canonical) > 1e-9:
+                return cents_price
+        return canonical
     if r == "scalar":
         if settlement_value_cents is None or pd.isna(settlement_value_cents):
             # Audit P1-15: scalar with NULL value is a delayed

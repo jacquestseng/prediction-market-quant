@@ -142,7 +142,7 @@ P6. Mode discipline. NO REAL MONEY EVER WITHOUT EXPLICIT GATING.
 The project is a working multi-module Kalshi + Polymarket.US quant trading system, paper-mode by default. As of audit-23.18 (2026-05-13):
 
 - **Project rename (session 6)**: `kalshi-quant` → `prediction-market-quant`. CLI command is `pmq`. Polymarket added as second venue per revised P5.
-- **~59,300 LOC src + 22,000 LOC tests, 1074 tests (all passing, 0 skips) as of audit-69d** (live cap-breach root-cause + FLB paper/live + PM/Kalshi separation hardening + leakage-audit sweep + cross-module netting + reconcile settlement-lag severity + dashboard nav-race fix + a 9-domain orchestrated audit fixing a cap-undercount-on-failed-writeback CRITICAL, sizer category-overhang, default_enabled enforcement, dashboard mode-toggle state, PM fill dedup). Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~90s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
+- **~59,300 LOC src + 22,000 LOC tests, 1102 tests (all passing, 0 skips) as of audit-73** (live cap-breach root-cause + FLB paper/live + PM/Kalshi separation hardening + leakage-audit sweep + cross-module netting + reconcile settlement-lag severity + dashboard nav-race fix + a 9-domain orchestrated audit fixing a cap-undercount-on-failed-writeback CRITICAL, sizer category-overhang, default_enabled enforcement, dashboard mode-toggle state, PM fill dedup). Run via `venv/Scripts/python.exe -m pytest tests/ -q` (~90s). Forward-test gate reads the SQLite `fills` table directly (sole source of truth for P6.c). `pmq readiness` self-test + rc=86 operator-action contract + supervisor PID lockfile + push-alert throttle all in place.
 - **Modules** (current optimized config — see `flb_config.py` + `lip_mm_config.py` for tuned constants):
   - **Module 0 lip_mm** — Kalshi-only market maker. Post-at-inside with AS-derived ceiling + skew floor (NOT canonical Avellaneda-Stoikov — see `lip_mm_canonical_form` memory). Cap=15 per market, hard ceiling 2×cap, aggregate 100. **Audit-23.15 EV gates**: two-sided rebate gate (single-sided fills back off to no-rebate score), cross-strike correlation guard (`event_position_fn`), annualized-return gate `MIN_LIP_ANNUALIZED_RETURN_PCT=2%`, realistic `LIP_QUALIFYING_FRACTION=0.65` discount on rebate accrual, hard horizon `MAX_HORIZON_DAYS=45`. Excluded series: sports player props (KXMLBHR/HIT/KS/etc), in-play (KXNHLFIRSTGOAL, KXNBASPREAD), intraday crypto/index, news-driven (KXLLM*, KXALBUMEQUIV), and all daily/weekly/monthly oil+gas (KXAAAGASD/M, KXWTID/M, KXBRENT*).
   - **Module 5 flb_residual** — favorite-longshot residual; **session-19 canonical form: always BUY the favorite side** (no SELL paths). Tuned: favorite band `[0.75, 0.97]`, longshot `[0.03, 0.25]` (audit-26 widened from [0.78, 0.97] / [0.01, 0.22]), max TTR 30d, Kelly 0.25, edge floor $0.003, min annualized EV 5%, min TTR 60min. Per-ticker cap 12, aggregate 200. **Audit-23.16**: per-Bürgi-band realised win rate tracking via `analytics.flb_band_breakdown` — surfaces band-specific underperformance before aggregate kill criterion trips. **Audit-59: STRUCTURE-based universe ALLOWLIST** (`ALLOWED_SERIES_PREFIXES`) — FLB trades a Kalshi series only if research-backed (binary politics + binary sports MATCH) AND not denylisted; the fix for the audit-58 −$40.64 out-of-scope-universe leak. See Section J + `notes/flb_universe_decision_2026-06-01.md`. **Audit-60/61: allowlist = the research-backed binary universe** (26 prefixes after audit-61's soccer removal) — verified binary head-to-head sports GAME/MATCH winners (KXNCAABBGAME [142 tickers, the big one], KXMLBGAME, KXIIHFGAME, KXNCAASBGAME, KXVBAGAME, KXGBLGAME, KXT20MATCH, KXATPDOUBLES, KXWTADOUBLES, KXCHESSMATCH, KXBOXING) + binary politics (KXHOUSERACE, D-vs-R). Each verified 2-leg-per-event. **Audit-61 REMOVED the 3-way soccer GAME series (KXCONMEBOLLIBGAME + KXINTLFRIENDLYGAME — audit-59 mislabels — and KXISLGAME, an audit-60 add): they are home/away/TIE markets, so a draw settles the "favorite" leg to 0 and the Bürgi binary residual is undefined — the exact multi-outcome leak the allowlist exists to close. Only re-add a soccer series after confirming a draw-free knockout 2-leg structure (`test_three_way_soccer_game_series_not_allowlisted` guards this).** Denylist still wins; KXWTAMATCH stays deliberately excluded. The allowlist is now ALSO applied at the runner watchlist stage (`_build_watchlist._is_flb_eligible`) so discovery slots aren't spent on markets `on_orderbook` would reject. **NOTE the real FLB volume ceiling is the per_module 25% cap on the ~$380 bankroll (~4–5 concurrent events), NOT the allowlist — raise bankroll to scale volume.** **Audit-67-followup-5: INTEGRITY-RISK lower-tier tennis (KXITFMATCH, KXITFWMATCH, KXATPCHALLENGERMATCH, KXWTACHALLENGERMATCH) REMOVED from the allowlist AND denylisted (allowlist now 31 prefixes: −4 integrity-tennis, +4 clean major-league games via audit-67-followup-6).** These are the documented match-fixing tiers (ITIA); FLB buys the favorite, so a thrown favorite is *informed* adverse selection. Stat-backed: on settled live fills the CLEAN universe (ex these) is +$52.92/96% market-win ($1.96/mkt) vs the integrity tier +$17.60/88% ($0.70/mkt) — the edge is NOT carried by the toxic tier; removal RAISES quality and makes the prove-or-bury verdict trustworthy. Main-tour KXATPMATCH stays (clean top tier, +$17.45/100%). **Audit-67-followup-6 CORRECTED the followup-5 "no clean replacement" claim** — that was the SECOND `market_mids` discovery miss; NBA/NHL/NFL game-winners ARE listed (verified via REST `GET /series`). The clean US major-pro + top-college game winners (KXNBAGAME/KXNHLGAME/KXNFLGAME/KXNCAAFGAME) were ADDED, and `runner._build_watchlist` now probes every allowlisted series by `series_ticker` so FLB discovers its whole universe volume-rank-independent. Authoritative discovery source = REST series probe, NEVER `market_mids`. **Audit-68: EXCLUDED KXTRUMPMENTION** (denylisted via the hyphenated `KXTRUMPMENTION-` prefix — spares the POSITIVE sibling KXTRUMPMENTIONB) — the ONLY negative-CLV allowlisted series, net −$6.05 / −$0.0747/ct over n=24 (win-often/lose-big toxic; informed adverse selection on Trump-mention favorites). Other mention series stay allowlisted ON WATCH. See decisions.md.
@@ -391,7 +391,12 @@ signal, the SignalAggregator's zero-capital filter drops it
   `PMQ_FORWARD_TEST_GATE_OVERRIDE` unset. **Audit-68: KXTRUMPMENTION
   excluded** (the only negative series, −$0.0747/ct n=24; denylisted via
   `KXTRUMPMENTION-`, spares the positive sibling KXTRUMPMENTIONB). FLB now
-  de-risked of its one toxic series; racing to the n≥100 prove milestone.
+  de-risked of its one toxic series. **Audit-73 (2026-06-12): n≥100 PROVE
+  MILESTONE CROSSED POSITIVE — n=108 clean settled / +$0.1266 per ct /
+  38-of-41 markets / 5 straight rising weeks. Lever 1 half-pulled:
+  `SIZING_EDGE_Z=1.0` (Kelly sizes at 1.0σ; entry gate stays 1.96σ).
+  KXPERSONMENTION (only negative series, 3 markets) ON WATCH, not
+  excluded — re-judge past ~12-15 markets.**
 - **sports_model**: PARKED audit-68 (`default_enabled=False`). The
   sharp-anchored sports MM — pre-game majors are efficient (premise
   Brier_fair≈Brier_mid), the only divergences are in-play (game-start-gated),
@@ -489,6 +494,80 @@ MM earned $0 actual rebate at $100 bankroll" — not a test, but
 load-bearing for any LIP-related work).
 
 ### Recent audits (most recent first)
+
+- **audit-73 (2026-06-12)** — **Full-project audit (single-context; resumed a
+  prior session's interrupted 8-domain workflow via its durable findings log)
+  → FLB PROVE MILESTONE CROSSED + Lever 1 pulled + ops/start hardening +
+  6 verified bug fixes. 1102 tests green; FLB backtest byte-identical on the
+  canonical args (n_markets=2644, hit 0.9761; only Sharpe moved 26.845→26.827
+  — pure period_end annualization drift).**
+  - **STRATEGY HEADLINE: FLB crossed n≥100 clean.** On the CURRENT allowlist:
+    **n=108 settled live fills / 41 markets / 728 contracts / net +$92.13 /
+    +$0.1266 per ct / 38-of-41 markets won / weekly P&L monotonically rising
+    5 straight weeks (W20 $5.68 → W24 $35.77)**. The audit-67-f7 plan said
+    "pull Lever 1 the week n≥100-clean + positive-CLV is first true" — that
+    fired today. **Lever 1 pulled HALF-WAY: `SIZING_EDGE_Z=1.0` in
+    flb_config — Kelly now sizes off the 1.0σ (≈84% one-sided) edge while
+    the ENTRY GATE stays at the 1.96σ CI-lower edge** (gate-conservatism
+    decoupled from sizing-conservatism; ≈2× deployed size per market; caps
+    bind on top unchanged). J-protocol verified: trade set/hit/P&L
+    byte-identical in backtest (entry path untouched); +2 regression tests
+    (size grows at z=1.0 with IDENTICAL emission set; config pin). The
+    OTHER half (ask/quote sizing-basis consistency + FILL_REALISATION_
+    HAIRCUT) stays DEFERRED to its own calibration session.
+    **KXPERSONMENTION (the only negative series, −$6.28) = KEEP ON WATCH,
+    not excluded: 3 markets / 2 wins; the loss is ONE favorite-upset
+    (WEAT −$12.16) = FLB's inherent tail, not KXTRUMPMENTION-style
+    documented toxicity. Re-judge past ~12-15 markets.**
+  - **OPS: the 2026-06-11 bot-death root-caused + class closed.** CLI
+    `pmq start` was a FOREGROUND alias of `pmq runner` while the PowerShell
+    profile's same-named command detached — the bot started via the CLI form
+    silently died when the shell closed. Now: **CLI `pmq start` detaches by
+    default** (spawns `scripts/run-supervisor.ps1` DETACHED_PROCESS, polls
+    the lockfile ~20s, `--foreground` opt-in), **CLI `pmq restart` added**
+    (was profile-only), `pmq runner` sets `PMQ_SUPERVISOR_FOREGROUND=1` so
+    an attached run actually prints (the silent-terminal trap), and the
+    supervisor registers **SIGBREAK** (console-close now triggers graceful
+    shutdown + lock release, mirroring the runner's audit-58 A1 handler).
+  - **STATE.md self-describing staleness**: header now carries the
+    ">12 min old = bot is DOWN" contract line, and the supervisor writes a
+    final STOPPED render on graceful exit (`write_state(stopped=True)`
+    forces the STOPPED diagnosis even while health.json is still fresh).
+  - **pmq doctor upgrades**: schtasks checks for the autostart task
+    ("pmq supervisor" — found DISABLED and still pointing at the
+    credential-less pre-audit-71 action; OPERATOR: run
+    `scripts/install-autostart.ps1` elevated + Enable-ScheduledTask) and
+    the never-installed health-probe task; db-size warn threshold 100MB→
+    2000MB (was a permanent false nag at 2.48GB); health.json/STATE.md
+    paths anchored to PROJECT_ROOT (were cwd-relative); `pmq prune-logs`
+    anchored to LOGS_DIR (cwd-relative DESTRUCTIVE prune); db-compact +
+    predeploy guards now also check `_runner.pid` (an orphaned runner used
+    to pass the supervisor-only guard → VACUUM under a live trader).
+  - **Verified bug fixes**: (1) `analytics.sports_model_adverse_selection`
+    queried the never-existed `fills.fill_time` column and the bare except
+    swallowed it — has reported "no fills" against ~5k sports fills since
+    audit-67-f2; fixed to `f.ts` + narrowed/logged except + regression
+    test. (2) `metrics_io._settlement_price_for` now honours divergent
+    cents on yes/no rows (paper_autoclose synthesizes result='yes' with
+    last-mid cents=86 — the two P&L paths disagreed on those 5 rows;
+    byte-identical for every real 0/100 row; cross-impl test added).
+    (3) `db.get_outstanding_order_tickers` silent-empty-set on DB error
+    (audit-44 zombie-order class) → retry + WARN, never-raise contract
+    kept. (4) missing `fills.client_order_id` index (per-fill scan in
+    `update_order_status_on_fill`). (5) `ws_market_lifecycle` INFO spam
+    (~22MB/day in supervisor.out.log) → DEBUG except determined/settled.
+    (6) audit-72 aftermath verified clean: the MEDBOO Δ-13 drift was
+    REST-backfill ingestion lag that self-healed (fills now sum to
+    Kalshi's exact 50); the breach position settled as a WIN (+$5.14);
+    0 breaches / drift=0 / 0 criticals since.
+  - **Org/DB verdict**: 2.48GB DB is ~94% legitimate in-retention data
+    (freelist only 6%) — all pruners verified wired in the supervisor;
+    no compaction urgency. Risk-money-path re-verified light (audit-72's
+    layered fail-closed guards + 10 pins hold; live reconcile drift=0).
+  - **OPERATOR ACTIONS OUTSTANDING**: (a) elevated
+    `scripts/install-autostart.ps1` + Enable-ScheduledTask (unattended
+    restart), (b) `scripts/install-health-probe.ps1` (dead-bot push),
+    (c) restart the bot to load audit-73 code.
 
 - **audit-72 (2026-06-11)** — **Cap-breach TRUE root cause found + fixed:
   balance-feed poisoning of the cap basis. 1098 tests (+10); FLB backtest

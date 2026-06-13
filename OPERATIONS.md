@@ -476,8 +476,10 @@ Three ways to launch — pick by what you need to see:
 |---|---|---|
 | `pmq watch` | **FOREGROUND** | First live deploy. See startup banners (mode + override) and stdout live. Ctrl+C stops cleanly. |
 | `pmq start` (in PowerShell with profile.ps1) | **BACKGROUND** | Day-to-day. Spawns hidden window via wscript, acquires PID lock, returns immediately. Stdout goes to logs only. |
-| `pmq start` / `pmq runner` (any other shell) | FOREGROUND | Fallback when profile.ps1 isn't loaded — falls through to the CLI's foreground command. |
-| `venv\Scripts\python -m src.live.supervisor` | FOREGROUND | The lowest-level call. Same as `pmq watch`. |
+| `pmq start` (any other shell) | **BACKGROUND** | Audit-73: the CLI form now ALSO detaches (via `scripts/run-supervisor.ps1`, which self-loads `.env.master`) — the old foreground-alias behavior killed the bot when the shell closed (2026-06-11 incident). `pmq start --foreground` restores the attached run. |
+| `pmq runner` | FOREGROUND | Attached to the shell; prints live (audit-73: now sets `PMQ_SUPERVISOR_FOREGROUND=1` so stdout actually reaches the terminal). |
+| `scripts\start-bot.ps1` | **BACKGROUND** | One-command detached start from any shell (reboot recovery). Equivalent to the CLI `pmq start`. |
+| `venv\Scripts\python -m src.live.supervisor` | FOREGROUND* | The lowest-level call. *Output self-redirects to `logs/supervisor.out.log` unless `PMQ_SUPERVISOR_FOREGROUND=1`. |
 
 **Recommended live-deploy sequence**:
 1. `pmq watch` for the first 1-2 hours — read the red/bold banners, confirm the override alert fires, confirm the heartbeat starts.

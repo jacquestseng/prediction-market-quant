@@ -110,6 +110,22 @@ TUNED_EDGE_FLOOR_DOLLARS = Decimal("0.003")
 # locking $50 for 30d earning <1% = $0.04 EV: not worth the variance.
 TUNED_MIN_ANNUALIZED_EV_PCT = 0.05
 
+# ---- Audit-73: Lever 1 of notes/flb_recalibration_plan_2026-06-07.md ----
+# SIZING edge z-score. The ENTRY GATE keeps the calibrator's 1.96σ
+# CI-lower edge (95% one-sided) — gate-conservatism is untouched. But
+# feeding that same 1.96σ edge to Kelly systematically under-sized:
+# the trigger for relaxing it ("≥100 settled fills on the clean
+# allowlist AND positive avg CLV") fired on 2026-06-12 with n=108 /
+# +$0.127/ct / 38-of-41 markets / 5 weeks of monotonically rising
+# weekly P&L. 1.0σ ≈ 84% one-sided confidence — Kelly sizes off a
+# still-conservative edge while roughly doubling deployed size per
+# market (the dominant throughput constraint; caps still bind on top).
+# Set back to 1.96 to restore the pre-audit-73 sizing.
+SIZING_EDGE_Z = 1.0
+# The gate z the calibrator's CI bounds are built with (fixed by
+# CalibrationResult's 95% interval; used to document intent only).
+GATE_EDGE_Z = 1.96
+
 
 # ---- Audit-25 RETURN-INCREASE: TTR-aware edge floor ----
 #
