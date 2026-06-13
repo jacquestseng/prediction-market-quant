@@ -929,18 +929,53 @@ both run side-by-side; per-module mode lets you isolate testing.
 
 ---
 
-## Phone alerts
+## Phone alerts (ntfy — receive-only)
 
-Set `NTFY_TOPIC=<random-suffix>` in `.env`. Subscribe to
-`https://ntfy.sh/<random-suffix>` on your phone (free, no account).
+Two independent push paths, both via free ntfy.sh (install the **ntfy** app,
+subscribe to the topic — no account needed):
 
-For severity-routed pushes:
+1. **The bot's own alerts** (`src/live/alerts.py`): cap breaches, kill-switch
+   trips, reconcile drift, news-killswitch, STOP_FOR_USER writes. The bot reads
+   the topic from `NTFY_TOPIC_CRITICAL` / `NTFY_TOPIC`, which live in
+   **`C:\dev\keys\.env.master`** (NOT the project `.env` — secrets contract).
+   `run-supervisor.ps1` self-loads `.env.master`, so the launched bot has them.
+2. **The external dead-bot probe** (`scripts/health_probe.py`, scheduled task
+   `pmq health probe`, every 5 min): pushes if the bot's `health.json` heartbeat
+   goes stale (crash/hang/reboot). The scheduled task runs `python.exe` directly
+   with **no profile**, so it would NOT see `.env.master` — the topic is therefore
+   **baked into the task args** (`-Topic` in `scripts/install-health-probe.ps1`).
 
-```
-NTFY_TOPIC=pmq-info-default
-NTFY_TOPIC_CRITICAL=pmq-911   # use a different phone alert sound for this one
-NTFY_TOPIC_WARNING=pmq-info-default
-```
+Setup: `scripts/install-health-probe.ps1 -Topic <your-topic>` (and `addkey
+NTFY_TOPIC_CRITICAL <your-topic>` / `NTFY_TOPIC <your-topic>` for the bot's own
+alerts). Pick a long random topic — it is the ONLY access control on a public
+ntfy topic, so do **not** commit the literal value. Test: `pmq alert-test`, or
+`Invoke-RestMethod https://ntfy.sh/<topic> -Method Post -Body test`.
+
+This channel is **receive-only** — it cannot control the bot. To stop the bot
+remotely, see the next section.
+
+## Remote stop from phone (OneDrive sentinel)
+
+The supervisor polls a **watched folder every 5s** (`_remote_stop_tripped` in
+`supervisor.py`); if it finds ANY file/sub-folder, it triggers the **same
+graceful shutdown as `pmq stop`** (cancels resting maker orders, closes WS,
+flushes the DB, writes STATE.md), then empties the folder so the next start
+isn't re-tripped.
+
+- **Folder:** `%USERPROFILE%\OneDrive\PMQ_STOP` (default; override with
+  `PMQ_REMOTE_STOP_DIR`, disable with `PMQ_REMOTE_STOP_DIR=""`).
+- **To stop from your phone:** open the OneDrive app → `PMQ_STOP` → upload/create
+  any file (a blank note works). OneDrive syncs it to the PC → bot stops within
+  ~seconds to a couple minutes (sync lag + 5s poll).
+- **Security:** gated by your OneDrive (Microsoft-account auth) — no public
+  channel, no open port, no inbound listener on the bot. **STOP-only / fail-safe:**
+  there is no remote *start*, so the worst a leak could do is halt the bot (lost
+  opportunity, never lost money).
+- **To restart after a remote stop:** you need machine access — `pmq start`, or
+  the `pmq supervisor` autostart task fires at next logon. (Remote start is
+  deliberately not supported.)
+- **Caveats:** depends on OneDrive running + syncing on the PC; a stalled OneDrive
+  delays the stop (the poll has a 2s timeout and retries — audit-30 P4).
 
 Snooze a known-issue alert from the CLI:
 

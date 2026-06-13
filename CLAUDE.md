@@ -515,6 +515,19 @@ load-bearing for any LIP-related work).
     runs `OK - heartbeat fresh` against the live bot; a test push was accepted by
     ntfy.sh. **Operator's one remaining manual step: install the ntfy app + subscribe
     to the topic** (printed at setup time; also in `.env.master`).
+  - **Documented the existing remote-stop** (`OPERATIONS.md` "Remote stop from
+    phone") — the supervisor's `_remote_stop_tripped()` watches
+    `%USERPROFILE%\OneDrive\PMQ_STOP`; dropping any file there (from the OneDrive
+    phone app) triggers the same graceful shutdown as `pmq stop`. STOP-only /
+    fail-safe, gated by OneDrive auth (no public channel) — the secure design;
+    kept as-is. Also corrected the stale ntfy docs (`.env` → `.env.master`,
+    health-probe task, topic-baked-in-task).
+  - **Deposit/cap re-verification (operator added funds):** caps confirmed = exact
+    5/15/25% of the LIVE venue balance, recomputed in real time, no breaches;
+    balance feed healthy (Kalshi/PM tracked separately). Caught live evidence the
+    audit-72 fail-closed guard works — two `heartbeat_balance_fetch_failed`
+    ConnectTimeouts left the balance/caps UNcorrupted (no fake $0, no $1000 env
+    default).
 
 - **audit-75 (2026-06-13)** — **FLB sports game-start cutoff hardened (fail-CLOSED
   category fallback) + drawdown measurement-artifact corrected. FLB backtest
