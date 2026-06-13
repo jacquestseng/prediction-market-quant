@@ -9,6 +9,44 @@ weekly report or backtest JSON that motivated the decision.
 
 ---
 
+## 2026-06-13 · audit-73b · cap sizing reviewed → NO CHANGE; forward Sharpe surfaced; db-compact
+
+**Cap decision (operator asked "optimize caps now"): DO NOTHING — deliberate.**
+Basis today: risk_capital_base ≈ $460 → per-event $23 / per-category $69 /
+per-module $115 / daily-loss kill $46. Facts: FLB uses ~29% of its module
+cap; post-Lever-1 orders ($10–15) fit under per-event; caps bind only on
+accumulation in the best markets (their job — the outlier bound that capped
+every historical tail loss). The audit-32 re-widen gate (proven n≥100) is
+now technically MET, but:
+1. **One variable at a time.** Lever 1 (2× sizing) shipped 2026-06-12; its
+   falsification test is post-lever CLV. Widening caps simultaneously would
+   confound attribution if CLV degrades.
+2. **Caps aren't the constraint.** The edge_lo sizer + bankroll are. Widening
+   per-module/category moves ~$0 at 29% utilization; widening per-event only
+   raises the tail.
+3. **Bankroll is the superior lever** (documented since the capital-scaling
+   plan): a deposit raises every cap proportionally without touching tail
+   geometry.
+**Revisit trigger:** Sunday review after ≥30 post-lever settled clean fills
+with CLV ≥ +$0.10/ct AND evidence the per-event cap truncates high-edge
+accumulation (rejected_cap clustering on high-edge_lo markets) → then
+consider per_event 5%→6% as the first step, NOT the 5/20/35 jump.
+
+**Forward Sharpe: verified calculated + tracked, now displayed.** The metrics
+suite has always computed `sharpe_annualized` on settlement-day realized P&L
+(clean-universe scope for FLB since audit-66j) and it flows to the dashboard
++ weekly/daily reports — but STATE.md computed it without displaying it.
+Added the "30d Sharpe" column. Current read: 30d Sharpe 9.57 / Sortino 5.92 /
+hit 90.1% (n=112). NOTE the 90d window shows Sharpe ~176 with Sortino None —
+genuinely zero net-negative settlement days in 90d, so the ratio is
+degenerate; at ~90% hit rates with rare large losses, Sharpe/Sortino are
+small-n-unstable and CLV/contract remains the primary edge metric (this is
+why metrics_decision.md chose Sortino as primary and the backtest Sharpe 26
+is a labeled per-market artifact no decision consumes).
+
+**db-compact:** 2481.7 → 1869.1 MB (25%; pruned 667k stale signals, 38k
+resolved orders). Clean stop → compact → detached start, zero incidents.
+
 ## 2026-06-12 · audit-73 · FLB n≥100 PROVEN → Lever 1 (sizing z) pulled; ops/start hardening
 
 Full-project audit (single-context, resumed the interrupted 8-domain

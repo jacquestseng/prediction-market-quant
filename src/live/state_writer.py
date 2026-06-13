@@ -645,8 +645,8 @@ def render() -> str:
     # Modules
     lines.append("## Modules")
     lines.append("")
-    lines.append("| Module | Status | 30d Sortino | Hit rate | Ann ret on capital | Fills | Distance to kill |")
-    lines.append("|---|---|---:|---:|---:|---:|---:|")
+    lines.append("| Module | Status | 30d Sortino | 30d Sharpe | Hit rate | Ann ret on capital | Fills | Distance to kill |")
+    lines.append("|---|---|---:|---:|---:|---:|---:|---:|")
     # Module list expanded for session 6 to include
     # the three cross-venue Modules 7-9 (which currently observe-only).
     # Suppress per-module risk-adjusted stats below MIN_FILLS_FOR_STATS
@@ -663,13 +663,18 @@ def render() -> str:
         n_f = m.get("n_fills", 0)
         enough = n_f >= MIN_FILLS_FOR_STATS
         sort = (f"{m['sortino']:.2f}" if (enough and m.get("sortino") is not None) else "—")
+        # Audit-73: forward Sharpe (daily realized P&L, annualized) was
+        # computed but never displayed. Shown alongside Sortino — note at
+        # ~90% hit rates with few/no down days both ratios are unstable
+        # at small n; CLV/contract stays the primary edge metric.
+        shp = (f"{m['sharpe']:.2f}" if (enough and m.get("sharpe") is not None) else "—")
         hr = (f"{m['hit_rate']:.1%}" if (enough and m.get("hit_rate") is not None) else "—")
         ann = (f"{m['ann_capital_return_pct']:.1f}%" if (enough and m.get("ann_capital_return_pct") is not None) else "—")
         kc_for = next((c for c in kc if c["module_id"] == mid), None)
         d = "—" if kc_for is None else (
             "BREACHED" if kc_for["breached"] else str(kc_for["distance"])
         )
-        lines.append(f"| {mid} | {st} | {sort} | {hr} | {ann} | {n_f} | {d} |")
+        lines.append(f"| {mid} | {st} | {sort} | {shp} | {hr} | {ann} | {n_f} | {d} |")
     lines.append("")
     lines.append(
         "_Modules `cross_venue_*` show `off (Stage 2)` because they are "
