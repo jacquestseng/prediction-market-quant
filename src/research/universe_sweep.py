@@ -34,6 +34,23 @@ logger = get_logger(__name__)
 
 # A broad sweep can be large; cap pages defensively (200 markets/page →
 # 60 pages = up to 12k markets) and let the caller raise it.
+#
+# Audit-76 (2026-06-13): this cap currently BINDS — every cycle records exactly
+# 12,000 markets (pages=60), i.e. Kalshi's open universe exceeds 12k and the
+# sweep truncates the tail (the lowest-volume / least-liquid markets, by
+# Kalshi's default volume/recency sort). Kept at 60 INTENTIONALLY, not raised:
+#   1. This sweep is RESEARCH-ONLY (price_history → shadow forward-test +
+#      price_dynamics). The TRADING path does NOT depend on it — FLB probes
+#      every allowlisted series directly by series_ticker (runner
+#      `_build_watchlist`, audit-67-f6), so no *tradeable* market is missed
+#      regardless of this cap.
+#   2. The truncated tail is the illiquid bottom of the book — FLB is a MAKER
+#      that needs a real two-sided book to fill, so the tail harbours no
+#      tradeable edge; recording it is pure cost.
+#   3. DB cost: the sweep already drives most of the ~2.5 GB DB (12k × 48
+#      cycles/day, 5-day retention). Raising the cap bloats an already-large DB
+#      for zero tradeable value. Raise ONLY if a research need for the illiquid
+#      tail is shown AND retention/DB headroom allows.
 DEFAULT_MAX_PAGES = 60
 # PM categories to sweep for breadth (gateway category slugs). list_markets
 # alone is default-ordered; iterating categories surfaces far more.

@@ -783,7 +783,17 @@ class Runner:
     # The round-robin diversifier still spreads across distinct
     # event_tickers, so this widens reach into more events first, then
     # multi-strike within events second.
-    DEFAULT_FLB_WATCHLIST_SIZE = 60       # FLB long-tail extreme (was 35, was 20)
+    # Audit-76 (2026-06-13): 60 → 100. This caps how many DISCOVERED in-band FLB
+    # markets get SUBSCRIBED/traded each refresh. Discovery itself is complete —
+    # `_build_watchlist` probes EVERY allowlisted series directly by
+    # series_ticker (audit-67-f6), so no allowlisted market is missed regardless
+    # of volume rank; this cap only bounds how many of the found in-band markets
+    # we stream. Today's in-band count is ~34 (well under 60), so the cap isn't
+    # binding — 100 is busy-day headroom (e.g. a tennis-tournament + multi-league
+    # game day) so the round-robin diversifier never has to drop a high-edge
+    # market. Cost at the ceiling: ~100 × 1/5s = 20 mid-writes/s (was 12), within
+    # SQLite WAL headroom; WS handles it via 500/chunk subscribes (audit-60).
+    DEFAULT_FLB_WATCHLIST_SIZE = 100      # FLB long-tail extreme (was 60/35/20)
     # Audit-9.1: tightened LIP refresh cadence from 5min → 2min so the
     # watchlist adapts to LIP eligibility changes faster. Adds ~3
     # extra REST calls/hour, well within the rate-limit budget.
