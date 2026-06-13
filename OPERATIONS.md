@@ -977,6 +977,67 @@ isn't re-tripped.
 - **Caveats:** depends on OneDrive running + syncing on the PC; a stalled OneDrive
   delays the stop (the poll has a 2s timeout and retries — audit-30 P4).
 
+## What stops the bot — the kill/halt matrix (audit-76)
+
+The bot's safety is layered. The design principle: **auto-HALT the clear
+financial dangers, PREVENT breaches before they happen, and ALERT you on the
+judgment calls** (drift, error storms) so you decide — because auto-halting on a
+*transient* drift/error causes needless downtime while the caps + kill switch
+already bound the risk. Your ntfy phone alerts + the OneDrive remote-stop close
+that human-in-the-loop.
+
+**A) AUTOMATIC HALT — bot stops trading by itself**
+- **Daily-loss kill switch** (`risk_manager.kill_switch_active`): trips when the
+  open-MTM book OR today's realised P&L drops below **−10% of cash** (evaluated
+  independently, per-venue, sticky for the rest of the local day). On trip:
+  **blocks ALL new orders + cancels ALL open orders + CRITICAL phone alert**;
+  runner stays up halted (no zombie), auto-resumes next local day. This is the
+  money backstop for "bad day / bleeding."
+- **Kalshi server-side Order Group breaker**: rolling 15s / 500-contract limit —
+  Kalshi auto-cancels the group **even if the bot crashes**. Runaway-loop guard.
+- **Startup repair**: refuses to start (`rc=86`) + writes `STOP_FOR_USER.md` on
+  unrecoverable position drift (won't trade on a wrong book).
+
+**B) AUTOMATIC PREVENTION — bot refuses the bad action, keeps running**
+- **Cap rejection** (per-event 5% / category 15% / module 25% of risk-capital
+  base): the sizer + `evaluate()` reject any order that would breach
+  (`rejected_cap`) — breaches are *prevented*, not reacted to. Fail-closed cap
+  basis (audit-72) so a balance glitch can't inflate caps.
+- **Reconcile `enforce_caps` sweep**: cancels resting orders on an event found
+  over cap (backstop to the pre-trade check).
+- **News killswitch**: matched breaking news → pauses that market 60s + cancels.
+- **Per-market consecutive-rejection short-circuit**: stops re-quoting a market
+  that keeps rejecting (no error spam / churn).
+- **Maintenance pause** + **mode gating** (paper modules cannot place real orders).
+
+**C) AUTOMATIC ALERT-ONLY — notifies you, you decide (→ OneDrive stop)**
+- **Reconcile position/fill drift** (mid-run): CRITICAL phone alert, no auto-halt
+  (drift is often transient settlement-lag; the per-event cap + kill switch still
+  bound risk; auto-halting every drift = needless downtime).
+- **Balance-fetch failures** (5 consecutive): CRITICAL alert; balance is
+  fail-closed so caps stay correct meanwhile.
+- **Execution / PM-reconcile errors**: alert.
+
+**D) MANUAL STOP — you trigger** (see "Remote stop from phone" above)
+- OneDrive `PMQ_STOP` file (graceful stop — verified working), `pmq stop`,
+  `pmq panic-stop`, `pmq flatten`, or `STOP_FOR_USER.md`.
+
+**E) AUTO-RECOVERY** — supervisor restarts the runner on crash/hang (heartbeat
+watchdog); autostart task relaunches at logon/reboot; health-probe pushes a
+dead-bot alert if the heartbeat goes stale.
+
+**Known boundaries (by design, not bugs):**
+- A *confirmed* cap breach cancels resting orders + alerts but does NOT
+  force-flatten the over-cap position (don't cross the spread to dump a
+  hold-to-settlement favorite; it settles out, bounded by the cap).
+- Mid-run drift and error *storms* alert rather than auto-halt (you OneDrive-stop
+  if your judgment says so).
+- The OneDrive stop is processed by the **supervisor** — if the supervisor itself
+  is dead (rare; health-probe alerts you), use `pmq stop` on the machine instead.
+
+If you want any ALERT-ONLY case escalated to an auto-halt, it's a small change —
+but weigh it against false-halt downtime.
+
 ## Tax & legal
 
 See **`notes/tax_legal_reference.md`** (audit-76). Key points: you must report net

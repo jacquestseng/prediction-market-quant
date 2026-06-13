@@ -530,6 +530,18 @@ load-bearing for any LIP-related work).
     fail-safe, gated by OneDrive auth (no public channel) — the secure design;
     kept as-is. Also corrected the stale ntfy docs (`.env` → `.env.master`,
     health-probe task, topic-baked-in-task).
+  - **OneDrive remote-stop VALIDATED end-to-end**: operator dropped a file in
+    `%USERPROFILE%\OneDrive\PMQ_STOP` → supervisor logged `shutdown sentinel
+    detected (remote (OneDrive folder))` → graceful stop → folder auto-emptied →
+    STATE.md STOPPED. Restarted cleanly afterward. **Documented the full
+    kill/halt matrix** in OPERATIONS.md ("What stops the bot") — auto-HALT (daily-
+    loss kill switch, server-side order-group breaker, startup-repair rc=86),
+    auto-PREVENT (cap rejection, reconcile sweep, news killswitch, per-market
+    short-circuit), auto-ALERT-only (mid-run drift, balance-fetch failures →
+    you OneDrive-stop), manual stops, and auto-recovery. Design = halt clear
+    financial danger, prevent breaches pre-trade, alert the judgment calls.
+    No new auto-halt code added (would risk false-halt downtime on the live
+    path; offered as an opt-in).
   - **Deposit/cap re-verification (operator added funds):** caps confirmed = exact
     5/15/25% of the LIVE venue balance, recomputed in real time, no breaches;
     balance feed healthy (Kalshi/PM tracked separately). Caught live evidence the
