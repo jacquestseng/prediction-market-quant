@@ -9,6 +9,31 @@ weekly report or backtest JSON that motivated the decision.
 
 ---
 
+## 2026-06-13 · audit-76 · Funding scaled to ~$655; capital now opportunity-bound (don't add more); tax/legal documented
+
+**Deposits:** operator funded Kalshi from ~$411 → ~$655 (multiple $40 ACH
+deposits; KYC completed). Verified clean: caps = exact 5/15/25% of live balance,
+recomputed real-time, 0 breaches; balance feed healthy (Kalshi/PM tracked
+separately, no NULL/poisoning); audit-72 fail-closed guard confirmed working
+against live ConnectTimeout balance-fetch failures (no fake $0 / no $1000
+default). A 35-ct WNBA position grew 29→35 because the deposit raised the event
+cap ~$24→$33 — scaling working, within cap.
+
+**Decision — STOP adding capital for now.** At ~$655 FLB flipped from
+capital-constrained to OPPORTUNITY-constrained: rejected_cap fell from ~620 (2wk
+at $411) to ~0–1/hr; today it deployed only ~$17 across 3 events vs a $164 module
+cap. More capital would largely sit idle. **Do NOT pay the ~2% card fee.** If
+adding more later, use free ACH post-KYC. **Re-add signal:** rejected_cap climbs
+again on busy sports days (then caps bind and capital helps).
+
+**Tax/legal flagged + documented** in `notes/tax_legal_reference.md`: must report
+net trading income even with NO 1099-B from Kalshi; ordinary-income treatment is
+the simple/defensible path (<~$5k), §1256 60/40 is aggressive/unsettled; the
+bot's `fills` table IS the tax record; federally legal (CFTC DCM), state sports
+restrictions auto-geofenced. Consult a CPA if profits get material.
+
+---
+
 ## 2026-06-13 · audit-75 · Sports game-start cutoff hardened (fail-CLOSED category fallback); 12h kept; drawdown artifact corrected
 
 **Cutoff exists + KEEP 12h.** `CATEGORY_MIN_TTR_MINUTES = {Sports: 12h, Mentions:

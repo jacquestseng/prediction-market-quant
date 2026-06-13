@@ -977,6 +977,15 @@ isn't re-tripped.
 - **Caveats:** depends on OneDrive running + syncing on the PC; a stalled OneDrive
   delays the stop (the poll has a 2s timeout and retries — audit-30 P4).
 
+## Tax & legal
+
+See **`notes/tax_legal_reference.md`** (audit-76). Key points: you must report net
+trading income even though Kalshi sends **no 1099-B** for event-contract P&L; the
+bot's `fills` table is your tax record; ordinary-income treatment is the simple
+path (<~$5k profit), §1256 60/40 is aggressive/unsettled; Kalshi is federally
+legal (CFTC DCM) with state *sports* restrictions auto-geofenced. Not advice —
+consult a CPA if profits get material.
+
 Snooze a known-issue alert from the CLI:
 
 ```python
