@@ -233,7 +233,9 @@ def _page_performance(query: dict | None = None) -> str:
             reason = "disabled" if mid in _perf_disabled else "no live fills 30d"
             _perf_inactive.append((mid, reason))
             continue
-        spark = _spark_html(_module_pnl_series(mid, days=30, mode=flt_mode or None), color="#5fb3ff", height=32)
+        # audit-76: removed the tiny per-module sparkline (operator request —
+        # low-info noise on the lip_mm / flb_residual cards). The Sortino / ann-
+        # ROC / fills figures below carry the signal.
         if m is None:
             live_block = '<div class="text-xs text-gray-500">no live fills</div>'
         else:
@@ -266,7 +268,7 @@ def _page_performance(query: dict | None = None) -> str:
             f'<div class="surface p-4">'
             f'<div class="flex items-baseline justify-between">'
             f'<a href="/performance?module={mid}" class="font-medium mono">{mid}</a>'
-            f'<div>{spark}</div></div>'
+            f'</div>'
             + live_block + bt_block + "</div>"
         )
     body += '<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">' + "".join(cards) + '</div>'

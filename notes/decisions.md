@@ -9,6 +9,48 @@ weekly report or backtest JSON that motivated the decision.
 
 ---
 
+## 2026-06-13 · audit-76 · Edge-by-divider analysis → NO tuning changes (anti-overfitting); >30d not opened
+
+Operator asked: based on per-series / category / hold-time edges, should we
+adjust FLB — without overfitting? **Decision: NO changes.** The data does not
+robustly support any adjustment, and tuning on it would be overfitting.
+
+- **Per-series (by MARKETS, not contracts):** only KXATPMATCH (15 mkts, +$0.085
+  CLV/ct, 86%) and KXWNBAGAME (8 mkts, +$0.176, 100%) have meaningful samples —
+  both positive. Every other series is ≤3 settled markets (the +$0.20–0.36 /
+  100%-win figures are small-sample luck, indistinguishable from variance). Acting
+  on them = textbook overfitting.
+- **KXPERSONMENTION −$0.157/ct (only negative):** 3 settled markets, 2 won / 1 lost
+  — the loss is ONE favorite-upset (WEAT-26JUN09, settled 'yes'). Variance, not
+  toxicity. KEEP on watch; re-judge past ~12–15 markets (standing rule). Excluding
+  on n=3/one-upset would be overfitting to a tail event.
+- **Category (realised):** sports +$0.037 (n=161), other ~$0 (n=62), politics
+  −$0.024 (n=64, 89% win = win-small/lose-big upset profile), macro −$0.177 (n=8,
+  too small). The mild politics/other negatives are upset-driven on high win
+  rates; not actionable (and politics is Le's strongest domain + the mention
+  markets are CLV-positive). No change.
+- **Hold-time (realised):** 1-3d +$0.168 (n=80, carries the profit) vs 3-7d
+  −$0.183 (n=30, 75% win) and 7-30d −$0.074 (n=38). Striking, BUT: the 3-7d 75%
+  win vs the ~85% baseline is within binomial noise at n=30 (~3-market diff), and
+  a TTR-weighting change would contradict the research prior (Della Vedova: long-
+  TTR is the FLB sweet spot; the lifecycle_multiplier already biases that way).
+  FLAG for monitoring; do NOT tune on a moderate, prior-contradicting sample.
+- **CLV (per-series, positive) vs realised (category/hold-time, mixed)** at this n
+  means the FORWARD edge is real but realization is noisy → the right response is
+  keep proving (n=108 → more), not tune. Consistent with audit-73b one-variable.
+
+**>30d hold-time NOT opened** (and the bucket is hidden on the dashboard): longer
+TTR has more Bürgi residual edge but lower annualised ROIC (30–90d capital lockup
+throttles a throughput-constrained book), it's UNPROVEN for FLB (0 settled >30d),
+and extending the live entry gate violates one-variable-at-a-time while n=108 is
+still proving. Revisit only with a deliberate, gated test.
+
+Dashboard: removed the duplicate per-series table + the per-module sparklines
+(operator); added by-category + by-hold-time edge tables; opened the detail
+sections.
+
+---
+
 ## 2026-06-13 · audit-76 · Funding scaled to ~$655; capital now opportunity-bound (don't add more); tax/legal documented
 
 **Deposits:** operator funded Kalshi from ~$411 → ~$655 (multiple $40 ACH

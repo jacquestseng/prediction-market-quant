@@ -138,6 +138,14 @@ def _edge_breakdowns(mode: str) -> str:
         ttc = ttc_bucket_breakdown(mode=mode, days=90, exclude_lip_mm=True)
     except Exception:
         ttc = []
+    # audit-76: FLB caps entries at TUNED_MAX_TTR_DAYS=30, so the >30d bucket is
+    # out-of-scope (and empty). Hide it — showing a bucket we deliberately don't
+    # trade is misleading. Analysis (notes/decisions): NOT opening >30d — longer
+    # TTR has MORE Bürgi residual edge but LOWER annualised ROIC (capital locked
+    # 30–90d throttles a throughput-constrained book), it's UNPROVEN for FLB (0
+    # settled >30d), and extending the live entry gate violates one-variable-at-
+    # a-time while n=108 is still proving. Re-show only if >30d is ever enabled.
+    ttc = [r for r in ttc if str(r.get("bucket", "")) != ">30d"]
     return (
         _edge_divider_table(
             title="Edge by category", anchor="edge-cat",

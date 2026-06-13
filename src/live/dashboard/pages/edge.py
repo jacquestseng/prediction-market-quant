@@ -27,26 +27,11 @@ def _flb_decay_section() -> str:
     if not rep or not rep.get("n_fills"):
         return '<div class="empty"><div class="empty-title">No settled FLB fills</div>on the allowlisted universe in the last 90d.</div>'
 
-    avg = rep.get("avg_clv_per_contract", 0.0)
-    tot = rep.get("total_clv_dollars", 0.0)
-    slope = rep.get("clv_slope_per_week")
-    trend = rep.get("trend", "")
-    tone = _trend_tone(trend)
-    kpis = (
-        '<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:14px;">'
-        + _kpi_card("Net CLV (90d)", f"${tot:+,.2f}",
-                    sub=f"{rep.get('n_fills',0)} settled · {rep.get('total_qty',0)} ct",
-                    tone=("good" if tot >= 0 else "bad"))
-        + _kpi_card("CLV / contract", f"${avg:+.4f}",
-                    sub="settlement-based edge", tone=("good" if avg >= 0 else "bad"))
-        + _kpi_card("Weekly trend", html.escape(trend or "—"),
-                    sub=(f"slope {slope:+.5f}/wk" if slope is not None else "n/a"), tone=tone)
-        + _kpi_card("Prove-or-bury", f"{rep.get('n_fills',0)} / 100",
-                    sub="settled fills toward n≥100", tone="")
-        + "</div>"
-    )
-
-    # weekly trend mini-table
+    # audit-76: weekly-ONLY. The KPIs (Net CLV / CLV-ct / trend / prove-gate) and
+    # the per-series table this used to render are already on the Edge tab (the
+    # headline strip + the per-series bullets) — rendering them again here was the
+    # DUPLICATE the operator flagged. The week-by-week trend is the only
+    # non-redundant content, so this section is now purely that.
     weekly = rep.get("weekly") or []
     wk_rows = [[
         html.escape(str(w.get("week", ""))),
@@ -57,37 +42,7 @@ def _flb_decay_section() -> str:
     ] for w in weekly]
     wk_table = (_table(wk_rows, ["week", "fills", "ct", "net CLV", "CLV/ct"], num_cols={1, 2, 3, 4})
                 if wk_rows else '<div class="empty">no weekly data</div>')
-
-    # per-series table (sorted by clv/ct desc; flag weak/negative)
-    series = sorted(rep.get("per_series") or [],
-                    key=lambda s: s.get("clv_per_contract", 0.0), reverse=True)
-    s_rows = []
-    for s in series:
-        wr = s.get("win_rate", 0.0)
-        clv = s.get("clv_per_contract", 0.0)
-        flag = ""
-        if clv < 0:
-            flag = ' <span class="pill bad" style="font-size:9px;">neg</span>'
-        elif wr < 0.5:
-            flag = ' <span class="pill warn" style="font-size:9px;">low win</span>'
-        s_rows.append([
-            f'<span class="mono">{html.escape(str(s.get("series","")))}</span>{flag}',
-            str(s.get("n_fills", 0)),
-            str(s.get("contracts", 0)),
-            _pnl_span(s.get("total_clv_dollars", 0.0), money=True),
-            _pnl_span(clv, money=True, per_ct=True),
-            f'{wr*100:.0f}%',
-        ])
-    s_table = (_table(s_rows, ["series", "fills", "ct", "net CLV", "CLV/ct", "win%"], num_cols={1, 2, 3, 4, 5})
-               if s_rows else '<div class="empty">no per-series data</div>')
-
-    return (
-        kpis
-        + '<div class="section-title">Weekly CLV trend <span class="caption">is the edge fading?</span></div>'
-        + wk_table
-        + '<div class="section-title">Per-series edge <span class="caption">the edge lives in thin sports; weak series are exclusion candidates</span></div>'
-        + s_table
-    )
+    return wk_table
 
 
 def _premise_section() -> str:
