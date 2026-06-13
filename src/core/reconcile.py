@@ -561,9 +561,34 @@ async def reconcile_positions(
             continue
         bot_drifts.append((t, k, b, k - b))
 
+    # audit-76: classify drift severity BEFORE recording, so the persisted
+    # `drift` count (which drives the STATE.md drift banner) reflects only
+    # MATERIAL drift. The two benign buckets — settlement-lag and ≤tolerance
+    # fractional-`count_fp` rounding on a HELD position (the audit-71 class) —
+    # are still tracked + WARNED, but must not trip the STATE banner or fire a
+    # CRITICAL phone push (pre-fix they were ~86% of all CRITICALs / ~127
+    # benign pushes a day, drowning real CRITICALs like kill-switch trips).
+    from src.core.startup_repair import _drift_tolerance_contracts
+    _tol = _drift_tolerance_contracts()
+    genuine = []
+    settled_lag = []
+    rounding_lag = []
+    for d in bot_drifts:
+        _t, _k, _b, _delta = d
+        if _k == 0 or (_b == 0 and _t in settled_tickers):
+            settled_lag.append(d)
+        elif _b != 0 and abs(_delta) <= _tol:
+            rounding_lag.append(d)
+        else:
+            genuine.append(d)
+
     note_parts = []
-    if bot_drifts:
-        note_parts.append(f"{len(bot_drifts)} bot-tracked mismatches")
+    if genuine:
+        note_parts.append(f"{len(genuine)} bot-tracked mismatches")
+    if settled_lag or rounding_lag:
+        note_parts.append(
+            f"{len(settled_lag) + len(rounding_lag)} benign (settle-lag/rounding)"
+        )
     if manual_only:
         note_parts.append(f"{len(manual_only)} manual-only positions")
     note = " · ".join(note_parts) if note_parts else "match"
@@ -571,7 +596,7 @@ async def reconcile_positions(
         source="positions",
         venue_value=str(len(kalshi_view)),
         bot_value=str(len(bot_positions)),
-        drift=str(len(bot_drifts)),  # only bot-tracked counts as drift
+        drift=str(len(genuine)),  # only MATERIAL drift trips the banner (audit-76)
         note=note,
     )
 
@@ -597,16 +622,9 @@ async def reconcile_positions(
         #     KXWNBAGAME-…NYCONN-CONN K=-27 bot=0 [resolved 'no'] and
         #     KXTRUMPNBAFINALS-…-DJT K=17 bot=0 [resolved 'yes'] fired
         #     recurring CRITICALs every 5 min.)
-        # A drift is GENUINE (money-relevant CRITICAL) only when Kalshi
-        # holds a real position AND the bot has NOT resolved it to flat.
-        genuine = []
-        settled_lag = []
-        for d in bot_drifts:
-            _t, _k, _b, _delta = d
-            if _k == 0 or (_b == 0 and _t in settled_tickers):
-                settled_lag.append(d)
-            else:
-                genuine.append(d)
+        # A drift is GENUINE (money-relevant CRITICAL) only when Kalshi holds a
+        # real position AND the bot has NOT resolved it to flat AND it exceeds
+        # the rounding tolerance — classified above (audit-76).
         if genuine:
             # Surface up to 5 worst (by absolute drift) in the message.
             genuine.sort(key=lambda d: -abs(d[3]))
@@ -630,6 +648,20 @@ async def reconcile_positions(
                 f"(venue flat, pending settlement ingest): {sample_s}",
                 n_drifts=len(settled_lag),
                 sample=sample_s,
+            )
+        if rounding_lag:
+            rounding_lag.sort(key=lambda d: -abs(d[3]))
+            sample_r = ", ".join(
+                f"{t}: K={k} bot={b} (Δ{d:+})" for t, k, b, d in rounding_lag[:5]
+            )
+            # WARNING (not CRITICAL): fractional count_fp rounding on a held
+            # position, ≤ tolerance — immaterial. audit-76.
+            alerts.warn(
+                "reconciliation_rounding_drift",
+                f"{len(rounding_lag)} held-position rounding drift(s) "
+                f"(≤{_tol} ct, fractional count_fp artifact): {sample_r}",
+                n_drifts=len(rounding_lag),
+                sample=sample_r,
             )
     if manual_only:
         # Info-level log so the operator knows manual positions are
