@@ -251,17 +251,31 @@ def apply_lifecycle_settlement(payload: dict) -> bool:
     # Audit-22 C5: collapse two sequential queries into one UNION so a
     # broadcast burst (10s of lifecycle events at settlement boundaries)
     # halves DB latency and shortens the WS dispatch path.
+    # audit-79: ALSO accept tickers in shadow_signals. The shadow forward-test
+    # records a hypothetical FLB band-entry for every OBSERVED market (the
+    # universe sweep feeds ~hundreds of thousands of markets into shadow_signals
+    # via price_history), but those never-traded tickers used to be dropped here
+    # as orphans — so the shadow forward-test was settlement-STARVED (only ~119
+    # of 71k+ shadow entries ever settled, all already-traded). The
+    # `market_lifecycle_v2` broadcast already carries every market's settlement
+    # for free; persisting it for shadow tickers turns the shadow pipeline into
+    # a WORKING discovery tool for never-traded / speculative classes (the
+    # audit-77/78 "paper-test first" path). The lookup is PK-indexed
+    # (shadow_signals PK = (market_ticker, venue)). prune_orphan_resolutions was
+    # updated symmetrically so these rows are not deleted on the next prune.
     try:
         with db.cursor() as c:
             c.execute(
                 "SELECT 1 FROM fills WHERE market_ticker = ? "
                 "UNION ALL "
                 "SELECT 1 FROM orders WHERE market_ticker = ? "
+                "UNION ALL "
+                "SELECT 1 FROM shadow_signals WHERE market_ticker = ? "
                 "LIMIT 1",
-                (ticker, ticker),
+                (ticker, ticker, ticker),
             )
             if c.fetchone() is None:
-                return False  # orphan — skip
+                return False  # orphan — skip (no fill, order, or shadow entry)
     except Exception:
         # If the filter itself fails, be conservative and skip
         # (we'll catch up via REST settlements ingest, which is canonical).

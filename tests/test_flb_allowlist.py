@@ -434,7 +434,6 @@ def test_world_media_event_series_added():
     World/Media/politics event series (siblings of KXTRUMPMENTION/
     KXNBAAPOLOGY). Entertainment stays out (Le opposite-bias)."""
     for t in [
-        "KXPERSONMENTION-26MAY31-2028",
         "KXTRUMPAPOLOGY-26-JUL01",
         "KXTRUMPKENNEDYNAME-26-26JUL01",
         "KXMURKOWSKIENDORSE-26NOV03-MPEL",
@@ -442,6 +441,8 @@ def test_world_media_event_series_added():
     ]:
         assert is_allowed_series(t) is True, f"{t} must be allowlisted"
         assert is_excluded_series(t) is False
+    # audit-77: KXPERSONMENTION is now DENYLISTED (toxic saying-class) — see
+    # test_personmention_excluded_for_saying_class_consistency.
     # multi-outcome time-bucket ladder stays OUT
     assert is_allowed_series("KXEVENTTIMES-26-TIM-11") is False
 
@@ -516,3 +517,149 @@ async def test_kalshi_wide_spread_quote_unchanged():
     assert len(sigs) >= 1
     assert sigs[0].fair_value == Decimal("0.82") + MIN_TICK, (
         f"wide-spread quote should be bid+1¢ (0.83), got {sigs[0].fair_value}")
+
+
+# ---- audit-77: KXPERSONMENTION excluded for saying-class consistency ------
+
+def test_no_allow_deny_contradiction():
+    """audit-81: no EXACT prefix string may appear in BOTH the allowlist and the
+    denylist — that's a logical contradiction (the denylist wins, so the allowlist
+    entry is dead + misleading). The intentional KXTRUMPMENTION design is NOT a
+    violation: the allowlist has `KXTRUMPMENTION` (to cover the positive sibling
+    KXTRUMPMENTIONB) while the denylist has the DISTINCT hyphenated `KXTRUMPMENTION-`
+    (denies the base only) — different strings, so this invariant holds."""
+    from src.strategies.flb_config import (
+        ALLOWED_SERIES_PREFIXES, EXCLUDED_SERIES_PREFIXES,
+        UNDERCONFIDENT_ALLOWED_SERIES_PREFIXES,
+    )
+    both = set(ALLOWED_SERIES_PREFIXES) & set(EXCLUDED_SERIES_PREFIXES)
+    assert both == set(), f"prefixes in BOTH allow & deny: {both}"
+    both_uc = set(UNDERCONFIDENT_ALLOWED_SERIES_PREFIXES) & set(EXCLUDED_SERIES_PREFIXES)
+    assert both_uc == set(), f"underconfident prefixes also denylisted: {both_uc}"
+
+
+def test_personmention_excluded_for_saying_class_consistency():
+    """audit-77: KXPERSONMENTION (generic 'person says word X', net -$0.076/ct)
+    is denylisted for consistency with its structural twin KXTRUMPMENTION
+    (-$0.075/ct). The denylist must WIN over the allowlist line that remains
+    (kept only as a documented counterpart). The PROVEN-POSITIVE saying-class
+    survivors stay allowlisted (empirical-within-class curation)."""
+    pm = "KXPERSONMENTION-26JUN14B-GEMI"
+    assert is_excluded_series(pm) is True
+    assert not (is_allowed_series(pm) and not is_excluded_series(pm)), \
+        "KXPERSONMENTION must NOT trade (denylist wins)"
+    # Both negative saying-class series excluded; both positive ones still trade.
+    assert is_excluded_series("KXTRUMPMENTION-26JUN07-BARA") is True
+    for keep in ("KXTRUMPMENTIONB-26MAY11-TRAN", "KXHEARINGMENTION-26-X",
+                 "KXLASTWORDMENTION-26-X"):
+        assert is_allowed_series(keep) and not is_excluded_series(keep), \
+            f"{keep} (proven-positive saying-class) must still trade"
+
+
+def test_is_flb_eligible_blocks_personmention():
+    """The denylist exclusion propagates to the watchlist eligibility gate."""
+    s = FLBResidualStrategy()
+    assert s._is_flb_eligible(
+        _market("KXPERSONMENTION-26JUN14B-GEMI", category="politics")
+    ) is False
+
+
+# ---- audit-78: clean 2-way general-election party/race class allowlisted -----
+
+def test_general_election_party_race_class_allowlisted():
+    """audit-78: the D-vs-R general-election winners (the SAME class as the
+    already-allowed KXHOUSERACE; Le's strongest FLB domain) are now allowlisted.
+    Verified 2-leg via full-universe scan; long-horizon so TTR-gated until ~30d
+    pre-election; band-self-protects the rare 3-way (SENATEMT/NE, GOVPARTYRI/MI)."""
+    for t in [
+        "SENATEMT-26-R", "SENATEAZ-26-D", "HOUSECA13-26-R", "GOVPARTYCA-26-D",
+        "CONTROLH-2028-R", "CONTROLS-2028-D", "KXATTYGEN-26TX-R",
+        "KXSTATELEG-26-D", "KXPRESPARTY-28-R", "KXPAHOUSE-26-D",
+    ]:
+        assert is_allowed_series(t) and not is_excluded_series(t), \
+            f"{t} (clean general-election binary) must be allowlisted"
+
+
+@pytest.mark.asyncio
+async def test_partition_event_structural_guard_rejects_field():
+    """audit-80: the structural GATE-1 backstop refuses an allowlisted market
+    whose EVENT is a multi-outcome field (partition_event_fn → True), even though
+    the allowlist + price band pass — closing the field-frontrunner leak that the
+    prefix allowlist alone can't (a 0.85 frontrunner leg is band-eligible)."""
+    t = "KXATPMATCH-26JUN-FAVLEG"  # allowlisted + favorite-priced (yes_ask 0.85)
+    snap = OrderBookSnapshot(
+        ticker=t, ts=datetime.now(timezone.utc),
+        yes_dollars=((Decimal("0.84"), Decimal("100")),),
+        no_dollars=((Decimal("0.15"), Decimal("100")),),
+    )
+    # flagged as a partition event → rejected
+    s_block = FLBResidualStrategy(partition_event_fn=lambda et: et == "EV")
+    assert list(await s_block.on_orderbook(snap, _market(t))) == []
+    # NOT flagged → still emits (fail-open / clean binary path unchanged)
+    s_ok = FLBResidualStrategy(partition_event_fn=lambda et: False)
+    assert len(list(await s_ok.on_orderbook(snap, _market(t)))) >= 1
+    # absent fn (default None) → fail-open, emits
+    s_none = FLBResidualStrategy()
+    assert len(list(await s_none.on_orderbook(snap, _market(t)))) >= 1
+
+
+def test_primaries_and_election_field_collisions_stay_out():
+    """PRIMARIES (multi-candidate FIELDS, up to 24 legs) and the multi-outcome
+    SecState-VISIT / LtGov-nomination FIELDS that bare prefixes would collide
+    with must NOT be allowlisted — only the clean 2-way RACE class is."""
+    for t in [
+        "KXFLPRIMARY-26-ABC",        # primary field (multi-candidate)
+        "KXCAPRIMARY-26-XYZ",        # primary field
+        "KXSECSTATEVISIT-26-FRA",    # 9-leg 'which country' field (KXSECSTATE NOT added)
+        "KXLTGOVOKNOMR-26-CAND",     # 6-leg nomination field (KXLTGOV NOT added)
+    ]:
+        assert is_allowed_series(t) is False, f"{t} (field/primary) must stay OUT"
+
+
+# ---- audit-77: structural binary-event classifier (flb_universe_scan) -----
+
+def test_event_structure_classifier_taxonomy():
+    """The discovery-tool classifier must separate the clean-binary structures
+    (single / complementary) from the leak classes (multi-outcome partition,
+    threshold ladder) and the toxic mention class (independent binaries)."""
+    from src.research.flb_universe_scan import classify_event_structure
+    leg = lambda t, m=None, strike=False: {"ticker": t, "yes_mid": m, "has_strike": strike}
+
+    # single binary: one "will X happen" yes/no
+    assert classify_event_structure([leg("KXTRUMPRESIGN-26JUN-DJT", 0.05)]) == "single_binary"
+    # complementary binary: 2-leg head-to-head summing to ~1
+    assert classify_event_structure([
+        leg("KXMLBGAME-26JUN-COL", 0.07), leg("KXMLBGAME-26JUN-LAD", 0.93),
+    ]) == "complementary_binary"
+    # multi-outcome FIELD: 3 legs partitioning to ~1 (e.g. home/away/tie soccer)
+    assert classify_event_structure([
+        leg("KXSOCCER-26-HOME", 0.55), leg("KXSOCCER-26-AWAY", 0.25),
+        leg("KXSOCCER-26-TIE", 0.20),
+    ]) == "multi_outcome"
+    # threshold/count LADDER: a numeric strike suffix => continuous underlying
+    assert classify_event_structure([leg("KXTRUTHSOCIAL-26MAY23-T220", 0.40)]) == "ladder"
+    assert classify_event_structure([
+        leg("KXEOWEEK-26-0", 0.10, strike=True), leg("KXEOWEEK-26-1", 0.30, strike=True),
+    ]) == "ladder"
+    # independent binaries (mention class): legs do NOT sum to ~1 (sum >> 1)
+    assert classify_event_structure([
+        leg("KXPERSONMENTION-26-A", 0.9), leg("KXPERSONMENTION-26-B", 0.8),
+        leg("KXPERSONMENTION-26-C", 0.7),
+    ]) == "independent_binaries"
+
+
+def test_event_structure_classifier_is_pure_and_total():
+    """Empty / mid-less inputs must classify deterministically (no crash)."""
+    from src.research.flb_universe_scan import classify_event_structure, allowlist_status
+    assert classify_event_structure([]) == "ambiguous"
+    # mids missing → structure inferred from leg COUNT (fail toward the safe class).
+    # Named legs (no trailing digit) so the ladder heuristic doesn't fire.
+    leg = lambda t: {"ticker": t, "yes_mid": None, "has_strike": False}
+    assert classify_event_structure([leg("KXX-DJT")]) == "single_binary"
+    assert classify_event_structure([leg("KXX-COL"), leg("KXX-LAD")]) == "complementary_binary"
+    # a bare trailing-digit leg reads as a count ladder (safe-reject)
+    assert classify_event_structure([leg("KXEOWEEK-26-1")]) == "ladder"
+    # allowlist_status agrees with the live gate
+    assert allowlist_status("KXATPMATCH") == "ALLOW"
+    assert allowlist_status("KXPERSONMENTION") == "DENY"
+    assert allowlist_status("KXSOMENEWBINARY") == "MISSING"

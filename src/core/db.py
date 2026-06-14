@@ -1268,11 +1268,17 @@ def prune_orphan_resolutions() -> int:
     try:
         with cursor() as c:
             c.execute(
+                # audit-79: keep resolutions referenced by a fill, an order, OR a
+                # shadow_signals entry (symmetric with the settlements.py orphan
+                # filter) so the shadow forward-test's settlements survive the
+                # prune and CLV can be computed on never-traded observed markets.
                 "DELETE FROM market_resolutions "
                 "WHERE NOT EXISTS ("
                 "  SELECT 1 FROM fills f WHERE f.market_ticker = market_resolutions.market_ticker"
                 ") AND NOT EXISTS ("
                 "  SELECT 1 FROM orders o WHERE o.market_ticker = market_resolutions.market_ticker"
+                ") AND NOT EXISTS ("
+                "  SELECT 1 FROM shadow_signals s WHERE s.market_ticker = market_resolutions.market_ticker"
                 ")"
             )
             return c.rowcount or 0

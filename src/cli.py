@@ -489,6 +489,62 @@ def cmd_universe_sweep(args) -> int:
     return 0
 
 
+def cmd_flb_discover(args) -> int:
+    """READ-ONLY FLB clean-binary universe discovery (audit-77). Pages the live
+    Kalshi universe, classifies every event by leg structure, and reports
+    clean-binary candidate series NOT yet on the allowlist (and not denylisted),
+    for operator review. Places no orders, changes no config — the SAFE
+    substitute for a permissive live classifier so episodic politics binaries
+    aren't missed. See src/research/flb_universe_scan.py."""
+    import asyncio
+    from src.core.config import load_settings
+    from src.research.flb_universe_scan import scan_kalshi_universe
+
+    async def _go():
+        settings = load_settings()
+        from src.core.kalshi_api import KalshiClient
+        kc = KalshiClient(settings=settings)
+        await kc.aopen()
+        try:
+            return await scan_kalshi_universe(kc, max_pages=args.max_pages)
+        finally:
+            await kc.aclose()
+
+    res = asyncio.run(_go())
+    s = res["summary"]
+    print("FLB clean-binary universe discovery (read-only):")
+    print(f"  scanned {s['markets_scanned']} markets / {s['events']} events / "
+          f"{s['n_series']} series")
+    print(f"  MISSING clean-binary series (candidates for operator review): "
+          f"{s['missing_clean_binary_series']} "
+          f"({s['missing_clean_inband_markets']} in-band markets)\n")
+    print(f"  {'series':30} {'status':8} {'cleanBin':>9} {'inBand':>7}  structures")
+    shown = 0
+    for r in res["series"]:
+        # Surface MISSING clean-binary first (the actionable set), then ALLOW for context.
+        if r["clean_binary_events"] == 0:
+            continue
+        if args.missing_only and r["status"] != "MISSING":
+            continue
+        print(f"  {r['series']:30} {r['status']:8} "
+              f"{r['clean_binary_events']:>9} {r['inband_markets']:>7}  {r['structures']}")
+        shown += 1
+        if shown >= args.limit:
+            break
+    print("\n  NOTE: a MISSING candidate is only an ADD after operator review of"
+          "\n  its SETTLEMENT RULES — structure alone is NOT sufficient:"
+          "\n   (1) DRAW-RISK: snapshot leg-count UNDER-detects a TIE leg. KXISLGAME"
+          "\n       (3-way soccer, removed audit-61) shows as 2-leg complementary"
+          "\n       HERE because its TIE leg isn't open right now. Verify the league"
+          "\n       cannot draw (soccer/rugby/AFL draw; KBO/NPB baseball tie after 12"
+          "\n       innings) before trusting a 'complementary_binary' tag."
+          "\n   (2) INFORMED-FLOW: exclude match-fixing tiers (lower-tier tennis) +"
+          "\n       toxic saying-mention markets — structurally identical to clean."
+          "\n   (3) DOMAIN: only politics/world/sports (Le); entertainment/weather"
+          "\n       are opposite-bias. Then add to ALLOWED_SERIES_PREFIXES manually.")
+    return 0
+
+
 def cmd_shadow_sweep(args) -> int:
     """Materialize hypothetical FLB entries over the broad observed universe
     (price_history) into shadow_signals. Read-only forward-test data
@@ -1683,6 +1739,17 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--max-pages", type=int, default=60)
     sp.add_argument("--kalshi-only", action="store_true")
     sp.set_defaults(func=cmd_universe_sweep)
+
+    sp = sub.add_parser(
+        "flb-discover",
+        help="READ-ONLY scan: clean-binary candidate series NOT yet allowlisted (audit-77/78)",
+    )
+    sp.add_argument("--max-pages", type=int, default=400,
+                    help="full universe is ~325 pages / 64.7k markets; 400 covers it")
+    sp.add_argument("--limit", type=int, default=40, help="max series rows to print")
+    sp.add_argument("--missing-only", action="store_true",
+                    help="only show MISSING (non-allowlisted) candidates")
+    sp.set_defaults(func=cmd_flb_discover)
 
     sub.add_parser(
         "shadow-sweep",

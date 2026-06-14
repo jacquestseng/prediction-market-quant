@@ -222,6 +222,61 @@ def test_lifecycle_handler_orphan_ticker_filtered():
     assert apply_lifecycle_settlement(payload) is False
 
 
+def _seed_shadow_signal(ticker: str) -> None:
+    with db.cursor() as c:
+        c.execute(
+            "INSERT INTO shadow_signals (market_ticker, venue, series, "
+            " favorite_side, entry_price, entry_ts) "
+            "VALUES (?, 'kalshi', ?, 'yes', '0.85', '2026-05-01T00:00:00+00:00')",
+            (ticker, ticker.split("-")[0]),
+        )
+
+
+def test_lifecycle_handler_persists_shadow_ticker(tmp_path, monkeypatch):
+    """audit-79: a lifecycle settlement for a NEVER-TRADED ticker that the shadow
+    forward-test observed (shadow_signals) is now PERSISTED (was dropped as an
+    orphan), so the shadow pipeline can compute CLV on never-traded classes."""
+    _isolated_db(tmp_path, monkeypatch)
+    _seed_shadow_signal("KXFEDMEET-26-SHADOW")  # speculative class, never traded
+    payload = {
+        "event_type": "determined", "market_ticker": "KXFEDMEET-26-SHADOW",
+        "result": "no", "settlement_value": "0.0000",
+        "determination_ts": 1717000000,
+    }
+    assert apply_lifecycle_settlement(payload) is True
+    with db.cursor() as c:
+        c.execute("SELECT 1 FROM market_resolutions WHERE market_ticker='KXFEDMEET-26-SHADOW'")
+        assert c.fetchone() is not None
+
+
+def test_prune_keeps_shadow_referenced_resolutions(tmp_path, monkeypatch):
+    """audit-79: the orphan prune must NOT delete a resolution referenced by a
+    shadow_signals entry (symmetric with the settlements orphan filter), else the
+    shadow settlements would be written then immediately pruned."""
+    _isolated_db(tmp_path, monkeypatch)
+    _seed_shadow_signal("KXACQ-26-SHADOW")
+    apply_lifecycle_settlement({
+        "event_type": "determined", "market_ticker": "KXACQ-26-SHADOW",
+        "result": "yes", "settlement_value": "1.0000", "determination_ts": 1717000000,
+    })
+    # a true orphan (no fill/order/shadow) must still be pruned
+    apply_lifecycle_settlement  # noqa
+    with db.cursor() as c:
+        c.execute(
+            "INSERT INTO market_resolutions (market_ticker, market_result, "
+            " settlement_value_cents, settled_ts, source, ingested_ts) "
+            "VALUES ('KX-TRUEORPHAN', 'yes', 100, '2026-05-01T00:00:00+00:00', 'x', "
+            " '2026-05-01T00:00:00+00:00')"
+        )
+    deleted = db.prune_orphan_resolutions()
+    with db.cursor() as c:
+        c.execute("SELECT market_ticker FROM market_resolutions ORDER BY market_ticker")
+        kept = [r["market_ticker"] for r in c.fetchall()]
+    assert "KXACQ-26-SHADOW" in kept, "shadow-referenced resolution must survive prune"
+    assert "KX-TRUEORPHAN" not in kept, "true orphan must be pruned"
+    assert deleted >= 1
+
+
 def test_lifecycle_handler_unknown_event_type(tmp_path, monkeypatch):
     _isolated_db(tmp_path, monkeypatch)
     payload = {"event_type": "activated", "market_ticker": "KX-5"}

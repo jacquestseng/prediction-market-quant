@@ -60,6 +60,77 @@ PM_SWEEP_CATEGORIES = (
 )
 
 
+# audit-80: SPECULATIVE-CLASS observe-probe. The "paper-test first" single-binary
+# EVENT classes (Companies/Economics/Sci-Tech/World deadline events — Le-neutral
+# domains, structurally clean binaries but unproven edge) live in the LOW-VOLUME
+# TAIL, so the volume-ranked 60-page sweep never reaches them and they were
+# entirely absent from price_history (0 rows) — meaning the shadow forward-test
+# could never form a hypothetical entry on them, let alone settle one. This list
+# is probed by exact series_ticker (cheap, the GET /series catalog confirms they
+# exist) so their prices enter price_history → shadow_signals → (with the audit-79
+# orphan-filter fix) settle → CLV. The framework's "paper-test before live" path
+# only WORKS if the class is actually observed; this is that observation.
+# audit-81: broadened to comprehensively cover the clean single-binary
+# speculative classes found by the all-category sweep, so the framework's
+# "paper-test first" verdict is actually EXERCISED for every neutral/uncovered
+# domain (not just a sample). Multi-leg FIELDS (KXABRAHAMSA 12-leg, KXIMPEACH
+# 4-leg) are deliberately omitted — they're not clean binaries. NOT live: these
+# domains are Le-NEUTRAL/uncovered (no research edge) or informed-flow-prone, so
+# they earn live capital only if they PROVE +CLV here in paper first.
+SPECULATIVE_OBSERVE_SERIES = (
+    # --- US politics-EVENT (Le's UNDERCONFIDENT domain, but episodic + informed-
+    #     flow-prone → paper-test the unproven ones, promote the proven) ---
+    "KXTRUMPRESIGN", "KXTRUMPREMOVE", "KXDESANTISRUN", "KXNATLEMERGENCY",
+    "KXGOVTSHUTDOWN", "KXLEAVECONGRESS", "KXTRUMPUFC", "KXTRUMPARCH",
+    "KXDODRENAME", "KXNEWDEAL", "KXWEALTHTAXEFFECT", "KXDATACENTERMORATORIUM",
+    "KXANTIWEPTAX", "KXSOCIALSECURITYDEPLETE", "KXFEDEND", "KXABRAHAMQ",
+    "KXEPSTEIN",
+    # --- World / foreign politics (Le-politics may extend; settlement unfamiliar) ---
+    "KXUKRAINEEU", "KXPERUPRES", "KXCOLOMBIAPRES", "KXBRAZILPRES1R",
+    "KXDUTERTEOUT", "KXPERUINVALIDATE",
+    # --- Economics (Le-NEUTRAL — clean single-binary events) ---
+    "KXFEDMEET", "KXRATECUT", "KXDEFAULT", "KXCREDITRATING", "KXMAJORPROTEST",
+    "KXSAMSUNGSTRIKE", "KXTSLAYOFF", "KXMEXCUBOIL", "KXH200CHINA",
+    # --- Financials (Le-NEUTRAL — relative-perf binaries + price-increase events
+    #     + M&A; M&A carries informed-flow risk) ---
+    "KXGOLDVSSILVER", "KXDXYVSGOLD", "KXINXVSGOLD", "KXINXVSBTC", "KXINXVSINXEW",
+    "KXNFLXINCREASE", "KXPRICEINCREASESPOTIFY", "KXTAKEOVERNEE",
+    "KXCOMPANYSTAKERYANAIR", "KXACQANNOUNCEJPM", "KXACQANNOUNCEEBAY",
+    "KXACQANNOUNCESPACEX",
+    # --- Science & Technology (Le-uncovered; unproven analogy to politics events) ---
+    "KXMEISSNER", "KXREACTOR", "KXFDAAPPROVALPSYCHEDELIC", "NYTOAI",
+    "KXTESLACAR", "KXELECTRICM3",
+    # --- Companies (single-binary product/event; speculative) ---
+    "KXJOINUBER", "APPLEFOLD", "APPLEUS", "STARSHIPMARS", "TESLAOPTIMUS",
+)
+
+
+async def sweep_speculative_series(client) -> dict:
+    """audit-80: probe the SPECULATIVE_OBSERVE_SERIES by exact series_ticker and
+    record their prices to price_history (READ-ONLY, no orders), so the shadow
+    forward-test can evaluate + settle hypothetical FLB entries on the speculative
+    'paper-test first' classes that the volume-ranked sweep truncates."""
+    rows: list = []
+    n_series = 0
+    for ser in SPECULATIVE_OBSERVE_SERIES:
+        try:
+            markets, _ = await client.get_markets(
+                status="open", limit=200, series_ticker=ser, hydrate=False)
+        except Exception:
+            continue
+        n_series += 1
+        for m in markets or []:
+            r = _row_for(m, "kalshi")
+            if r is not None:
+                rows.append(r)
+    recorded = await asyncio.get_event_loop().run_in_executor(
+        None, _write_rows, rows, "kalshi")
+    summary = {"venue": "kalshi", "speculative_series": n_series,
+               "prices_recorded": recorded}
+    logger.info("sweep_speculative_series", extra=summary)
+    return summary
+
+
 def _mid_of(yes_bid: Optional[Decimal], yes_ask: Optional[Decimal],
             last_price: Optional[Decimal]) -> Optional[Decimal]:
     if yes_bid is not None and yes_ask is not None and yes_ask > yes_bid:

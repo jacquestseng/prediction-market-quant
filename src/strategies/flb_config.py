@@ -820,6 +820,23 @@ EXCLUDED_SERIES_PREFIXES = (
     # stay allowlisted on WATCH — all positive but small-n. See decisions.md.
     "KXTRUMPMENTION-",       # Trump-mention favorite — net-negative toxic tail
     # ----------------------------------------------------------------
+    # Audit-77: KXPERSONMENTION excluded for CONSISTENCY with its structural
+    # twin KXTRUMPMENTION (above). Both are the generic "will <person> SAY
+    # word X today" intraday-mention class — the same informed-adverse-
+    # selection regime (someone knows what will/won't be said; the favorite-NO
+    # loses big when it IS said). Live settled: net -$4.80 / -$0.0762 per ct
+    # over n=7 fills / 63 ct, 4 markets — sign + magnitude essentially
+    # identical to the excluded KXTRUMPMENTION (-$0.0747/ct). audit-73 had it
+    # on WATCH to ~12-15 markets; audit-77 excludes early because the
+    # structural+sign match with the already-excluded sibling is decisive and
+    # keeping one saying-class loser while excluding the other was the lone
+    # inconsistency. EMPIRICAL-WITHIN-CLASS curation: the saying/mention class
+    # is risky, so we exclude the ones that proved NEGATIVE (KXTRUMPMENTION,
+    # KXPERSONMENTION) and keep the ones that proved POSITIVE (KXTRUMPMENTIONB
+    # +$9.78, KXHEARINGMENTION +$4.99, KXLASTWORDMENTION +$3.12). See
+    # decisions.md + notes/flb_universe_recalibration_2026-06-13.md.
+    "KXPERSONMENTION",       # generic person-says-word — net-negative toxic tail
+    # ----------------------------------------------------------------
     # Audit-22b P0: sports player props and in-play sports markets.
     # These violate Bürgi's mean-reversion-on-favorites assumption:
     # the YES probability is dominated by single-event variance (one
@@ -1212,6 +1229,83 @@ def is_excluded_series(market_ticker: str) -> bool:
     return any(market_ticker.startswith(p) for p in EXCLUDED_SERIES_PREFIXES)
 
 
+# ======================================================================
+# AUDIT-77: CONSISTENT CLASS-LEVEL FLB-EDGE FRAMEWORK
+# ----------------------------------------------------------------------
+# The allowlist/denylist below are NOT ad-hoc — every series follows ONE
+# rule applied at the level of a market CLASS (structure × domain), so the
+# include/exclude decision is consistent and auditable. A class is INCLUDED
+# iff it passes ALL FOUR gates; the EDGE basis can be research, empirical,
+# or a strong structural-analogy thesis (we do NOT require a paper to prove
+# every class — sports is included on EMPIRICAL profit, not Bürgi/Le, which
+# actually find short-horizon sports near-calibrated).
+#
+#   GATE 1 — STRUCTURE: must be a clean BINARY (1-leg yes/no or 2-leg
+#     complementary head-to-head). FAILS: multi-outcome fields/3-way
+#     (golf/NASCAR outrights, soccer home/away/TIE), threshold/count
+#     LADDERS (ALL of finance/economics/crypto "above X" markets, approval
+#     %, EO-count), and in-play/PROP markets (single-play variance — the
+#     favourite's true win-prob is noisy, not the stable Bürgi favourite).
+#     [Bürgi: FLB is a binary-market phenomenon — direct research.]
+#   GATE 2 — DOMAIN: must NOT be a Le OVERCONFIDENT domain. FAILS:
+#     Weather, Entertainment/Culture (Le δ ≈ −0.09 → FLB INVERTS).
+#     [Le 2026 domain decomposition — direct research.]
+#   GATE 3 — TOXICITY (informed adverse selection): must NOT have a strong
+#     informed-flow thesis, even with small-sample POSITIVE P&L (the thesis
+#     predicts a fat negative tail a small sample can't see). FAILS:
+#     match-fixing tiers (ITF/Challenger tennis — ITIA-documented), combat
+#     sports (judging integrity + weak single-KO favourite), and the
+#     GENERIC OPEN-WINDOW UTTERANCE-MENTION class ("will <person> say
+#     <arbitrary word> today" — insider-prone; Mitts-Ofir informed-flow).
+#     [Mitts-Ofir + industry data + project P&L — thesis, not FLB-paper.]
+#   GATE 4 — EDGE EXISTS (research OR empirical OR structural-analogy):
+#     - Politics/elections EVENT binaries ("will X happen by date", D-vs-R
+#       races, endorsements, dropouts, approval up/down) — RESEARCH (Le:
+#       politics is the most UNDERCONFIDENT domain, δ=+0.151 → buy favourite).
+#     - Clean major/clean-integrity sports head-to-head — RESEARCH + EMPIRICAL.
+#       (CORRECTED audit-81: sports is NOT merely empirical. The favourite-
+#       longshot bias was DISCOVERED in and is the most-documented in SPORTS/
+#       RACING betting — the classic FLB literature (Griffith 1949 horse racing
+#       onward) is overwhelmingly sports. Bürgi confirms it's a binary-market
+#       phenomenon, so a clean 2-leg sports head-to-head is squarely in scope.
+#       The ONLY caveat is Le 2026's Kalshi-specific finding that SHORT-horizon
+#       sports is near-calibrated (b≈1.0; the edge is thin <48h, larger >1mo) —
+#       so the sports edge is real but THIN at the horizons we trade, which the
+#       project's own live profit (WNBA/ATP/MLB) bears out. Net: research-backed
+#       domain, thin-but-positive, NOT a guess.)
+#       SPREADS / TOTALS are EXCLUDED here by GATE 1, not GATE 4: a point spread
+#       or over/under is set by the book to be ~50/50, so there is NO heavy
+#       favourite to be under-priced — the favourite-longshot structure is
+#       absent. FLB needs a moneyline-style heavy favourite (0.75-0.97), which a
+#       spread market never has.
+#     - SCHEDULED-event mentions (a hearing / a broadcast / the MENTIONB
+#       variant — bounded speakers+topic, not open-window) — EMPIRICAL
+#       (+$0.17–0.24/ct), distinct from the toxic open-window class above.
+#
+# CLASS DECISIONS (the table the allowlist/denylist implement):
+#   INCLUDE  politics/election event binaries ............ research (Le)
+#   INCLUDE  clean major/clean-integrity sports H2H ....... empirical
+#   INCLUDE  scheduled-event mentions (hearing/show/MENTIONB) empirical
+#   EXCLUDE  open-window utterance mentions (TRUMP/PERSON) . no edge (−$0.075/ct, n=144ct) + Mitts-Ofir
+#   EXCLUDE  weather / entertainment / culture ............ Le INVERTED
+#   EXCLUDE  finance / economics / crypto thresholds ...... GATE 1 (ladder) + Le neutral
+#   EXCLUDE  multi-outcome fields / 3-way / count ladders . GATE 1 (not binary)
+#   EXCLUDE  in-play / props ............................. GATE 1 (single-play variance)
+#   EXCLUDE  match-fixing tennis tiers / combat / esports . GATE 3 (informed flow / variance)
+#   PAPER-TEST-FIRST  tech/world deadline-event binaries .. SPECULATIVE structural-analogy to
+#       politics events; no research + no data → NOT live on speculation. Route to a paper
+#       module (flb_underconfident pattern) or surface via `pmq flb-discover` for review.
+#
+# COMPLETENESS: `pmq flb-discover` (src/research/flb_universe_scan.py) scans
+# the whole live universe every run so no EDGE-class member is silently
+# missed — especially the EPISODIC politics-event binaries (0 open most days).
+# Auto-admit by live structure is deliberately NOT done: a snapshot can't see
+# a TIE leg (KXISLGAME shows 2-leg today) or a future field leg, and can't
+# detect informed flow — GATE 3 needs human/empirical judgement. So the
+# allowlist stays curated (safe-by-default); the tool is the not-miss net.
+# ======================================================================
+
+
 # ----------------------------------------------------------------------
 # Audit-59 (2026-06-01): STRUCTURE-BASED ALLOWLIST — the structural fix
 # for FLB's live loss. Plan + research basis:
@@ -1270,6 +1364,40 @@ def is_excluded_series(market_ticker: str) -> bool:
 # Entries are tagged [proven] (empirical live winner in the forensic
 # review) vs [binary] (research-backed binary structure, not yet proven
 # per-series — admitted on structure, bounded by the per-event cap).
+#
+# ----------------------------------------------------------------------
+# AUDIT-77 COMPLETENESS + CAPACITY FINDING (2026-06-13). A full STRUCTURAL
+# scan of the live Kalshi universe (12,000 open markets, mve-excluded;
+# `pmq flb-discover` / src/research/flb_universe_scan.py) classified every
+# event by leg structure and confirmed: this allowlist is NEAR-COMPLETE for
+# the clean-binary FLB-edge universe. The only NON-allowlisted clean-binary
+# in-band series were all correctly out-of-scope — esports (KXCOD*/KXLOL*/
+# KXCS2*/KXR6* — integrity+variance), in-play set/over-time/extra-innings
+# PROPS (KXATPSETWINNER/KXWNBAOT/KXMLBEXTRAS), golf field/top-N (KXPGA*),
+# entertainment (KXNETFLIX*/KXSEXYMAN — Le opposite-bias), and the toxic
+# saying/mention class (KX*MENTION). ZERO clean-binary POLITICS-EVENT series
+# were being missed — they are EPISODIC (list briefly around a news event,
+# 0 open most days) and the proven ones are already here.
+#
+# CONSEQUENCE FOR SCALING (the load-bearing fact for capital growth): FLB's
+# edge universe is STRUCTURALLY SMALL (~tens of concurrent in-band markets,
+# mostly thin-edge sports + a few politics). It cannot be widened materially
+# by editing this list, because Kalshi simply does not list more clean
+# binaries. So FLB ALONE saturates its per-event caps across those tens of
+# markets and cannot absorb large capital. The lucrative-at-scale capacity
+# lever is therefore NOT allowlist expansion — it is (a) MARKET MAKING
+# (Module 0 lip_mm; LIP rebate income scales with capital, P4) and (b) the
+# Le UNDERCONFIDENT politics band [0.55,0.75) (flb_underconfident, paper).
+# See notes/flb_universe_recalibration_2026-06-13.md for the full roadmap.
+#
+# DO NOT auto-admit by a live structural classifier: structure rejects the
+# multi-outcome leak but CANNOT detect informed adverse selection (the
+# match-fixing tennis tiers + toxic mention markets are structurally
+# IDENTICAL to clean ones). The allowlist's safe-by-default posture is the
+# project's hard-won lesson (audit-58/59) and must stay. `pmq flb-discover`
+# is the SAFE substitute: re-run it to surface new clean-binary candidates
+# for OPERATOR review + manual add — so episodic politics binaries are not
+# missed, without flipping to permissive-by-default.
 # ----------------------------------------------------------------------
 ALLOWED_SERIES_PREFIXES: tuple[str, ...] = (
     # --- Politics / binary "mention"-style markets (Le: politics is the
@@ -1295,6 +1423,58 @@ ALLOWED_SERIES_PREFIXES: tuple[str, ...] = (
                             # enters. Kept on that reasoning (not a silent
                             # 2-way assumption). Re-audit if third-party House
                             # wins stop being rare.
+    # --- audit-78: the REST of the clean 2-way GENERAL-ELECTION party/race
+    #     class. A full-universe structural scan (the audit-77 12k cap was
+    #     truncating 80% of the exchange — Kalshi has ~64.7k open markets) found
+    #     281 clean-binary Elections series, of which only KXHOUSERACE was
+    #     allowlisted. These are the D-vs-R general-election winners — the SAME
+    #     class as KXHOUSERACE, Le's STRONGEST FLB domain (politics under-
+    #     confident δ=+0.151). VERIFIED 2-leg (a few SENATE/GOVPARTY are 3-way
+    #     w/ an independent, e.g. SENATEMT/NE, GOVPARTYRI/MI — IDENTICAL to the
+    #     KXHOUSERACE 3-way case above, same band-self-protection: a leg only
+    #     enters [0.75,0.97] when the race is effectively binary).
+    #     NOTE: these are LONG-horizon (Nov-2026/2028, TTR 500-960d) so the
+    #     30-day MAX_TTR cap (P5 capital-lockup) means they do NOT trade until
+    #     ~30d before each election — adding them sets up the pipeline; the
+    #     annualized-EV gate keeps them out until the lockup is short enough to
+    #     pay. PRIMARIES are DELIBERATELY EXCLUDED (multi-candidate FIELDS, up to
+    #     24 legs — KX*PRIMARY is not on this list). KXSECSTATE/KXLTGOV bare
+    #     prefixes were REJECTED (collide with KXSECSTATEVISIT 9-leg field /
+    #     KXLTGOVOKNOMR 6-leg nomination). See notes/flb_universe_recalibration_
+    #     2026-06-13.md §9 + decisions.md audit-78.
+    #     audit-80 RESOLVED both audit-79 open issues:
+    #       (1) DISCOVERY: the runner FLB probe now ENUMERATES real child series
+    #           via GET /series (cached) and probes each — so these prefix-
+    #           families are discoverable (runner `_flb_discover_series`).
+    #       (2) KX-FORM GAP: KX-anchored variants added below (KXSENATE/KXHOUSE/
+    #           KXGOVPARTY/KXCONTROLH/KXCONTROLS), made collision-safe by the
+    #           audit-80 STRUCTURAL partition guard (a multi-candidate field can
+    #           never leak even if a prefix over-matches).
+    #     Still TTR-gated: elections are >470 days out, so they do not trade until
+    #     ~30 days pre-election (P5 capital-lockup) — the pipeline is now built +
+    #     discoverable, awaiting the calendar.
+    "SENATE",               # [binary-effective] US Senate race winner (D-vs-R)
+    "HOUSE",                # [binary] US House district race (legacy per-district
+                            # series, all verified 2-leg; sibling of KXHOUSERACE)
+    "GOVPARTY",             # [binary-effective] Governor race party winner
+    "CONTROLH",             # [binary] US House chamber control (D-vs-R)
+    "CONTROLS",             # [binary] US Senate chamber control (D-vs-R)
+    "KXATTYGEN",            # [binary] State Attorney-General race winner
+    "KXSTATELEG",           # [binary] State legislature control (D-vs-R)
+    "KXPRESPARTY",          # [binary-effective] Presidential race party winner
+    "KXPAHOUSE",            # [binary] PA state-house control
+    # audit-80: KX-anchored variants — Kalshi lists the SAME election classes
+    # under both bare (SENATEMT) and KX-prefixed (KXSENATEALD) series. These
+    # cover the KX-form races the bare prefixes miss. Field-collision risk
+    # (a KX*NOM*/KX*PRIMARY field matching a broad prefix) is now backstopped by
+    # the audit-80 STRUCTURAL ≤-leg partition guard (`partition_event_fn`), so a
+    # multi-candidate field can never leak even if a prefix over-matches.
+    # `KXGOVPARTY` (not bare `KXGOV`, which collides with KXGOVSHUTLENGTH).
+    "KXSENATE",             # [binary-effective] KX-form Senate race winner
+    "KXHOUSE",              # [binary] KX-form House district race winner
+    "KXGOVPARTY",           # [binary-effective] KX-form Governor party winner
+    "KXCONTROLH",           # [binary] KX-form House chamber control
+    "KXCONTROLS",           # [binary] KX-form Senate chamber control
     # --- Sports: BINARY head-to-head MATCH / GAME winner ONLY (Bürgi
     #     favorite-longshot is binary). NOT outrights/fields/props/
     #     spreads/totals/in-play (those stay denied). ---
@@ -1373,6 +1553,12 @@ ALLOWED_SERIES_PREFIXES: tuple[str, ...] = (
     "KXGBLGAME",            # [binary] basketball-league game winner (no draw — OT)
     "KXT20MATCH",           # [binary] T20 cricket match winner (sister of
                             # the allowlisted IPL cricket entries)
+    "KXWT20MATCH",          # [binary] audit-80: WOMEN'S T20 cricket match winner
+                            # — direct sister of KXT20MATCH. T20 ties resolve by
+                            # super-over → a winner, so no draw leg (a rain
+                            # no-result voids both legs = a rare favorite loss,
+                            # not a tradeable 3rd outcome). NOT the multi-day
+                            # KXCOUNTYCHAMPMATCH (which CAN draw → stays out).
     "KXATPDOUBLES",         # [binary] ATP tennis doubles match winner
     "KXWTADOUBLES",         # [binary] WTA tennis doubles match winner
     "KXCHESSMATCH",         # [binary] chess match winner (2-player; structure-
@@ -1404,8 +1590,13 @@ ALLOWED_SERIES_PREFIXES: tuple[str, ...] = (
     #     opposite-direction bias — the domain_filter already blocks
     #     category=='Entertainment' as defense in depth), and the multi-outcome
     #     time-bucket ladder KXEVENTTIMES is excluded by construction. ---
-    "KXPERSONMENTION",      # [binary] generic person-says-word mention (direct
-                            # sibling of the proven KXTRUMPMENTION family)
+    # audit-81: KXPERSONMENTION REMOVED from this allowlist (it lives in
+    # EXCLUDED_SERIES_PREFIXES only — toxic open-window utterance-mention class,
+    # net -$0.076/ct). Unlike KXTRUMPMENTION (which STAYS allowlisted so its
+    # hyphenated denylist `KXTRUMPMENTION-` can spare the positive sibling
+    # KXTRUMPMENTIONB), KXPERSONMENTION has NO positive sibling, so listing it in
+    # both was a pure contradiction. The `_no_allow_deny_contradiction` invariant
+    # test now forbids any exact string in both lists.
     "KXTRUMPAPOLOGY",       # [binary] Trump-apology deadline event (sibling of
                             # the allowlisted KXNBAAPOLOGY)
     "KXTRUMPKENNEDYNAME",   # [binary] political naming event (by-deadline yes/no)
@@ -1435,9 +1626,15 @@ UNDERCONFIDENT_FAVORITE_MAX_PRICE = Decimal("0.75")  # live FLB owns [0.75, 0.97
 # universe for the band-extension. (KXHOUSERACE = D-vs-R; the rest are binary
 # mention/deadline/event markets in Le's strongest FLB domain.) Sports prefixes
 # are deliberately NOT here (Le: short-sports is well-calibrated).
+# audit-81: KXTRUMPMENTION + KXPERSONMENTION REMOVED here too — they are the
+# DENYLISTED toxic open-window utterance class (is_excluded wins in on_orderbook,
+# so they were already dead in this paper module), and they were the dominant,
+# net-negative chunk of the underconfident paper test (CLV -$0.12/ct). Removing
+# them lets the band-extension test run on the CLEAN politics-event + structured-
+# mention universe it was meant to test.
 UNDERCONFIDENT_ALLOWED_SERIES_PREFIXES: tuple[str, ...] = (
-    "KXTRUMPMENTION", "KXLASTWORDMENTION", "KXHEARINGMENTION", "KXTRUMPTIME",
-    "KXVOTEHUBTRUMPUPDOWN", "KXNBAAPOLOGY", "KXHOUSERACE", "KXPERSONMENTION",
+    "KXLASTWORDMENTION", "KXHEARINGMENTION", "KXTRUMPTIME",
+    "KXVOTEHUBTRUMPUPDOWN", "KXNBAAPOLOGY", "KXHOUSERACE",
     "KXTRUMPAPOLOGY", "KXTRUMPKENNEDYNAME", "KXMURKOWSKIENDORSE", "KXPLATNERDROPOUT",
 )
 

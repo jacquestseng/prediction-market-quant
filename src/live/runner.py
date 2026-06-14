@@ -784,11 +784,14 @@ class Runner:
     # event_tickers, so this widens reach into more events first, then
     # multi-strike within events second.
     # Audit-76 (2026-06-13): 60 → 100. This caps how many DISCOVERED in-band FLB
-    # markets get SUBSCRIBED/traded each refresh. Discovery itself is complete —
-    # `_build_watchlist` probes EVERY allowlisted series directly by
-    # series_ticker (audit-67-f6), so no allowlisted market is missed regardless
-    # of volume rank; this cap only bounds how many of the found in-band markets
-    # we stream. Today's in-band count is ~34 (well under 60), so the cap isn't
+    # markets get SUBSCRIBED/traded each refresh. Discovery (audit-80): the FLB
+    # probe enumerates each allowlisted series' REAL child series via GET /series
+    # and probes them by exact series_ticker (`_flb_discover_series`) — this fixed
+    # the audit-67-f6 claim that "probes EVERY allowlisted series by series_ticker"
+    # which was FALSE for prefix-FAMILIES (SENATE/HOUSE/GOVPARTY are not real
+    # series_tickers; the exact-match probe returned 0 for them). Now no
+    # allowlisted market is missed regardless of naming or volume rank; this cap
+    # only bounds how many of the found in-band markets we stream. Today's in-band count is ~34 (well under 60), so the cap isn't
     # binding — 100 is busy-day headroom (e.g. a tennis-tournament + multi-league
     # game day) so the round-robin diversifier never has to drop a high-edge
     # market. Cost at the ceiling: ~100 × 1/5s = 20 mid-writes/s (was 12), within
@@ -1775,19 +1778,18 @@ class Runner:
             flb_candidates: list[Market] = []
             cursor = None
             page = 0
-            # Audit-30 P12 (2026-05-20): bumped 10 → 20 pages (2000 →
-            # 4000 candidate markets). Pre-bump the bot saw at most the
-            # first 2000 of Kalshi's open-market set sorted by API
-            # default (volume/recency). Bürgi 2026 Table 6 finds the
-            # lowest-volume quintile has the HIGHEST residual mispricing
-            # ψ — i.e. FLB edge per trade is materially larger on the
-            # long-tail markets we were truncating. Cost: +10 paginated
-            # `get_markets` calls = +100 tokens per refresh, negligible.
-            # The `if not cursor: break` early-exit means we don't burn
-            # API budget when Kalshi has fewer than 4000 open markets.
-            # `mve_filter='exclude'` keeps sports-compound markets out
-            # at the API level (FLB doesn't trade those anyway).
-            while page < 20:
+            # Audit-30 bumped 10→20 pages for the Bürgi low-volume tail. audit-81
+            # REVERTS to 10: the per-series discovery probe below
+            # (`_flb_discover_series`) now probes EVERY allowlisted series WHOLE
+            # (all volume tiers, paginated), so it is the AUTHORITATIVE tail
+            # coverage — the Bürgi-tail rationale for the generic scan is fully
+            # served there. This generic scan is now only a cheap BACKSTOP
+            # against a catalog-enumeration gap (a high-volume allowlisted market
+            # whose series somehow isn't in GET /series); 10 pages (2000 markets)
+            # covers the high-volume head where such a gap would surface, at half
+            # the read cost. `mve_filter='exclude'` keeps sports-compound markets
+            # out; `if not cursor: break` early-exits a short universe.
+            while page < 10:
                 try:
                     batch, cursor = await self.client.get_markets(
                         status="open", limit=200, cursor=cursor,
@@ -1821,27 +1823,96 @@ class Runner:
                 )
                 _have = {m.ticker for m in flb_candidates}
                 _probe_added = 0
-                for _pref in _FLB_ALLOWED:
-                    try:
-                        _pm, _ = await self.client.get_markets(
-                            status="open", limit=200, series_ticker=_pref,
-                        )
-                    except Exception:
-                        continue
-                    for _m in (_pm or []):
-                        if _m and _m.ticker and _m.ticker not in _have:
-                            flb_candidates.append(_m)
-                            _have.add(_m.ticker)
-                            _probe_added += 1
+                # audit-80: Kalshi `series_ticker` is an EXACT match, so probing
+                # a prefix-FAMILY (SENATE/HOUSE/GOVPARTY — many child series per
+                # family) returns NOTHING. `_flb_discover_series` expands the
+                # allowlist to its real child series via GET /series (cached) so
+                # families are discoverable; exact-series entries are probed every
+                # refresh, family children (long-horizon elections) on a 30-min
+                # throttle. Fail-OPEN to the raw prefixes if the catalog is down.
+                _exact_series, _family_markets = await self._flb_discover_series()
+                for _ser in _exact_series:
+                    # audit-81: PAGINATE each series (up to 3 pages = 600 markets)
+                    # so a large allowlisted series (e.g. KXHOUSERACE near an
+                    # election, >200 open markets) is not truncated at the 200-
+                    # market first page. The per-series probe is now the
+                    # AUTHORITATIVE tail coverage, so completeness here matters.
+                    _cur = None
+                    for _pg in range(3):
+                        try:
+                            _pm, _cur = await self.client.get_markets(
+                                status="open", limit=200, series_ticker=_ser,
+                                cursor=_cur,
+                            )
+                        except Exception:
+                            break
+                        for _m in (_pm or []):
+                            if _m and _m.ticker and _m.ticker not in _have:
+                                flb_candidates.append(_m)
+                                _have.add(_m.ticker)
+                                _probe_added += 1
+                        if not _cur:
+                            break
+                for _m in _family_markets:
+                    if _m and _m.ticker and _m.ticker not in _have:
+                        flb_candidates.append(_m)
+                        _have.add(_m.ticker)
+                        _probe_added += 1
                 if _probe_added:
                     logger.info(
                         "flb_allowlist_series_probed",
                         extra={"n_added": _probe_added,
-                               "n_series": len(_FLB_ALLOWED)},
+                               "n_exact": len(_exact_series),
+                               "n_family_markets": len(_family_markets)},
                     )
             except Exception as exc:
                 logger.warning(
                     "flb_allowlist_probe_failed",
+                    extra={"error": f"{type(exc).__name__}: {exc}"},
+                )
+
+            # audit-80: STRUCTURAL GATE-1 backstop data. Build the set of event_
+            # tickers that are multi-outcome PARTITIONS/FIELDS (>=4 mutually-
+            # exclusive legs whose yes-mids sum to ~1) from the probed legs above
+            # (flb_candidates now holds every leg of every allowlisted series,
+            # since each series is probed whole). FLB's on_orderbook reads this
+            # via `partition_event_fn` and refuses to quote such events — the
+            # favorite-longshot residual is undefined on a field, so a multi-
+            # candidate primary/nomination that slips into a broad election
+            # prefix can never leak. Deliberately NOT flagged: 2-leg binaries,
+            # <=3-leg races (D/R/Independent — band-self-protected), and
+            # independent-binary MENTION events (many legs but sum>>1).
+            try:
+                from collections import defaultdict as _dd
+                _ev_legs: dict[str, list] = _dd(list)
+                for _m in flb_candidates:
+                    et = getattr(_m, "event_ticker", None)
+                    if et:
+                        _ev_legs[et].append(_m)
+                _partition: set[str] = set()
+                for et, legs in _ev_legs.items():
+                    if len(legs) < 4:
+                        continue  # 2-leg binary or <=3-leg race — never a field
+                    s = Decimal("0")
+                    n_priced = 0
+                    for _m in legs:
+                        ya, yb = _m.yes_ask, _m.yes_bid
+                        if ya is not None and yb is not None:
+                            s += (ya + yb) / 2
+                            n_priced += 1
+                    # sum ~1 across >=4 priced legs = a partition/field; sum>>1 =
+                    # independent-binary mentions (allow). Require most legs priced.
+                    if n_priced >= 4 and s <= Decimal("1.3"):
+                        _partition.add(et)
+                self._flb_partition_events = _partition
+                if _partition:
+                    logger.info(
+                        "flb_partition_events_flagged",
+                        extra={"n_events": len(_partition)},
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "flb_partition_set_failed",
                     extra={"error": f"{type(exc).__name__}: {exc}"},
                 )
 
@@ -2524,6 +2595,106 @@ class Runner:
             )
         except Exception:
             return 0
+
+    async def _flb_discover_series(self):
+        """audit-80: return (exact_series, family_markets) for the FLB probe.
+
+        Kalshi `series_ticker` is an EXACT match, so prefix-FAMILY allowlist
+        entries (SENATE/HOUSE/GOVPARTY/KXATTYGEN — one child series per
+        state/district) are invisible to a `get_markets(series_ticker=PREFIX)`
+        probe. Fix: enumerate the real series catalog via GET /series (ONE call,
+        returns all ~10.8k series, cached 1h) and expand each allowlist prefix to
+        its real child series. Exact-series entries (the prefix IS a real series,
+        e.g. KXATPMATCH) are returned for the every-refresh fast probe; family
+        children (long-horizon elections, >470d out) are probed here on a 30-min
+        throttle and the markets cached, to bound read cost. Fail-OPEN: if the
+        catalog is unavailable, return the raw prefixes as `exact` (= the
+        pre-audit-80 behaviour) so discovery degrades gracefully."""
+        import time
+        from src.strategies.flb_config import (
+            ALLOWED_SERIES_PREFIXES as _ALL, is_excluded_series as _excl,
+        )
+        now = time.monotonic()
+        cat_ts, catalog = getattr(self, "_flb_series_catalog_cache", (0.0, None))
+        if catalog is None or now - cat_ts > 3600:
+            try:
+                data = await self.client.get("/series", params={"limit": 1000})
+                fresh = {
+                    s.get("ticker") for s in (data.get("series") or [])
+                    if isinstance(s, dict) and s.get("ticker")
+                }
+                if fresh:
+                    catalog = fresh
+                    self._flb_series_catalog_cache = (now, catalog)
+            except Exception as exc:
+                logger.warning("flb_series_catalog_failed",
+                               extra={"error": f"{type(exc).__name__}: {exc}"})
+        if not catalog:
+            return list(_ALL), []  # fail-open: pre-audit-80 behaviour
+        # Classify each allowlist prefix by how many REAL catalog series it
+        # matches (startswith). 1 match → EXACT (the series itself; fast probe
+        # every refresh — sports/mentions are near-dated + change often). >1
+        # match → FAMILY (a per-state/district election family; many long-horizon
+        # children → throttled probe). Classifying by match-COUNT (not "prefix in
+        # catalog") is essential: SENATE/HOUSE are themselves EMPTY catalog series
+        # AND prefixes of the real race series (SENATEMT…) — a "prefix in catalog"
+        # test would mis-classify them as exact and skip their children.
+        exact: list[str] = []
+        family_children: set[str] = set()
+        for p in _ALL:
+            matches = [s for s in catalog if s.startswith(p) and not _excl(s + "-X")]
+            if len(matches) <= 1:
+                exact.extend(matches)
+            else:
+                family_children.update(matches)
+        exact = list(dict.fromkeys(exact))
+        # ADAPTIVE BACKOFF: the family children are ~hundreds of long-horizon
+        # election series (TTR 500-960d). Re-probing all of them every cycle for
+        # >470 days is pure waste — FLB's 30-day MAX_TTR means none are tradeable
+        # until ~30d pre-election. So: when the nearest family market is far out,
+        # back off to a 6h re-probe; tighten to 1h once any family market is
+        # within ~60d (the soon-tradeable window). The cached markets are reused
+        # between probes. `_flb_family_next_probe` is the monotonic deadline.
+        next_probe = getattr(self, "_flb_family_next_probe", 0.0)
+        fam_markets = getattr(self, "_flb_family_markets_cache", [])
+        if now >= next_probe:
+            children = sorted(family_children)
+            collected = []
+            for _ser in children:
+                try:
+                    _pm, _ = await self.client.get_markets(
+                        status="open", limit=200, series_ticker=_ser)
+                except Exception:
+                    continue
+                collected.extend(_pm or [])
+            fam_markets = collected
+            self._flb_family_markets_cache = collected
+            # nearest TTR (days) across family markets → backoff
+            _now_dt = datetime.now(timezone.utc)
+            nearest = None
+            for _m in collected:
+                _d = getattr(_m, "close_time", None) or getattr(_m, "expiration_time", None)
+                if _d is not None:
+                    _days = (_d - _now_dt).total_seconds() / 86400.0
+                    if _days >= 0 and (nearest is None or _days < nearest):
+                        nearest = _days
+            backoff = 3600.0 if (nearest is not None and nearest <= 60) else 6 * 3600.0
+            self._flb_family_next_probe = now + backoff
+            logger.info("flb_family_series_probed",
+                        extra={"n_series": len(children),
+                               "n_markets": len(collected),
+                               "nearest_ttr_days": round(nearest, 1) if nearest else None,
+                               "backoff_s": int(backoff)})
+        return exact, fam_markets
+
+    def _flb_is_partition_event(self, event_ticker: str) -> bool:
+        """audit-80: True if event_ticker is a multi-outcome PARTITION/FIELD
+        (>=4 exclusive legs summing to ~1), built each `_build_watchlist` from
+        the probed event-sibling legs. FLB's `partition_event_fn` money-gate
+        backstop reads this. Fail-OPEN: unknown event (set not yet built / event
+        not probed) returns False so a clean trade is never blocked by missing
+        leg data."""
+        return event_ticker in getattr(self, "_flb_partition_events", set())
 
     def _flb_aggregate_position_cached(self) -> int:
         """Cached sum of |net_yes| across all FLB-owned tickers in the
@@ -5911,12 +6082,23 @@ class Runner:
         """
         while not self._stop.is_set():
             await asyncio.sleep(self.UNIVERSE_SWEEP_SECONDS)
-            from src.research.universe_sweep import sweep_kalshi, sweep_polymarket
+            from src.research.universe_sweep import (
+                sweep_kalshi, sweep_polymarket, sweep_speculative_series,
+            )
             try:
                 k = await sweep_kalshi(self.client)
                 logger.info("universe_sweep_done", extra=k)
             except Exception as exc:
                 logger.warning("universe_sweep_kalshi_failed",
+                               extra={"error": str(exc)})
+            # audit-80: observe the speculative "paper-test first" classes the
+            # volume-ranked sweep truncates, so the shadow forward-test can
+            # evaluate + (audit-79) settle hypothetical FLB entries on them.
+            try:
+                s = await sweep_speculative_series(self.client)
+                logger.info("sweep_speculative_done", extra=s)
+            except Exception as exc:
+                logger.warning("sweep_speculative_failed",
                                extra={"error": str(exc)})
             pm = getattr(self, "pm_client", None)
             if pm is not None:

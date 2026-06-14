@@ -9,6 +9,191 @@ weekly report or backtest JSON that motivated the decision.
 
 ---
 
+## 2026-06-13 · audit-81 · Allowlist contradiction fixed + all-category coverage verified + sports framing corrected
+
+Operator: KXPERSONMENTION is in both lists (fix + prevent); is sports really
+research-backed?; reconsider finance/tech/econ/culture/politics binaries + spreads;
+re-check ALL categories for missed chunks. Done; 1127 green, backtest byte-identical.
+- **CONTRADICTION FIXED:** KXPERSONMENTION REMOVED from ALLOWED_SERIES_PREFIXES (+
+  from UNDERCONFIDENT list) — it lives in EXCLUDED only now. Unlike KXTRUMPMENTION
+  (kept allowed so the hyphenated `KXTRUMPMENTION-` denylist spares the positive
+  sibling KXTRUMPMENTIONB), KXPERSONMENTION has no sibling → pure contradiction.
+  New invariant test `test_no_allow_deny_contradiction` forbids any exact string
+  in both lists (the KXTRUMPMENTION hyphen design is distinct strings → passes).
+- **SPORTS framing CORRECTED:** sports is RESEARCH-backed, not "merely empirical" —
+  the favourite-longshot bias was DISCOVERED in + is most-documented in sports/
+  racing (classic FLB lit, Griffith 1949 on); Bürgi confirms binary-market scope.
+  The Le caveat is only that SHORT-horizon Kalshi sports is near-calibrated (thin
+  edge <48h), which our live profit bears out. Corrected the GATE-4 comment.
+- **SPREADS/TOTALS** excluded by GATE-1 (structural), not arbitrarily: a spread is
+  set ~50/50 → no heavy favourite to be under-priced → no FLB structure. Documented.
+- **ALL 18 CATEGORIES SCANNED** (authoritative category from GET /series; no chunk
+  missed). Clean-binary by category: Elections (210 allow / 87 miss — KX-form +
+  field-residue), Sports (11 allow / 85 miss = foreign draw-risk leagues + props/
+  spreads), **Politics 93 miss / 0 allow** (clean single-binary EVENTS — Le's
+  strongest domain, but episodic + informed-flow + TTR-gated → paper-test), Finance
+  25 / Econ 9 / Tech 4 / Companies 5 miss (Le-NEUTRAL/uncovered → paper-test),
+  Entertainment 48 miss (Le-INVERTED → correctly excluded — adding = −EV).
+- **PAPER-TEST broadened (consistency):** SPECULATIVE_OBSERVE_SERIES 25→~55 to
+  comprehensively cover the speculative clean-binary classes (politics-events,
+  finance, econ, tech, companies) so the framework's "paper-test first" verdict is
+  actually exercised, not just asserted. Fields (maxlegs>2) omitted.
+- **Verdict: no category missed; the framework is consistent + research-grounded** —
+  research-edge (politics/sports) → live (proven) or paper (unproven); Le-neutral
+  (finance/econ/tech) → paper-test; Le-inverted (culture/weather) → exclude.
+- **MARKET SCANNING OPTIMIZED (live-verified safe):** the per-series discovery probe
+  is now the AUTHORITATIVE tail coverage — (1) the exact-series probe PAGINATES (3
+  pages) so a large series (KXHOUSERACE near an election) isn't truncated at 200;
+  (2) the legacy generic open-market scan reduced 20→10 pages (it was redundant for
+  the Bürgi low-volume tail, which the per-series probe now covers whole) — kept as a
+  high-volume backstop against a catalog-enumeration gap. **Live dry-run proved the
+  full discovery (exact+family) covers 100% of the tradeable allowlisted universe
+  (in-band, clean-binary, <30d): 31/31, 0 missed.** Updated the
+  test_flb_pagination test to pin the NEW invariant (per-series authoritative +
+  paginated + backstop) instead of the old "generic scan ≥20 pages". The broad
+  KX-prefixes do over-match a few margin ladders (KXHOUSEPOPVOTEMARGIN /
+  KXSENATEDEMLEAD) — harmless: the partition guard blocks them (multi-outcome).
+
+## 2026-06-13 · audit-80 · Implemented the deferred plan (discovery + structural guard + speculative paper-test)
+
+Operator: implement the audit-79 deferred plan, make the allowlist + everything
+correct/sound, build it right. All shipped, tested (1126 green), FLB backtest
+byte-identical (n=2644, hit 0.9761), readiness GO, each live-verified. Full record:
+`notes/flb_universe_recalibration_2026-06-13.md` §11.
+- **STRUCTURAL GATE-1 guard** (`partition_event_fn`): FLB refuses multi-outcome
+  PARTITION/FIELD events (≥4 legs, Σ yes-mids ≤1.3) — enforces "clean binary only"
+  structurally so a field can't leak through a broad prefix. Live-verified:
+  KXFLPRIMARY (14-leg field) flagged; 2-leg races/games + 14-leg mention events
+  (Σ≫1) correctly NOT flagged. Byte-identical for the current allowlist.
+- **DISCOVERY enumeration**: FLB probe expands prefixes to real child series via
+  GET /series (cached) — fixes the audit-78 exact-match bug that made
+  SENATE/HOUSE/GOVPARTY undiscoverable. Classify by match-count; adaptive 6h/1h
+  backoff for the long-horizon election families. Live-verified races discovered.
+- **KX-form election variants** added (allowlist 39→45), collision-safe under the
+  guard. **Cricket** KXWT20MATCH added (no-draw sister of KXT20MATCH).
+- **SPECULATIVE paper-test path completed**: `sweep_speculative_series` observes 25
+  speculative series → price_history; with the audit-79 orphan-filter fix they now
+  settle → shadow CLV. The "paper-test first" framework path now actually works.
+- Still TTR-gated: elections >470d out won't trade until ~30d pre-election; the
+  pipeline is now built + discoverable + structurally-safe, awaiting the calendar.
+
+## 2026-06-13 · audit-79 · Autonomous deep audit (4 agents): paper-test fix shipped + bugs found in audit-78
+
+Operator: think autonomously, don't miss edge, verify allowlist soundness, rethink+
+enforce thesis, make speculative paper-tests work, optimize scanning. 4 read-only
+agents. Full record: `notes/flb_universe_recalibration_2026-06-13.md` §10.
+- **SHIPPED — shadow forward-test unlock (the keystone, well-scoped):** the
+  settlements orphan filter (`settlements.py`) + `prune_orphan_resolutions`
+  (`db.py`) only kept resolutions for TRADED tickers, so the shadow forward-test
+  (493k observed markets, 71k shadow_signals) was settlement-STARVED (only 119
+  settled, all already-traded) → inert for discovery. Relaxed BOTH symmetrically
+  to also accept `shadow_signals` tickers (PK-indexed). Now the broad observed
+  universe settles → shadow CLV works as a discovery tool. +2 tests; 1125 green.
+- **FOUND but DEFERRED (multi-part, live-path, NOT urgent — audit-78 elections are
+  >470 days from trading):**
+  - The audit-78 election prefixes are UNDISCOVERABLE: Kalshi `series_ticker` is
+    EXACT-match but SENATE/HOUSE/GOVPARTY are prefix-families → the runner probe
+    returns 0 → never subscribed. Gate is correct (startswith), discovery isn't.
+    Also a KX-form gap (KXSENATEALD not matched). Config comment made HONEST about
+    both; full fix = GET /series enumeration, planned for audit-80.
+  - FLB has NO structural backstop — only prefix-curation + band. A future broad-
+    prefix FIELD collision (frontrunner >0.75) would leak (band protects 2-way, not
+    fields). A ≤N-leg guard is the fix but is nuanced (must keep KXHOUSERACE 3-way
+    D/R/Independent) → careful design in audit-80.
+  - Speculative classes (Co/Econ/Tech): now SETTLE once observed, but still need an
+    observe-probe (sweep truncates the tail) → audit-80 P1.
+- **Thesis re-confirmed:** the 4-gate framework holds; sweep found no missed edge
+  CLASS. flb_underconfident is a CONFIRMED paper negative (CLV −$0.12/ct, mention-
+  heavy) — the paper test working; do not promote.
+
+## 2026-06-13 · audit-78 · CORRECTION: universe is NOT ~12 — Elections class added
+
+Operator pushed back on audit-77's "~12 markets / finance-tech-econ have no
+binaries" — and was RIGHT. audit-77's scan capped at 12,000 markets but **Kalshi
+has ~64,708 open** (cap truncated 80%, incl. the low-vol tail Bürgi says has the
+highest residual). Full re-scan (324 pages, 7,869 events, 600 clean-binary
+series):
+- **Elections: 281 clean-binary series, only KXHOUSERACE was allowlisted.** ADDED
+  the D-vs-R general-election class (SENATE, HOUSE, GOVPARTY, CONTROLH/S,
+  KXATTYGEN, KXSTATELEG, KXPRESPARTY, KXPAHOUSE) — same class as KXHOUSERACE,
+  Le's STRONGEST domain, verified 2-leg + band-self-protected (rare 3-way like
+  KXHOUSERACE). PRIMARIES excluded (multi-candidate fields ≤24 legs);
+  KXSECSTATE/KXLTGOV rejected (collide w/ VISIT/nomination fields).
+- **The real blocker was the 30-DAY TTR CAP, not the allowlist.** All
+  election/politics/companies/econ clean-binaries are LONG-horizon (TTR
+  201-963d) → filtered by P5 capital-lockup until ~30d pre-resolution. The
+  edge-universe is BIFURCATED: short-horizon SMALL (~8-23 concurrent, sports —
+  audit-77's "~12" was THIS, mislabeled) + long-horizon LARGE (hundreds of
+  elections, TTR-gated). Adding elections sets up the per-cycle pipeline.
+- **Companies/Economics/Science&Tech/Finance single-binary EVENTS** (KXFEDMEET,
+  KXRATECUT, KXTESLACAR, KXACQANNOUNCE, KXDEFAULT): clean binaries BUT Le-NEUTRAL
+  domain (no research edge) + informed-flow + TTR-blocked → SPECULATIVE →
+  paper-test first, NOT added live (framework-consistent). Culture/entertainment
+  still excluded (Le inverted).
+- `pmq flb-discover` page cap raised 60→400 (no longer truncates). FLB backtest
+  byte-identical (n=2644, hit 0.9761); 1123 tests green. Full record:
+  `notes/flb_universe_recalibration_2026-06-13.md` §9.
+
+## 2026-06-13 · audit-77 · FLB universe recalibration + scanning audit + discovery tool
+
+Operator asked to recalibrate/improve the allowlist (research-grounded) and the
+market scanning, "don't miss any markets with real FLB edge," with capital
+SCALING + a future market-making move in mind. Full analysis:
+`notes/flb_universe_recalibration_2026-06-13.md`. Decisions:
+
+- **WNBA ≫ MLB is STRUCTURAL, not a scanning bug.** MLB is fully scanned (probed
+  every refresh) but its favorites sit at 0.93 (thin Bürgi residual) vs WNBA's
+  0.78–0.82 (the FLB sweet spot), and far-dated MLB games have empty REST books.
+  FLB correctly prefers WNBA. No change. Filtering metrics ($20 vol floor, 5¢
+  spread, 30d TTR) all reviewed → KEEP (operator agreed "structural is good").
+- **KXPERSONMENTION EXCLUDED** (denylist) for consistency with its structural
+  twin KXTRUMPMENTION — both the toxic "person says word X" saying-class, both
+  ~−$0.076/ct. Empirical-within-class curation (exclude proven-negative saying
+  series, keep proven-positive KXTRUMPMENTIONB/HEARING/LASTWORD). Overrides the
+  audit-73/76 "keep on watch to ~12–15 markets" call: the structural+sign match
+  with the already-excluded sibling is decisive. Allowed-universe CLV
+  +$0.1254 → **+$0.1431/ct** after exclusion (`pmq readiness`).
+- **NO allowlist ADDITIONS.** A full 12k-market structural scan (new
+  `pmq flb-discover`) confirmed the clean-binary universe is essentially fully
+  covered: every missed in-band clean-binary series is correctly out-of-scope
+  (esports/in-play-props/golf-field/entertainment/saying-mention), and no
+  clean-binary politics-EVENT series is missed (they're episodic + already
+  allowlisted). Foreign-league GAME candidates (KBO/NPB baseball, AFL, rugby)
+  surfaced but ALL carry unverifiable DRAW-RISK — KXISLGAME (known 3-way soccer,
+  removed audit-61) ALSO shows as 2-leg in the snapshot, proving leg-count can't
+  detect a TIE leg. None safely addable without manual settlement-rule review.
+- **CAPACITY/SCALING (load-bearing):** FLB's edge universe is STRUCTURALLY SMALL
+  and can't be widened by editing the allowlist (Kalshi doesn't list more clean
+  binaries). The lucrative-at-scale lever is **MARKET MAKING (lip_mm)** + the
+  underconfident politics band (paper) + (capital-gated) relaxing the 30d TTR
+  cap — NOT allowlist expansion. Roadmap in the note.
+- **Shipped:** `pmq flb-discover` (read-only discovery tool, the SAFE substitute
+  for a live auto-classifier — which we deliberately do NOT build, since
+  structure can't detect informed-flow or draw-risk); `_is_flb_eligible` now
+  applies the denylist (defense-in-depth); design principle codified in
+  flb_config. FLB backtest byte-identical (n=2644, hit 0.9785); 1121 tests green.
+  OPERATOR: `pmq restart` to load (exclusion is forward-only; open
+  KXPERSONMENTION positions settle normally).
+- **Follow-up (operator wants CLASS-level consistency):** codified a single
+  4-gate FLB-edge framework in `flb_config.py` (STRUCTURE → DOMAIN → TOXICITY →
+  EDGE-exists[research|empirical|speculative]). Confirms the consistency:
+  KXPERSONMENTION stays excluded as a member of the no-edge "open-window
+  utterance-mention" CLASS (combined w/ KXTRUMPMENTION = −$0.075/ct over n=144ct,
+  both negative + Mitts-Ofir informed-flow); scheduled-event mentions
+  (HEARING/LASTWORD/MENTIONB) are a DIFFERENT class, kept on empirical edge.
+  Sports is included on EMPIRICAL profit (Le finds short-horizon sports
+  near-calibrated — NOT paper-backed), consistent with "true/speculative edge."
+- **Ordering re-verified flawless:** 4 resting maker orders reconcile EXACTLY
+  with Kalshi `/portfolio/orders` (all koids match, 0 zombies, 0 orphans);
+  hours-old resting is correct post-only GTC maker behaviour, not stuck.
+- **Universe re-measured across ALL categories (12k-market by-category scan):**
+  clean-binary in-band = 70 events / 119 markets = Sports 69 + Entertainment 1;
+  ZERO in Politics(now)/Economics/Financials/Tech/Crypto. Finance/econ/tech are
+  structural threshold LADDERS (no binary favourite) + Le-neutral; culture is
+  Le-inverted; elections=politics already covered (episodic). Concurrent
+  tradeable ≈ 8 events (~16–23 markets). Confirms FLB capacity is structurally
+  small → market-making is the scale lever, not allowlist expansion.
+
 ## 2026-06-13 · audit-76 · Edge-by-divider analysis → NO tuning changes (anti-overfitting); >30d not opened
 
 Operator asked: based on per-series / category / hold-time edges, should we

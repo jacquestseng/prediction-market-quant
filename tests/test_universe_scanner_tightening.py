@@ -54,31 +54,37 @@ def test_flb_watchlist_size_is_at_least_50():
     )
 
 
-def test_flb_pagination_cap_is_at_least_4000_candidates():
-    """The FLB universe scanner paginates Kalshi's open-market list.
-    Pre-audit-30-P12 the cap was 10 pages × 200 = 2000 markets. Bürgi
-    Table 6 finds the lowest-volume quintile has the HIGHEST residual
-    mispricing — exactly the long-tail markets that fall outside the
-    first 2000 of Kalshi's default-sorted output. We assert the cap
-    by reading source — easier than mocking the full pagination
-    machinery."""
-    import inspect
+def test_flb_tail_coverage_is_authoritative_via_per_series_probe():
+    """FLB must see the LONG-TAIL low-volume allowlisted markets (Bürgi Table 6:
+    lowest-volume quintile has the HIGHEST residual ψ). audit-30 P12 served this
+    by paginating the generic open-market scan to 20 pages (4000 markets).
+    audit-81 REPLACED that mechanism: the per-series discovery probe
+    (`_flb_discover_series` + a PAGINATED exact-series probe) now probes EVERY
+    allowlisted series WHOLE — all volume tiers, not just the high-volume head —
+    so it is the AUTHORITATIVE tail coverage, and the generic scan was reduced to
+    a high-volume backstop. This test pins the NEW invariant: (1) the per-series
+    discovery is wired in, (2) the exact-series probe paginates (so a large series
+    isn't truncated at 200), and (3) the generic scan remains a reasonable
+    backstop. Coverage is preserved; only the mechanism moved."""
+    import inspect, re
     from src.live.runner import Runner
     src = inspect.getsource(Runner._build_watchlist)
-    # The "while page < N" loop bound is the pagination cap. We assert
-    # N ≥ 20 (= 4000 candidates at the 200/page Kalshi default).
-    import re
-    matches = re.findall(r"while\s+page\s*<\s*(\d+)", src)
-    assert matches, (
-        "Couldn't locate the FLB pagination loop; refactor likely "
-        "moved it. Update this test to track the new location."
+    # (1) the authoritative per-series discovery is called
+    assert "_flb_discover_series" in src, (
+        "FLB tail coverage now comes from the per-series probe "
+        "`_flb_discover_series`; it must be wired into _build_watchlist."
     )
-    cap = max(int(m) for m in matches)
-    assert cap >= 20, (
-        f"audit-30 P12 raised the pagination cap to 20 pages; "
-        f"current: {cap}. Smaller than 20 means the long-tail "
-        f"low-volume markets (highest Bürgi ψ) are systematically "
-        f"truncated."
+    # (2) the exact-series probe paginates (range(N>=2)) so large allowlisted
+    #     series (e.g. KXHOUSERACE near an election) aren't truncated at 200.
+    page_ranges = [int(m) for m in re.findall(r"for\s+_pg\s+in\s+range\((\d+)\)", src)]
+    assert page_ranges and max(page_ranges) >= 2, (
+        "the per-series exact probe must paginate (range>=2) for completeness; "
+        f"found {page_ranges}"
+    )
+    # (3) the generic scan remains a sane backstop (>=8 pages)
+    caps = [int(m) for m in re.findall(r"while\s+page\s*<\s*(\d+)", src)]
+    assert caps and max(caps) >= 8, (
+        f"generic-scan backstop too small: {caps}"
     )
 
 

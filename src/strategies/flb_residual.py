@@ -219,6 +219,7 @@ class FLBResidualStrategy(Strategy):
         favorite_min_price_override: Optional[Decimal] = None,
         favorite_max_price_override: Optional[Decimal] = None,
         allowed_series_fn: Optional[Callable[[str], bool]] = None,
+        partition_event_fn: Optional[Callable[[str], bool]] = None,
         use_le_domain_edge: bool = False,
     ) -> None:
         super().__init__(module_id=module_id, capital_allocation=capital_allocation)
@@ -251,6 +252,21 @@ class FLBResidualStrategy(Strategy):
         self._allowed_series_fn: Callable[[str], bool] = (
             allowed_series_fn or is_allowed_series
         )
+        # audit-80: structural GATE-1 backstop. Returns True if the market's
+        # EVENT is a multi-outcome PARTITION/FIELD (>=4 mutually-exclusive legs
+        # whose yes-mids sum to ~1) — for which the Bürgi binary favorite-
+        # longshot residual is UNDEFINED (a field-favorite at 0.85 is the
+        # longshot-OVERpriced side, the golf-outright loss class). The runner
+        # builds the set from the probed event-sibling legs. This enforces the
+        # allowlist's STATED "clean binary only" intent STRUCTURALLY instead of
+        # by prefix-curation alone, so a multi-candidate field that slips into a
+        # broad prefix (e.g. a primary/nomination under an election family) can
+        # NEVER leak. Deliberately does NOT reject: 2-leg complementary binaries,
+        # <=3-leg races (D/R/Independent, band-self-protected like KXHOUSERACE),
+        # or independent-binary MENTION events (many legs but sum>>1, each an
+        # independent yes/no — allowlisted + proven). Fail-OPEN (None/absent →
+        # allow) so incomplete leg data never blocks a clean trade.
+        self.partition_event_fn = partition_event_fn
         # audit-66c: when True (the flb_underconfident paper module only), the
         # favorite-side edge is computed from Le's politics calibration slope
         # (which the generic calibrator under-applies at mid-range) instead of
@@ -435,6 +451,15 @@ class FLBResidualStrategy(Strategy):
         # to all strategies). PM unaffected (allowlist is Kalshi-specific).
         if m.venue == "kalshi" and not self._allowed_series_fn(m.ticker):
             return False
+        # audit-77: also apply the DENYLIST at the watchlist-preference stage
+        # (defense in depth + consistency). on_orderbook (the money gate, L564)
+        # and the runner's universe filter already deny is_excluded_series, but
+        # this method (preferred_markets_*) did not — so a denylisted series that
+        # is ALSO allowlisted (e.g. KXPERSONMENTION/KXTRUMPMENTION, denied for
+        # the toxic saying-class) could still occupy a watchlist slot. Deny-only:
+        # cannot admit anything the allowlist check above didn't already pass.
+        if is_excluded_series(m.ticker):
+            return False
         # audit-66: PM structural universe control (Polymarket.US forward
         # test). PM has its own slug namespace + many multi-outcome futures;
         # gate FLB to the verified-binary PM universe (fail-closed) so an
@@ -576,6 +601,18 @@ class FLBResidualStrategy(Strategy):
         # `flb_underconfident` module can scope to the politics-only
         # underconfident universe; defaults to is_allowed_series = live FLB.)
         if market.venue == "kalshi" and not self._allowed_series_fn(market.ticker):
+            return ()
+        # audit-80: STRUCTURAL GATE-1 backstop (Kalshi). Reject if the event is a
+        # multi-outcome partition/field (>=4 exclusive legs summing to ~1) — the
+        # favorite-longshot residual is undefined there. Enforces the allowlist's
+        # "clean binary only" intent structurally so a field that slips into a
+        # broad prefix can't leak. Fail-OPEN (no fn / unknown event → allow).
+        if (
+            market.venue == "kalshi"
+            and self.partition_event_fn is not None
+            and market.event_ticker
+            and self.partition_event_fn(market.event_ticker)
+        ):
             return ()
         # audit-66: the symmetric PM money gate (authoritative). FLB-on-
         # Polymarket forward testing — PM has its own slug namespace + many
@@ -1412,6 +1449,8 @@ def _make_flb_residual(runner: object) -> "FLBResidualStrategy":
         # full PM market pull each `_build_pm_watchlist`; reading it via a
         # closure keeps the money gate in lockstep with the watchlist set.
         pm_binary_ticker_fn=lambda t: t in getattr(runner, "_pm_binary_tickers", frozenset()),
+        # audit-80: structural GATE-1 backstop — refuse multi-outcome field events.
+        partition_event_fn=runner._flb_is_partition_event,
         bankroll_fn=runner.risk.dynamic_equity,
         # fragility #2: PM markets size their ceilings off the PM venue
         # bankroll; Kalshi keeps dynamic_equity (byte-identical).
@@ -1461,6 +1500,8 @@ def _make_flb_underconfident(runner: object) -> "FLBResidualStrategy":
         # politics-only paper book; keeps the hard-ceiling on ITS own book,
         # not flb_residual's).
         aggregate_position_fn=lambda: runner._module_aggregate_position("flb_underconfident"),
+        # audit-80: same structural GATE-1 backstop as live FLB.
+        partition_event_fn=runner._flb_is_partition_event,
         bankroll_fn=runner.risk.dynamic_equity,
         venue_bankroll_fn=runner.risk._dynamic_bankroll_for,
         per_event_cap_pct=s.per_event_cap_pct,
