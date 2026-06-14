@@ -774,13 +774,14 @@ class FLBResidualStrategy(Strategy):
         # markets, 5 rising weeks. Same CI-flip convention as above.
         _se = Decimal(str(cal.win_rate_se * SIZING_EDGE_Z))
         if fav_side == "yes":
-            fav_edge_sizing = (
-                Decimal(str(cal.win_rate_mean)) - _se
-            ) - fav_ask
+            fav_true_wr_sizing = Decimal(str(cal.win_rate_mean)) - _se
         else:
-            fav_edge_sizing = (
-                Decimal("1") - (Decimal(str(cal.win_rate_mean)) + _se)
-            ) - fav_ask
+            fav_true_wr_sizing = Decimal("1") - (Decimal(str(cal.win_rate_mean)) + _se)
+        # fav_edge_sizing is the 1.0σ edge vs the ASK (kept gate-consistent for
+        # logging / the edge-floor cross-check). audit-83: the Kelly itself sizes
+        # against the actual maker FILL cost (quote_price), recomputed at the
+        # sizing site from `fav_true_wr_sizing` — see there.
+        fav_edge_sizing = fav_true_wr_sizing - fav_ask
 
         # audit-66c: Le-domain edge override (flb_underconfident PAPER module
         # ONLY — default False keeps live FLB byte-identical). The generic
@@ -814,7 +815,8 @@ class FLBResidualStrategy(Strategy):
             fee_multiplier=getattr(market, "fee_multiplier", 1.0),
         )
         fav_edge_lo_after_fee = fav_edge_lo - per_contract_fee
-        fav_edge_sizing_after_fee = fav_edge_sizing - per_contract_fee
+        # (audit-83: the sizing edge-after-fee is now computed at the Kelly site
+        #  against quote_price, not here against fav_ask.)
 
         # Audit-23.10: the Bayesian CI-lower edge is ALREADY a
         # conservative estimate (95% confidence the true edge is at
@@ -1047,11 +1049,22 @@ class FLBResidualStrategy(Strategy):
             # (byte-identical); PM → its own paper envelope.
             bankroll = self._venue_bankroll(market.venue) or 0.0
             price_f = float(quote_price)
-            # Audit-73 Lever 1: Kelly sizes off the SIZING_EDGE_Z (1.0σ)
-            # edge; the entry gate above already required the 1.96σ edge
-            # to clear the floor, so every sized trade still passed the
-            # conservative gate.
-            edge_f = max(0.0, float(fav_edge_sizing_after_fee))
+            # Audit-73 Lever 1: Kelly sizes off the SIZING_EDGE_Z (1.0σ) edge;
+            # the entry gate above already required the 1.96σ edge to clear the
+            # floor, so every sized trade still passed the conservative gate.
+            # audit-83 (Lever 1, second half): size against the ACTUAL maker FILL
+            # COST = quote_price (the limit we post at, ≤ fav_ask−1¢), NOT
+            # fav_ask. FLB posts a LIMIT order, so a fill happens at quote_price
+            # EXACTLY (never worse) — the maker spread-capture (fav_ask −
+            # quote_price) is a real, guaranteed part of the realised edge that
+            # was being dropped (audit-67-f7 under-sizing). This is a math
+            # correction, not a data-fit; gating met (n≥100 clean + positive CLV,
+            # audit-73). The ENTRY GATE stays on the 1.96σ fav_ask edge_lo
+            # (unchanged — no new trades admitted, only the admitted ones sized
+            # correctly). Calibrator wr is still the market-price estimate (no
+            # added optimism); the 1.0σ haircut, ¼-Kelly, and per-event cap all
+            # still bound it. Backtest is band-replay (no Kelly) → byte-identical.
+            edge_f = max(0.0, float(fav_true_wr_sizing) - price_f - float(per_contract_fee))
             # Audit-59 B1: shared fractional-Kelly sizing (src/core/sizing.py),
             # golden-test-pinned. Returns None on degenerate inputs.
             n = kelly_contracts(

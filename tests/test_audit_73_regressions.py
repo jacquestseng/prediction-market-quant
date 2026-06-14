@@ -42,8 +42,15 @@ async def test_flb_sizing_z_relaxed_grows_size_without_changing_gate(monkeypatch
             bankroll_fn=lambda: Decimal("1000"),
         )
         m = _market(category="politics", expires_in_seconds=15 * 86400)
+        # audit-83: use a LOWER favorite (0.80) so the Kelly stays BELOW the
+        # per-event cap and the z-effect is observable. After audit-83 sizes the
+        # Kelly against quote_price (capturing the ~1¢ maker discount), a 0.95
+        # favorite's ¼-Kelly exceeds the 5% per-event cap at BOTH z values → they
+        # clamp equal and the z-effect is hidden (the cap was always meant to be
+        # the binding constraint at high deployment). At a 0.80 favorite the
+        # (1−price) denominator is larger, so the size stays under the cap.
         sigs = list(await s.on_orderbook(
-            _snap(yes_bid="0.93", no_bid="0.05"), m,
+            _snap(yes_bid="0.78", no_bid="0.20"), m,
         ))
         return sigs
 
