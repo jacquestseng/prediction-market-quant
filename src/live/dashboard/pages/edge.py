@@ -143,12 +143,83 @@ def _coverage_map_section() -> str:
     return _table(trows, ["disposition", "classes", "scope"], num_cols=set())
 
 
+def _allowlisted_universe_section() -> str:
+    """audit-81: the full LIVE allowlisted universe — every research-backed series
+    FLB is permitted to trade, with its settled per-series CLV where it has traded
+    (the prove-or-bury read per series) and an explicit status for the not-yet-
+    traded ones (new adds / TTR-gated elections). Lets the operator see the WHOLE
+    allowed universe, not just the series that happen to have settled fills."""
+    try:
+        from src.strategies.flb_config import (
+            ALLOWED_SERIES_PREFIXES, is_excluded_series,
+        )
+        from src.core.analytics import flb_decay_report
+        rep = flb_decay_report(mode="live", days=180) or {}
+    except Exception as exc:
+        return f'<div class="empty">allowlisted universe unavailable: {html.escape(str(exc))}</div>'
+    # per-series CLV keyed by series_ticker (e.g. KXWNBAGAME / SENATEMT)
+    clv_by_series = {p["series"]: p for p in (rep.get("per_series") or [])}
+
+    _ELECTION = ("SENATE", "HOUSE", "GOVPARTY", "CONTROLH", "CONTROLS",
+                 "KXATTYGEN", "KXSTATELEG", "KXPRESPARTY", "KXPAHOUSE",
+                 "KXSENATE", "KXHOUSE", "KXGOVPARTY", "KXCONTROLH",
+                 "KXCONTROLS", "KXHOUSERACE")
+
+    def _domain(p: str) -> str:
+        if p in _ELECTION:
+            return "Elections (D-vs-R)"
+        if any(k in p for k in ("GAME", "MATCH", "DOUBLES", "IPL", "CHESS", "VBA", "GBL")):
+            return "Sports (head-to-head)"
+        return "Politics / mention events"
+
+    # aggregate settled CLV for each allowlist prefix (a prefix may cover many
+    # traded series, e.g. SENATE -> SENATEMT/SENATEAZ; KXTRUMPMENTION -> ...B)
+    from collections import defaultdict
+    buckets: dict[str, list] = defaultdict(list)
+    for p in ALLOWED_SERIES_PREFIXES:
+        if is_excluded_series(p + "-X"):
+            continue
+        clv_d = 0.0
+        ct = 0
+        nf = 0
+        for series, row in clv_by_series.items():
+            if series.startswith(p):
+                clv_d += row.get("total_clv_dollars", 0.0)
+                ct += row.get("contracts", 0)
+                nf += row.get("n_fills", 0)
+        if nf > 0:
+            status = (_pnl_span(clv_d, money=True) + " · "
+                      + _pnl_span(clv_d / ct if ct else 0.0, money=True, per_ct=True)
+                      + f" · {nf}f")
+        elif p in _ELECTION:
+            status = '<span class="pill warn">TTR-gated (pre-election)</span>'
+        else:
+            status = '<span class="caption">no settled fills (90–180d)</span>'
+        buckets[_domain(p)].append((clv_d if nf else -1e9, p, status))
+
+    out = []
+    for dom in ("Sports (head-to-head)", "Politics / mention events", "Elections (D-vs-R)"):
+        rows = sorted(buckets.get(dom, []), reverse=True)
+        if not rows:
+            continue
+        trows = [[html.escape(p), st] for _, p, st in rows]
+        out.append(f'<div class="caption" style="margin-top:8px">{html.escape(dom)} '
+                   f'<b>({len(rows)})</b></div>'
+                   + _table(trows, ["series", "settled CLV / status"], num_cols=set()))
+    return "".join(out) or '<div class="empty">no allowlisted series</div>'
+
+
 def _page_edge(query: dict | None = None) -> str:
     body = f"""
     <div class="section-title">FLB universe coverage
       <span class="caption">every edge / potential-edge class: live, paper-tested, or excluded-with-reason</span>
     </div>
     {_coverage_map_section()}
+
+    <div class="section-title">Allowlisted universe
+      <span class="caption">every series FLB may trade · per-series settled CLV (the prove-or-bury read)</span>
+    </div>
+    {_allowlisted_universe_section()}
 
     <div class="section-title">FLB edge-decay
       <span class="caption">allowlisted universe · 90d · the prove-or-bury read</span>
