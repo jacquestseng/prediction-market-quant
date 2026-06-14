@@ -9,6 +9,31 @@ weekly report or backtest JSON that motivated the decision.
 
 ---
 
+## 2026-06-13 · audit-82 · Band analysis — CORRECTED an overfitting mistake; no band change
+
+Operator challenged my audit-81 claim that "high favourites (0.90+) are net-
+negative, lower the 0.97 ceiling" — said the research has FLB edge INCREASING
+toward 0.97, contradicting me. They were RIGHT. Deep 4-source analysis:
+- **Calibrator (the live gate):** edge_pt INCREASES 0.72→0.95 (+0.007→+0.015),
+  slight decline at 0.97. (Matches the operator's recollection.)
+- **Backtest (Becker real outcomes, n≈1828/band):** edge DECREASES with price
+  (+14¢@0.75 → +2¢@0.97) but POSITIVE throughout; win rate rises 89%→99%.
+- **Bürgi band table:** positive, ~flat, slight decline at the top.
+- **Live realised (n=21 at 0.90-0.95):** 81% win, Wilson CI [60%, 92%] — the
+  calibrator's 93% is barely outside; n=21 is NOISE, contradicted by the n=1828
+  backtest + calibrator.
+- **CONCLUSION:** my "high band negative" was OVERFITTING to n=21. All four
+  sources AGREE the edge is POSITIVE across the whole 0.75-0.97 band; they
+  disagree only on where it peaks → NO basis to trim either end. **Band stays
+  [0.75, 0.97].** The 0.70-floor backtest gain (audit-81) is real but live-thin
+  + adds variance → defer. Two WATCH items (act only at n≥100 with a CI that
+  excludes the null): high-band CLV, low-floor trial.
+- **SHIPPED `notes/strategy_tuning_discipline.md`** — anti-overfitting + bias
+  checklist + the bar for changing a live-money parameter (thesis-first, Wilson
+  CI excludes null, multi-source agreement weighted by sample size, Section J,
+  one-variable, out-of-sample). Created specifically because of this mistake.
+  No code/config change (config verified still 0.75/0.25).
+
 ## 2026-06-13 · audit-81 · Allowlist contradiction fixed + all-category coverage verified + sports framing corrected
 
 Operator: KXPERSONMENTION is in both lists (fix + prevent); is sports really
