@@ -9,6 +9,42 @@ weekly report or backtest JSON that motivated the decision.
 
 ---
 
+## 2026-06-14 · audit-83 · FLB sizes vs maker fill cost (DEPLOYED) + EV/profitability audit
+
+Operator: is ann-EV the right edge×time metric? optimize ask/quote sizing-basis;
+is FLB even mathematically profitable? any overfitting? other issues?
+- **SHIPPED + DEPLOYED — Kelly sizes against quote_price (the maker fill cost),
+  not fav_ask.** FLB posts a LIMIT at quote_price; a fill happens there exactly,
+  so the ~1¢ maker spread-capture IS realised edge that the fav_ask basis dropped
+  (audit-67-f7 / Lever-1 second half; gating met n≥100 clean +CLV). Numerically
+  confirmed self-consistent: edge@quote + price@quote (old was edge@ask /
+  price@quote, inconsistent). Entry gate UNCHANGED (1.96σ vs fav_ask). Backtest
+  byte-identical (band-replay, no Kelly). Effect: ~2-3× per-market deployment
+  toward the 5% per-event cap (the cap was designed to bind; old sizing
+  under-deployed). Bounded by per-event cap + 10% daily kill switch. Operator
+  confirmed correct → deployed. audit-73 sizing test fixture moved to a 0.80
+  favorite (0.95 now clamps to cap at both z). 1127 tests green.
+- **IS FLB PROFITABLE? Statistically YES, not mathematically certain.** Per-market
+  bootstrap 95% CI [+$1.05, +$3.89] (excludes 0), t=3.63, 39/41 markets won.
+  Caveats: heavy left tail (one ATP upset −$21.9), clean-universe figure partly
+  in-sample (allowlist excluded losers; forward CLV is the honest test, holding
+  5 rising weeks), n=41 markets solid-not-huge.
+- **ANNUALIZED-EV verdict: reasonable, no change.** The 365 is just the
+  annualization constant (monotonic → doesn't affect ranking); only the 5%
+  threshold matters, and it's a coarse capital-velocity filter. Caveat: linear
+  annualization assumes redeployment (slightly over-favors short trades for a
+  throughput-constrained strategy). Edge+time both in the system (gate=edge_lo
+  +ann-EV; sizing=Kelly+lifecycle/TTR mult).
+- **CALIBRATOR is CONSERVATIVE** (under-predicts low-favorite WR: 80% pred vs 97%
+  realised n=67) — opposite of the audit-81 fear. Safe (under-sizes); audit-83
+  partially compensates. Don't crank up (realised 97% may be in-sample-inflated).
+- **OVERFITTING REVIEW:** band-ceiling (n=21) WAS overfitting → retracted audit-82.
+  KXPERSONMENTION borderline (standalone n=7 below bar; kept on class-level n=144ct
+  + Mitts-Ofir thesis). Elections/discovery/guard/cricket = structural, not fitting.
+- **BIG PICTURE:** FLB is a small (+$0.14/ct), statistically-real, heavy-tailed,
+  possibly-decaying, throughput-constrained edge. Harvest-don't-scale; build
+  market-making for real scale (standing project verdict).
+
 ## 2026-06-13 · audit-82 · Band analysis — CORRECTED an overfitting mistake; no band change
 
 Operator challenged my audit-81 claim that "high favourites (0.90+) are net-
