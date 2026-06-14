@@ -785,14 +785,18 @@ async def _run_daily_snapshot_block(loop: asyncio.AbstractEventLoop, today: date
                 except Exception:
                     pass
             # Real warning: USED data exceeds the steady-state ceiling.
-            # audit-67-followup-8: raised 100 MB -> 2000 MB. The old 100 MB
-            # threshold predated the broad universe-sweep price_history
-            # firehose and fired on EVERY cycle (the DB legitimately holds
-            # >1 GB of in-retention research data). Growth is bounded by the
-            # prune retentions (price_history 5d, market_mids/signals 7d), so
-            # crossing 2 GB now means a prune has genuinely stalled or the
-            # write rate jumped — the only state worth an operator alert.
-            if used_mb > 2000.0:
+            # audit-67-followup-8: raised 100 MB -> 2000 MB. audit-81: raised
+            # 2000 -> 3500 MB. The 2000 threshold was a persistent FALSE NAG —
+            # audit-73 verified the live DB is legitimately ~2.48 GB (94%
+            # in-retention research data, freelist only ~6%), so it fired every
+            # cycle. audit-81 ALSO adds bounded data (the family-discovery +
+            # speculative observe-probe feed more price_history; the shadow-
+            # ticker settlement orphan-filter adds market_resolutions rows).
+            # Growth stays bounded by the prune retentions (price_history 5d,
+            # market_mids/signals 7d), so 3500 MB = legitimate steady-state
+            # (~2.5-2.8 GB) + headroom; crossing it means a prune has genuinely
+            # stalled — the only state worth an operator alert.
+            if used_mb > 3500.0:
                 try:
                     alerts.warn(
                         "db_size_growing",

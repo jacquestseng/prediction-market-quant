@@ -100,8 +100,56 @@ def _pnl_span(v: float, *, money: bool = False, per_ct: bool = False) -> str:
     return f'<span class="mono {cls}">{txt}</span>'
 
 
+def _coverage_map_section() -> str:
+    """audit-81: the FLB universe COVERAGE MAP — confirms every market class with
+    FLB (or potential-FLB) edge is either traded LIVE, PAPER-TESTED, or EXCLUDED
+    with a research/structural reason. The operator's 'nothing missed?' read."""
+    try:
+        from src.strategies.flb_config import (
+            ALLOWED_SERIES_PREFIXES, EXCLUDED_SERIES_PREFIXES,
+            UNDERCONFIDENT_ALLOWED_SERIES_PREFIXES,
+        )
+        from src.research.universe_sweep import SPECULATIVE_OBSERVE_SERIES
+        from src.research.shadow_collector import shadow_clv_rows
+        n_allow = len(ALLOWED_SERIES_PREFIXES)
+        n_deny = len(EXCLUDED_SERIES_PREFIXES)
+        n_uc = len(UNDERCONFIDENT_ALLOWED_SERIES_PREFIXES)
+        n_spec = len(SPECULATIVE_OBSERVE_SERIES)
+        n_shadow = len(shadow_clv_rows())
+    except Exception as exc:
+        return f'<div class="empty">coverage map unavailable: {html.escape(str(exc))}</div>'
+    rows = [
+        ["LIVE (real money)", "flb_residual — research-backed clean-binary "
+         "sports (classic FLB lit + Bürgi) + proven politics/mention "
+         f"(Le underconfident)", f"{n_allow} allowed / {n_deny} denied prefixes"],
+        ["PAPER-TEST (sim, unproven)", "flb_underconfident — Le politics "
+         "band [0.55,0.75)", f"{n_uc} series"],
+        ["PAPER-TEST (shadow)", "speculative classes — finance / economics / "
+         "sci-tech / companies / episodic-politics events (Le-neutral or "
+         "uncovered → tested before any live capital)",
+         f"{n_spec} observed · {n_shadow} settled shadow-CLV"],
+        ["PAPER-TEST (venue)", "Polymarket.US — full FLB path, paper mode",
+         "POLYMARKET_MODE=paper"],
+        ["EXCLUDED — Le INVERTED", "weather, entertainment/culture — FLB "
+         "REVERSES here (δ≈−0.09); trading would be −EV", "research"],
+        ["EXCLUDED — structural", "spreads/totals (set ~50/50, no favourite-"
+         "longshot), threshold ladders (finance/econ continuous), multi-outcome "
+         "fields/primaries", "GATE-1 + partition guard"],
+        ["EXCLUDED — toxic", "integrity-tier tennis (match-fixing), combat "
+         "sports (weak KO favourite), open-window utterance-mentions "
+         "(insider flow)", "GATE-3 informed-flow"],
+    ]
+    trows = [[f'<b>{html.escape(r[0])}</b>', html.escape(r[1]), html.escape(r[2])] for r in rows]
+    return _table(trows, ["disposition", "classes", "scope"], num_cols=set())
+
+
 def _page_edge(query: dict | None = None) -> str:
     body = f"""
+    <div class="section-title">FLB universe coverage
+      <span class="caption">every edge / potential-edge class: live, paper-tested, or excluded-with-reason</span>
+    </div>
+    {_coverage_map_section()}
+
     <div class="section-title">FLB edge-decay
       <span class="caption">allowlisted universe · 90d · the prove-or-bury read</span>
     </div>
