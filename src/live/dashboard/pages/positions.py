@@ -49,22 +49,6 @@ def _mtm_freshness(
     return ""
 
 
-def _excluded_badge(ticker: str) -> str:
-    """audit-81: a held position whose SERIES is now denylisted (e.g.
-    KXPERSONMENTION, excluded for the toxic utterance class) is a WIND-DOWN
-    position — real, settling out, but FLB will not open new positions there.
-    Badge it so the operator doesn't misread it as still-active/allowlisted."""
-    try:
-        from src.strategies.flb_config import is_excluded_series
-        if is_excluded_series(ticker):
-            return (' <span class="pill warn" '
-                    'title="series excluded from the FLB allowlist — this is a '
-                    'held wind-down position, not a new trade">excluded</span>')
-    except Exception:
-        pass
-    return ""
-
-
 def _direction_pill(p) -> str:
     """Audit-22b H4: display position in NATIVE side (the one actually
     placed) so dashboard reading matches the fill record. Pre-fix this
@@ -894,7 +878,7 @@ def _position_row_html(p, *, show_mtm: bool) -> list[str]:
             else '<span style="color:var(--fg-2); font-size:11px;">no mid</span>'
         )
         return [
-            f'<a class="mono text-xs" href="/trace?ticker={html.escape(p.market_ticker)}" title="{html.escape(p.market_ticker)}">{html.escape(p.market_ticker)}</a>{_excluded_badge(p.market_ticker)}',
+            f'<a class="mono text-xs" href="/trace?ticker={html.escape(p.market_ticker)}" title="{html.escape(p.market_ticker)}">{html.escape(p.market_ticker)}</a>',
             # Audit-23.18 F11: Account = Venue + Mode + Module merged.
             # Frees 2 column slots so we can add Entry EV and keep
             # Placed + Resolve as separate columns.
@@ -944,7 +928,7 @@ def _position_row_html(p, *, show_mtm: bool) -> list[str]:
         if closed_raw else "—"
     )
     return [
-        f'<a class="mono text-xs" href="/trace?ticker={html.escape(p.market_ticker)}" title="{html.escape(p.market_ticker)}">{html.escape(p.market_ticker)}</a>{_excluded_badge(p.market_ticker)}',
+        f'<a class="mono text-xs" href="/trace?ticker={html.escape(p.market_ticker)}" title="{html.escape(p.market_ticker)}">{html.escape(p.market_ticker)}</a>',
         _account_cell_html(p),
         result_pill,
         direction_pill,
