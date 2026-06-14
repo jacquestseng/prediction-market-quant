@@ -180,10 +180,31 @@ def flb_band_breakdown(
         elif won:
             bands[band_idx]["won"] += 1
 
+    def _wilson(k: int, n: int, z: float = 1.96):
+        """Wilson 95% score interval for a binomial proportion. audit-82: a
+        per-band realised_wr is meaningless without a sample-size-aware interval
+        — a delta-vs-target only matters if the CI EXCLUDES the target. This is
+        the operational form of notes/strategy_tuning_discipline.md (don't act on
+        a band delta whose CI contains the status-quo)."""
+        if n <= 0:
+            return (None, None)
+        import math as _m
+        phat = k / n
+        den = 1.0 + z * z / n
+        centre = phat + z * z / (2 * n)
+        margin = z * _m.sqrt(phat * (1 - phat) / n + z * z / (4 * n * n))
+        return ((centre - margin) / den, (centre + margin) / den)
+
     out: list[dict] = []
     for b in bands:
         countable = b["n"] - b["void"]
         wr = (b["won"] / countable) if countable > 0 else None
+        ci_lo, ci_hi = _wilson(b["won"], countable)
+        # the delta is SIGNIFICANT only if the target sits OUTSIDE the 95% CI
+        sig = (
+            ci_lo is not None
+            and (b["target"] < ci_lo or b["target"] > ci_hi)
+        )
         out.append({
             "band_lo": b["lo"],
             "band_hi": b["hi"],
@@ -193,6 +214,9 @@ def flb_band_breakdown(
             "n_void": b["void"],
             "realised_wr": wr,
             "delta_vs_target": (wr - b["target"]) if wr is not None else None,
+            "ci95_lo": ci_lo,
+            "ci95_hi": ci_hi,
+            "delta_significant": bool(sig),  # CI excludes target → real, not noise
             "contracts": b["contracts"],
         })
     return out

@@ -300,37 +300,47 @@ def _page_analyze(query: dict | None = None) -> str:
             delta_str = (
                 f"{delta*100:+.0f}pp" if delta is not None else "—"
             )
+            # audit-82: colour the Δ ONLY when the Wilson 95% CI EXCLUDES the
+            # target (delta_significant) — a raw |Δ|>2pp on a small sample is
+            # noise, not signal (this exact trap caused an overfitting mistake;
+            # see notes/strategy_tuning_discipline.md).
+            sig = b.get("delta_significant", False)
             tone_class = ""
-            if delta is not None:
-                if delta > 0.02:
-                    tone_class = ' style="color:var(--good);"'
-                elif delta < -0.02:
-                    tone_class = ' style="color:var(--bad);"'
+            if delta is not None and sig:
+                tone_class = (' style="color:var(--good);"' if delta > 0
+                              else ' style="color:var(--bad);"')
             n_str = str(b["n_fills"])
             if b["n_fills"] < EMPIRICAL_ALPHA_MIN_SAMPLES:
                 n_str += " <span class=\"caption\">(low-N)</span>"
+            ci_lo, ci_hi = b.get("ci95_lo"), b.get("ci95_hi")
+            ci_str = (f"{ci_lo*100:.0f}–{ci_hi*100:.0f}%" if ci_lo is not None else "—")
+            sig_str = ('<span class="pill bad">sig</span>' if sig
+                       else '<span class="caption">noise</span>')
             rows.append([
                 f"{b['band_lo']:.2f}–{b['band_hi']:.2f}",
                 f"{b['target_wr']*100:.0f}%",
                 wr_str,
+                ci_str,
                 f"<span{tone_class}>{delta_str}</span>",
+                sig_str,
                 n_str,
                 str(b["n_won"]),
-                str(b["n_void"]),
                 str(b["contracts"]),
             ])
         body += _table(
             rows,
-            ["Band", "Target", "Realised", "Δ", "n_fills", "won",
-             "void", "contracts"],
-            num_cols={1, 2, 3, 4, 5, 6, 7},
+            ["Band", "Target", "Realised", "95% CI", "Δ", "signif?",
+             "n_fills", "won", "contracts"],
+            num_cols={1, 2, 4, 6, 7, 8},
         )
         body += (
             '<div class="text-xs mb-4" style="color:var(--fg-2);">'
             'Bands per research/papers/burgi_deng_whelan_2025_makers_'
-            'takers_kalshi.pdf Table 4 col 1. <strong>Δ &lt; -2pp</strong> '
-            'in a band with n ≥ 30 settled fills is the FLB kill-'
-            'criterion signal per CLAUDE.md §I — flag for tuning.'
+            'takers_kalshi.pdf Table 4 col 1. A Δ is only actionable when '
+            '<strong>signif?=sig</strong> (the Wilson 95% CI on the realised '
+            'win-rate EXCLUDES the target) AND n ≥ 30 — otherwise it is '
+            'small-sample noise. Do NOT tune a band on a "noise" delta '
+            '(notes/strategy_tuning_discipline.md).'
             '</div>'
         )
 
