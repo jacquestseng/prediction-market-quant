@@ -98,12 +98,16 @@ REAL_FLB_MUST_EXCLUDE = [
     "KXNBAAPOLOGY-26-X",
     "KXTRUMPAPOLOGY-26-JUL01",
     "KXTRUMPKENNEDYNAME-26-26JUL01",
+    # audit-84b: single-agent discretionary ANNOUNCEMENTS excluded too
+    # (insiders know first → informed adverse selection vs the favorite-buyer).
+    "KXMURKOWSKIENDORSE-26NOV03-MPEL",
+    "KXPLATNERDROPOUT-26",
 ]
 # Series FLB legitimately trades (must NOT be excluded).
 REAL_FLB_MUST_ALLOW = [
     "KXATPMATCH-26MAY27KHATRU-TRU",    # ATP MAIN-tour match (clean tier, allowed)
-    # audit-84: genuine real-world political EVENT binaries STAY (Le domain).
-    "KXPLATNERDROPOUT-26",             # candidate dropout (outcome, not speech)
+    # audit-84b: MULTI-AGENT political OUTCOME binaries STAY (Le domain).
+    "KXVOTEHUBTRUMPUPDOWN-26-X",        # approval-poll direction (no single insider)
     "KXHOUSERACE-26-CA06",             # D-vs-R House race
 ]
 

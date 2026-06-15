@@ -175,15 +175,20 @@ def test_whole_utterance_mention_class_excluded():
         "KXNBAAPOLOGY-26-X", "KXTRUMPAPOLOGY-26-JUL01",
         "KXTRUMPKENNEDYNAME-26-26JUL01",
     )
+    # audit-84b: single-agent discretionary ANNOUNCEMENTS (endorse, drop out)
+    # are the same informed-flow structure → excluded too.
+    speech_act = speech_act + (
+        "KXMURKOWSKIENDORSE-26NOV03-MPEL", "KXPLATNERDROPOUT-26",
+    )
     for t in speech_act:
         assert is_excluded_series(t) is True, f"{t} must be denylisted (speech-act)"
         assert not (is_allowed_series(t) and not is_excluded_series(t)), \
             f"{t} must NOT trade (whole utterance class excluded)"
-    # Genuine real-world political EVENTS are a DIFFERENT class and STAY.
-    for keep in ("KXVOTEHUBTRUMPUPDOWN-26-X", "KXPLATNERDROPOUT-26",
-                 "KXMURKOWSKIENDORSE-26-X", "KXHOUSERACE-26-D"):
+    # MULTI-AGENT outcome binaries (vote/race/poll-aggregate) are a DIFFERENT
+    # class and STAY — no single insider knows an aggregate outcome first.
+    for keep in ("KXVOTEHUBTRUMPUPDOWN-26-X", "KXHOUSERACE-26-D", "KXSENATE-26-X"):
         assert is_allowed_series(keep) and not is_excluded_series(keep), \
-            f"{keep} (real-world political outcome) must still trade"
+            f"{keep} (multi-agent political outcome) must still trade"
 
 
 def test_audit60_lookalikes_stay_blocked():
@@ -434,17 +439,20 @@ async def test_flb_skips_runtime_nonbinary_pm_market():
     assert sigs == [], "unclassified multi-outcome PM market must not emit"
 
 
-def test_genuine_political_event_series_allowed_speech_acts_not():
-    """audit-84: genuine real-world political EVENT binaries (endorsement,
-    dropout) STAY allowlisted — they resolve on an OUTCOME, are Le's strongest
-    FLB domain. The speech-act siblings (KXTRUMPAPOLOGY 'will he apologise',
-    KXTRUMPKENNEDYNAME 'will he say the name') are now DENYLISTED with the rest
-    of the utterance class."""
-    for t in ["KXMURKOWSKIENDORSE-26NOV03-MPEL", "KXPLATNERDROPOUT-26"]:
-        assert is_allowed_series(t) is True, f"{t} must be allowlisted"
+def test_multi_agent_outcomes_allowed_single_agent_announcements_not():
+    """audit-84b: the FLB universe is MULTI-AGENT outcome binaries (vote/race/
+    poll-aggregate) — no insider knows an aggregate outcome first, so the
+    favourite-longshot edge is clean. SINGLE-AGENT discretionary announcements
+    (endorse, drop out, apologise, say <word>) are denylisted — one person
+    decides and insiders trade ahead, so FLB-the-favourite-buyer eats informed
+    adverse selection."""
+    for t in ["KXVOTEHUBTRUMPUPDOWN-26-X", "KXHOUSERACE-26-CA06", "KXSENATE-26-X"]:
+        assert is_allowed_series(t) is True, f"{t} (multi-agent) must be allowlisted"
         assert is_excluded_series(t) is False
-    for t in ["KXTRUMPAPOLOGY-26-JUL01", "KXTRUMPKENNEDYNAME-26-26JUL01"]:
-        assert is_excluded_series(t) is True, f"{t} (speech act) must be denylisted"
+    for t in ["KXMURKOWSKIENDORSE-26NOV03-MPEL", "KXPLATNERDROPOUT-26",
+              "KXTRUMPAPOLOGY-26-JUL01", "KXTRUMPKENNEDYNAME-26-26JUL01"]:
+        assert is_excluded_series(t) is True, \
+            f"{t} (single-agent announcement) must be denylisted"
     # multi-outcome time-bucket ladder stays OUT
     assert is_allowed_series("KXEVENTTIMES-26-TIM-11") is False
 

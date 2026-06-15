@@ -843,10 +843,20 @@ EXCLUDED_SERIES_PREFIXES = (
     # principled exception: it is still a speech act, still informed-prone, and
     # its +EV rests on n<=13 with zero observed tail.
     #
-    # NOT affected: genuine real-world political EVENTS (KXMURKOWSKIENDORSE
-    # endorsement, KXPLATNERDROPOUT dropout, KXVOTEHUBTRUMPUPDOWN approval
-    # up/down, D-vs-R races) — those resolve on an OUTCOME, not an utterance,
-    # are Le's strongest FLB domain, and STAY allowlisted.
+    # audit-84b — THE REFINED PRINCIPLE (single-agent vs multi-agent):
+    # the real FLB discriminator is whether the outcome emerges from MANY
+    # independent actors (a vote/race/game — aggregate uncertainty the crowd
+    # mis-prices = the favourite-longshot EDGE) or from ONE person's private
+    # DISCRETIONARY DECISION (say/apologise/endorse/drop-out — insiders know
+    # first, so FLB-the-favourite-buyer eats informed adverse selection). The
+    # whole single-agent-announcement family is excluded; the multi-agent
+    # outcome family (races, chamber/party control, approval-POLL direction,
+    # game/match winners) STAYS. This subsumes "speech act" and also catches
+    # endorsements/dropouts, which are announcements, not vote outcomes.
+    #
+    # NOT affected: multi-agent OUTCOME binaries — KXVOTEHUBTRUMPUPDOWN
+    # (approval-poll direction; no insider knows the aggregate number first),
+    # D-vs-R races, chamber/party control — Le's strongest FLB domain, STAY.
     # See decisions.md + notes/flb_universe_recalibration_2026-06-13.md.
     "KXTRUMPMENTION",        # "will Trump say X" today (covers ...MENTIONB) — speech act
     "KXPERSONMENTION",       # "will <person> say X" — speech act
@@ -856,6 +866,8 @@ EXCLUDED_SERIES_PREFIXES = (
     "KXNBAAPOLOGY",          # "will X apologise" — discretionary speech act
     "KXTRUMPAPOLOGY",        # "will Trump apologise" — discretionary speech act
     "KXTRUMPKENNEDYNAME",    # "will Trump say Kennedy's name" — speech act
+    "KXMURKOWSKIENDORSE",    # "will X endorse" — single-agent announcement (insiders know)
+    "KXPLATNERDROPOUT",      # "will X drop out" — single-agent announcement (insiders know)
     # ----------------------------------------------------------------
     # Audit-22b P0: sports player props and in-play sports markets.
     # These violate Bürgi's mean-reversion-on-favorites assumption:
@@ -1622,12 +1634,13 @@ ALLOWED_SERIES_PREFIXES: tuple[str, ...] = (
     # KXTRUMPMENTIONB), KXPERSONMENTION has NO positive sibling, so listing it in
     # both was a pure contradiction. The `_no_allow_deny_contradiction` invariant
     # test now forbids any exact string in both lists.
-    # audit-84: KXTRUMPAPOLOGY + KXTRUMPKENNEDYNAME REMOVED (speech-act/
-    # utterance class — denylisted; see EXCLUDED block). KXMURKOWSKIENDORSE
-    # (endorsement) + KXPLATNERDROPOUT (dropout) are real-world political
-    # EVENTS, not speech acts → they STAY.
-    "KXMURKOWSKIENDORSE",   # [binary] political endorsement single event
-    "KXPLATNERDROPOUT",     # [binary] candidate-dropout single event
+    # audit-84b: KXMURKOWSKIENDORSE (endorsement) + KXPLATNERDROPOUT (dropout)
+    # ALSO REMOVED — denylisted with the speech-act class. They are SINGLE-AGENT
+    # DISCRETIONARY ANNOUNCEMENTS (one person privately decides whether/when to
+    # endorse or drop out; insiders know first), so FLB-the-favorite-buyer sits
+    # on the wrong side of informed flow — the SAME toxic structure as the
+    # utterance class, NOT a multi-agent vote/race outcome. See the EXCLUDED
+    # "single-agent discretionary announcement" block for the refined principle.
 )
 
 
@@ -1666,7 +1679,8 @@ UNDERCONFIDENT_FAVORITE_MAX_PRICE = Decimal("0.75")  # live FLB owns [0.75, 0.97
 # extension's actual target.
 UNDERCONFIDENT_ALLOWED_SERIES_PREFIXES: tuple[str, ...] = (
     "KXVOTEHUBTRUMPUPDOWN", "KXHOUSERACE",
-    "KXMURKOWSKIENDORSE", "KXPLATNERDROPOUT",
+    # audit-84b: KXMURKOWSKIENDORSE + KXPLATNERDROPOUT removed (single-agent
+    # discretionary announcements — now denylisted with the speech-act class).
 )
 
 
