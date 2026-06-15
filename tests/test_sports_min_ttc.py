@@ -238,14 +238,16 @@ def _mk_market_ticker(*, ticker: str, close_in_hours: float,
 
 
 def test_inferred_event_category_unit():
-    """Prefix inference: sports GAME/MATCH → Sports; hearing → Mentions;
-    window-mention / politics / unknown → None (no inference)."""
+    """Prefix inference: sports GAME/MATCH → Sports; everything else → None.
+    audit-84: the entire utterance/mention class (incl. the former 'scheduled'
+    KXHEARINGMENTION) is now denylisted, so SCHEDULED_MENTION_SERIES_PREFIXES is
+    empty and NOTHING infers 'Mentions' any more."""
     from src.strategies.flb_config import inferred_event_category as ic
     assert ic("KXWNBAGAME-26JUN13INDCONN-CONN") == "Sports"
     assert ic("KXATPMATCH-26JUN12BONDE-BON") == "Sports"
     assert ic("KXMLBGAME-26JUN06-LAA") == "Sports"
-    assert ic("KXHEARINGMENTION-26JUN11-REGU") == "Mentions"
-    # window mentions are NOT inferred (no pre-event floor — news_killswitch)
+    # audit-84: mention class excluded → no Mentions inference for any series.
+    assert ic("KXHEARINGMENTION-26JUN11-REGU") is None
     assert ic("KXTRUMPMENTION-26JUN07-TRAN") is None
     assert ic("KXPERSONMENTION-26JUN12-OUTD") is None
     assert ic("KXHOUSERACE-26-CA06") is None
@@ -271,13 +273,18 @@ def test_sports_ticker_admitted_when_category_unhydrated_and_far():
     assert _strategy()._time_horizon_acceptable(m) is True
 
 
-def test_hearing_mention_blocked_when_category_unhydrated():
-    """Scheduled-event mention (hearing) 3h out with category=None → 4h
-    Mentions floor applies via fallback."""
-    m = _mk_market_ticker(ticker="KXHEARINGMENTION-26JUN11-REGU",
-                          close_in_hours=24, category=None,
-                          expected_in_hours=3.0)
-    assert _strategy()._time_horizon_acceptable(m) is False
+def test_hearing_mention_now_excluded_class():
+    """audit-84: KXHEARINGMENTION is part of the now-denylisted speech-act
+    class, so the audit-75 'Mentions' TTR-floor fallback no longer applies to
+    it (inference returns None). The real protection is the allowlist exclusion,
+    which blocks it before TTR is ever consulted."""
+    from src.strategies.flb_config import (
+        inferred_event_category, is_excluded_series, is_allowed_series,
+    )
+    assert inferred_event_category("KXHEARINGMENTION-26JUN11-REGU") is None
+    assert is_excluded_series("KXHEARINGMENTION-26JUN11-REGU") is True
+    assert not (is_allowed_series("KXHEARINGMENTION-26JUN11-REGU")
+                and not is_excluded_series("KXHEARINGMENTION-26JUN11-REGU"))
 
 
 def test_window_mention_not_raised_when_category_unhydrated():

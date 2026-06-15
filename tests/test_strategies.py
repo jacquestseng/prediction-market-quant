@@ -18,11 +18,11 @@ from src.strategies.flb_residual import FLBResidualStrategy, mz_implied_win_rate
 from src.strategies.lip_market_maker import LIPMarketMaker
 
 
-# Audit-59: default ticker is an allowlisted series (KXTRUMPMENTION,
+# Audit-59/84: default ticker is an allowlisted series (KXHOUSERACE,
 # binary politics — matches the default category="politics") so FLB
 # mechanics tests clear the new structural allowlist gate. Tests that
 # specifically exercise universe/exclusion pass their own ticker.
-def _market(ticker="KXTRUMPMENTIONB-TEST", *, category="politics", lip=False, expires_in_seconds=10*86400) -> Market:
+def _market(ticker="KXHOUSERACE-TEST", *, category="politics", lip=False, expires_in_seconds=10*86400) -> Market:
     # volume=50_000 + last_price=$0.05 → $-volume = $2,500, comfortably
     # above the long_term TIER_MIN_LIFETIME_VOLUME_DOLLARS=$1000 floor
     # and TIER_MIN_VOLUME_24H_CONTRACTS=60 floor (set raw.volume_24h_fp=200)
@@ -38,7 +38,7 @@ def _market(ticker="KXTRUMPMENTIONB-TEST", *, category="politics", lip=False, ex
     )
 
 
-def _snap(ticker="KXTRUMPMENTIONB-TEST", *, yes_bid="0.05", no_bid="0.93") -> OrderBookSnapshot:
+def _snap(ticker="KXHOUSERACE-TEST", *, yes_bid="0.05", no_bid="0.93") -> OrderBookSnapshot:
     return OrderBookSnapshot(
         ticker=ticker,
         ts=datetime.now(timezone.utc),

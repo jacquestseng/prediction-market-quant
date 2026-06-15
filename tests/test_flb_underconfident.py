@@ -63,7 +63,7 @@ def test_extension_band_and_allowlist_config():
     s = _ext_strategy()
     assert s.FAVORITE_MIN_PRICE == Decimal("0.55")
     assert s.FAVORITE_MAX_PRICE == Decimal("0.75")
-    assert is_underconfident_allowed_series("KXHEARINGMENTION-26JUN-X") is True
+    assert is_underconfident_allowed_series("KXHOUSERACE-26JUN-X") is True
     assert is_underconfident_allowed_series("KXHOUSERACE-26-R") is True
     # sports NOT in the underconfident (politics-only) universe
     assert is_underconfident_allowed_series("KXATPMATCH-26JUN-X") is False
@@ -75,7 +75,7 @@ async def test_extension_emits_on_midrange_politics_favorite():
     """A 0.65 POLITICS favorite (Le-underpriced, below the live FLB floor) is
     traded by the extension module."""
     s = _ext_strategy()
-    t = "KXHEARINGMENTION-26JUN03C-MENT"
+    t = "KXHOUSERACE-26JUN03C-MENT"
     sigs = list(await s.on_orderbook(_fav65_snap(t), _market(t)))
     assert len(sigs) >= 1, "extension must emit on a mid-range politics favorite"
 
@@ -86,7 +86,7 @@ async def test_live_flb_skips_the_midrange_favorite():
     0.65 favorite — that's the gap the extension exists to fill, and proves
     the two modules are non-overlapping."""
     live = FLBResidualStrategy()  # defaults: 0.75-0.97, is_allowed_series
-    t = "KXHEARINGMENTION-26JUN03C-MENT"
+    t = "KXHOUSERACE-26JUN03C-MENT"
     sigs = list(await live.on_orderbook(_fav65_snap(t), _market(t)))
     assert sigs == [], "live FLB must skip the sub-0.75 favorite"
 
@@ -106,7 +106,7 @@ async def test_extension_does_not_overlap_high_band():
     """A 0.85 politics favorite is ABOVE the extension's 0.75 max → the
     extension skips it (live FLB owns [0.75, 0.97])."""
     s = _ext_strategy()
-    t = "KXHEARINGMENTION-26JUN03C-HIGH"
+    t = "KXHOUSERACE-26JUN03C-HIGH"
     m = Market(
         ticker=t, event_ticker="EV", series_ticker="SR", status="active",
         yes_bid=Decimal("0.84"), yes_ask=Decimal("0.85"),

@@ -86,16 +86,25 @@ REAL_FLB_MUST_EXCLUDE = [
     "KXITFMATCH-26MAY27CRAMAR-MAR",
     "KXATPCHALLENGERMATCH-26MAY21MUKGRA-GRA",
     "KXWTACHALLENGERMATCH-26JUN07XY-X",
-    # audit-68: KXTRUMPMENTION excluded (only negative-CLV series, -$0.0747/ct
-    # over n=24). Denylisted via the hyphenated `KXTRUMPMENTION-` prefix.
+    # audit-84: the ENTIRE speech-act / utterance-mention class is denylisted
+    # (net -$19.39/62ct @ 87% win = toxic negative skew; informed adverse
+    # selection on what a person will say/do). Includes the former 'positive
+    # sibling' KXTRUMPMENTIONB and the former 'scheduled' KXHEARINGMENTION.
     "KXTRUMPMENTION-26MAY27-CRYP",
+    "KXTRUMPMENTIONB-26MAY11-TRAN",
+    "KXHEARINGMENTION-26JUN11-REGU",
+    "KXLASTWORDMENTION-26-X",
+    "KXTRUMPTIME-26JUN20-H3",
+    "KXNBAAPOLOGY-26-X",
+    "KXTRUMPAPOLOGY-26-JUL01",
+    "KXTRUMPKENNEDYNAME-26-26JUL01",
 ]
 # Series FLB legitimately trades (must NOT be excluded).
 REAL_FLB_MUST_ALLOW = [
     "KXATPMATCH-26MAY27KHATRU-TRU",    # ATP MAIN-tour match (clean tier, allowed)
-    # audit-68: the POSITIVE sibling KXTRUMPMENTIONB (+$1.42) must stay allowed —
-    # the hyphenated `KXTRUMPMENTION-` denylist must not catch it.
-    "KXTRUMPMENTIONB-26MAY11-TRAN",
+    # audit-84: genuine real-world political EVENT binaries STAY (Le domain).
+    "KXPLATNERDROPOUT-26",             # candidate dropout (outcome, not speech)
+    "KXHOUSERACE-26-CA06",             # D-vs-R House race
 ]
 
 

@@ -601,7 +601,11 @@ SPORTS_SERIES_PREFIXES: tuple[str, ...] = (
     "KXIIHFGAME", "KXNCAASBGAME", "KXVBAGAME", "KXGBLGAME", "KXT20MATCH",
     "KXATPDOUBLES", "KXWTADOUBLES", "KXCHESSMATCH",
 )
-SCHEDULED_MENTION_SERIES_PREFIXES: tuple[str, ...] = ("KXHEARINGMENTION",)
+# audit-84: empty — the whole utterance-mention class (incl. the "scheduled"
+# KXHEARINGMENTION) is now denylisted, so no allowlisted series needs the
+# Mentions pre-event TTR floor. Kept as a hook for any future genuinely-
+# scheduled, NON-speech-act event class that warrants the floor.
+SCHEDULED_MENTION_SERIES_PREFIXES: tuple[str, ...] = ()
 
 
 def inferred_event_category(market_ticker: str) -> Optional[str]:
@@ -806,36 +810,52 @@ EXCLUDED_SERIES_PREFIXES = (
     # has documented judging/integrity issues. See the allowlist note above.
     "KXBOXING",              # boxing bout winner — combat-sport (weak favorite premise)
     # ----------------------------------------------------------------
-    # Audit-68: KXTRUMPMENTION excluded — the ONLY negative-CLV allowlisted
-    # series and the largest-n politics-mention series. Live settled: net
-    # -$6.05 / -$0.0747 per ct over n=24 fills / 81 ct, 88% win — the classic
-    # win-often / lose-big TOXIC profile (when the mention does NOT happen as
-    # priced, the favorite-NO loses big = informed adverse selection on what
-    # Trump will/won't say). Matches the research verdict that FLB's politics
-    # thesis is empirically dead. NOTE the trailing hyphen: it excludes
-    # `KXTRUMPMENTION-...` ONLY and spares the structurally-distinct, POSITIVE
-    # sibling `KXTRUMPMENTIONB-...` (+$1.42, n=5), which the allowlist's
-    # `KXTRUMPMENTION` prefix still covers. The other mention series
-    # (KXLASTWORDMENTION / KXHEARINGMENTION / KXVOTEHUBTRUMPUPDOWN / KXTRUMPTIME)
-    # stay allowlisted on WATCH — all positive but small-n. See decisions.md.
-    "KXTRUMPMENTION-",       # Trump-mention favorite — net-negative toxic tail
-    # ----------------------------------------------------------------
-    # Audit-77: KXPERSONMENTION excluded for CONSISTENCY with its structural
-    # twin KXTRUMPMENTION (above). Both are the generic "will <person> SAY
-    # word X today" intraday-mention class — the same informed-adverse-
-    # selection regime (someone knows what will/won't be said; the favorite-NO
-    # loses big when it IS said). Live settled: net -$4.80 / -$0.0762 per ct
-    # over n=7 fills / 63 ct, 4 markets — sign + magnitude essentially
-    # identical to the excluded KXTRUMPMENTION (-$0.0747/ct). audit-73 had it
-    # on WATCH to ~12-15 markets; audit-77 excludes early because the
-    # structural+sign match with the already-excluded sibling is decisive and
-    # keeping one saying-class loser while excluding the other was the lone
-    # inconsistency. EMPIRICAL-WITHIN-CLASS curation: the saying/mention class
-    # is risky, so we exclude the ones that proved NEGATIVE (KXTRUMPMENTION,
-    # KXPERSONMENTION) and keep the ones that proved POSITIVE (KXTRUMPMENTIONB
-    # +$9.78, KXHEARINGMENTION +$4.99, KXLASTWORDMENTION +$3.12). See
-    # decisions.md + notes/flb_universe_recalibration_2026-06-13.md.
-    "KXPERSONMENTION",       # generic person-says-word — net-negative toxic tail
+    # Audit-84: EXCLUDE THE ENTIRE OPEN/SCHEDULED UTTERANCE-MENTION CLASS.
+    # Supersedes the audit-68/77 per-series curation, which excluded the
+    # mention series that had LOST and kept the ones that had WON — selecting
+    # on small-sample net sign, the exact overfit this allowlist exists to
+    # avoid (and which GATE 3 of the framework above explicitly forbids:
+    # "exclude even with small-sample POSITIVE P&L").
+    #
+    # THESIS (GATE 3 — informed adverse selection): these are speech-act /
+    # discretionary-behaviour markets — "will <person> SAY word X", "will X be
+    # MENTIONED [in a hearing/broadcast]", "will <person> APOLOGISE", "will
+    # Trump say <name>", "what TIME will Trump post". The favourite (usually
+    # NO) wins a high base rate but loses BIG when it loses, because the loss
+    # is disproportionately driven by someone who KNEW what would/wouldn't be
+    # said/done. FLB BUYS the favourite, so it sits on the wrong side of that
+    # informed flow — the opposite of the uninformed-longshot-overpricing the
+    # favourite-longshot bias exploits. There is also NO FLB research backing
+    # for speech-act markets (Bürgi/Le studied election & sports OUTCOMES);
+    # they were admitted opportunistically because they are binary and in-band
+    # — exactly the universe-creep the allowlist exists to stop.
+    #
+    # STATS (canonical single-source, all live settled): the WHOLE class is
+    # net -$19.39 over 62 ct at an 87% win rate — the textbook win-often /
+    # lose-big negative-skew signature. The members audit-77 KEPT are
+    # 100%-win over tiny n (KXTRUMPMENTIONB +$9.78/8-0, KXHEARINGMENTION
+    # +$4.99/4-0, KXTRUMPKENNEDYNAME +$2.65/8-0) = the toxic tail simply HAS
+    # NOT HIT yet, exactly how KXPERSONMENTION looked (7 wins!) before two
+    # informed losses made it -$30. None clears the project's significance bar
+    # (Wilson CI excludes null). Judge the CLASS by structure, not the members
+    # by noise — same logic already applied to integrity-tennis & combat. The
+    # "scheduled mention" sub-class (hearing/broadcast/MENTIONB) is NOT a
+    # principled exception: it is still a speech act, still informed-prone, and
+    # its +EV rests on n<=13 with zero observed tail.
+    #
+    # NOT affected: genuine real-world political EVENTS (KXMURKOWSKIENDORSE
+    # endorsement, KXPLATNERDROPOUT dropout, KXVOTEHUBTRUMPUPDOWN approval
+    # up/down, D-vs-R races) — those resolve on an OUTCOME, not an utterance,
+    # are Le's strongest FLB domain, and STAY allowlisted.
+    # See decisions.md + notes/flb_universe_recalibration_2026-06-13.md.
+    "KXTRUMPMENTION",        # "will Trump say X" today (covers ...MENTIONB) — speech act
+    "KXPERSONMENTION",       # "will <person> say X" — speech act
+    "KXLASTWORDMENTION",     # broadcast last-word mention — speech act
+    "KXHEARINGMENTION",      # "will X be mentioned in a hearing" — speech act
+    "KXTRUMPTIME",           # "what time will Trump post" — discretionary timing
+    "KXNBAAPOLOGY",          # "will X apologise" — discretionary speech act
+    "KXTRUMPAPOLOGY",        # "will Trump apologise" — discretionary speech act
+    "KXTRUMPKENNEDYNAME",    # "will Trump say Kennedy's name" — speech act
     # ----------------------------------------------------------------
     # Audit-22b P0: sports player props and in-play sports markets.
     # These violate Bürgi's mean-reversion-on-favorites assumption:
@@ -1278,15 +1298,18 @@ def is_excluded_series(market_ticker: str) -> bool:
 #       favourite to be under-priced — the favourite-longshot structure is
 #       absent. FLB needs a moneyline-style heavy favourite (0.75-0.97), which a
 #       spread market never has.
-#     - SCHEDULED-event mentions (a hearing / a broadcast / the MENTIONB
-#       variant — bounded speakers+topic, not open-window) — EMPIRICAL
-#       (+$0.17–0.24/ct), distinct from the toxic open-window class above.
+#     - audit-84: there is NO "scheduled-mention" inclusion. A hearing /
+#       broadcast / MENTIONB mention is STILL a speech act (what a person
+#       chooses to say), still informed-flow-prone, and its small-sample +EV
+#       (n<=13, 100% win, zero observed tail) fails the significance bar.
+#       Per GATE 3, the WHOLE utterance-mention class is excluded.
 #
 # CLASS DECISIONS (the table the allowlist/denylist implement):
 #   INCLUDE  politics/election event binaries ............ research (Le)
 #   INCLUDE  clean major/clean-integrity sports H2H ....... empirical
-#   INCLUDE  scheduled-event mentions (hearing/show/MENTIONB) empirical
-#   EXCLUDE  open-window utterance mentions (TRUMP/PERSON) . no edge (−$0.075/ct, n=144ct) + Mitts-Ofir
+#   EXCLUDE  ALL utterance/mention/speech-act markets ..... GATE 3 informed flow,
+#            (open AND "scheduled": TRUMP/PERSON/TIME/         net −$19.39/62ct @ 87%
+#             APOLOGY/KENNEDYNAME/HEARING/LASTWORD)           win = toxic neg-skew
 #   EXCLUDE  weather / entertainment / culture ............ Le INVERTED
 #   EXCLUDE  finance / economics / crypto thresholds ...... GATE 1 (ladder) + Le neutral
 #   EXCLUDE  multi-outcome fields / 3-way / count ladders . GATE 1 (not binary)
@@ -1400,14 +1423,16 @@ def is_excluded_series(market_ticker: str) -> bool:
 # missed, without flipping to permissive-by-default.
 # ----------------------------------------------------------------------
 ALLOWED_SERIES_PREFIXES: tuple[str, ...] = (
-    # --- Politics / binary "mention"-style markets (Le: politics is the
-    #     strongest FLB domain; each resolves on a single binary event) ---
-    "KXTRUMPMENTION",       # [proven] Trump says word X (+$3.50; covers ...MENTIONB)
-    "KXLASTWORDMENTION",    # [binary] mention market
-    "KXHEARINGMENTION",     # [binary] mention market
-    "KXTRUMPTIME",          # [binary] single Trump-event market
-    "KXVOTEHUBTRUMPUPDOWN",  # [binary] approval up/down event
-    "KXNBAAPOLOGY",         # [binary] mention-style single event
+    # --- Politics: genuine real-world EVENT binaries (Le: politics is the
+    #     strongest FLB domain; each resolves on a single discrete OUTCOME —
+    #     an approval shift, a race, an endorsement, a dropout). The
+    #     speech-act / utterance-mention class (KXTRUMPMENTION, KXTRUMPTIME,
+    #     KX*APOLOGY, KX*KENNEDYNAME, KXHEARINGMENTION, KXLASTWORDMENTION) was
+    #     REMOVED in audit-84 and is now denylisted as a whole class — see the
+    #     EXCLUDED_SERIES_PREFIXES "open/scheduled utterance-mention" block for
+    #     the thesis + per-series stats. A real-world political event is NOT a
+    #     speech act and stays in scope. ---
+    "KXVOTEHUBTRUMPUPDOWN",  # [binary] approval up/down event (real-world outcome)
     "KXHOUSERACE",          # [binary-effective] US House district race — Le's
                             # STRONGEST FLB domain (politics). MOST events are
                             # 2-leg D-vs-R, but audit-66j found a few are 3-way
@@ -1597,9 +1622,10 @@ ALLOWED_SERIES_PREFIXES: tuple[str, ...] = (
     # KXTRUMPMENTIONB), KXPERSONMENTION has NO positive sibling, so listing it in
     # both was a pure contradiction. The `_no_allow_deny_contradiction` invariant
     # test now forbids any exact string in both lists.
-    "KXTRUMPAPOLOGY",       # [binary] Trump-apology deadline event (sibling of
-                            # the allowlisted KXNBAAPOLOGY)
-    "KXTRUMPKENNEDYNAME",   # [binary] political naming event (by-deadline yes/no)
+    # audit-84: KXTRUMPAPOLOGY + KXTRUMPKENNEDYNAME REMOVED (speech-act/
+    # utterance class — denylisted; see EXCLUDED block). KXMURKOWSKIENDORSE
+    # (endorsement) + KXPLATNERDROPOUT (dropout) are real-world political
+    # EVENTS, not speech acts → they STAY.
     "KXMURKOWSKIENDORSE",   # [binary] political endorsement single event
     "KXPLATNERDROPOUT",     # [binary] candidate-dropout single event
 )
@@ -1632,10 +1658,15 @@ UNDERCONFIDENT_FAVORITE_MAX_PRICE = Decimal("0.75")  # live FLB owns [0.75, 0.97
 # net-negative chunk of the underconfident paper test (CLV -$0.12/ct). Removing
 # them lets the band-extension test run on the CLEAN politics-event + structured-
 # mention universe it was meant to test.
+# audit-84: the speech-act/utterance class (KXLASTWORDMENTION, KXHEARINGMENTION,
+# KXTRUMPTIME, KXNBAAPOLOGY, KXTRUMPAPOLOGY, KXTRUMPKENNEDYNAME) REMOVED here too —
+# now whole-class denylisted (is_excluded wins, so they were already dead in this
+# paper module). Left: genuine politics-EVENT binaries (approval up/down, D-vs-R
+# House race, endorsement, dropout) — Le's underconfident domain, the band
+# extension's actual target.
 UNDERCONFIDENT_ALLOWED_SERIES_PREFIXES: tuple[str, ...] = (
-    "KXLASTWORDMENTION", "KXHEARINGMENTION", "KXTRUMPTIME",
-    "KXVOTEHUBTRUMPUPDOWN", "KXNBAAPOLOGY", "KXHOUSERACE",
-    "KXTRUMPAPOLOGY", "KXTRUMPKENNEDYNAME", "KXMURKOWSKIENDORSE", "KXPLATNERDROPOUT",
+    "KXVOTEHUBTRUMPUPDOWN", "KXHOUSERACE",
+    "KXMURKOWSKIENDORSE", "KXPLATNERDROPOUT",
 )
 
 

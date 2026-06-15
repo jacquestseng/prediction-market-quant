@@ -36,9 +36,9 @@ def _mk_market(*, close_time, expected_expiration_time, status="active"):
         # Audit-59: allowlisted series so _is_flb_eligible clears the new
         # structural allowlist gate; these tests exercise deadline/TTR
         # logic (category is overridden per-test), not universe membership.
-        ticker="KXTRUMPKENNEDYNAME-EARLYCLOSE",
-        event_ticker="KXTRUMPKENNEDYNAME-EVENT",
-        series_ticker="KXTRUMPKENNEDYNAME",
+        ticker="KXATPMATCH-EARLYCLOSE",
+        event_ticker="KXATPMATCH-EVENT",
+        series_ticker="KXATPMATCH",
         status=status,
         yes_bid=Decimal("0.80"), yes_ask=Decimal("0.82"),
         no_bid=Decimal("0.18"), no_ask=Decimal("0.20"),

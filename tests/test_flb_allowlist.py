@@ -90,10 +90,10 @@ def _favorite_snap(ticker: str) -> OrderBookSnapshot:
 
 
 def test_is_allowed_series_accepts_research_backed():
-    assert is_allowed_series("KXTRUMPMENTION-26MAY-FOO") is True
+    # audit-84: the speech-act/mention class is no longer allowlisted; the
+    # allowlist is genuine political-OUTCOME binaries + clean sports H2H.
+    assert is_allowed_series("KXHOUSERACE-26-D") is True  # politics race (Le domain)
     assert is_allowed_series("KXATPMATCH-26JUN-ABC") is True  # ATP MAIN tour stays
-    # prefix covers sub-variants (KXTRUMPMENTION matches ...MENTIONB)
-    assert is_allowed_series("KXTRUMPMENTIONB-26MAY-FOO") is True
     # audit-60: NCAA basketball GAME winner (binary head-to-head) added.
     assert is_allowed_series("KXNCAABBGAME-26MAY29UICGET-UIC") is True
 
@@ -159,26 +159,31 @@ def test_boxing_excluded_combat_sport_consistency():
         assert is_excluded_series(combat) is True, f"{combat} should be excluded"
 
 
-def test_trump_mention_excluded_but_sibling_b_spared():
-    """audit-68: KXTRUMPMENTION (the only negative-CLV allowlisted series,
-    -$0.0747/ct over n=24, win-often/lose-big toxic) is denylisted via the
-    HYPHENATED prefix `KXTRUMPMENTION-` so it excludes KXTRUMPMENTION ONLY and
-    spares the structurally-distinct, POSITIVE sibling KXTRUMPMENTIONB (+$1.42).
-    Pins the prefix-boundary so a future denylist edit can't catch the sibling."""
-    tm = "KXTRUMPMENTION-26JUN07-BARA"
-    tmb = "KXTRUMPMENTIONB-26MAY11-TRAN"
-    # KXTRUMPMENTION: excluded, does NOT trade.
-    assert is_excluded_series(tm) is True
-    assert not (is_allowed_series(tm) and not is_excluded_series(tm)), \
-        "KXTRUMPMENTION must NOT trade (denylist wins)"
-    # KXTRUMPMENTIONB: NOT caught by the hyphenated denylist; still trades.
-    assert is_excluded_series(tmb) is False, \
-        "KXTRUMPMENTIONB must NOT be caught by the 'KXTRUMPMENTION-' prefix"
-    assert is_allowed_series(tmb) is True and not is_excluded_series(tmb), \
-        "KXTRUMPMENTIONB (positive sibling) must still trade"
-    # The other (positive, small-n) mention series stay allowlisted (on watch).
-    for keep in ("KXLASTWORDMENTION-26-X", "KXHEARINGMENTION-26-X"):
-        assert is_allowed_series(keep) is True and not is_excluded_series(keep)
+def test_whole_utterance_mention_class_excluded():
+    """audit-84: the ENTIRE speech-act / utterance-mention class is denylisted
+    (supersedes the audit-68/77 per-series curation that kept the small-n
+    winners). Thesis: informed adverse selection on what a person will say/do;
+    FLB buys the favorite = wrong side of informed flow. Stats: the whole class
+    is net -$19.39/62ct @ 87% win (toxic negative skew); the 'kept' members
+    were 100%-win over n<=8 = tail-not-yet-hit, not edge. Including the former
+    'positive sibling' KXTRUMPMENTIONB and the former 'scheduled' carve-out
+    (KXHEARINGMENTION/KXLASTWORDMENTION)."""
+    speech_act = (
+        "KXTRUMPMENTION-26JUN07-BARA", "KXTRUMPMENTIONB-26MAY11-TRAN",
+        "KXPERSONMENTION-26JUN14B-GEMI", "KXLASTWORDMENTION-26-X",
+        "KXHEARINGMENTION-26-X", "KXTRUMPTIME-26JUN20-H3",
+        "KXNBAAPOLOGY-26-X", "KXTRUMPAPOLOGY-26-JUL01",
+        "KXTRUMPKENNEDYNAME-26-26JUL01",
+    )
+    for t in speech_act:
+        assert is_excluded_series(t) is True, f"{t} must be denylisted (speech-act)"
+        assert not (is_allowed_series(t) and not is_excluded_series(t)), \
+            f"{t} must NOT trade (whole utterance class excluded)"
+    # Genuine real-world political EVENTS are a DIFFERENT class and STAY.
+    for keep in ("KXVOTEHUBTRUMPUPDOWN-26-X", "KXPLATNERDROPOUT-26",
+                 "KXMURKOWSKIENDORSE-26-X", "KXHOUSERACE-26-D"):
+        assert is_allowed_series(keep) and not is_excluded_series(keep), \
+            f"{keep} (real-world political outcome) must still trade"
 
 
 def test_audit60_lookalikes_stay_blocked():
@@ -429,20 +434,17 @@ async def test_flb_skips_runtime_nonbinary_pm_market():
     assert sigs == [], "unclassified multi-outcome PM market must not emit"
 
 
-def test_world_media_event_series_added():
-    """audit-66: the proven maker-NO harvest extended into more binary
-    World/Media/politics event series (siblings of KXTRUMPMENTION/
-    KXNBAAPOLOGY). Entertainment stays out (Le opposite-bias)."""
-    for t in [
-        "KXTRUMPAPOLOGY-26-JUL01",
-        "KXTRUMPKENNEDYNAME-26-26JUL01",
-        "KXMURKOWSKIENDORSE-26NOV03-MPEL",
-        "KXPLATNERDROPOUT-26",
-    ]:
+def test_genuine_political_event_series_allowed_speech_acts_not():
+    """audit-84: genuine real-world political EVENT binaries (endorsement,
+    dropout) STAY allowlisted — they resolve on an OUTCOME, are Le's strongest
+    FLB domain. The speech-act siblings (KXTRUMPAPOLOGY 'will he apologise',
+    KXTRUMPKENNEDYNAME 'will he say the name') are now DENYLISTED with the rest
+    of the utterance class."""
+    for t in ["KXMURKOWSKIENDORSE-26NOV03-MPEL", "KXPLATNERDROPOUT-26"]:
         assert is_allowed_series(t) is True, f"{t} must be allowlisted"
         assert is_excluded_series(t) is False
-    # audit-77: KXPERSONMENTION is now DENYLISTED (toxic saying-class) — see
-    # test_personmention_excluded_for_saying_class_consistency.
+    for t in ["KXTRUMPAPOLOGY-26-JUL01", "KXTRUMPKENNEDYNAME-26-26JUL01"]:
+        assert is_excluded_series(t) is True, f"{t} (speech act) must be denylisted"
     # multi-outcome time-bucket ladder stays OUT
     assert is_allowed_series("KXEVENTTIMES-26-TIM-11") is False
 
@@ -522,12 +524,11 @@ async def test_kalshi_wide_spread_quote_unchanged():
 # ---- audit-77: KXPERSONMENTION excluded for saying-class consistency ------
 
 def test_no_allow_deny_contradiction():
-    """audit-81: no EXACT prefix string may appear in BOTH the allowlist and the
-    denylist — that's a logical contradiction (the denylist wins, so the allowlist
-    entry is dead + misleading). The intentional KXTRUMPMENTION design is NOT a
-    violation: the allowlist has `KXTRUMPMENTION` (to cover the positive sibling
-    KXTRUMPMENTIONB) while the denylist has the DISTINCT hyphenated `KXTRUMPMENTION-`
-    (denies the base only) — different strings, so this invariant holds."""
+    """audit-81/84: no EXACT prefix string may appear in BOTH the allowlist and
+    the denylist — a logical contradiction (denylist wins, so the allowlist entry
+    is dead + misleading). audit-84 removed the prior KXTRUMPMENTION special case
+    (the whole utterance class is now denylisted and absent from the allowlist),
+    so this is a clean set-disjointness check."""
     from src.strategies.flb_config import (
         ALLOWED_SERIES_PREFIXES, EXCLUDED_SERIES_PREFIXES,
         UNDERCONFIDENT_ALLOWED_SERIES_PREFIXES,
@@ -538,22 +539,14 @@ def test_no_allow_deny_contradiction():
     assert both_uc == set(), f"underconfident prefixes also denylisted: {both_uc}"
 
 
-def test_personmention_excluded_for_saying_class_consistency():
-    """audit-77: KXPERSONMENTION (generic 'person says word X', net -$0.076/ct)
-    is denylisted for consistency with its structural twin KXTRUMPMENTION
-    (-$0.075/ct). The denylist must WIN over the allowlist line that remains
-    (kept only as a documented counterpart). The PROVEN-POSITIVE saying-class
-    survivors stay allowlisted (empirical-within-class curation)."""
+def test_personmention_excluded_propagates_to_eligibility():
+    """audit-84: KXPERSONMENTION denylist (toxic speech-act class) propagates
+    through is_allowed/is_excluded so it does not trade. (The whole-class policy
+    is pinned in test_whole_utterance_mention_class_excluded.)"""
     pm = "KXPERSONMENTION-26JUN14B-GEMI"
     assert is_excluded_series(pm) is True
     assert not (is_allowed_series(pm) and not is_excluded_series(pm)), \
         "KXPERSONMENTION must NOT trade (denylist wins)"
-    # Both negative saying-class series excluded; both positive ones still trade.
-    assert is_excluded_series("KXTRUMPMENTION-26JUN07-BARA") is True
-    for keep in ("KXTRUMPMENTIONB-26MAY11-TRAN", "KXHEARINGMENTION-26-X",
-                 "KXLASTWORDMENTION-26-X"):
-        assert is_allowed_series(keep) and not is_excluded_series(keep), \
-            f"{keep} (proven-positive saying-class) must still trade"
 
 
 def test_is_flb_eligible_blocks_personmention():
