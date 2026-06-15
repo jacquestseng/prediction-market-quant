@@ -763,7 +763,26 @@ def write_state(*, stopped: bool = False) -> Path:
     tmp = STATE_PATH.with_suffix(f".{_os.getpid()}.{_threading.get_ident()}.tmp")
     try:
         tmp.write_text(text, encoding="utf-8")
-        tmp.replace(STATE_PATH)
+        # Audit-84: os.replace can raise PermissionError (WinError 5) on
+        # Windows when the destination is momentarily open by another
+        # handle (the dashboard reading STATE.md, an AV real-time scan,
+        # a tailing `pmq status`). Pre-fix this surfaced as a
+        # `state_refresh_failed` alert and — because each failed attempt
+        # leaves STATE.md unchanged while health.json keeps refreshing in
+        # the same loop — could freeze the operator's status file for
+        # hours (it then reads ">12 min stale = bot DOWN" while the bot is
+        # fine). A short bounded retry rides out the transient lock; the
+        # final attempt re-raises so a genuine, persistent failure still
+        # reaches the supervisor's streak/alert path.
+        import time as _time
+        for _attempt in range(5):
+            try:
+                tmp.replace(STATE_PATH)
+                break
+            except PermissionError:
+                if _attempt == 4:
+                    raise
+                _time.sleep(0.2)
     finally:
         # If replace() didn't consume it (error path), don't leave the temp.
         try:

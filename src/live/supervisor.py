@@ -802,7 +802,7 @@ async def _run_daily_snapshot_block(loop: asyncio.AbstractEventLoop, today: date
                         "db_size_growing",
                         f"pmq.sqlite used={used_mb:.1f} MB (file "
                         f"{file_mb:.1f} MB, freelist {freelist_pct:.0f}%) — "
-                        f"above the 2 GB steady-state ceiling. Daily "
+                        f"above the 3.5 GB steady-state ceiling. Daily "
                         f"housekeeping runs price_history(5d), signals(7d), "
                         f"market_mids(7d), heartbeats(30d), alerts(90d); a "
                         f"breach means a prune stalled or write rate jumped. "
@@ -1363,7 +1363,7 @@ async def _runner_lifecycle() -> None:
         # periodic-task complexity. Even if _emit_health wedges
         # entirely, this loop keeps producing fresh artifacts.
         async def _operator_artifact_loop() -> None:
-            from src.live.state_writer import write_state
+            from src.live.state_writer import write_state, STATE_PATH
             interval = 60.0
             while proc.returncode is None:
                 try:
@@ -1412,6 +1412,42 @@ async def _runner_lifecycle() -> None:
                             f"[supervisor] artifact-loop STATE.md failed: {exc}",
                             flush=True,
                         )
+                # Audit-84: staleness watchdog. write_state failures here
+                # (a 15s timeout under DB contention, or a Windows replace
+                # PermissionError) used to be SILENT — health.json kept
+                # refreshing while STATE.md froze, so the operator's status
+                # file could sit hours stale (reading ">12 min = bot DOWN")
+                # with no alert. Key it off the file's ACTUAL age, not a
+                # per-loop success flag, so it catches a freeze no matter
+                # which writer stalled; self-throttle to one alert / 15 min
+                # so it can't spam the alerts table.
+                try:
+                    _state_age = time.time() - STATE_PATH.stat().st_mtime
+                except Exception:
+                    _state_age = 0.0
+                if _state_age > 12 * 60:
+                    try:
+                        _last_stale_warn = float(
+                            _SUPERVISOR_RUNTIME_STATE.get(
+                                "state_stale_last_warn", 0.0)
+                        )
+                    except (TypeError, ValueError):
+                        _last_stale_warn = 0.0
+                    if _now_mono - _last_stale_warn > 900.0:
+                        _SUPERVISOR_RUNTIME_STATE[
+                            "state_stale_last_warn"] = _now_mono
+                        try:
+                            alerts.warn(
+                                "state_md_stale",
+                                f"STATE.md is {_state_age / 60:.0f} min stale "
+                                f"while the supervisor + runner are alive — "
+                                f"write_state is failing/timing out. The bot "
+                                f"itself is fine (health probe + venue live); "
+                                f"the status FILE is frozen. Investigate "
+                                f"supervisor.out.log for STATE.md errors.",
+                            )
+                        except Exception:
+                            pass
 
         # Audit-31: wrap _emit_health + _operator_artifact_loop in
         # diagnostic shims that surface an uncaught exception via a
