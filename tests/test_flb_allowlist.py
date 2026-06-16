@@ -135,8 +135,9 @@ def test_audit60_binary_universe_additions_trade():
         "KXMLBGAME-26MAY27COLLAD-LAD",       # MLB game winner
         "KXIIHFGAME-26MAY31NORCAN-NOR",      # IIHF hockey game winner
         "KXNCAASBGAME-26MAY29TEXMSST-TEX",   # NCAA softball game winner
-        "KXVBAGAME-26MAY28CHIDNG-CHI",       # volleyball game winner (no draw)
-        "KXGBLGAME-26MAY28PAOPAN-PAO",       # basketball-league game winner (no draw)
+        # audit-85: KXVBAGAME (Vietnam Basketball Assoc.) is now DENYLISTED
+        # (minor SEA league, integrity tier) — see test_cricket_t20_integrity_split.
+        "KXGBLGAME-26MAY28PAOPAN-PAO",       # Greek Basket League game winner (no draw)
         # audit-85: KXT20MATCH (men's domestic/club T20) is now DENYLISTED
         # (integrity-risk minor cricket) — see test_cricket_t20_integrity_split.
         "KXATPDOUBLES-26MAY26ABC-FUC",       # ATP doubles match winner
@@ -161,6 +162,19 @@ def test_cricket_t20_integrity_split():
     womens_intl = "KXWT20MATCH-26JUN160930SRINZL-SRI"
     assert is_allowed_series(womens_intl) is True, "women's intl T20 must stay allowlisted"
     assert is_excluded_series(womens_intl) is False, "women's intl T20 must NOT be denylisted"
+
+
+def test_minor_sea_basketball_excluded_vba():
+    """audit-85: KXVBAGAME (Vietnam Basketball Association — minor SEA league,
+    integrity-risk tier) is DENYLISTED; top-tier KXGBLGAME (Greek Basket League)
+    STAYS allowlisted. Same minor-league informed-adverse-selection logic as
+    minor-cricket + integrity-tennis."""
+    vba = "KXVBAGAME-26JUN140830HANCHI-HAN"
+    assert is_allowed_series(vba) is False, "Vietnam VBA must NOT be allowlisted"
+    assert is_excluded_series(vba) is True, "Vietnam VBA must be denylisted"
+    gbl = "KXGBLGAME-26JUN131100PANOPI-PAN"
+    assert is_allowed_series(gbl) is True, "Greek Basket League must stay allowlisted"
+    assert is_excluded_series(gbl) is False, "Greek Basket League must NOT be denylisted"
 
 
 def test_boxing_excluded_combat_sport_consistency():

@@ -823,6 +823,16 @@ EXCLUDED_SERIES_PREFIXES = (
     # the "KXT20MATCH" prefix does NOT match "KXWT20MATCH" (KXW... vs KXT...).
     "KXT20MATCH",            # men's domestic/club T20 — minor-league fixing tier
     # ----------------------------------------------------------------
+    # Audit-85: KXVBAGAME (Vietnam Basketball Association) — minor SEA league.
+    # Mislabeled "volleyball" in the old allowlist; actually the VBA (team codes =
+    # Vietnamese cities). Southeast-Asian minor basketball is an integrity-risk
+    # tier (Sportradar names Asia the #1 fixing region + basketball the #2 sport;
+    # MPBL/Singapore precedents) and is thin + coin-flippy, so a favorite-buyer
+    # eats informed adverse selection on a thrown favorite — same exclusion logic
+    # as minor-cricket (KXT20MATCH) + integrity-tennis. 0 settled live fills → no
+    # proven edge forgone. Top-tier KXGBLGAME (Greek Basket League) STAYS.
+    "KXVBAGAME",             # Vietnam Basketball Assoc. — minor SEA league, integrity tier
+    # ----------------------------------------------------------------
     # Audit-84: EXCLUDE THE ENTIRE OPEN/SCHEDULED UTTERANCE-MENTION CLASS.
     # Supersedes the audit-68/77 per-series curation, which excluded the
     # mention series that had LOST and kept the ones that had WON — selecting
@@ -1599,8 +1609,17 @@ ALLOWED_SERIES_PREFIXES: tuple[str, ...] = (
     "KXIIHFGAME",           # [binary] IIHF hockey GAME winner (NOT KXIIHF,
                             # the multi-way tournament-outright field)
     "KXNCAASBGAME",         # [binary] NCAA softball game winner
-    "KXVBAGAME",            # [binary] volleyball game winner (no draw possible)
-    "KXGBLGAME",            # [binary] basketball-league game winner (no draw — OT)
+    # audit-85: KXVBAGAME REMOVED from the allowlist AND denylisted below. The
+    # old "volleyball" label was WRONG — it is the VIETNAM BASKETBALL ASSOCIATION
+    # (team codes are Vietnamese cities: Da Nang/Hanoi/Cantho per live market_mids;
+    # Kalshi's intl-basketball list confirms "Vietnam VBA"). A minor Southeast-Asian
+    # league = the integrity-risk profile (Sportradar: Asia is the #1 match-fixing
+    # region and basketball the #2 targeted sport; nearby cases — Philippines MPBL,
+    # Singapore league) + thin/coin-flippy = the same informed-adverse-selection
+    # exposure that excludes minor-cricket + integrity-tennis. 0 settled live fills.
+    "KXGBLGAME",            # [binary] Greek Basket League game winner (PAN =
+                            # Panathinaikos etc. — top-tier European, well-calibrated,
+                            # deep liquidity; no draw — OT). Verified clean (audit-85).
     # audit-85: KXT20MATCH (men's DOMESTIC/CLUB T20) REMOVED from the allowlist
     # AND denylisted below. The series is OBSCURE minor/pop-up/club cricket
     # (ECL/ECN/ECS-style 3-letter club codes, many matches/day at one venue) —
