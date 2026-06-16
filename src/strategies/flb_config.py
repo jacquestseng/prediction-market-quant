@@ -833,6 +833,19 @@ EXCLUDED_SERIES_PREFIXES = (
     # proven edge forgone. Top-tier KXGBLGAME (Greek Basket League) STAYS.
     "KXVBAGAME",             # Vietnam Basketball Assoc. — minor SEA league, integrity tier
     # ----------------------------------------------------------------
+    # Audit-85: KXSENATECONFIRM (Senate confirmation votes) — caught only by
+    # accident via the broad "KXSENATE" allowlist prefix (intended for Senate
+    # RACES / party control, e.g. KXSENATEGAR which STAYS). A confirmation vote is
+    # an INSIDER-INFORMED legislative process (whip counts known to politically-
+    # informed traders; a surprise rejection is informed flow hitting the
+    # favorite-buyer first), NOT the retail-driven candidate-election market Le
+    # 2026 documents the favorite-longshot bias in. Same informed-adverse-
+    # selection class as the audit-84b single-agent-discretionary exclusions
+    # (endorse/dropout). Structurally clean binary but OUT of the deliberately-
+    # researched FLB universe. 0 live fills. ("KXSENATECONFIRM" does NOT match
+    # "KXSENATEGAR" — the real race stays allowlisted.)
+    "KXSENATECONFIRM",       # Senate confirmation vote — informed legislative process
+    # ----------------------------------------------------------------
     # Audit-84: EXCLUDE THE ENTIRE OPEN/SCHEDULED UTTERANCE-MENTION CLASS.
     # Supersedes the audit-68/77 per-series curation, which excluded the
     # mention series that had LOST and kept the ones that had WON — selecting

@@ -177,6 +177,20 @@ def test_minor_sea_basketball_excluded_vba():
     assert is_excluded_series(gbl) is False, "Greek Basket League must NOT be denylisted"
 
 
+def test_senate_confirmation_excluded_but_race_kept():
+    """audit-85: KXSENATECONFIRM (Senate confirmation votes) is an insider-informed
+    legislative process accidentally caught by the broad "KXSENATE" allowlist
+    prefix — excluded (informed adverse selection, not Le's retail election
+    domain). A real Senate RACE (KXSENATEGAR) must STAY allowlisted; the
+    confirmation denylist prefix must NOT bleed onto it."""
+    confirm = "KXSENATECONFIRM-26APR29-BMAT"
+    assert is_allowed_series(confirm) is False or is_excluded_series(confirm) is True
+    assert is_excluded_series(confirm) is True, "Senate confirmation must be denylisted"
+    race = "KXSENATEGAR-26-DDOO"
+    assert is_allowed_series(race) is True, "Senate race must stay allowlisted"
+    assert is_excluded_series(race) is False, "Senate race must NOT be denylisted"
+
+
 def test_boxing_excluded_combat_sport_consistency():
     """audit-67-followup-8: KXBOXING removed from the allowlist + denylisted
     on the THESIS (combat-sport weak/fat-tailed favorite premise + integrity),
