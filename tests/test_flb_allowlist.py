@@ -137,7 +137,8 @@ def test_audit60_binary_universe_additions_trade():
         "KXNCAASBGAME-26MAY29TEXMSST-TEX",   # NCAA softball game winner
         "KXVBAGAME-26MAY28CHIDNG-CHI",       # volleyball game winner (no draw)
         "KXGBLGAME-26MAY28PAOPAN-PAO",       # basketball-league game winner (no draw)
-        "KXT20MATCH-26MAY30IVOKEN-KEN",      # T20 cricket match winner
+        # audit-85: KXT20MATCH (men's domestic/club T20) is now DENYLISTED
+        # (integrity-risk minor cricket) — see test_cricket_t20_integrity_split.
         "KXATPDOUBLES-26MAY26ABC-FUC",       # ATP doubles match winner
         "KXWTADOUBLES-26MAY26ABC-XYZ",       # WTA doubles match winner
         "KXCHESSMATCH-26JUN02AFIRGDOM-AFIR",  # chess match winner
@@ -145,6 +146,21 @@ def test_audit60_binary_universe_additions_trade():
     for t in adds:
         assert is_allowed_series(t) is True, f"{t} must be allowlisted"
         assert is_excluded_series(t) is False, f"{t} must not be denylisted"
+
+
+def test_cricket_t20_integrity_split():
+    """audit-85: men's domestic/club T20 (KXT20MATCH) is DENYLISTED as an
+    integrity-risk minor-cricket tier (ICC-ACU's #1 fixing tier; fixing aimed
+    at favorites losing = informed adverse selection against a favorite-buyer),
+    consistent with integrity-tennis + boxing. Women's T20 INTERNATIONALS
+    (KXWT20MATCH) STAY allowlisted (clean top tier). The "KXT20MATCH" prefix
+    must NOT bleed onto "KXWT20MATCH" (KXW... vs KXT...)."""
+    men_club = "KXT20MATCH-26JUN090430AAKSOB-AAK"
+    assert is_allowed_series(men_club) is False, "men's club T20 must NOT be allowlisted"
+    assert is_excluded_series(men_club) is True, "men's club T20 must be denylisted"
+    womens_intl = "KXWT20MATCH-26JUN160930SRINZL-SRI"
+    assert is_allowed_series(womens_intl) is True, "women's intl T20 must stay allowlisted"
+    assert is_excluded_series(womens_intl) is False, "women's intl T20 must NOT be denylisted"
 
 
 def test_boxing_excluded_combat_sport_consistency():

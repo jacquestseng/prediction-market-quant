@@ -810,6 +810,19 @@ EXCLUDED_SERIES_PREFIXES = (
     # has documented judging/integrity issues. See the allowlist note above.
     "KXBOXING",              # boxing bout winner — combat-sport (weak favorite premise)
     # ----------------------------------------------------------------
+    # Audit-85: KXT20MATCH (men's domestic/club T20) — INTEGRITY-RISK minor
+    # cricket. Obscure pop-up/club leagues (ECL/ECN/ECS + micro Indian leagues:
+    # 3-letter club codes, many same-day matches at one venue) are the ICC
+    # Anti-Corruption Unit's #1 named fixing tier ("badly-run lower-level
+    # franchise leagues"), with documented manipulation aimed at favorites
+    # underperforming/losing — informed adverse selection against FLB (which
+    # BUYS the favorite). Plus fake-leagues-staged-for-betting and correlated
+    # rain/no-result void risk (single-venue T10/T20). Same exclusion logic as
+    # integrity-tennis + KXBOXING. 0 settled live fills → no proven edge forgone.
+    # KXWT20MATCH (women's INTERNATIONALS) stays allowlisted — clean top tier;
+    # the "KXT20MATCH" prefix does NOT match "KXWT20MATCH" (KXW... vs KXT...).
+    "KXT20MATCH",            # men's domestic/club T20 — minor-league fixing tier
+    # ----------------------------------------------------------------
     # Audit-84: EXCLUDE THE ENTIRE OPEN/SCHEDULED UTTERANCE-MENTION CLASS.
     # Supersedes the audit-68/77 per-series curation, which excluded the
     # mention series that had LOST and kept the ones that had WON — selecting
@@ -1588,14 +1601,25 @@ ALLOWED_SERIES_PREFIXES: tuple[str, ...] = (
     "KXNCAASBGAME",         # [binary] NCAA softball game winner
     "KXVBAGAME",            # [binary] volleyball game winner (no draw possible)
     "KXGBLGAME",            # [binary] basketball-league game winner (no draw — OT)
-    "KXT20MATCH",           # [binary] T20 cricket match winner (sister of
-                            # the allowlisted IPL cricket entries)
-    "KXWT20MATCH",          # [binary] audit-80: WOMEN'S T20 cricket match winner
-                            # — direct sister of KXT20MATCH. T20 ties resolve by
-                            # super-over → a winner, so no draw leg (a rain
-                            # no-result voids both legs = a rare favorite loss,
-                            # not a tradeable 3rd outcome). NOT the multi-day
-                            # KXCOUNTYCHAMPMATCH (which CAN draw → stays out).
+    # audit-85: KXT20MATCH (men's DOMESTIC/CLUB T20) REMOVED from the allowlist
+    # AND denylisted below. The series is OBSCURE minor/pop-up/club cricket
+    # (ECL/ECN/ECS-style 3-letter club codes, many matches/day at one venue) —
+    # the #1 ICC-ACU-documented match-fixing tier, with manipulation directed at
+    # making favorites underperform/lose = informed adverse selection against a
+    # favorite-buyer (same thesis as integrity-tennis + boxing above). 0 settled
+    # live fills, so no proven edge is forgone. KXWT20MATCH (women's
+    # INTERNATIONALS) STAYS — top-tier ICC-sanctioned 2-leg head-to-head, the
+    # "safe and clean" integrity-low tier. ("KXT20MATCH" prefix does NOT match
+    # "KXWT20MATCH": KXW... vs KXT...).
+    "KXWT20MATCH",          # [binary] audit-80: WOMEN'S T20 cricket match winner.
+                            # KEPT (audit-85): women's INTERNATIONALS (e.g. SRI/NZ,
+                            # PAK/IND) — clean top-tier head-to-head, integrity-low
+                            # per ICC-ACU. T20 ties resolve by super-over → a winner,
+                            # so no draw leg (a rain no-result voids both legs = a
+                            # rare favorite loss, not a tradeable 3rd outcome). NOT
+                            # the multi-day KXCOUNTYCHAMPMATCH (which CAN draw →
+                            # stays out), and NOT the denylisted men's club
+                            # KXT20MATCH.
     "KXATPDOUBLES",         # [binary] ATP tennis doubles match winner
     "KXWTADOUBLES",         # [binary] WTA tennis doubles match winner
     "KXCHESSMATCH",         # [binary] chess match winner (2-player; structure-
