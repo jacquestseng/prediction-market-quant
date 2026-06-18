@@ -1145,3 +1145,247 @@ FOLLOW-UPS (latent, FLB-only-live, NOT breach-critical, deliberately deferred):
    kept <=0 to keep the normal path byte-identical.
  - stale NULL-id 'submitted' order rows are all PAPER (sims never get a
    kalshi_order_id) → not a live overhang gap; runner owns their lifecycle.
+
+---
+
+## audit-85 (2026-06-16) — FLB allowlist integrity sweep: pull KXT20MATCH + KXVBAGAME
+
+Operator hit recurring "big losses." Diagnosis: the FLB tail (buy-favorite,
+win-often/lose-big) is structural + the recent pain is favorite-upsets in a
+freshly-added series. On the CLEAN allowlisted universe FLB is +$66.67 / 91% over
+34 settled markets; the full-history −$11.85 is dragged by OLD now-excluded leak.
+
+Two series PULLED (research + structural evidence, 0 settled live fills each):
+- **KXT20MATCH** (men's domestic/club T20) — ICC-ACU's #1 documented match-fixing
+  tier (ECL/ECN/ECS pop-up + micro Indian leagues; fixing aimed at favorites
+  losing = informed adverse selection vs a favorite-buyer) + fake-leagues-for-
+  betting + correlated rain-void. KXWT20MATCH (women's INTERNATIONALS) KEPT (clean
+  top tier; the −$29 there was one normal favorite upset, n=2).
+- **KXVBAGAME** — was MISLABELED "volleyball"; actually Vietnam Basketball Assoc.
+  (team codes = Vietnamese cities). Minor SEA league = integrity-risk (Sportradar:
+  Asia #1 fixing region, basketball #2 sport) + thin/coin-flippy.
+
+Full 33-series research verdict (axes: structure / integrity / favorite-premise):
+- CLEAN (top tier): KXNCAAFGAME, KXATPMATCH, KXWNBAGAME, KXNBAGAME (monitor the
+  contained Oct-2025 ring), KXNHLGAME, KXMLBGAME (both sparse favorite-band by
+  sport variance), KXIIHFGAME (scope top division), KXGBLGAME (Greek Basket
+  League, top-tier), and politics control/up-down (KXHOUSE/KXCONTROLH/KXCONTROLS/
+  KXVOTEHUBTRUMPUPDOWN/KXHOUSERACE 2-leg).
+- WATCH / verify-on-listing (NOT excluded — rare-tail or calibration, not a
+  base-rate residual break; over-pruning theoretical tails = overfitting):
+  * KXATPDOUBLES / KXWTADOUBLES — integrity fine; format variance (no-ad +
+    10-pt super-tiebreak) makes doubles favorites coin-flippier. Wider edge
+    floor / validate CLV before scaling.
+  * KXIPLFINALS / KXIPLPLAYOFF — structurally safe (reserve day + Super Over +
+    table backstop), clean post-2013, but single-elim T20 knockout = thin
+    favorite edge.
+  * KXNCAASBGAME (softball) — NCAA halted-game tie is a rare $0.50-void residual
+    break; not listed now → verify Kalshi tie-settlement before it trades.
+  * KXCHESSMATCH — fine IF best-of-N match (forced winner); a single classical
+    GAME draws 58–75% = base-rate break. CLAUDE.md says "verified 2-leg"; confirm
+    per-market before trusting broadly. Online engine-cheating favors underdogs.
+  * KXNFLGAME tie (~0.1%) — already documented/accepted (= favorite loss).
+  * KXWT20MATCH washout/no-result may settle $0.50 (partial loss) — minor known
+    tail; trade heavy favorites in dry-venue fixtures.
+  * GOVPARTY/PRESPARTY/ATTYGEN — NOT listed (0 events); an independent winner
+    settles the party-favorite leg to a normal loss (not a $0.50 void) = rare
+    upset, not a soccer-style break → not excluded. Re-verify if they list.
+  * "KXSENATE" prefix also matches "KXSENATECONFIRM" (confirmation votes) —
+    possible scope creep into single-agent-discretionary process; operator review.
+- One observation: even clean ATP/WTA occasionally settle "scalar" 75/25 on
+  retirements — the normal rare tennis tail, bounded by the per-event cap. Not
+  a reason to touch the lane.
+
+Both commits on main: 29a8e9d (cricket), 4d448b1 (VBA). FLB backtest byte-identical
+(n_markets=2644, hit 0.976072) both times; 1129 tests; bot restarted live each time.
+
+### audit-85 addendum (2026-06-16) — non-sports / whole-universe clean-binary sweep
+
+Reviewed ALL 445 distinct Kalshi series (every category, not just sports) for
+clean-binary FLB eligibility. Method: bucket by structure (leg-count per event:
+1-leg yes/no + 2-leg D-vs-R = clean binary; 3+ = multi-outcome partition) × Le
+domain × integrity.
+
+VERDICT — the clean-binary FLB universe = sports head-to-head + political
+ELECTION/party-control/approval markets. BOTH already allowlisted. No new adds.
+
+The other ~410 series are correctly OUT:
+- Multi-outcome / scalar / strike-ladder (92 props + 29 crypto/index/commodity +
+  rate-decision ladders KXFEDDECISION/KXCBDECISION* + primaries [multi-candidate]
+  + foreign multi-candidate elections KXPERUPRES/KXCOLOMBIAPRES/KX*PARLI) —
+  structure breaks the binary residual.
+- Weather (15) + Entertainment (49) — Le opposite-direction bias (favorites
+  OVER-priced) → FLB loses by construction.
+- Speech-act / utterance-mention (denylisted a84); single-agent-discretionary
+  endorse/dropout/resign/fire/acquire/IPO (denylisted a84b — insider-informed).
+- Esports (10) — integrity + multi-map.
+- Policy / legislative / geopolitical event binaries (KXGOVTSHUTDOWN, KXFISAEXTEND,
+  KXDEFAULT, KXSAVEACT, KXTRUMPIRAN, KXUKRAINEEU, KXSUPREMECOURTCHARGE, etc.):
+  clean STRUCTURE but FAIL the FLB premise — informed/news-driven (not retail-
+  longshot), idiosyncratic one-offs (no statistical N), often long-horizon (poor
+  annualized EV = the dominant PM cost), adverse selection. NOT Le's election
+  domain. Deliberately NOT added.
+
+ONE hygiene fix: KXSENATECONFIRM (Senate confirmation votes) was caught only by
+accident via the broad "KXSENATE" prefix (intended for Senate RACES). Insider-
+informed legislative process, not a retail election → denylisted (denylist wins;
+KXSENATEGAR race stays). 0 live fills. Commit d1d69c3.
+
+NOTES:
+- Non-sports politics allowlist is correctly populated but currently near-dormant
+  (only KXVOTEHUBTRUMPUPDOWN approval has live fills; races are far-dated/in
+  primary phase). General-election 2-leg markets populate closer to Nov 2026.
+- Lowercase series (paccc/ewc/enwc/...) are POLYMARKET, handled by the separate PM
+  binary classifier (pm_binary_event_tickers) — same election domain, not the
+  Kalshi allowlist.
+- Considered + rejected adds: KXGOVCA (CA jungle/top-two = same-party risk),
+  KXBLUEIOWA (single-state flip, idiosyncratic long-horizon), foreign presidential
+  (multi-candidate). Generic GOVPARTY*/SENATE*/HOUSE*/CONTROL* already cover the
+  clean election universe.
+
+
+---
+
+## 2026-06-17 — Deep edge-research pass + live speech-act residue check
+
+**Research (full dossier `notes/research/edge_landscape_2026-06-16.md`, plan
+`notes/PLAN_2026-06-17.md`, memory `edge_landscape_research_2026`).** 5-agent pass
+(10-paper corpus + ~100 web sources). Verdict: FLB real but DECAYING (Bürgi coef
+0.048->0.021 2024->2025) — harvest, prove to n>=200, DON'T scale capital. Durable
+solo edge = maker + selection + adverse-selection avoidance, NOT forecasting/arb.
+Edge is capacity-capped not capital-capped. Top NEW leads to paper-test: (A)
+options-implied basis trade via IBKR MCP [unique data moat]; (B) intra-venue
+logical-consistency / term-structure (DISTINCT from removed triangular); (C) FLB ->
+flow-selection engine (Bartlett-O'Hara behavioral surplus). All gated DATA-FIRST.
+
+**Live "Trump late-night post" positions (operator asked: allowlisted? big leaks?).**
+The market is KXTRUMPTIME-26JUN20 ("what hour will Trump post"), live flb_residual:
+- KXTRUMPTIME-26JUN20-H3: NO 6 ct, cost $4.83, yes_mid 0.995 -> mark ~$0.03,
+  unrealised ~ -$4.80 (LOST — favorite NO upset; Trump posted that hour).
+- KXTRUMPTIME-26JUN20-H4: NO 15 ct, cost $12.15, yes_mid 0.125 -> mark ~$13.12,
+  currently ~+$1 (marking positive at last mid; same toxic class).
+- KXTRUMPKENNEDYNAME-26-26JUL01: YES 27 ct, cost $24.35 (resolves Jul 1; far-dated).
+
+VERDICT: **NOT allowlisted — explicitly EXCLUDED.** is_allowed_series=False,
+is_excluded_series=True for the entire KXTRUMPTIME / KXTRUMP*MENTION /
+KXTRUMPKENNEDYNAME speech-act/utterance-mention class (denylisted audit-84,
+commit c313efc 2026-06-15 09:42 UTC). These positions were opened 2026-06-14 (and
+06-05..06-12 for KENNEDYNAME) — BEFORE the denylist landed, so they are
+forward-filter RESIDUE (the allowlist is a forward filter; it stops new entries,
+does not flatten existing). **Confirmed NOT an active leak:** ZERO live speech-act
+fills after 06-14; running bot (PID 3452, started ~06-16 21:40 UTC, after audit-85)
+is on current code and cannot reopen the class.
+
+"BIG LEAKS" EXPLAINED: this speech-act class is EXACTLY what audit-84 removed and is
+the canonical toxic universe — FLB buys the favorite (NO ~$0.80 "he won't post/say
+X"), wins often but loses big on the upset, and the upset is INFORMED adverse
+selection (Trump posts constantly late at night / insiders know topics). Matches
+this session's research (Liu 18.5c/$ maker bleed in insider markets; Mitts-Ofir
+toxic-flow signature) and project history (KXTRUMPMENTION/KXPERSONMENTION the
+negative-CLV series; "politics FLB dead"). Per-event 5% cap bounded each loss
+(H3 only -$4.80; historically this class also produced the KXTRUMPMENTIONB cap-breach
+outliers, audit-72). ACTION: leave to settle (crossing the spread costs more than the
+bounded residual tail). The fix already shipped — the universe is denylisted.
+
+
+## 2026-06-17 (later) — KXWT20MATCH consistency review -> KEEP ON WATCH (not excluded)
+
+Operator flagged (via push-alert review) a stop-loss breach on KXWT20MATCH and asked
+for a consistency call vs the audit-85 men's KXT20MATCH exclusion ("want consistency
+but don't want to miss edge; you decide").
+
+DATA (settled live flb_residual, settlement-aware realised P&L):
+- KXWT20MATCH: 8 markets, 7 won (88%), 149 ct, net -$20.06, CLV -$0.135/ct.
+  The ENTIRE loss is ONE market: KXWT20MATCH-SRINZL-SRI -$29.14 (Sri Lanka/NZ, BOTH
+  full ICC members = a normal favorite-upset, not a fixing signature). Other 7 markets
+  all small wins (~+$9 total).
+- Clean baseline (allowlisted ex-cricket): 35 mkts, 33 won (94%), 718 ct, +$101.38,
+  +$0.141/ct.
+- KXT20MATCH (men's, excluded a85): 94 mkts listed, 0 live fills ever (excluded on the
+  TIER LABEL, no data).
+
+DECISION = KEEP allowlisted, ON WATCH (do NOT exclude). Reasons:
+1. CONSISTENCY actually points to KEEP. The project's tier principle (post-a85) is
+   "international/top-tier = clean = keep; domestic/club/lower-tier = integrity = cut"
+   (ATP main STAYS / ITF+Challenger OUT; men's domestic KXT20MATCH OUT). KXWT20MATCH =
+   women's INTERNATIONALS (national teams, ICC-sanctioned) = the clean side of that
+   line. a85 already reasoned this explicitly and kept it. Excluding would BREAK the
+   principle + flip-flop a 1-day-old reasoned call.
+2. The -$20 is n=8 with ONE outlier on a full-member matchup = normal FLB bounded tail,
+   NOT proof of a toxic tier (strategy_tuning_discipline: high bar, "overfit to n=21
+   once"). The clean book also has losers (2/35).
+3. "Don't miss edge": cutting forfeits a possibly-real World-Cup-window clean edge on
+   thin evidence; the asymmetry doesn't favor cutting a CLEAN-tier series the way it did
+   for the integrity-flagged men's/tennis tiers.
+
+RE-JUDGE TRIGGER: exclude if (a) n>=15 settled markets AND CLV still negative, OR (b) a
+2nd single-market loss > $15 (a clustered-tail / fixing pattern, not isolated upset).
+Until then it trades on the clean-international-tier classification.
+
+NOTE: KXWT20TEAMTOTAL (6 mkts, scalar team-runs LADDER = multi-outcome) is correctly
+NOT allowlisted (doesn't match the KXWT20MATCH prefix). Leave out.
+
+ALERTS-SYSTEM verdict (same session): push noise FIXED (a76 working — benign 1-ct
+rounding -> WARNING reconciliation_rounding_drift, not pushed). Only 2 legit CRITICAL
+pushes in 4 days; today's WNBA Δ-9 was transient fill-ingestion lag, self-healed
+(drift=0). Watch reconciliation_fill_backfilled for repeats (would mean a real WS
+user_fills gap). No kill-switch/crash/bankroll-mismatch alerts.
+
+---
+
+## audit-86 (2026-06-18) — deep audit + whole-plan breakdown + WS-B/C1 execution
+
+Operator: "deep project audit, verify FLB built right, check all strategies + data,
+decide what to do next." Then: "decide the best way to move forward with the entire
+plan, break it down so each part gets focus, then execute."
+
+### Audit verdict: SOUND
+- 1138 tests pass (+8 new). FLB backtest healthy (94.5% hit / 524k mkts; the
+  byte-identical regression guards stay green). `readiness` GO (allowed-universe
+  n=138 @ +$0.1016/ct), `killcheck` 0/3, reconcile clean (benign ≤1ct rounding +
+  settlement-lag only). Live path clean: last 24h fills 100% allowlisted; denylist
+  holding post-restart (audit-84/85). Only flb_residual + manual_flatten touch real
+  money in 30d. The 06-17 WNBA Δ-9 critical self-healed; the 06-16 SRINZL stop-loss
+  alert was the cap-bounded upset below.
+
+### FLB (live): healthy, decaying, on track
+- Allowed-universe +$93/90d, +$0.1016/ct. WNBA +$61 (100%), ATP +$29. Weekly decay
+  slope −0.02/wk (W25 ≈ flat) — harvest-not-scale, as the research said. Racing to n≥200.
+
+### KXWT20MATCH (−$20.06, flagged NEG): WATCH, do NOT exclude
+- It is ONE upset (SRINZL −$29.14); the other 7 of 8 settled markets won + were
+  positive (+$9). Structural win-often/lose-big FLB tail, not toxicity. Excluding on
+  n=8 markets / 1 upset violates the anti-overfitting bar ([[strategy_tuning_discipline]]).
+  Re-judge at ~15-20 settled markets. (This was the operator's "recurring big losses"
+  — it's the bounded tail, not a leak.)
+
+### flb_underconfident (paper): DISABLED
+- 0 fills EVER on its intended clean universe (KXVOTEHUBTRUMPUPDOWN/KXHOUSERACE) —
+  mid-band [0.55,0.75) politics is too thin until midterm season. Entire history
+  (−$61.81 / 40 mkts) is now-denylisted speech-act leak (KXTRUMPMENTIONB −$58). It
+  produced false −35208% Sortino noise on operator surfaces. Disabled (paper,
+  reversible). RE-ENABLE near Nov-2026 midterms when KXHOUSERACE lists in-band.
+
+### Plan breakdown → `notes/EXECUTION_PLAN_2026-06-18.md`
+Sequenced the PLAN_2026-06-17 queue into focused workstreams (WS-A..E) with explicit
+GO/NO-GO gates; data-first spikes gate every build; FLB live path untouched.
+
+### WS-B (P2 logical-consistency): EXECUTED → NO-GO
+- Built `src/research/consistency_scan.py`. Found cumulative-ladder inversions are a
+  locked atomic arb, scanned `price_history` with three rigor filters (Σ-YES
+  bucket-vs-cumulative discriminator — killed a KXCOPPERD false GO; 90s simultaneity;
+  ≥2-snapshot persistence). Result: 8 capturable locks, ALL in zero-capacity thin
+  exotics (Creed/fragrance/Brazil-inflation); **0 in any liquid index/crypto ladder**
+  (KXINXMAXMM/S&P well-arbed). NO-GO — consistent with the triangular_arb removal.
+  Reusable if the index universe is ever subscribed with depth.
+
+### WS-C1 (P1 options-basis foundation): EXECUTED
+- Built `src/research/options_basis/breeden_litzenberger.py` — risk-neutral digital
+  P(S_T>L)=−e^{rT}∂C/∂K, pure-Python, validated vs analytic Black-Scholes N(d2)
+  (8 tests). IBKR MCP confirmed working (SPX 416904 CBOE) but interactive-only
+  (C3's logger needs a direct IBKR client). **Settlement-matching refinement:** only
+  compare options digitals to Kalshi TERMINAL-close binaries; KXINXMAXMM is a
+  period-MAX/barrier payoff, NOT comparable. Live divergence logging (C2) starts next
+  US RTH (markets closed overnight this session).
+
+### Next: WS-C2 (live options-basis log) → WS-D (FLB flow-selection) → WS-E.
