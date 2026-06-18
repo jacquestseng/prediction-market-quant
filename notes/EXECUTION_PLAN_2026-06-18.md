@@ -93,6 +93,30 @@ sequence so they don't compete for focus. Rails that bind every workstream:
   the options anchor (noise we fade) rather than the binary *leading* (info we'd be
   run over by). Measure CLV of fading Kalshi toward the B-L digital.
 
+#### C2 LIVE RUN RESULT (2026-06-18) → **BLOCKED / shelve P1** (data + fit)
+Ran the monitor live at the open. Decisive findings:
+1. **First live snapshot exposed 2 bugs** (fixed + committed): event selection grabbed
+   the thin 11am hourly (now picks max-volume event); T was annualized in CALENDAR time
+   but vol scales in TRADING time (~2.3× σ error intraday — now `_trading_time_years`).
+2. **The IBKR SPX feed is 15-min DELAYED** (snapshot `last.ts` = 16.2 min behind
+   wall-clock). A 15-min-stale spot CANNOT measure a sub-1% intraday basis — the index
+   moves more than the basis within the delay (the observed 20pt "divergence" was just
+   the SPX move over 16 min). The stale-spot rail caught it; added a feed-lag guard
+   (`--asof-epoch`) that refuses to log a >3-min-stale feed.
+3. **No free salvage:** the delay is negligible only for WEEKLY/MONTHLY horizons, but
+   those S&P terminal binaries (KXINXM/W/B/EOYCLOSE) have **0 open markets** — the ONLY
+   liquid Kalshi S&P terminal contract is the **same-day 0DTE** (KXINXU 124k vol),
+   which REQUIRES real-time data.
+4. **The one delay-aligned snapshot** (spot momentarily ≈ Kalshi median) showed
+   **near-ATM EFFICIENCY** (Kalshi ≈ options, gaps within maker cost); apparent tail
+   gaps were the flat-vol model missing skew. Mild evidence AGAINST a large basis.
+- **VERDICT:** P1 on Kalshi S&P needs **paid real-time SPX + real-time SPXW chain** +
+  a direct IBKR client just to TEST — and the only-liquid contract is **0DTE index**, a
+  fast, data-armed, HFT-adjacent lane that is the OPPOSITE of our proven slow/patient
+  maker-selection edge. **Recommend SHELVE P1** (gate on a deliberate paid-data decision)
+  and refocus on **FLB harvest + WS-D**. The B-L + monitor + analyzer harness is built,
+  tested, and ready IF real-time data is ever obtained.
+
 ### WS-D — P3 deepen FLB into a flow-selection engine · AFTER WS-B/C verdicts
 - **Deliverable:** per-candidate-market score = (behavioral-surplus proxy:
   per-series YES-overbet × historical NO-settle rate) − (adverse-selection proxy:
@@ -116,12 +140,14 @@ sequence so they don't compete for focus. Rails that bind every workstream:
 3. ✅ WS-C1: Breeden-Litzenberger digital core, validated vs Black-Scholes (8 tests).
    IBKR MCP feasibility confirmed; settlement-matching refinement documented.
 
-## Next session (in priority order)
-1. **WS-C2 (P1, at next US RTH):** REST-inventory Kalshi terminal-close index/econ
-   binaries → pull SPX/SPY chain via IBKR MCP → B-L digital vs Kalshi mid → log
-   divergence for a few days → GO/NO-GO. *This is the live half of the standout idea.*
-2. **WS-D (P3):** FLB flow-selection scoring (surplus − adverse-selection) — wiring
-   on existing plumbing; Section-J protocol (touches FLB).
-3. **WS-E (Tier-2):** only after C2/D verdicts.
+## Next session (in priority order) — UPDATED after the C2 live run
+1. ~~WS-C2 (P1)~~ **DONE → P1 SHELVED** (needs paid real-time data; only-liquid
+   contract is 0DTE index = wrong lane for our edge). Harness ready if data is obtained.
+2. **WS-D (P3) — now the top NEW-work priority:** FLB flow-selection scoring
+   (behavioral-surplus − adverse-selection), measured on accumulated data FIRST
+   (read-only research, like consistency_scan) BEFORE any FLB wiring. This is squarely
+   in our proven maker-selection wheelhouse, unlike P1. Section-J protocol when it
+   eventually touches FLB.
+3. **WS-E (Tier-2):** only after WS-D.
 4. **WS-A standing:** keep harvesting FLB to n≥200; re-judge KXWT20MATCH at ~15-20
    settled markets; re-enable flb_underconfident near the midterm listing season.

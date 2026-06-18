@@ -1419,3 +1419,35 @@ overnight, so built + validated the measurement harness; live logging starts nex
   snapshot, repeat across the session, then analyze the log.
 
 1141 tests green. Live money path untouched (research only).
+
+---
+
+## audit-86 cont. (2026-06-18 RTH) — WS-C2 live run → P1 SHELVED
+
+Ran the options-basis monitor live at the US open. The data-first spike did its job:
+for ~zero cost it established that P1 is not a cheap win and pulls toward the wrong lane.
+
+Findings:
+1. First live snapshot exposed 2 bugs (fixed/committed): event selection grabbed the
+   thin 11am hourly (now max-volume event); T annualized in CALENDAR not TRADING time
+   (~2.3x sigma error intraday → fake gaps). Added `_trading_time_years`.
+2. **IBKR SPX feed is 15-min DELAYED** (snapshot last.ts 16.2 min behind wall-clock).
+   A 15-min-stale spot cannot measure a sub-1% intraday basis; the 20pt "divergence" was
+   just the SPX move over the delay. Added a `--asof-epoch` feed-lag guard (refuses to
+   log >3min stale).
+3. No free salvage: weekly/monthly S&P terminal binaries (KXINXM/W/B/EOYCLOSE) have 0
+   open markets; the only liquid Kalshi S&P terminal contract is the same-day 0DTE
+   (KXINXU 124k vol), which REQUIRES real-time data.
+4. The one delay-aligned snapshot showed near-ATM EFFICIENCY (Kalshi ~ options within
+   maker cost); tail gaps were the flat-vol model missing skew. Mild evidence against a
+   large basis.
+
+VERDICT: **P1 SHELVED.** Testing it needs paid real-time SPX + real-time SPXW chain + a
+direct IBKR client, and the only-liquid contract is 0DTE index — a fast, data-armed,
+HFT-adjacent lane opposite to our proven slow/patient maker-selection edge. Gate P1 on a
+deliberate paid-data decision. The B-L + monitor + analyzer harness is built/tested/ready
+if real-time data is ever obtained.
+
+NEXT: **WS-D (FLB flow-selection)** becomes the top NEW-work priority — squarely in our
+wheelhouse. Measure on accumulated data first (read-only), then wire into FLB via
+Section-J. Keep harvesting FLB (WS-A).

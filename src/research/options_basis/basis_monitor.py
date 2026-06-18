@@ -270,11 +270,23 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--spot", type=float, default=None, help="live SPX index level (from IBKR MCP)")
     ap.add_argument("--iv", type=float, default=None, help="annual implied vol, e.g. 0.1384")
-    ap.add_argument("--event", default=None, help="KXINXU event ticker (default: nearest)")
+    ap.add_argument("--event", default=None, help="KXINXU event ticker (default: most liquid)")
     ap.add_argument("--r", type=float, default=DEFAULT_R)
+    ap.add_argument("--asof-epoch", type=float, default=None,
+                    help="the SPX snapshot's last.ts (unix). If >3min stale, the feed is "
+                         "DELAYED (15-min IBKR feed) and the spot is INVALID for this trade.")
     ap.add_argument("--no-log", action="store_true")
     args = ap.parse_args()
-    asyncio.run(_amain(args.spot, args.iv, args.event, args.r, not args.no_log))
+    log = not args.no_log
+    if args.asof_epoch is not None:
+        import time
+        lag_min = (time.time() - args.asof_epoch) / 60.0
+        if lag_min > 3.0:
+            print(f"!! SPX FEED IS {lag_min:.1f} MIN DELAYED — spot is stale; the options-basis "
+                  f"comparison is INVALID (the index moves more than the basis within the delay). "
+                  f"Not logging. Need a REAL-TIME SPX feed (paid CBOE subscription / C3).")
+            log = False
+    asyncio.run(_amain(args.spot, args.iv, args.event, args.r, log))
 
 
 if __name__ == "__main__":
