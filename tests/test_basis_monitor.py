@@ -22,7 +22,7 @@ def test_no_false_divergence_when_kalshi_equals_options():
     now = datetime(2026, 6, 18, 14, 0, tzinfo=timezone.utc)
     close = now + timedelta(hours=6)
     spot, iv = 7500.0, 0.14
-    T = (close - now).total_seconds() / (365.25 * 86400.0)
+    T = bm._trading_time_years(now, close)  # match build_snapshot's convention
     strikes = list(range(7300, 7701, 25))
     ladder = _ladder_from_bs(spot, iv, T, strikes, close)
 
@@ -38,7 +38,7 @@ def test_shifted_ladder_shows_gap():
     now = datetime(2026, 6, 18, 14, 0, tzinfo=timezone.utc)
     close = now + timedelta(hours=6)
     spot, iv = 7500.0, 0.14
-    T = (close - now).total_seconds() / (365.25 * 86400.0)
+    T = bm._trading_time_years(now, close)
     strikes = list(range(7300, 7701, 25))
     # Kalshi ladder priced as if spot were 7560 (60pt richer) -> real divergence
     ladder = _ladder_from_bs(7560.0, iv, T, strikes, close)
@@ -55,7 +55,7 @@ def test_bl_anchor_path_runs():
     now = datetime(2026, 6, 18, 14, 0, tzinfo=timezone.utc)
     close = now + timedelta(days=2)
     spot, iv = 7500.0, 0.15
-    T = (close - now).total_seconds() / (365.25 * 86400.0)
+    T = bm._trading_time_years(now, close)
     strikes = list(range(7300, 7701, 25))
     ladder = _ladder_from_bs(spot, iv, T, strikes, close)
     calls = [bs_call(spot, K, 0.043, iv, T) for K in strikes]

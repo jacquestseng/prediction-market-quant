@@ -34,10 +34,34 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Optional
+
+# US equity-index regular session in UTC (EDT; June). Vol scales in TRADING time,
+# NOT calendar time — using calendar T on an intraday horizon makes sigma*sqrt(T)
+# ~2.3x too small and grossly understates short-dated tail probabilities (caught
+# on the first live run). Annualize on a 252-day x 6.5h trading year.
+_RTH_OPEN = (13, 30)
+_RTH_CLOSE = (20, 0)
+_TRADING_SECONDS_PER_YEAR = 252 * 6.5 * 3600
+
+
+def _trading_time_years(now: datetime, close: datetime) -> float:
+    """RTH (13:30-20:00 UTC, Mon-Fri) seconds between now and close, annualized on
+    a trading-time year. Assumes EDT (correct Mar-Nov); ignores holidays."""
+    total = 0.0
+    cur = now
+    while cur < close:
+        if cur.weekday() < 5:
+            day_open = cur.replace(hour=_RTH_OPEN[0], minute=_RTH_OPEN[1], second=0, microsecond=0)
+            day_close = cur.replace(hour=_RTH_CLOSE[0], minute=_RTH_CLOSE[1], second=0, microsecond=0)
+            s, e = max(cur, day_open), min(close, day_close)
+            if e > s:
+                total += (e - s).total_seconds()
+        cur = (cur + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return max(total / _TRADING_SECONDS_PER_YEAR, 1e-9)
 
 from src.core.fees import taker_fee_per_contract
 from src.research.options_basis.breeden_litzenberger import (
@@ -88,24 +112,22 @@ class BasisSnapshot:
 
 async def fetch_kalshi_ladder(client, event_ticker: Optional[str] = None) -> dict:
     """Fetch the live KXINXU terminal-close ladder. If event_ticker is None,
-    pick the nearest-dated open KXINXU event. Returns
+    pick the MOST-LIQUID open KXINXU event (max total volume) — KXINXU lists thin
+    intraday hourly events (H1100..) alongside the deep daily 4pm (H1600); the
+    nearest-by-time is usually the thin hourly, so we rank by volume. Returns
     {event_ticker, close_time, strikes: [(K, yes_bid, yes_ask, vol)]}.
     """
     if event_ticker is None:
         mkts, _ = await client.get_markets(
             series_ticker=KXINXU_SERIES, status="open", limit=200, hydrate=False
         )
-        # choose the event with the soonest close_time
-        by_ev: dict[str, Optional[datetime]] = {}
+        vol_by_ev: dict[str, int] = {}
         for m in mkts:
-            ct = m.close_time
-            if m.event_ticker and (m.event_ticker not in by_ev or (
-                ct and by_ev[m.event_ticker] and ct < by_ev[m.event_ticker])):
-                by_ev[m.event_ticker] = ct
-        if not by_ev:
+            if m.event_ticker:
+                vol_by_ev[m.event_ticker] = vol_by_ev.get(m.event_ticker, 0) + int(m.volume or 0)
+        if not vol_by_ev:
             return {"event_ticker": None, "close_time": None, "strikes": []}
-        event_ticker = min(by_ev, key=lambda e: by_ev[e] or datetime.max.replace(
-            tzinfo=timezone.utc))
+        event_ticker = max(vol_by_ev, key=lambda e: vol_by_ev[e])
 
     mkts, _ = await client.get_markets(
         event_ticker=event_ticker, status="open", limit=200, hydrate=False
@@ -153,7 +175,8 @@ def build_snapshot(
     close_time = ladder.get("close_time")
     ct = datetime.fromisoformat(close_time.replace("Z", "+00:00")) if close_time else now
     mins = max((ct - now).total_seconds() / 60.0, 0.0)
-    T = max((ct - now).total_seconds() / (365.25 * 86400.0), 1e-9)
+    # TRADING-time annualization (not calendar) — see _trading_time_years.
+    T = _trading_time_years(now, ct)
 
     anchor = "breeden_litzenberger" if calls else "single_vol_bs"
     ks = [s[0] for s in strikes]
