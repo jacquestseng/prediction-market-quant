@@ -1389,3 +1389,33 @@ GO/NO-GO gates; data-first spikes gate every build; FLB live path untouched.
   US RTH (markets closed overnight this session).
 
 ### Next: WS-C2 (live options-basis log) → WS-D (FLB flow-selection) → WS-E.
+
+---
+
+## audit-86 cont. (2026-06-18) — WS-C2 options-basis harness built (P1)
+
+Started WS-C2 (the live half of the options-implied basis spike). Markets closed
+overnight, so built + validated the measurement harness; live logging starts next RTH.
+
+- **Target verified live = KXINXU** ("S&P 500 above K at 4pm EDT", greater_or_equal
+  ladder, settles on the official 4pm close). LIQUID (ATM 7500 = 38k vol/37k OI),
+  `quadratic` fee → $0 MAKER fee, clean monotone CDF. The deep capacity P1 wants.
+  MAX/MIN siblings EXCLUDED (barrier payoffs, not B-L-comparable).
+- **Options match = SPXW (PM-settled)** matching expiry. SPX=IBKR 416904 CBOE.
+- **IBKR MCP gives underlying only** (spot + implied_vol_underlying), NO chain, and is
+  interactive-only → v1 = single-vol BS digital (me-fed spot+IV at RTH); v2 production =
+  direct IBKR client → full chain → Breeden-Litzenberger.
+- Built `src/research/options_basis/basis_monitor.py` (autonomous Kalshi fetch + pure
+  compute + JSONL log + stale-spot rail) + 3 tests. Dry-run validated end-to-end; the
+  stale-spot rail correctly flagged the overnight is_close (7420 vs Kalshi ATM 7500).
+- **Accounted for** (full dossier `notes/research/options_basis_ws_c2_2026-06-18.md`):
+  apples-to-apples risk-neutral (gap = real mispricing, no risk-premium adj); IV-horizon
+  bias (30D≠0DTE → trust mean-reversion/lead-lag not static gap); skew (near-ATM only in
+  v1); forward/dividends; maker cost = spread+AS not fee.
+- **GO/NO-GO recipe:** near-ATM over several RTH sessions — (a) |gap| > maker cost,
+  (b) Kalshi follows options (fade-able) vs options follows Kalshi (toxic), (c) sim maker
+  CLV > 0. GO → paper module (audit-24 P3, direct IBKR client).
+- **NEXT: at the next US RTH (13:30 UTC)** run the basis_monitor with a live SPX
+  snapshot, repeat across the session, then analyze the log.
+
+1141 tests green. Live money path untouched (research only).

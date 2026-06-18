@@ -65,11 +65,28 @@ sequence so they don't compete for focus. Rails that bind every workstream:
     DB) is a period-MAX / barrier payoff — NOT B-L-comparable.** C2 must REST-inventory
     Kalshi *terminal-close* index/econ binaries (they aren't subscribed today, so not
     in `price_history`).
-- **C2 — measure (needs US market hours + REST inventory):** REST-inventory Kalshi
-  terminal-close index/econ binaries; during RTH snapshot the SPX/SPY chain +
-  matching Kalshi mids each minute for a few days; log (kalshi_mid, bl_digital, gap,
-  round-trip cost). **NOTE markets were closed overnight this session — C2 starts at
-  the next RTH.**
+- **C2 — measure · HARNESS BUILT (audit-86); live logging awaits next RTH.**
+  Built `src/research/options_basis/basis_monitor.py` (+3 tests) — autonomous Kalshi
+  fetch + pure compute + JSONL log; dry-run validated incl. the stale-spot rail. Full
+  dossier: `notes/research/options_basis_ws_c2_2026-06-18.md`. Key findings:
+  - **Target = KXINXU** ("S&P above K at 4pm EDT") — verified live: LIQUID (ATM 7500 =
+    38k vol/37k OI; 7400-7575 band deep), `quadratic` fee ⇒ **$0 maker fee**, clean
+    monotone CDF, settles on the 4pm close. The capacity P1 wants. (MAX/MIN siblings
+    EXCLUDED = barrier payoffs, not B-L-comparable.)
+  - **Options match = SPXW (PM-settled)** of the matching expiry (0DTE same-day).
+  - **IBKR MCP gives the UNDERLYING only** (spot + `implied_vol_underlying`), **no
+    chain**, and is **interactive-only** ⇒ v1 = single-vol BS digital (me-fed spot+IV at
+    RTH); v2/production = direct IBKR client → full chain → B-L.
+  - **Accounted for:** apples-to-apples (both risk-neutral ⇒ a persistent gap is real
+    mispricing, no risk-premium adj); IV-horizon bias (30D IV ≠ 0DTE ⇒ trust
+    mean-reversion/lead-lag, not the static gap); skew (read near-ATM only in v1);
+    forward/dividends; stale-spot rail; maker cost = spread+AS not fee.
+  - **RTH recipe:** MCP snapshot SPX `last`(not is_close)+`annual_iv` →
+    `python -m src.research.options_basis.basis_monitor --spot S --iv IV` → repeat a few
+    sessions → analyze the log.
+  - **GO/NO-GO:** near-ATM, over several sessions — (a) |gap| regularly > maker cost,
+    (b) Kalshi moves TOWARD options after a gap (fade-able) not options→Kalshi (toxic),
+    (c) simulated maker CLV > 0. GO ⇒ paper module (audit-24 P3, direct IBKR client).
 - **C3 — build (only if C2 = GO):** direct IBKR API client (non-MCP) → runner; paper
   maker module via audit-24 P3.
 - **GO/NO-GO (at C2):** |divergence| regularly > round-trip cost AND mean-reverts to
