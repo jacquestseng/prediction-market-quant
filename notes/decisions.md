@@ -1451,3 +1451,30 @@ if real-time data is ever obtained.
 NEXT: **WS-D (FLB flow-selection)** becomes the top NEW-work priority — squarely in our
 wheelhouse. Measure on accumulated data first (read-only), then wire into FLB via
 Section-J. Keep harvesting FLB (WS-A).
+
+---
+
+## audit-86 cont. (2026-06-18) — WS-D FLB flow-selection (data-first) → DATA-BLOCKED
+
+Built `src/research/flb_flow_selection.py` (read-only): per-series ADVERSE-SELECTION
+proxy = post-fill drift of the favorite's yes-eq mid (from price_history) vs realized
+CLV — testing whether a LEADING flow-quality signal could let FLB quote more where flow
+is benign / withdraw where toxic (Bartlett-O'Hara), beyond the reactive allowlist.
+
+Result — UNDERPOWERED / DATA-BLOCKED:
+- price_history retention is ~5 days, so post-fill drift exists for only the last ~5d of
+  fills → 7 series with drift coverage. corr(drift, CLV) swung +0.31 → -0.42 just from a
+  CLV sign-convention fix → noise-dominated, confounded by domain composition (mention
+  markets happen to have negative drift + high CLV at n=7). Cannot conclude.
+- Fixed a CLV sign bug en route (must use flb_shadow's action/side-aware edge, not a
+  naive favorite-buy assumption); pinned with a regression test (yes- and no-side
+  favorites bought at 0.90 both score +0.10/ct).
+
+VERDICT: flow-selection is NOT buildable yet — we lack post-fill drift HISTORY. The
+binding constraint is price_history's 5-day retention. NEXT ACTION (own change, touches
+runner/db so do it carefully): instrument a targeted longer-horizon post-fill drift
+capture for FLB-filled tickers (keep their price path ~30-60min post-fill, or a small
+dedicated table), accumulate ~3-4 weeks, then re-run flb_flow_selection. Do NOT build the
+flow-selection layer on 7 confounded series. The measurement harness is ready for re-run.
+
+1147 tests green. Read-only; FLB live path untouched.
