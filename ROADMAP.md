@@ -1,8 +1,17 @@
 # ROADMAP — prediction-market-quant
 
-**Last updated**: 2026-06-06 (audit-67-followup-4 — project-wide subsystem audit; strategic verdict unchanged)
+**Last updated**: 2026-06-18 (audit-86 — new-edge hunt re-run to verdict; §0 RE-CONFIRMED)
 **Owner**: jacquestseng
-**Runtime**: bot RUNNING. KALSHI_MODE=live (FLB only), POLYMARKET_MODE=paper. 1024 tests pass.
+**Runtime**: bot RUNNING. KALSHI_MODE=live (FLB only), POLYMARKET_MODE=paper. 1147 tests pass.
+
+> **audit-86 update (2026-06-18):** the three highest-rated NEW-edge spikes were built
+> and run to verdict — **options-implied basis (P1) SHELVED** (IBKR feed 15-min delayed;
+> only-liquid contract is 0DTE index = wrong lane), **logical-consistency arb (P2)
+> NO-GO** (liquid ladders efficient), **FLB flow-selection (P3) DATA-BLOCKED** (no drift
+> history; likely-NULL). All three negative/blocked → §0 verdict RE-CONFIRMED with fresh
+> 2026 data + our own. FLB crossed n≥100 positive (audit-73) and its throughput levers
+> are pulled; posture = **harvest FLB, don't manufacture more spikes.** Remaining moves
+> are time-gated (n≥200; midterms) or a bigger capacity/market-making bet.
 
 > This roadmap was **rewritten 2026-06-03**. The prior version's strategic plan
 > (weather as top pick, Yang PM-US longshot, cross-venue unblock, VPS, $5k→$1-4k/mo
