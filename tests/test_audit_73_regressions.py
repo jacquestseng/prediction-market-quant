@@ -70,11 +70,14 @@ async def test_flb_sizing_z_relaxed_grows_size_without_changing_gate(monkeypatch
 
 
 def test_flb_config_sizing_z_is_relaxed_post_lever1():
-    """Pin the audit-73 lever state: SIZING_EDGE_Z=1.0, and the entry
-    gate's 1.96 documented alongside. If the operator deliberately
-    reverts, update this pin + the changelog together."""
+    """Pin the FLB sizing-z lever state. Audit-73 relaxed it to 1.0σ on a
+    n=108/+$0.127/ct/5-rising-weeks trigger; REVERTED to the conservative
+    1.96σ on 2026-06-21 after the precondition inverted (edge halved to
+    +2.9pp/mkt, W25 first negative weekly CLV, -$63 7d realised). The
+    entry gate is and always was 1.96σ. If the operator changes this,
+    update this pin + the changelog together."""
     from src.strategies.flb_config import SIZING_EDGE_Z, GATE_EDGE_Z
-    assert SIZING_EDGE_Z == 1.0
+    assert SIZING_EDGE_Z == 1.96
     assert GATE_EDGE_Z == 1.96
 
 

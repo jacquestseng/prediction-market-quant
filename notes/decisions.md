@@ -9,6 +9,42 @@ weekly report or backtest JSON that motivated the decision.
 
 ---
 
+## 2026-06-21 · FLB size lever REVERTED (SIZING_EDGE_Z 1.0 → 1.96)
+
+Operator: "we keep losing money — pull the plug or change anything?"
+
+Diagnosis (live DB, read-only):
+- Last 7d realised **−$63.37**; lifetime live FLB realised crossed to
+  **−$28.40** (was ~breakeven a week ago). W25 first negative weekly CLV
+  (−$0.0507/ct) after 5 rising weeks (W20–W24). Recent down-days 65–67% hit.
+- No bug / no leak / no kill-switch trip. Reconcile drift 0, killcheck 0/3,
+  KXTRUMPMENTION-class leak closed (recent fills all clean allowlisted).
+  Every loss bounded by the per-event cap. The machinery is sound.
+- **Edge is still positive per-market but has HALVED.** Settled allowlisted
+  favorite win-rate vs price-implied breakeven: +7.7pp all-time / +7.1pp
+  last-4wk / **+2.9pp last-2wk**. CLV (+$68/90d) measures execution, not
+  money — FLB holds favorites to settlement, the upset tail (~14% → 0)
+  dominates dollar P&L (tiny wins, big losses).
+
+Decision: **do NOT pull the plug; revert the audit-73 size lever.**
+Audit-73 pulled `SIZING_EDGE_Z` to 1.0 (≈2× size) on the explicit
+precondition n=108 / +$0.127/ct / 5 rising weeks. That precondition has
+inverted, so Kelly discipline → size comes back down. `SIZING_EDGE_Z`
+1.0 → 1.96 (entry gate was always 1.96σ → same emission set, ~half the
+deployed size → ~half the variance; a week like this would be ~−$30 not
+−$63). Backtest byte-identical (n_markets=2644, hit 0.9761); 99 FLB
+regression tests green; audit-73 pin updated to 1.96.
+
+Deliberately NOT changed (anti-overfitting on a 2-week sample): band
+[0.75,0.97]; KXWT20MATCH (−$4.58/62 fills/92% win = upset variance, on
+watch); Kelly fraction; entry gate.
+
+Line in the sand: kill clock still 1/3. If W26 is ALSO negative with
+sub-85% hit, the call shifts from "tune size" to "stand down" — a
++2.9pp, decaying, capacity-capped edge isn't worth the variance forever.
+
+---
+
 ## 2026-06-14 · audit-83 · FLB sizes vs maker fill cost (DEPLOYED) + EV/profitability audit
 
 Operator: is ann-EV the right edge×time metric? optimize ask/quote sizing-basis;

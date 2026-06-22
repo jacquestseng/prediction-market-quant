@@ -121,7 +121,16 @@ TUNED_MIN_ANNUALIZED_EV_PCT = 0.05
 # still-conservative edge while roughly doubling deployed size per
 # market (the dominant throughput constraint; caps still bind on top).
 # Set back to 1.96 to restore the pre-audit-73 sizing.
-SIZING_EDGE_Z = 1.0
+#
+# REVERTED 2026-06-21: the audit-73 precondition has inverted. The
+# per-market edge halved (settled allowlisted favorite win-rate vs
+# price-implied breakeven: +7.7pp all-time → +2.9pp last 2wk), W25 is
+# the first negative weekly CLV (-$0.0507/ct) after the 5 rising weeks,
+# and last-7d realised was -$63. Kelly discipline: when the edge that
+# justified upsizing reverses, size comes back down. Back to the
+# conservative 1.96σ sizing basis; the entry gate was always 1.96σ, so
+# the emission set is unchanged — only deployed size shrinks (~halves).
+SIZING_EDGE_Z = 1.96
 # The gate z the calibrator's CI bounds are built with (fixed by
 # CalibrationResult's 95% interval; used to document intent only).
 GATE_EDGE_Z = 1.96
