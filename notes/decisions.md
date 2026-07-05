@@ -1514,3 +1514,55 @@ dedicated table), accumulate ~3-4 weeks, then re-run flb_flow_selection. Do NOT 
 flow-selection layer on 7 confounded series. The measurement harness is ready for re-run.
 
 1147 tests green. Read-only; FLB live path untouched.
+
+---
+
+## 2026-07-04 · PROJECT SHUT DOWN — FLB killed by its own criteria, all positions flat, funds withdrawn
+
+Operator: stopped the bot after continued losses; instructed flatten +
+shutdown. Asked for a verdict: **AGREE** — this is the pre-agreed
+stand-down, not a judgment call.
+
+Why this is the criteria-driven outcome:
+- **flb_residual BREACHED its kill criteria on 2026-07-04T00:02Z**
+  (3 consecutive weeks: hit_rate < 85% AND weekly Sortino < 0 AND
+  ann_return_on_locked_capital < 1%) and was auto-disabled
+  (`logs/disabled_modules.json`, source=kill_criterion).
+- The 2026-06-21 decision above set the explicit tripwire: "if W26 is
+  also negative + sub-85% → STAND DOWN." It was. The edge decay flagged
+  in audit-65a/68 (harvest-don't-scale) completed.
+- audit-86 had already concluded the new-edge hunt was exhausted (all
+  three spike workstreams negative/blocked). With FLB dead there is
+  nothing left to run; every other module was already disabled/parked.
+
+Shutdown actions (2026-07-04, this session):
+- Flattened all 4 remaining live positions. KXATPMATCH-26JUL05SAFDJO-SAF
+  closed via `pmq flatten --live` (buy-back 27 @ $0.16 vs $0.18 entry);
+  KXWNBAGAME-26JUL03CHILV + KXATPMATCH-26JUL04FRISON settled on their own
+  (games already played); KXPLATNERDROPOUT-26 closed via a manual 3¢ IOC
+  (35 ct filled at the 2.1¢ ask; entry 6.33¢ short — profit).
+  NOTE (bug, if ever revived): `cli.cmd_flatten` quantizes the limit to
+  $0.01 ticks, so a sub-cent ask (2.1¢) rounds DOWN to 2¢ and the IOC
+  misses. Fix before reusing on sub-cent books.
+- **Kalshi verified ALL FLAT, 0 resting orders. Final cash $563.35**,
+  withdrawable. Polymarket.US was paper-only throughout (no real money).
+- Killed infrastructure: scheduled tasks "pmq supervisor" (autostart) and
+  "pmq health probe" DISABLED (not deleted — reversible; the probe would
+  otherwise push stale-heartbeat alerts forever); both stray dashboard
+  processes stopped; stale `logs/_runner.pid` removed; no python
+  processes remain.
+- **Fail-safe: project `.env` set `KALSHI_MODE=paper`** (was live). Even
+  an accidental `pmq start` now cannot place real orders — P6 gates every
+  write on mode, and no MODE var exists in `.env.master`/shell env to
+  override it.
+
+Standing obligations / re-entry notes:
+- **KEEP the repo + `db/pmq.sqlite`: the `fills` table is the tax record**
+  (net trading income is reportable even with no 1099-B — see
+  `notes/tax_legal_reference.md`).
+- Re-entry hooks if ever revisited: flb_underconfident near the Nov-2026
+  midterms (KXHOUSERACE in-band); WS-C options-implied basis if paid
+  real-time SPX data is ever obtained. To resume live: revert
+  KALSHI_MODE, re-enable modules deliberately, re-run the P6.c
+  forward-test gate from scratch — treat all pre-shutdown forward-test
+  history as expired.
