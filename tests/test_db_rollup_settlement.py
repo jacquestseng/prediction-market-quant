@@ -130,12 +130,25 @@ def _seed_fill(*, ticker, ts, action="buy", qty=10, price="0.50", fee="0.00"):
         )
 
 
+def _days_ago(n: int, hour: int = 10) -> datetime:
+    """A UTC timestamp n days before today.
+
+    These tests call materialize(since_days=60), which only looks at a
+    window ending today. They originally hardcoded May-2026 dates, so they
+    started failing once the calendar moved more than 60 days past them.
+    Dates are relative to the run date so the tests do not expire.
+    """
+    d = datetime.now(timezone.utc) - timedelta(days=n)
+    return d.replace(hour=hour, minute=0, second=0, microsecond=0)
+
+
 def test_materialise_attributes_to_settlement_date_not_fill_date():
-    """Audit-3.1: a fill from May 1 settling May 5 should produce
-    a daily_pnl row keyed to May 5, NOT May 1."""
+    """Audit-3.1: a fill settling four days later should produce a
+    daily_pnl row keyed to the SETTLEMENT date, NOT the fill date."""
     _wipe()
-    fill_ts = "2026-05-01T10:00:00+00:00"
-    settle_ts = "2026-05-05T18:00:00+00:00"
+    fill_ts = _days_ago(10).isoformat()
+    settle_dt = _days_ago(6, hour=18)
+    settle_ts = settle_dt.isoformat()
     _seed_fill(ticker="ROLLUP-A", ts=fill_ts, action="buy",
                qty=10, price="0.50", fee="0.00")
     db.upsert_market_resolution(
@@ -151,7 +164,7 @@ def test_materialise_attributes_to_settlement_date_not_fill_date():
         )
         rows = list(c.fetchall())
     assert len(rows) == 1
-    assert rows[0]["date"] == "2026-05-05"  # settlement date
+    assert rows[0]["date"] == settle_dt.date().isoformat()  # settlement date
     assert abs(rows[0]["realized_pnl_dollars"] - 5.0) < 0.01
 
 
@@ -159,7 +172,7 @@ def test_materialise_excludes_unsettled_fills():
     """Open positions produce NO daily_pnl row — only settled fills
     contribute to the rollup."""
     _wipe()
-    fill_ts = "2026-05-01T10:00:00+00:00"
+    fill_ts = _days_ago(10).isoformat()
     _seed_fill(ticker="ROLLUP-OPEN", ts=fill_ts, action="buy",
                qty=10, price="0.50")
     # Note: NO market_resolutions row inserted.
@@ -180,7 +193,7 @@ def test_materialise_purges_stale_rows():
     _wipe()
     # Insert a stale row directly
     db.upsert_daily_pnl(
-        day="2026-05-01", module_id="rollup_test",
+        day=_days_ago(10).date().isoformat(), module_id="rollup_test",
         realized_pnl=-99.0, n_fills=99, n_signals=0, hit_rate=0.0,
     )
     # Materialise WITHOUT any underlying fills should drop the stale.

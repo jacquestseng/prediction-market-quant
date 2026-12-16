@@ -101,6 +101,15 @@ kalshi-flb/venv/
 research/datasets/becker/data/
 research/datasets/becker/.venv/.claude/scheduled_tasks.lock
 
+# Third-party copyrighted material — never commit (see research/SOURCES.md
+# for the citation list). Removed from history before the repo went public.
+research/papers/
+research/kalshi_docs/
+research/polymarket_us_docs/
+
+# Local scratch data, including text extracts of the papers above
+data/
+
 # Claude Code harness state (per-machine)
 .claude/scheduled_tasks.lock
 .claude/settings.local.json

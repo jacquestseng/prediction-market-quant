@@ -23,6 +23,68 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 
+# ---- Credentials for a clean clone ------------------------------------------
+#
+# Many unit tests construct a KalshiClient / load Settings, which requires
+# KALSHI_API_KEY_ID and a readable RSA private key even though the tests
+# never touch the network (they exercise the paper-mode write gate, WS
+# bookkeeping, cap math, ...). On the operator's machine those come from the
+# shell environment. On a clean clone they are absent, and the tests used to
+# FAIL with "Missing KALSHI_API_KEY_ID" / "Unable to load PEM file".
+#
+# When no real credentials are present we generate a throwaway RSA key in a
+# temp dir and point the env vars at it, so the offline tests run for real.
+# The key is random, never registered with any venue, and cannot authenticate.
+# Tests that genuinely need the live API are skipped instead (see
+# `pytest_collection_modifyitems` below). When real credentials ARE present
+# nothing here changes behaviour.
+#
+# Done at import time (not in a fixture) so it is in place before collection
+# and before any module-level settings access.
+
+_NETWORK_TEST_FILES = {"test_kalshi_api.py"}
+
+
+def _install_dummy_kalshi_credentials() -> bool:
+    key_id = os.environ.get("KALSHI_API_KEY_ID", "")
+    key_path = os.environ.get("KALSHI_PRIVATE_KEY_PATH", "")
+    if key_id and key_path and Path(key_path).exists():
+        return False  # real credentials present — leave them alone
+    import tempfile
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    path = Path(tempfile.mkdtemp(prefix="pmq-test-key-")) / "dummy_test_key.pem"
+    path.write_bytes(pem)
+    os.environ["KALSHI_API_KEY_ID"] = "dummy-test-key-id"
+    os.environ["KALSHI_PRIVATE_KEY_PATH"] = str(path)
+    os.environ.setdefault("KALSHI_ENV", "prod")
+    return True
+
+
+_USING_DUMMY_CREDENTIALS = _install_dummy_kalshi_credentials()
+
+
+def pytest_collection_modifyitems(config, items):
+    """Skip live-API tests when only the throwaway test key is available."""
+    if not _USING_DUMMY_CREDENTIALS:
+        return
+    skip = pytest.mark.skip(
+        reason="needs real Kalshi API credentials (KALSHI_API_KEY_ID + "
+        "KALSHI_PRIVATE_KEY_PATH); this test calls the live read-only API"
+    )
+    for item in items:
+        if Path(str(item.fspath)).name in _NETWORK_TEST_FILES:
+            item.add_marker(skip)
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _isolate_db(tmp_path_factory):
     """Redirect db.DB_PATH to a tmp file before any test runs."""
