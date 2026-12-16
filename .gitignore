@@ -107,6 +107,9 @@ research/papers/
 research/kalshi_docs/
 research/polymarket_us_docs/
 
+# Third-party dataset tooling (its own upstream git repo) — local only
+research/datasets/becker/
+
 # Local scratch data, including text extracts of the papers above
 data/
 
