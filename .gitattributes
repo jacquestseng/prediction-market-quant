@@ -1,0 +1,20 @@
+# Normalise line endings in the repository regardless of any machine's
+# core.autocrlf setting. Added 2026-12-19 after a tool rewrote two files
+# as CRLF and turned a 14-line change into a 482-line diff.
+* text=auto eol=lf
+
+# Windows-native scripts stay CRLF
+*.ps1  text eol=crlf
+*.bat  text eol=crlf
+*.cmd  text eol=crlf
+
+# Never touch binaries
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.webp binary
+*.ico  binary
+*.pdf  binary
+*.woff binary
+*.woff2 binary
