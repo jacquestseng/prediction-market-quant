@@ -125,3 +125,6 @@ config/outcome_mappings_candidates.yaml
 data/odds/odds_state.json
 data/odds/cache/
 data/sports_model/probs.json
+
+# Local working notes, never published
+MAKE-PUBLIC-PROMPT*.md
